@@ -2112,6 +2112,7 @@ static struct token *declaration_specifiers(struct token *token, struct decl_sta
 		*type = *ctx->ctype.base_type;
 		type->ctype.base_type = ctx->ctype.base_type;
 		type->type = SYM_RESTRICT;
+		type->examined = 0;
 		ctx->ctype.base_type = type;
 		create_fouled(type);
 	}
