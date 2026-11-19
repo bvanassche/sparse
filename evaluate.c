@@ -484,6 +484,13 @@ static struct symbol *bad_expr_type(struct expression *expr)
 	return expr->ctype = &bad_ctype;
 }
 
+/*
+ * Check whether @sym is an unsigned integer type. A bitwise type is not an
+ * integer type itself but a SYM_RESTRICT symbol on top of an integer type.
+ * Hence look through the node, enum, bitwise, fouled and bitfield layers and
+ * report whether any of these layers or the underlying type is unsigned.
+ * Returns false for signed integer types and for non-integer types.
+ */
 static bool is_unsigned_restricted_or_int(struct symbol *sym)
 {
 	while (sym) {
@@ -500,6 +507,21 @@ static bool is_unsigned_restricted_or_int(struct symbol *sym)
 	return sym && (sym->ctype.modifiers & MOD_UNSIGNED);
 }
 
+/*
+ * Check whether @v must be treated as a restricted value with respect to the
+ * bitwise type @type. Returns 0 if @v is an unrestricted value, that is, a
+ * value that may be mixed freely with @type because its meaning does not
+ * depend on the bit or byte order, and 1 otherwise. The unrestricted values
+ * are:
+ * - The constant zero.
+ * - A constant that has all bits set in @type, either after it has been
+ *   extended according to its own signedness (-1, ~0) or after it has been
+ *   truncated (~0U for a 16-bit type). ~0U is restricted for a 64-bit type
+ *   since zero extension does not set the upper bits.
+ * - A regular or forced cast to an integer or bitwise type of one of the
+ *   above, except a nonzero value that is cast to an unsigned type that is
+ *   narrower than @type.
+ */
 static int restricted_value(struct expression *v, struct symbol *type)
 {
 	if (v->type == EXPR_CAST || v->type == EXPR_FORCE_CAST) {
@@ -513,28 +535,50 @@ static int restricted_value(struct expression *v, struct symbol *type)
 			return 1;
 		while (leaf && (leaf->type == EXPR_CAST || leaf->type == EXPR_FORCE_CAST))
 			leaf = leaf->cast_expression;
-		if (leaf && leaf->type == EXPR_VALUE && leaf->value == 0)
+		if (leaf && leaf->type == EXPR_VALUE &&
+		    leaf->value == 0 && leaf->value_hi == 0)
 			return 0;
-		if (ctype->bit_size < type->bit_size && is_unsigned_restricted_or_int(ctype))
+		if (effective_int_width(ctype) < effective_int_width(type) &&
+		    is_unsigned_restricted_or_int(ctype))
 			return 1;
 		return 0;
 	}
 	if (v->type != EXPR_VALUE)
 		return 1;
-	if (v->value != 0) {
-		int vbits = v->ctype ? v->ctype->bit_size : 0;
-		int tbits = type ? type->bit_size : 0;
+	if (v->value != 0 || v->value_hi != 0) {
+		int vbits = v->ctype ? effective_int_width(v->ctype) : 0;
+		int tbits = type ? effective_int_width(type) : 0;
 		bool vsigned = v->ctype && !is_unsigned_restricted_or_int(v->ctype);
-		unsigned long long uval, tmask, vmask;
+		unsigned long long lo, hi, tlo, thi, vlo, vhi;
 
-		if (vbits <= 0 || tbits <= 0 || vbits > 64 || tbits > 64)
+		if (vbits <= 0 || tbits <= 0 || vbits > 128 || tbits > 128)
 			return 1;
-		uval = (unsigned long long)bits_extend(v->value, vbits, vsigned);
-		tmask = bits_mask(tbits);
-		vmask = bits_mask(vbits);
-		if (uval == tmask || uval == ~0ULL)
+		vlo = vbits >= 64 ? ~0ULL : bits_mask(vbits);
+		vhi = vbits > 64 ? bits_mask(vbits - 64) : 0ULL;
+		tlo = tbits >= 64 ? ~0ULL : bits_mask(tbits);
+		thi = tbits > 64 ? bits_mask(tbits - 64) : 0ULL;
+
+		if (vbits <= 64) {
+			lo = (unsigned long long)bits_extend(v->value, vbits, vsigned);
+			hi = (vsigned && (lo & (1ULL << 63))) ? ~0ULL : 0ULL;
+		} else {
+			if (vsigned && v->value_neg && !v->value_hi) {
+				lo = v->value;
+				hi = ~0ULL;
+			} else {
+				lo = v->value;
+				hi = v->value_hi;
+				if (vbits < 128) {
+					hi &= vhi;
+					if (vsigned && (hi & (1ULL << (vbits - 65))))
+						hi |= ~vhi;
+				}
+			}
+		}
+
+		if ((lo == tlo && hi == thi) || (lo == ~0ULL && hi == ~0ULL))
 			return 0;
-		if (vbits >= tbits && (v->value & vmask) == vmask)
+		if (vbits >= tbits && (lo & vlo) == vlo && (hi & vhi) == vhi)
 			return 0;
 		return 1;
 	}
@@ -542,12 +586,16 @@ static int restricted_value(struct expression *v, struct symbol *type)
 }
 
 /*
- * Bitwise types can do ordered comparisons with
- * the unrestricted values, but not in general
+ * Bitwise types can do ordered comparisons with the unrestricted values (all
+ * zeroes and all ones), but not in general. The sign bit of a signed bitwise
+ * type has no well-defined position, hence only allow ordered comparisons for
+ * signed bitwise types if both operands are integer constant expressions, as
+ * is the case for the Linux kernel is_signed_type() macro.
  */
 static bool can_order(struct symbol *type, struct expression *left, struct expression *right)
 {
-	if (!is_unsigned_restricted_or_int(type))
+	if (!is_unsigned_restricted_or_int(type) &&
+	    !(left->flags & right->flags & CEF_ICE))
 		return false;
 	return !restricted_value(left, type) ||
 		!restricted_value(right, type);

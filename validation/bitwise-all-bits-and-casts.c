@@ -4,6 +4,7 @@ typedef unsigned long long __attribute__((bitwise)) be64;
 typedef unsigned int __attribute__((bitwise)) be32;
 typedef unsigned short __attribute__((bitwise)) be16;
 typedef signed int __attribute__((bitwise)) sbe32;
+typedef signed long long __attribute__((bitwise)) sbe64;
 
 static be32 test_all_bits(void)
 {
@@ -63,19 +64,141 @@ static int test_ordered_compare(be32 x, be16 y)
 	return res;
 }
 
-static void test_bad_narrow_and_signed(sbe32 sx)
+static int test_signed_constant_compare(void)
+{
+	int res = 0;
+	if ((sbe32)-1 < (sbe32)0)
+		res++;
+	if ((sbe64)0 >= (sbe64)~0)
+		res++;
+	if ((__force sbe64)1 > (sbe64)-1)
+		res++;
+	return res;
+}
+
+#define is_signed_type(type) (((type)(-1)) < (__force type)1)
+
+static int test_is_signed_type(void)
+{
+	_Static_assert(!is_signed_type(be16), "be16");
+	_Static_assert(!is_signed_type(be32), "be32");
+	_Static_assert(!is_signed_type(be64), "be64");
+	_Static_assert(is_signed_type(sbe32), "sbe32");
+	_Static_assert(is_signed_type(sbe64), "sbe64");
+
+	return is_signed_type(be64) + is_signed_type(sbe64);
+}
+
+static void test_bad_narrow_and_signed(sbe32 sx, sbe32 sy, sbe64 sz)
 {
 	be64 bad_u32 = ~0U;
 	be32 bad_u16 = (unsigned short)~0;
 	be32 bad_c16 = (be16)~0;
 	be32 bad_f16 = (__force be16)~0;
-	int bad_ord = (sx > 0);
+	int bad_ord = (sx > sy);
+	int bad_val = (sx > 1);
+	int bad_gt0 = (sx > 0);
+	int bad_lt0 = (0 < sx);
+	int bad_m1 = (sx < -1);
+	int bad_ge0 = (sz >= 0);
+	int bad_not0 = (sz < ~0);
+	int bad_cst = ((sbe32)1 < (sbe32)2);
 
 	(void)bad_u32;
 	(void)bad_u16;
 	(void)bad_c16;
 	(void)bad_f16;
 	(void)bad_ord;
+	(void)bad_val;
+	(void)bad_gt0;
+	(void)bad_lt0;
+	(void)bad_m1;
+	(void)bad_ge0;
+	(void)bad_not0;
+	(void)bad_cst;
+}
+
+enum bw_enum_u { BW_E0 = 0, BW_E1 = 1 };
+enum bw_enum_s { BW_SM1 = -1, BW_S0 = 0 };
+typedef enum bw_enum_u __attribute__((bitwise)) ebw_u;
+typedef enum bw_enum_s __attribute__((bitwise)) ebw_s;
+typedef unsigned __int128 __attribute__((bitwise)) be128;
+typedef signed __int128 __attribute__((bitwise)) sbe128;
+
+static int test_enum_and_128_bitwise(sbe128 s128_arg)
+{
+	be128 u128 = -1;
+	be128 u128_not0 = ~0;
+	sbe128 s128 = -1;
+	be128 bad_u64 = ~0ULL;
+	int bad_s128_lt0 = (s128_arg < 0);
+	int res = 0;
+
+	_Static_assert(!is_signed_type(ebw_u), "ebw_u");
+	_Static_assert(is_signed_type(ebw_s), "ebw_s");
+	_Static_assert(is_signed_type(sbe128), "sbe128");
+
+	if ((sbe128)-1 < (sbe128)0)
+		res++;
+	if ((sbe128)0 >= (sbe128)~0)
+		res++;
+	if ((__force sbe128)1 > (sbe128)-1)
+		res++;
+
+	(void)bad_u64;
+	(void)bad_s128_lt0;
+	return res + is_signed_type(ebw_u) + is_signed_type(ebw_s) +
+	       is_signed_type(be128) + is_signed_type(sbe128) +
+	       (u128 == 0) + (u128_not0 == 0) + (s128 == 0);
+}
+
+static signed int typeof_s32_var;
+static unsigned int typeof_u32_var;
+static unsigned _BitInt(24) typeof_ubi24_var;
+static signed _BitInt(24) typeof_sbi24_var;
+static unsigned _BitInt(65) typeof_ubi65_var;
+
+typedef typeof(typeof_s32_var) t_s32;
+typedef typeof(typeof_u32_var) t_u32;
+typedef typeof(typeof_ubi24_var) t_ubi24;
+typedef typeof(typeof_sbi24_var) t_sbi24;
+typedef typeof(typeof_ubi65_var) t_ubi65;
+
+_Static_assert(sizeof(t_s32) == 4, "force examine t_s32");
+_Static_assert(sizeof(t_u32) == 4, "force examine t_u32");
+_Static_assert(sizeof(t_ubi24) == 4, "force examine t_ubi24");
+_Static_assert(sizeof(t_sbi24) == 4, "force examine t_sbi24");
+_Static_assert(sizeof(t_ubi65) == 16, "force examine t_ubi65");
+
+typedef t_s32 __attribute__((bitwise)) bw_t_s32;
+typedef t_u32 __attribute__((bitwise)) bw_t_u32;
+typedef typeof(signed int) __attribute__((bitwise)) bw_typeof_s32;
+typedef t_ubi24 __attribute__((bitwise)) bw_t_ubi24;
+typedef t_sbi24 __attribute__((bitwise)) bw_t_sbi24;
+typedef t_ubi65 __attribute__((bitwise)) bw_t_ubi65;
+
+static int test_typeof_and_bitint_bitwise(void)
+{
+	bw_t_s32 ts = -1;
+	bw_t_u32 tu = ~0U;
+	bw_typeof_s32 ts2 = -1;
+	bw_t_ubi24 u24 = 0xffffff;
+	bw_t_sbi24 s24 = -1;
+	bw_t_ubi65 u65 = 0x1ffffffffffffffffuwb;
+	bw_t_ubi65 u65_cast = (unsigned _BitInt(65))-1;
+	bw_t_ubi24 bad_u24 = 0xffff;
+
+	_Static_assert(is_signed_type(bw_t_s32), "bw_t_s32");
+	_Static_assert(!is_signed_type(bw_t_u32), "bw_t_u32");
+	_Static_assert(is_signed_type(bw_typeof_s32), "bw_typeof_s32");
+	_Static_assert(!is_signed_type(bw_t_ubi24), "bw_t_ubi24");
+	_Static_assert(is_signed_type(bw_t_sbi24), "bw_t_sbi24");
+
+	(void)bad_u24;
+	return is_signed_type(bw_t_ubi65) +
+	       (ts == 0) + (tu == 0) + (ts2 == 0) + (u24 == 0) + (s24 == 0) +
+	       (~u24 == 0xffffffU) + (u65 == 0) + (u65_cast == 0) +
+	       ((bw_t_s32)-1 < (bw_t_s32)0) + ((bw_t_sbi24)-1 < (bw_t_sbi24)0);
 }
 
 /*
@@ -83,18 +206,36 @@ static void test_bad_narrow_and_signed(sbe32 sx)
  * check-command: sparse -Wbitwise $file
  *
  * check-error-start
-bitwise-all-bits-and-casts.c:68:24: warning: incorrect type in initializer (different base types)
-bitwise-all-bits-and-casts.c:68:24:    expected restricted be64 [usertype] bad_u32
-bitwise-all-bits-and-casts.c:68:24:    got unsigned int
-bitwise-all-bits-and-casts.c:69:25: warning: incorrect type in initializer (different base types)
-bitwise-all-bits-and-casts.c:69:25:    expected restricted be32 [usertype] bad_u16
-bitwise-all-bits-and-casts.c:69:25:    got unsigned short
-bitwise-all-bits-and-casts.c:70:25: warning: incorrect type in initializer (different base types)
-bitwise-all-bits-and-casts.c:70:25:    expected restricted be32 [usertype] bad_c16
-bitwise-all-bits-and-casts.c:70:25:    got restricted be16 [usertype]
-bitwise-all-bits-and-casts.c:71:25: warning: incorrect type in initializer (different base types)
-bitwise-all-bits-and-casts.c:71:25:    expected restricted be32 [usertype] bad_f16
-bitwise-all-bits-and-casts.c:71:25:    got restricted be16 [usertype]
-bitwise-all-bits-and-casts.c:72:24: warning: restricted sbe32 degrades to integer
+bitwise-all-bits-and-casts.c:94:24: warning: incorrect type in initializer (different base types)
+bitwise-all-bits-and-casts.c:94:24:    expected restricted be64 [usertype] bad_u32
+bitwise-all-bits-and-casts.c:94:24:    got unsigned int
+bitwise-all-bits-and-casts.c:95:25: warning: incorrect type in initializer (different base types)
+bitwise-all-bits-and-casts.c:95:25:    expected restricted be32 [usertype] bad_u16
+bitwise-all-bits-and-casts.c:95:25:    got unsigned short
+bitwise-all-bits-and-casts.c:96:25: warning: incorrect type in initializer (different base types)
+bitwise-all-bits-and-casts.c:96:25:    expected restricted be32 [usertype] bad_c16
+bitwise-all-bits-and-casts.c:96:25:    got restricted be16 [usertype]
+bitwise-all-bits-and-casts.c:97:25: warning: incorrect type in initializer (different base types)
+bitwise-all-bits-and-casts.c:97:25:    expected restricted be32 [usertype] bad_f16
+bitwise-all-bits-and-casts.c:97:25:    got restricted be16 [usertype]
+bitwise-all-bits-and-casts.c:98:24: warning: restricted sbe32 degrades to integer
+bitwise-all-bits-and-casts.c:98:29: warning: restricted sbe32 degrades to integer
+bitwise-all-bits-and-casts.c:99:24: warning: restricted sbe32 degrades to integer
+bitwise-all-bits-and-casts.c:100:24: warning: restricted sbe32 degrades to integer
+bitwise-all-bits-and-casts.c:101:28: warning: restricted sbe32 degrades to integer
+bitwise-all-bits-and-casts.c:102:23: warning: restricted sbe32 degrades to integer
+bitwise-all-bits-and-casts.c:103:24: warning: restricted sbe64 degrades to integer
+bitwise-all-bits-and-casts.c:104:25: warning: restricted sbe64 degrades to integer
+bitwise-all-bits-and-casts.c:105:25: warning: cast to restricted sbe32
+bitwise-all-bits-and-casts.c:105:36: warning: cast to restricted sbe32
+bitwise-all-bits-and-casts.c:105:25: warning: restricted sbe32 degrades to integer
+bitwise-all-bits-and-casts.c:105:36: warning: restricted sbe32 degrades to integer
+bitwise-all-bits-and-casts.c:133:25: warning: incorrect type in initializer (different base types)
+bitwise-all-bits-and-casts.c:133:25:    expected restricted be128 [usertype] bad_u64
+bitwise-all-bits-and-casts.c:133:25:    got unsigned long long
+bitwise-all-bits-and-casts.c:134:29: warning: restricted sbe128 degrades to integer
+bitwise-all-bits-and-casts.c:189:30: warning: incorrect type in initializer (different base types)
+bitwise-all-bits-and-casts.c:189:30:    expected restricted bw_t_ubi24 [usertype] bad_u24
+bitwise-all-bits-and-casts.c:189:30:    got int
  * check-error-end
  */

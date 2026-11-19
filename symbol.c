@@ -819,11 +819,29 @@ struct symbol *examine_symbol_type(struct symbol * sym)
 		sparse_error(sym->pos, "ctype on uninitialized symbol '%s'", show_typename(sym));
 		return NULL;
 	case SYM_RESTRICT:
-		examine_base_type(sym);
+	case SYM_FOULED: {
+		struct symbol *base = examine_base_type(sym);
+		if (base) {
+			struct symbol *ubase = base;
+			if (sym->bit_size <= 0)
+				sym->bit_size = base->bit_size;
+			if (!sym->ctype.alignment)
+				sym->ctype.alignment = base->ctype.alignment;
+			while ((ubase->type == SYM_NODE ||
+				ubase->type == SYM_RESTRICT) &&
+			       ubase->ctype.base_type)
+				ubase = ubase->ctype.base_type;
+			if (ubase->ctype.modifiers & MOD_BITINT) {
+				sym->ctype.modifiers |= MOD_BITINT;
+				sym->bitint_width = ubase->bitint_width;
+			}
+			if (sym->type == SYM_RESTRICT) {
+				sym->ctype.modifiers |= base->ctype.modifiers & MOD_SIGNEDNESS;
+				sym->rank = base->rank;
+			}
+		}
 		return sym;
-	case SYM_FOULED:
-		examine_base_type(sym);
-		return sym;
+	}
 	default:
 		sparse_error(sym->pos, "Examining unknown symbol type %d", sym->type);
 		break;
@@ -874,6 +892,7 @@ void create_fouled(struct symbol *type)
 		new->bit_size = bits_in_int;
 		new->rank = 0;
 		new->type = SYM_FOULED;
+		new->examined = 0;
 		new->ctype.base_type = type;
 		add_symbol(&restr, type);
 		add_symbol(&fouled, new);
