@@ -16,6 +16,9 @@ fi
 if [ ! -x "$default_path/scheck" ]; then
 	disabled_cmds="$disabled_cmds scheck"
 fi
+if [ ! -x "$default_path/c2xml" ]; then
+	disabled_cmds="$disabled_cmds c2xml"
+fi
 
 # flags:
 #	- some tests gave an unexpected result
