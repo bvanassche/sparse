@@ -3755,6 +3755,8 @@ static struct token *parse_function_body(struct token *token, struct symbol *dec
 			} END_FOR_EACH_PTR(stmt);
 		}
 	}
+	if (match_op(token, '}'))
+		decl->endpos = token->pos;
 	return expect(token, '}', "at end of function");
 }
 
