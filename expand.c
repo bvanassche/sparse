@@ -1035,9 +1035,16 @@ static struct expression *constant_symbol_value(struct symbol *sym, int offset)
 	value = sym->initializer;
 	if (!value)
 		return NULL;
-	sym->expanding = 1;
-	expand_expression(value);
-	sym->expanding = 0;
+	{
+		unsigned int want = conservative ? 1 : 2;
+		if (sym->init_expanded < want) {
+			sym->expanding = 1;
+			expand_expression(value);
+			sym->expanding = 0;
+			if (sym->init_expanded < want)
+				sym->init_expanded = want;
+		}
+	}
 	if (value->type == EXPR_PREOP && value->op == '*' &&
 	    value->unop && value->unop->type == EXPR_SYMBOL &&
 	    (value->unop->symbol->ctype.modifiers & MOD_CONSTEXPR)) {
@@ -1743,7 +1750,7 @@ static void expand_const_expression(struct expression *expr, const char *where)
 
 int expand_symbol(struct symbol *sym)
 {
-	int retval;
+	int retval = 0;
 	struct symbol *base_type;
 
 	if (!sym)
@@ -1752,12 +1759,24 @@ int expand_symbol(struct symbol *sym)
 	if (!base_type)
 		return 0;
 
-	retval = expand_expression(sym->initializer);
+	if (sym->initializer && !sym->expanding) {
+		unsigned int want = conservative ? 1 : 2;
+		if (sym->init_expanded < want) {
+			sym->expanding = 1;
+			retval = expand_expression(sym->initializer);
+			sym->expanding = 0;
+			if (sym->init_expanded < want)
+				sym->init_expanded = want;
+		}
+	}
 	expand_expression(sym->cleanup);
 	/* expand the body of the symbol */
 	if (base_type->type == SYM_FN) {
-		if (base_type->stmt)
+		if (base_type->stmt) {
+			base_type->expanding = 1;
 			expand_statement(base_type->stmt);
+			base_type->expanding = 0;
+		}
 	}
 	return retval;
 }

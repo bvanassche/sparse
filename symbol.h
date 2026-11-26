@@ -208,6 +208,7 @@ struct symbol {
 			unsigned int initialized : 1;
 			unsigned int examined : 1;
 			unsigned int expanding : 1;
+			unsigned int init_expanded : 2;
 			unsigned int evaluated : 1;
 			unsigned int has_flex_array : 1;
 			unsigned int string : 1;

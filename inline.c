@@ -616,6 +616,8 @@ static struct symbol *create_copy_symbol(struct symbol *orig)
 		sym->bb_target = NULL;
 		sym->pseudo = NULL;
 		sym->cleanup_scope = NULL;
+		sym->init_expanded = 0;
+		sym->expanding = 0;
 		set_replace(orig, sym);
 		orig = sym;
 	}
@@ -851,12 +853,16 @@ int inline_function(struct expression *expr, struct symbol *sym)
 			a->bb_target = NULL;
 			a->pseudo = NULL;
 			a->cleanup_scope = NULL;
+			a->init_expanded = 0;
+			a->expanding = 0;
 			set_replace(name, a);
 			add_symbol(&fn_symbol_list, a);
 			a->initializer = arg;
 			add_symbol(&arg_decl, a);
 		} else if (name) {
 			*a = *name;
+			a->init_expanded = 0;
+			a->expanding = 0;
 			a->initializer = arg;
 			add_symbol(&arg_decl, a);
 		} else {
