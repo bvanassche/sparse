@@ -4590,9 +4590,13 @@ static struct symbol *evaluate_symbol(struct symbol *sym)
 	if (sym->initializer) {
 		bool mark_underspec = sym->c23_auto ||
 				      (sym->ctype.modifiers & MOD_CONSTEXPR);
+		unsigned int saved_expanding = sym->expanding;
 		if (mark_underspec)
 			sym->underspecified = 1;
+		sym->expanding = 1;
 		evaluate_initializer(sym, &sym->initializer);
+		sym->expanding = saved_expanding;
+		sym->init_expanded = 0;
 		if (mark_underspec)
 			sym->underspecified = 0;
 	}
