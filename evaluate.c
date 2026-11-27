@@ -4300,6 +4300,10 @@ void check_duplicates(struct symbol *sym)
 		unsigned long mod = sym->ctype.modifiers;
 		if (mod & (MOD_STATIC | MOD_REGISTER | MOD_EXT_VISIBLE))
 			return;
+		if (sym->explicit_extern &&
+		    sym->ctype.base_type && sym->ctype.base_type->type == SYM_FN &&
+		    (mod & (MOD_GNU_INLINE | MOD_INLINE)) == (MOD_GNU_INLINE | MOD_INLINE))
+			return;
 		if (!(mod & MOD_TOPLEVEL))
 			return;
 		if (!Wdecl)

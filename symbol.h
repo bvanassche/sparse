@@ -228,6 +228,7 @@ struct symbol {
 			unsigned int c23_auto : 1;
 			unsigned int has_mode : 1;
 			unsigned int has_aligned : 1;
+			unsigned int explicit_extern : 1;
 			int		rank:3;	// arithmetic's rank
 			struct expression *array_size;
 			struct ctype ctype;

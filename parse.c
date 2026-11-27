@@ -3909,6 +3909,8 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 
 	decl->ctype = ctx.ctype;
 	decl->ctype.modifiers |= mod;
+	if (ctx.storage_class & MOD_EXTERN)
+		decl->explicit_extern = 1;
 	decl->cleanup = ctx.cleanup;
 	decl->packed = ctx.packed;
 	decl->c23_auto = ctx.autotype && ctx.has_auto;
@@ -4200,6 +4202,8 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 		apply_modifiers(token->pos, &ctx);
 		decl->ctype = ctx.ctype;
 		decl->ctype.modifiers |= mod;
+		if (ctx.storage_class & MOD_EXTERN)
+			decl->explicit_extern = 1;
 		decl->cleanup = ctx.cleanup;
 		decl->packed = ctx.packed;
 		decl->c23_auto = ctx.autotype && ctx.has_auto;
