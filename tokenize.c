@@ -32,6 +32,7 @@
 #include <unistd.h>
 #include <limits.h>
 #include <stdint.h>
+#include <sys/stat.h>
 
 #include "lib.h"
 #include "allocate.h"
@@ -41,6 +42,7 @@
 #define EOF (-1)
 
 int input_stream_nr = 0;
+unsigned int input_stream_tu_gen = 0;
 struct stream *input_streams;
 static int input_streams_allocated;
 unsigned int tabstop = 8;
@@ -59,17 +61,17 @@ typedef struct {
 
 const char *stream_name(int stream)
 {
-	if (stream < 0 || stream > input_stream_nr)
+	if (stream < 0 || stream >= input_stream_nr)
 		return "<bad stream>";
 	return input_streams[stream].name;
 }
 
 int stream_prev(int stream)
 {
-	if (stream < 0 || stream > input_stream_nr)
+	if (stream < 0 || stream >= input_stream_nr)
 		return -1;
 	stream = input_streams[stream].pos.stream;
-	if (stream > input_stream_nr)
+	if (stream >= input_stream_nr)
 		return -1;
 	return stream;
 }
@@ -374,11 +376,12 @@ const char *quote_token(const struct token *token)
 	}
 }
 
-#define HASHED_INPUT_BITS (6)
+#define HASHED_INPUT_BITS (10)
 #define HASHED_INPUT (1 << HASHED_INPUT_BITS)
 #define HASH_PRIME 0x9e370001UL
 
 static int input_stream_hashes[HASHED_INPUT] = { [0 ... HASHED_INPUT-1] = -1 };
+static int input_stream_ino_hashes[HASHED_INPUT] = { [0 ... HASHED_INPUT-1] = -1 };
 
 int *hash_stream(const char *name)
 {
@@ -393,10 +396,59 @@ int *hash_stream(const char *name)
 	return input_stream_hashes + hash;
 }
 
-int init_stream(const struct position *pos, const char *name, int fd, const char **next_path)
+int *hash_stream_ino(dev_t dev, ino_t ino)
+{
+	uint64_t d = (uint64_t)dev;
+	uint64_t i = (uint64_t)ino;
+	uint32_t hash = (uint32_t)(d ^ (d >> 32) ^ i ^ (i >> 32));
+
+	hash *= HASH_PRIME;
+	hash >>= 32 - HASHED_INPUT_BITS;
+	return input_stream_ino_hashes + hash;
+}
+
+void reset_tu_stream_hashes(void)
+{
+	int i;
+
+	for (i = 0; i < HASHED_INPUT; i++) {
+		int *pp = &input_stream_hashes[i];
+
+		while (*pp >= 0) {
+			struct stream *s = input_streams + *pp;
+
+			if (s->tu_gen) {
+				*pp = s->next_stream;
+				s->next_stream = -1;
+			} else {
+				pp = &s->next_stream;
+			}
+		}
+
+		pp = &input_stream_ino_hashes[i];
+		while (*pp >= 0) {
+			struct stream *s = input_streams + *pp;
+
+			if (s->tu_gen) {
+				*pp = s->next_ino_stream;
+				s->next_ino_stream = -1;
+			} else {
+				pp = &s->next_ino_stream;
+			}
+		}
+	}
+}
+
+static int init_stream_stat(const struct position *pos, const char *name, int fd,
+			    const struct stat *st_in, const char **next_path)
 {
 	int stream = input_stream_nr, *hash;
 	struct stream *current;
+	struct stat st_buf;
+	const struct stat *st = st_in;
+
+	if ((unsigned int)stream >= POS_STREAM_MAX)
+		die("Too many input streams (limit %u)", POS_STREAM_MAX);
 
 	if (stream >= input_streams_allocated) {
 		int newalloc = stream * 4 / 3 + 10;
@@ -411,7 +463,9 @@ int init_stream(const struct position *pos, const char *name, int fd, const char
 	current->fd = fd;
 	current->next_path = next_path;
 	current->path = NULL;
+	current->tu_gen = input_stream_tu_gen;
 	current->constant = CONSTANT_FILE_MAYBE;
+	current->next_ino_stream = -1;
 	if (pos)
 		current->pos = *pos;
 	else
@@ -420,7 +474,22 @@ int init_stream(const struct position *pos, const char *name, int fd, const char
 	hash = hash_stream(name);
 	current->next_stream = *hash;
 	*hash = stream;
+	if (!st && fd >= 0 && fstat(fd, &st_buf) == 0)
+		st = &st_buf;
+	if (st && S_ISREG(st->st_mode) && st->st_ino != 0) {
+		current->dev = st->st_dev;
+		current->ino = st->st_ino;
+		current->has_stat = 1;
+		hash = hash_stream_ino(st->st_dev, st->st_ino);
+		current->next_ino_stream = *hash;
+		*hash = stream;
+	}
 	return stream;
+}
+
+int init_stream(const struct position *pos, const char *name, int fd, const char **next_path)
+{
+	return init_stream_stat(pos, name, fd, NULL, next_path);
 }
 
 static struct token * alloc_token(stream_t *stream)
@@ -1135,14 +1204,16 @@ struct token * tokenize_buffer(void *buffer, unsigned long size, struct token **
 	return begin;
 }
 
-struct token * tokenize(const struct position *pos, const char *name, int fd, struct token *endtoken, const char **next_path)
+struct token * tokenize_stat(const struct position *pos, const char *name, int fd,
+			     const struct stat *st, struct token *endtoken,
+			     const char **next_path)
 {
 	struct token *begin, *end;
 	stream_t stream;
 	unsigned char buffer[BUFSIZE];
 	int idx;
 
-	idx = init_stream(pos, name, fd, next_path);
+	idx = init_stream_stat(pos, name, fd, st, next_path);
 	if (idx < 0) {
 		// info(endtoken->pos, "File %s is const", name);
 		return endtoken;
@@ -1153,4 +1224,9 @@ struct token * tokenize(const struct position *pos, const char *name, int fd, st
 	if (endtoken)
 		end->next = endtoken;
 	return begin;
+}
+
+struct token * tokenize(const struct position *pos, const char *name, int fd, struct token *endtoken, const char **next_path)
+{
+	return tokenize_stat(pos, name, fd, NULL, endtoken, next_path);
 }
