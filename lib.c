@@ -399,6 +399,7 @@ struct symbol_list *sparse_initialize(int argc, char **argv, struct string_list 
 	struct symbol_list *list;
 
 	base_filename = "command-line";
+	input_stream_tu_gen = 0;
 
 	// Initialize symbol stream first, so that we can add defines etc
 	init_symbols();
@@ -474,6 +475,9 @@ struct symbol_list * sparse_keep_tokens(char *filename)
 	/* Clear previous symbol list */
 	translation_unit_used_list = NULL;
 	clear_deferred_duplicate_checks();
+	if (!++input_stream_tu_gen)
+		input_stream_tu_gen = 1;
+	reset_tu_stream_hashes();
 
 	new_file_scope();
 	res = sparse_file(filename);

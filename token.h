@@ -54,18 +54,45 @@ struct stream {
 	const char *path;    // input-file path - see set_stream_include_path()
 	const char **next_path;
 	struct position pos; //position of the #include, if any
+	dev_t dev;
+	ino_t ino;
+	unsigned int tu_gen;
 
 	/* Use these to check for "already parsed" */
 	enum constantfile constant;
-	int dirty, next_stream, once;
+	int dirty, next_stream, next_ino_stream, once;
+	unsigned int has_stat:1;
 	struct ident *protect;
 	struct token *ifndef;
 	struct token *top_if;
 };
 
 extern int input_stream_nr;
+extern unsigned int input_stream_tu_gen;
 extern struct stream *input_streams;
 extern int *hash_stream(const char *name);
+extern int *hash_stream_ino(dev_t dev, ino_t ino);
+extern void reset_tu_stream_hashes(void);
+
+static inline unsigned int stream_tu_gen(int stream)
+{
+	if (stream < 0 || stream >= input_stream_nr || !input_streams)
+		return 0;
+	return input_streams[stream].tu_gen;
+}
+
+static inline bool same_tu_pos(struct position a, struct position b)
+{
+	unsigned int ga = stream_tu_gen(a.stream);
+	unsigned int gb = stream_tu_gen(b.stream);
+	return ga == gb || ga == 0 || gb == 0;
+}
+
+static inline bool stream_in_current_tu(int stream)
+{
+	unsigned int g = stream_tu_gen(stream);
+	return g == 0 || g == input_stream_tu_gen;
+}
 
 struct ident {
 	struct ident *next;	/* Hash chain of identifiers */
@@ -235,7 +262,9 @@ extern const char *show_ident(const struct ident *);
 extern const char *show_string(const struct string *string);
 extern const char *show_token(const struct token *);
 extern const char *quote_token(const struct token *);
+struct stat;
 extern struct token * tokenize(const struct position *pos, const char *, int, struct token *, const char **next_path);
+extern struct token * tokenize_stat(const struct position *pos, const char *, int, const struct stat *, struct token *, const char **next_path);
 extern struct token * tokenize_buffer(void *, unsigned long, struct token **);
 
 extern void show_identifier_stats(void);

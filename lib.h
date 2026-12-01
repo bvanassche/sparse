@@ -50,6 +50,8 @@
 
 extern const char *sparse_version;
 
+#define POS_STREAM_MAX ((1U << 14) - 1)
+
 struct position {
 	unsigned int type:6,
 		     stream:14,
