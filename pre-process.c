@@ -43,6 +43,7 @@
 #include "allocate.h"
 #include "parse.h"
 #include "token.h"
+#include "diag.h"
 #include "thread-safety.h"
 #include "symbol.h"
 #include "expression.h"
@@ -104,6 +105,7 @@ static struct token *alloc_token(struct position *pos)
 	token->pos.line = pos->line;
 	token->pos.pos = pos->pos;
 	token->pos.whitespace = 1;
+	token->pos.diag_state = pos->diag_state;
 	return token;
 }
 
@@ -686,6 +688,7 @@ static struct token *dup_token(const struct token *token, struct position *strea
 	alloc->pos.stream = pos.stream;
 	alloc->pos.line = pos.line;
 	alloc->pos.pos = pos.pos;
+	alloc->pos.diag_state = pos.diag_state;
 	if (is_string_token(alloc) && token->string)
 		token->string->immutable = 1;
 	return alloc;	
@@ -792,6 +795,7 @@ static struct token **substitute_tokens(struct token **list,
 			added->pos.stream = base_pos->stream;
 			added->pos.line = base_pos->line;
 			added->pos.pos = base_pos->pos;
+			added->pos.diag_state = base_pos->diag_state;
 			added->pos.newline = body->pos.newline;
 			added->pos.whitespace =
 				body->pos.whitespace || extra_whitespace;
@@ -2927,6 +2931,8 @@ static int do_handle_define(struct stream *stream, struct token **line, struct t
 	}
 
 	name = left->ident;
+	if (name == &_Pragma_ident)
+		warning(left->pos, "redefining builtin macro '_Pragma'");
 
 	arglist = NULL;
 	expansion = left->next;
@@ -2974,6 +2980,11 @@ static int do_handle_undef(struct stream *stream, struct token **line, struct to
 	    left->ident == &__VA_OPT___ident) {
 		warning(token->pos, "undefining \"%s\"",
 			show_ident(left->ident));
+		return 1;
+	}
+	if (left->ident == &_Pragma_ident &&
+	    !lookup_symbol(left->ident, NS_MACRO)) {
+		warning(token->pos, "undefining builtin macro '_Pragma'");
 		return 1;
 	}
 
@@ -3503,6 +3514,8 @@ static int handle_pragma(struct stream *stream, struct token **line, struct toke
 		stream->once = 1;
 		return 1;
 	}
+	if (diag_handle_pragma_tokens(token->next))
+		return 1;
 	token->ident = &pragma_ident;
 	token->pos.newline = 1;
 	token->pos.whitespace = 1;
@@ -3844,16 +3857,190 @@ static void preprocessor_line(struct stream *stream, struct token **line)
 {
 	struct token *start = *line, *next;
 	struct token **tp = &start->next;
+	unsigned int diag_state = diag_current_state();
 
+	start->pos.diag_state = diag_state;
 	for (;;) {
 		next = *tp;
 		if (next->pos.newline)
 			break;
+		next->pos.diag_state = diag_state;
 		tp = &next->next;
 	}
 	*line = next;
 	*tp = &eof_token_entry;
 	handle_preprocessor_line(stream, line, start);
+}
+
+static void free_pragma_tokens(struct token *list)
+{
+	while (list && !stream_end_token(list)) {
+		struct token *next = list->next;
+		__free_token(list);
+		list = next;
+	}
+}
+
+static void handle_pragma_op(struct token **list)
+{
+	struct token *tok = *list;
+	struct token **nextp = &tok->next;
+	struct token *lparen, *arg, *cur, *rparen, *after;
+	struct token **tail;
+	int start_level = include_level;
+	int depth = 1;
+
+	while (!eof_token(lparen = scan_next(nextp))) {
+		if (token_type(lparen) == TOKEN_STREAMBEGIN) {
+			*nextp = lparen->next;
+			include_level++;
+			continue;
+		}
+		if (token_type(lparen) == TOKEN_STREAMEND) {
+			struct stream *cur_stream = input_streams + lparen->pos.stream;
+			if (include_level <= start_level)
+				break;
+			if (cur_stream->top_if) {
+				nesting_error(cur_stream);
+				sparse_error(cur_stream->top_if->pos, "unterminated preprocessor conditional");
+				cur_stream->top_if = NULL;
+				false_nesting = 0;
+			}
+			if (!cur_stream->dirty)
+				cur_stream->constant = CONSTANT_FILE_YES;
+			*nextp = lparen->next;
+			include_level--;
+			continue;
+		}
+		if (lparen->pos.newline && match_op(lparen, '#') &&
+		    !lparen->pos.noexpand) {
+			struct stream *cur_stream = input_streams + lparen->pos.stream;
+			preprocessor_line(cur_stream, nextp);
+			__free_token(lparen);
+			continue;
+		}
+		{
+			struct stream *cur_stream = input_streams + lparen->pos.stream;
+			dirty_stream(cur_stream);
+		}
+		if (false_nesting) {
+			*nextp = lparen->next;
+			__free_token(lparen);
+			continue;
+		}
+		if (token_type(lparen) == TOKEN_IDENT &&
+		    !expand_one_symbol(nextp))
+			continue;
+		break;
+	}
+	if (!match_op(lparen, '(')) {
+		sparse_error(tok->pos, "_Pragma takes a parenthesized string literal");
+		__free_token(tok);
+		*list = lparen;
+		return;
+	}
+
+	arg = lparen->next;
+	tail = &arg;
+	while (!eof_token(cur = scan_next(tail))) {
+		if (token_type(cur) == TOKEN_STREAMBEGIN) {
+			*tail = cur->next;
+			include_level++;
+			continue;
+		}
+		if (token_type(cur) == TOKEN_STREAMEND) {
+			struct stream *cur_stream = input_streams + cur->pos.stream;
+			if (include_level <= start_level)
+				break;
+			if (cur_stream->top_if) {
+				nesting_error(cur_stream);
+				sparse_error(cur_stream->top_if->pos, "unterminated preprocessor conditional");
+				cur_stream->top_if = NULL;
+				false_nesting = 0;
+			}
+			if (!cur_stream->dirty)
+				cur_stream->constant = CONSTANT_FILE_YES;
+			*tail = cur->next;
+			include_level--;
+			continue;
+		}
+		if (cur->pos.newline && match_op(cur, '#') &&
+		    !cur->pos.noexpand) {
+			struct stream *cur_stream = input_streams + cur->pos.stream;
+			preprocessor_line(cur_stream, tail);
+			__free_token(cur);
+			continue;
+		}
+		{
+			struct stream *cur_stream = input_streams + cur->pos.stream;
+			dirty_stream(cur_stream);
+		}
+		if (false_nesting) {
+			*tail = cur->next;
+			__free_token(cur);
+			continue;
+		}
+		if (token_type(cur) == TOKEN_IDENT && !expand_one_symbol(tail))
+			continue;
+		if (match_op(cur, '(')) {
+			depth++;
+		} else if (match_op(cur, ')')) {
+			if (!--depth)
+				break;
+		}
+		tail = &cur->next;
+	}
+	if (!match_op(cur, ')')) {
+		sparse_error(tok->pos, "unterminated _Pragma(...)");
+		*tail = &eof_token_entry;
+		free_pragma_tokens(arg);
+		__free_token(lparen);
+		__free_token(tok);
+		*list = cur;
+		return;
+	}
+	rparen = cur;
+	after = scan_next(&rparen->next);
+	*tail = &eof_token_entry;
+
+	cur = scan_next(&arg);
+	if (token_type(cur) == TOKEN_STRING ||
+	    token_type(cur) == TOKEN_WIDE_STRING ||
+	    token_type(cur) == TOKEN_UTF8_STRING ||
+	    token_type(cur) == TOKEN_UTF16_STRING ||
+	    token_type(cur) == TOKEN_UTF32_STRING) {
+		struct token *extra = scan_next(&cur->next);
+		if (!eof_token(extra))
+			sparse_error(extra->pos, "expected ')' after string literal in _Pragma");
+		else if (cur->string && cur->string->length > 0)
+			/*
+			 * Look the stream up here: an #include between the
+			 * parentheses may have reallocated input_streams.
+			 */
+			diag_handle_pragma_string(input_streams + tok->pos.stream,
+						  tok->pos, cur->string->data,
+						  cur->string->length - 1);
+	} else {
+		sparse_error(eof_token(cur) ? tok->pos : cur->pos,
+			     "_Pragma takes a parenthesized string literal");
+	}
+
+	{
+		bool had_newline = tok->pos.newline;
+
+		free_pragma_tokens(arg);
+		__free_token(rparen);
+		__free_token(lparen);
+		__free_token(tok);
+
+		if (!eof_token(after) && !after->pos.newline) {
+			if (had_newline && !match_op(after, '#'))
+				after->pos.newline = 1;
+			else
+				after->pos.whitespace = 1;
+		}
+	}
+	*list = after;
 }
 
 static void do_preprocess(struct token **list)
@@ -3897,9 +4084,18 @@ static void do_preprocess(struct token **list)
 				continue;
 			}
 
+			if (token_type(next) == TOKEN_IDENT &&
+			    next->ident == &_Pragma_ident &&
+			    !lookup_macro(&_Pragma_ident)) {
+				handle_pragma_op(list);
+				continue;
+			}
+
+			next->pos.diag_state = diag_current_state();
 			if (token_type(next) != TOKEN_IDENT ||
-			    expand_one_symbol(list))
+			    expand_one_symbol(list)) {
 				list = &next->next;
+			}
 		}
 	}
 }

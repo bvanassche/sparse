@@ -50,6 +50,7 @@
 
 extern const char *sparse_version;
 
+#define POS_LINE_MAX ((1U << 21) - 1)
 #define POS_STREAM_MAX ((1U << 14) - 1)
 
 struct position {
@@ -58,8 +59,13 @@ struct position {
 		     newline:1,
 		     whitespace:1,
 		     pos:10;
-	unsigned int line:31,
-		     noexpand:1;
+	/*
+	 * line is 21 bits (max 2,097,151) so diag_state:10 fits in the
+	 * existing 8-byte struct position.
+	 */
+	unsigned int line:21,
+		     noexpand:1,
+		     diag_state:10;
 };
 
 struct ident;
@@ -104,6 +110,7 @@ FORMAT_ATTR(2) NORETURN_ATTR
 extern void error_die(struct position, const char *, ...);
 
 extern void info(struct position, const char *, ...) FORMAT_ATTR(2);
+extern void info_unsuppress(void);
 extern void warning(struct position, const char *, ...) FORMAT_ATTR(2);
 extern void sparse_error(struct position, const char *, ...) FORMAT_ATTR(2);
 extern void expression_error(struct expression *, const char *, ...) FORMAT_ATTR(2);

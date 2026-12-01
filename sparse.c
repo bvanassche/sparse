@@ -25,6 +25,7 @@
  * THE SOFTWARE.
  */
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -39,11 +40,14 @@
 #include "symbol.h"
 #include "expression.h"
 #include "linearize.h"
+#include "diag.h"
 #include "thread-safety.h"
 
-static int context_increase(struct basic_block *bb, int entry)
+static int context_increase(struct basic_block *bb, int entry,
+			    int *ignored_underflow, struct position *neg_pos)
 {
 	int sum = 0;
+	int underflow = ignored_underflow ? *ignored_underflow : 0;
 	struct instruction *insn;
 
 	FOR_EACH_PTR(bb->insns, insn) {
@@ -60,25 +64,79 @@ static int context_increase(struct basic_block *bb, int entry)
 					continue;
 			} else if (current >= val)
 				continue;
-			if (Wcontext)
-				warning(insn->pos, "context check failure");
+			{
+				enum diag_action act = diag_resolve(insn->pos, DIAG_CONTEXT, Wcontext);
+				if (act != DIAG_IGNORED)
+					diag_emit(insn->pos, act, "context check failure");
+			}
 			continue;
 		}
+		if (val > 0 && underflow > 0 &&
+		    diag_resolve(insn->pos, DIAG_CONTEXT, Wcontext) == DIAG_IGNORED) {
+			int absorb = val < underflow ? val : underflow;
+			underflow -= absorb;
+			val -= absorb;
+		}
 		sum += val;
-		if (entry + sum < 0)
+		if (entry + sum < 0) {
+			/*
+			 * If a diagnostic pragma ignores this unexpected
+			 * unlock, clamp the context count to zero and track
+			 * the deficit so a matching ignored lock later on the
+			 * same path cancels it without hiding non-ignored
+			 * imbalances.
+			 */
+			if (diag_resolve(insn->pos, DIAG_CONTEXT, Wcontext) == DIAG_IGNORED) {
+				underflow += -(entry + sum);
+				sum = -entry;
+				continue;
+			}
+			if (neg_pos)
+				*neg_pos = insn->pos;
 			return sum;
+		}
 	} END_FOR_EACH_PTR(insn);
+	if (ignored_underflow)
+		*ignored_underflow = underflow;
 	return sum;
 }
 
-static int imbalance(struct entrypoint *ep, struct basic_block *bb, int entry, int exit, const char *why)
+static struct position bb_context_pos(const struct basic_block *bb,
+				      struct position diag_pos)
 {
-	if (Wcontext) {
-		struct symbol *sym = ep->name;
-		warning(bb->pos, "context imbalance in '%s' - %s", show_ident(sym->ident), why);
-	}
+	struct position pos = diag_pos.type ? diag_pos : bb->pos;
+
+	if (!diag_pos.type && bb->context_diag_state &&
+	    diag_state_action(pos.diag_state, DIAG_CONTEXT) == DIAG_DEFAULT)
+		pos.diag_state = bb->context_diag_state;
+	return pos;
+}
+
+static bool diag_is_error_action(enum diag_action act)
+{
+	return act == DIAG_ERROR || (act == DIAG_DEFAULT && Wsparse_error);
+}
+
+static int imbalance(struct entrypoint *ep, struct basic_block *bb,
+		     struct position diag_pos, int entry, int exit, const char *why)
+{
+	struct position resolve_pos = bb_context_pos(bb, diag_pos);
+	enum diag_action act = diag_resolve(resolve_pos, DIAG_CONTEXT, Wcontext);
+	if (act == DIAG_IGNORED)
+		return 0;
+	diag_emit(bb->pos, act, "context imbalance in '%s' - %s",
+		  show_ident(ep->name->ident), why);
 	return -1;
 }
+
+#define CTX_MAX_BB_STATES 16
+
+struct ctx_bb_visits {
+	struct basic_block *bb;
+	unsigned int nr;
+	int entry[CTX_MAX_BB_STATES];
+	int underflow[CTX_MAX_BB_STATES];
+};
 
 struct cond_context_state {
 	int cond_out;
@@ -87,13 +145,111 @@ struct cond_context_state {
 	bool all_zero;
 	bool all_nonzero;
 	struct basic_block *any_exit_bb;
+	struct basic_block *cond_fail_bb;
+	struct position cond_fail_pos;
+	struct basic_block *base_fail_bb;
+	struct position base_fail_pos;
+	struct basic_block *pending_warn_bb;
+	struct position pending_warn_pos;
+	int pending_warn_entry;
+	int pending_warn_exit;
+	const char *pending_warn_why;
+	struct ctx_bb_visits *visited;
+	size_t visited_nr;
+	size_t visited_cap;
 };
+
+static int exit_imbalance(struct entrypoint *ep, struct cond_context_state *cs,
+			  struct basic_block *bb, struct position diag_pos,
+			  int entry, int exit, const char *why)
+{
+	if (cs && diag_has_pragmas()) {
+		struct position resolve_pos = bb_context_pos(bb, diag_pos);
+		enum diag_action act = diag_resolve(resolve_pos, DIAG_CONTEXT, Wcontext);
+
+		if (act == DIAG_IGNORED)
+			return 0;
+		if (!diag_is_error_action(act)) {
+			if (!cs->pending_warn_bb) {
+				cs->pending_warn_bb = bb;
+				cs->pending_warn_pos = diag_pos;
+				cs->pending_warn_entry = entry;
+				cs->pending_warn_exit = exit;
+				cs->pending_warn_why = why;
+			}
+			return 0;
+		}
+	}
+	return imbalance(ep, bb, diag_pos, entry, exit, why);
+}
+
+static size_t ctx_bb_hash(struct basic_block *bb)
+{
+	uintptr_t v = (uintptr_t)bb;
+	v ^= v >> 16;
+	v *= 0x45d9f3bU;
+	v ^= v >> 16;
+	return (size_t)v;
+}
+
+static bool ctx_mark_visited(struct cond_context_state *cs, struct basic_block *bb,
+			     int entry, int underflow)
+{
+	size_t mask, idx;
+	unsigned int i;
+
+	if (!cs)
+		return false;
+	if (!cs->visited_cap || cs->visited_nr * 2 >= cs->visited_cap) {
+		size_t new_cap = cs->visited_cap ? cs->visited_cap * 2 : 32;
+		struct ctx_bb_visits *nt = calloc(new_cap, sizeof(*nt));
+		size_t nmask = new_cap - 1;
+		size_t j;
+
+		if (!nt)
+			die("out of memory");
+		for (j = 0; j < cs->visited_cap; j++) {
+			if (!cs->visited[j].bb)
+				continue;
+			idx = ctx_bb_hash(cs->visited[j].bb) & nmask;
+			while (nt[idx].bb)
+				idx = (idx + 1) & nmask;
+			nt[idx] = cs->visited[j];
+		}
+		free(cs->visited);
+		cs->visited = nt;
+		cs->visited_cap = new_cap;
+	}
+
+	mask = cs->visited_cap - 1;
+	idx = ctx_bb_hash(bb) & mask;
+	while (cs->visited[idx].bb && cs->visited[idx].bb != bb)
+		idx = (idx + 1) & mask;
+	if (!cs->visited[idx].bb) {
+		cs->visited[idx].bb = bb;
+		cs->visited_nr++;
+	}
+	for (i = 0; i < cs->visited[idx].nr; i++) {
+		if (cs->visited[idx].entry[i] == entry &&
+		    cs->visited[idx].underflow[i] == underflow)
+			return true;
+	}
+	if (cs->visited[idx].nr >= CTX_MAX_BB_STATES)
+		return true;
+	cs->visited[idx].entry[cs->visited[idx].nr] = entry;
+	cs->visited[idx].underflow[cs->visited[idx].nr] = underflow;
+	cs->visited[idx].nr++;
+	return false;
+}
 
 static bool is_pure_return_bb(struct basic_block *bb)
 {
-	struct instruction *insn, *last = NULL;
+	struct instruction *insn, *last;
 
 	if (!bb)
+		return false;
+	last = last_instruction(bb->insns);
+	if (!last || !last->bb || last->opcode != OP_RET)
 		return false;
 	FOR_EACH_PTR(bb->insns, insn) {
 		if (!insn->bb)
@@ -101,9 +257,8 @@ static bool is_pure_return_bb(struct basic_block *bb)
 		if (insn->opcode == OP_CONTEXT || insn->opcode == OP_CALL ||
 		    insn->opcode == OP_INLINED_CALL || insn->opcode == OP_ASM)
 			return false;
-		last = insn;
 	} END_FOR_EACH_PTR(insn);
-	return last && last->opcode == OP_RET;
+	return true;
 }
 
 static int known_cond_on_edge(pseudo_t cond, struct basic_block *from, struct basic_block *to)
@@ -207,13 +362,29 @@ static int check_exit_edge(struct entrypoint *ep, struct basic_block *from,
 			   int entry, int exit, struct cond_context_state *cs)
 {
 	struct basic_block *diag_bb = from ? from : ret_bb;
+	struct instruction *from_last = from ? last_instruction(from->insns) : NULL;
+	bool use_from = from_last && from_last->opcode == OP_BR &&
+			from_last->ret_edge && from_last->pos.type;
+	struct position diag_pos = use_from ? from_last->pos
+				 : (ret_insn && ret_insn->pos.type ? ret_insn->pos : diag_bb->pos);
 	int truth;
 
-	if (!cs || !cs->cond_out)
-		return entry != exit ? imbalance(ep, ret_bb, entry, exit, "wrong count at exit") : 0;
+	if (!cs || !cs->cond_out) {
+		const char *why;
+		if (entry == exit) {
+			if (from && ret_bb->context < 0)
+				ret_bb->context = entry;
+			return 0;
+		}
+		why = (from && ret_bb->context >= 0 && ret_bb->context != entry)
+			? "different lock contexts for basic block"
+			: "wrong count at exit";
+		return exit_imbalance(ep, cs, ret_bb, diag_pos, entry, exit, why);
+	}
 
 	if (!ret_insn->src || ret_insn->src == VOID)
-		return imbalance(ep, diag_bb, entry, exit + cs->cond_out, "wrong count at exit");
+		return exit_imbalance(ep, cs, diag_bb, diag_pos, entry, exit + cs->cond_out,
+				      "wrong count at exit");
 
 	truth = return_truth_on_edge(ret_insn->src, from, ret_bb, 0);
 	if (!cs->any_exit_bb)
@@ -222,26 +393,55 @@ static int check_exit_edge(struct entrypoint *ep, struct basic_block *from,
 		cs->saw_base_out = true;
 	if (entry == exit + cs->cond_out)
 		cs->saw_cond_out = true;
-	if (truth != 0)
+	if (truth != 0) {
+		enum diag_action act = diag_resolve(bb_context_pos(diag_bb, diag_pos),
+						    DIAG_CONTEXT, Wcontext);
 		cs->all_zero = false;
-	if (truth != 1)
+		if (act != DIAG_IGNORED &&
+		    (!cs->cond_fail_bb ||
+		     (diag_is_error_action(act) &&
+		      !diag_is_error_action(diag_resolve(bb_context_pos(cs->cond_fail_bb,
+									cs->cond_fail_pos),
+							 DIAG_CONTEXT, Wcontext))))) {
+			cs->cond_fail_bb = diag_bb;
+			cs->cond_fail_pos = diag_pos;
+		}
+	}
+	if (truth != 1) {
+		enum diag_action act = diag_resolve(bb_context_pos(diag_bb, diag_pos),
+						    DIAG_CONTEXT, Wcontext);
 		cs->all_nonzero = false;
+		if (act != DIAG_IGNORED &&
+		    (!cs->base_fail_bb ||
+		     (diag_is_error_action(act) &&
+		      !diag_is_error_action(diag_resolve(bb_context_pos(cs->base_fail_bb,
+									cs->base_fail_pos),
+							 DIAG_CONTEXT, Wcontext))))) {
+			cs->base_fail_bb = diag_bb;
+			cs->base_fail_pos = diag_pos;
+		}
+	}
 
 	if (truth == 0)
-		return entry != exit ? imbalance(ep, diag_bb, entry, exit, "wrong count at exit") : 0;
+		return entry != exit ? exit_imbalance(ep, cs, diag_bb, diag_pos, entry, exit,
+						      "wrong count at exit") : 0;
 	if (truth == 1)
 		return entry != exit + cs->cond_out ?
-			imbalance(ep, diag_bb, entry, exit + cs->cond_out, "wrong count at exit") : 0;
+			exit_imbalance(ep, cs, diag_bb, diag_pos, entry, exit + cs->cond_out,
+				       "wrong count at exit") : 0;
 	if (entry != exit && entry != exit + cs->cond_out)
-		return imbalance(ep, diag_bb, entry, exit, "wrong count at exit");
+		return exit_imbalance(ep, cs, diag_bb, diag_pos, entry, exit,
+				      "wrong count at exit");
 	return 0;
 }
 
 static int check_bb_context(struct entrypoint *ep, struct basic_block *bb,
-			    int entry, int exit, struct cond_context_state *cs);
+			    int entry, int exit, int ignored_underflow,
+			    struct cond_context_state *cs);
 
 static int check_children(struct entrypoint *ep, struct basic_block *bb,
-			  int entry, int exit, struct cond_context_state *cs)
+			  int entry, int exit, int ignored_underflow,
+			  struct cond_context_state *cs)
 {
 	struct instruction *insn;
 	struct basic_block *child;
@@ -253,36 +453,52 @@ static int check_children(struct entrypoint *ep, struct basic_block *bb,
 		return check_exit_edge(ep, NULL, bb, insn, entry, exit, cs);
 
 	FOR_EACH_PTR(bb->children, child) {
-		if (cs && cs->cond_out && is_pure_return_bb(child)) {
+		if (((cs && cs->cond_out) || diag_has_pragmas()) &&
+		    is_pure_return_bb(child)) {
 			if (check_exit_edge(ep, bb, child, last_instruction(child->insns),
 					    entry, exit, cs))
 				return -1;
 			continue;
 		}
-		if (check_bb_context(ep, child, entry, exit, cs))
+		if (check_bb_context(ep, child, entry, exit, ignored_underflow, cs))
 			return -1;
 	} END_FOR_EACH_PTR(child);
 	return 0;
 }
 
 static int check_bb_context(struct entrypoint *ep, struct basic_block *bb,
-			    int entry, int exit, struct cond_context_state *cs)
+			    int entry, int exit, int ignored_underflow,
+			    struct cond_context_state *cs)
 {
+	struct position neg_pos = { 0 };
+
 	if (!bb)
 		return 0;
-	if (bb->context == entry)
-		return 0;
+	if (!diag_has_pragmas()) {
+		if (bb->context == entry)
+			return 0;
 
-	/* Now that's not good.. */
-	if (bb->context >= 0)
-		return imbalance(ep, bb, entry, bb->context, "different lock contexts for basic block");
+		/* Now that's not good.. */
+		if (bb->context >= 0)
+			return imbalance(ep, bb, (struct position){ 0 }, entry, bb->context, "different lock contexts for basic block");
 
-	bb->context = entry;
-	entry += context_increase(bb, entry);
+		bb->context = entry;
+	} else {
+		if (ctx_mark_visited(cs, bb, entry, ignored_underflow))
+			return 0;
+		if (bb->context >= 0 && bb->context != entry) {
+			if (imbalance(ep, bb, (struct position){ 0 }, entry, bb->context,
+				      "different lock contexts for basic block"))
+				return -1;
+		} else if (bb->context < 0) {
+			bb->context = entry;
+		}
+	}
+	entry += context_increase(bb, entry, &ignored_underflow, &neg_pos);
 	if (entry < 0)
-		return imbalance(ep, bb, entry, exit, "unexpected unlock");
+		return imbalance(ep, bb, neg_pos, entry, exit, "unexpected unlock");
 
-	return check_children(ep, bb, entry, exit, cs);
+	return check_children(ep, bb, entry, exit, ignored_underflow, cs);
 }
 
 static void check_cast_instruction(struct instruction *insn)
@@ -443,13 +659,33 @@ static void check_context(struct entrypoint *ep)
 		else if (out < 0)
 			cs.cond_out += -out;
 	} END_FOR_EACH_PTR(context);
-	if (!check_bb_context(ep, ep->entry->bb, in_context, out_context, &cs) &&
-	    cs.cond_out > 0 && cs.any_exit_bb) {
-		if ((!cs.all_zero && !cs.saw_cond_out) ||
-		    (!cs.all_nonzero && !cs.saw_base_out))
-			imbalance(ep, cs.any_exit_bb, in_context,
-				  out_context + cs.cond_out, "wrong count at exit");
+	if (!check_bb_context(ep, ep->entry->bb, in_context, out_context, 0, &cs)) {
+		struct basic_block *fail_bb = NULL;
+		struct position fail_pos = { 0 };
+		int fail_exit = out_context;
+
+		if (cs.cond_out > 0 && cs.any_exit_bb) {
+			if (!cs.all_zero && !cs.saw_cond_out && cs.cond_fail_bb) {
+				fail_bb = cs.cond_fail_bb;
+				fail_pos = cs.cond_fail_pos;
+				fail_exit = out_context + cs.cond_out;
+			} else if (!cs.all_nonzero && !cs.saw_base_out && cs.base_fail_bb) {
+				fail_bb = cs.base_fail_bb;
+				fail_pos = cs.base_fail_pos;
+			}
+		}
+		if (fail_bb &&
+		    (!cs.pending_warn_bb ||
+		     diag_is_error_action(diag_resolve(bb_context_pos(fail_bb, fail_pos),
+						       DIAG_CONTEXT, Wcontext))))
+			imbalance(ep, fail_bb, fail_pos, in_context, fail_exit,
+				  "wrong count at exit");
+		else if (cs.pending_warn_bb)
+			imbalance(ep, cs.pending_warn_bb, cs.pending_warn_pos,
+				  cs.pending_warn_entry, cs.pending_warn_exit,
+				  cs.pending_warn_why);
 	}
+	free(cs.visited);
 }
 
 /* list_compound_symbol - symbol info for arrays, structures, unions */
@@ -477,6 +713,7 @@ static void list_compound_symbol(struct symbol *sym)
 		return;
 	}
 
+	info_unsuppress();
 	info(sym->pos, "%s: compound size %u, alignment %lu",
 		show_typename(sym),
 		bits_to_bytes(sym->bit_size),

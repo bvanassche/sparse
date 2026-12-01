@@ -43,6 +43,7 @@
 #include "scope.h"
 #include "expression.h"
 #include "target.h"
+#include "diag.h"
 #include "thread-safety.h"
 
 static struct symbol_list **function_symbol_list;
@@ -1921,8 +1922,9 @@ static struct token *skip_parens(struct token *token)
 
 static struct token *recover_unknown_attribute(struct token *token)
 {
-	if (Wunknown_attribute)
-		warning(token->pos, "unknown attribute '%s'", show_ident(token->ident));
+	enum diag_action act = diag_resolve(token->pos, DIAG_UNKNOWN_ATTRIBUTE, Wunknown_attribute);
+	if (act != DIAG_IGNORED)
+		diag_emit(token->pos, act, "unknown attribute '%s'", show_ident(token->ident));
 	return skip_parens(token->next);
 }
 
@@ -2450,8 +2452,9 @@ static struct token *c23_attribute_specifier(struct token *token,
 			    attr->op->attribute != ts_parse_attribute)
 				token = attr->op->attribute(token, attr, ctx);
 			else {
-				if (Wunknown_attribute)
-					warning(id_tok->pos,
+				enum diag_action act = diag_resolve(id_tok->pos, DIAG_UNKNOWN_ATTRIBUTE, Wunknown_attribute);
+				if (act != DIAG_IGNORED)
+					diag_emit(id_tok->pos, act,
 						"unknown attribute '%s'",
 						show_ident(attr_ident));
 				token = skip_parens(token);

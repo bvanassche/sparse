@@ -28,7 +28,7 @@
 
 bool ts_analysis_enabled(void)
 {
-	return Wthread_safety_analysis;
+	return Wthread_safety_analysis || diag_ts_any_pragma_enabled();
 }
 
 /* ========================================================================
@@ -363,7 +363,8 @@ static void diag_add_note(struct ts_diag *d, struct position pos, char *msg)
 
 static void diag_append_verbose_fn(struct ts_analyzer *a, struct ts_diag *d)
 {
-	if (!Wthread_safety_verbose || !a->cur_fn)
+	if (!d || !a->cur_fn ||
+	    !diag_is_enabled(d->pos, DIAG_TS_VERBOSE, Wthread_safety_verbose))
 		return;
 	struct position pos = a->cur_fn->pos;
 	struct symbol *fn_t = unwrap_node_type(a->cur_fn);
@@ -373,7 +374,8 @@ static void diag_append_verbose_fn(struct ts_analyzer *a, struct ts_diag *d)
 }
 
 static struct ts_diag *diag_push(struct ts_analyzer *a, struct ts_diag_list *dl,
-				 struct position pos, char *msg, bool dedup_ignore_notes)
+				 struct position pos, enum diag_action action,
+				 char *msg, bool dedup_ignore_notes)
 {
 	if (!dl)
 		dl = &a->diags;
@@ -383,6 +385,7 @@ static struct ts_diag *diag_push(struct ts_analyzer *a, struct ts_diag_list *dl,
 	if (dl->dedup) {
 		for (unsigned int i = 0; i < dl->nr; i++) {
 			if (ts_cmp_pos(dl->items[i].pos, pos) == 0 &&
+			    dl->items[i].action == action &&
 			    strcmp(dl->items[i].msg, msg) == 0 &&
 			    dedup_ignore_notes) {
 				free(msg);
@@ -400,6 +403,7 @@ static struct ts_diag *diag_push(struct ts_analyzer *a, struct ts_diag_list *dl,
 	d->pos = pos;
 	d->msg = msg;
 	d->seq = dl->nr - 1;
+	d->action = action;
 	return d;
 }
 
@@ -408,6 +412,8 @@ static bool diag_is_exact_dup(const struct ts_diag_list *dl, const struct ts_dia
 	for (unsigned int i = 0; i < dl->nr; i++) {
 		const struct ts_diag *e = &dl->items[i];
 		if (ts_cmp_pos(e->pos, cand->pos) != 0)
+			continue;
+		if (e->action != cand->action)
 			continue;
 		if (strcmp(e->msg, cand->msg) != 0)
 			continue;
@@ -470,7 +476,9 @@ static void emit_diagnostics(struct ts_diag_list *dl)
 	qsort(dl->items, dl->nr, sizeof(*dl->items), cmp_diag);
 	for (unsigned int i = 0; i < dl->nr; i++) {
 		struct ts_diag *d = &dl->items[i];
-		warning(d->pos, "%s", d->msg);
+		if (d->action == DIAG_IGNORED)
+			continue;
+		diag_emit(d->pos, d->action, "%s", d->msg);
 		for (unsigned int j = 0; j < d->nr_notes; j++)
 			info(d->notes[j].pos, "note: %s", d->notes[j].msg);
 	}
@@ -519,15 +527,20 @@ static void warn_invalid_lock(struct ts_analyzer *a, struct position loc,
 {
 	struct ts_diag_list *target = dl ? dl : &a->diags;
 	const char *msg = "cannot resolve lock expression";
+	enum diag_action act;
 
-	if (!Wthread_safety_analysis || !loc.line)
+	if (!loc.line)
+		return;
+	act = diag_resolve(loc, DIAG_TS_ANALYSIS, Wthread_safety_analysis);
+	if (act == DIAG_IGNORED)
 		return;
 	for (unsigned int i = 0; i < target->nr; i++) {
 		if (ts_cmp_pos(target->items[i].pos, loc) == 0 &&
+		    target->items[i].action == act &&
 		    strcmp(target->items[i].msg, msg) == 0)
 			return;
 	}
-	struct ts_diag *d = diag_push(a, dl, loc, ts_xstrdup(msg), true);
+	struct ts_diag *d = diag_push(a, dl, loc, act, ts_xstrdup(msg), true);
 	if (d)
 		diag_append_verbose_fn(a, d);
 }
@@ -537,9 +550,11 @@ static void warn_unmatched_unlock(struct ts_analyzer *a, const char *kind, const
 				  struct ts_diag_list *dl)
 {
 	loc = ts_diag_pos(a, loc);
-	if (!Wthread_safety_analysis)
+	enum diag_action act = diag_resolve(loc, DIAG_TS_ANALYSIS, Wthread_safety_analysis);
+
+	if (act == DIAG_IGNORED)
 		return;
-	struct ts_diag *d = diag_push(a, dl, loc,
+	struct ts_diag *d = diag_push(a, dl, loc, act,
 				      ts_asprintf("releasing %s%s'%s' that was not held",
 						  cap_kind_str(kind), cap_kind_sp(kind), name),
 				      false);
@@ -559,9 +574,11 @@ static void warn_incorrect_unlock_kind(struct ts_analyzer *a, const char *kind, 
 				       struct ts_diag_list *dl)
 {
 	unlock_loc = ts_diag_pos(a, unlock_loc);
-	if (!Wthread_safety_analysis)
+	enum diag_action act = diag_resolve(unlock_loc, DIAG_TS_ANALYSIS, Wthread_safety_analysis);
+
+	if (act == DIAG_IGNORED)
 		return;
-	struct ts_diag *d = diag_push(a, dl, unlock_loc,
+	struct ts_diag *d = diag_push(a, dl, unlock_loc, act,
 		ts_asprintf("releasing %s%s'%s' using %s access, expected %s access",
 			  cap_kind_str(kind), cap_kind_sp(kind), name,
 			  lock_kind_str(received), lock_kind_str(expected)),
@@ -581,9 +598,11 @@ static void warn_double_lock(struct ts_analyzer *a, const char *kind, const char
 			     struct ts_diag_list *dl)
 {
 	dbl_loc = ts_diag_pos(a, dbl_loc);
-	if (!Wthread_safety_analysis)
+	enum diag_action act = diag_resolve(dbl_loc, DIAG_TS_ANALYSIS, Wthread_safety_analysis);
+
+	if (act == DIAG_IGNORED)
 		return;
-	struct ts_diag *d = diag_push(a, dl, dbl_loc,
+	struct ts_diag *d = diag_push(a, dl, dbl_loc, act,
 				      ts_asprintf("acquiring %s%s'%s' that is already held",
 						  cap_kind_str(kind), cap_kind_sp(kind), name),
 				      false);
@@ -602,13 +621,15 @@ void ts_warn_mutex_held_end_of_scope(struct ts_analyzer *a, const char *kind, co
 				     enum ts_lek lek, bool reentrancy_mismatch,
 				     struct ts_diag_list *dl)
 {
+	enum diag_action act;
 	char *msg;
 
-	if (!Wthread_safety_analysis)
-		return;
 	if (!end_loc.line && a->cfg && a->cfg->exit)
 		end_loc = a->cfg->exit->exit_pos;
 	end_loc = ts_diag_pos(a, end_loc);
+	act = diag_resolve(end_loc, DIAG_TS_ANALYSIS, Wthread_safety_analysis);
+	if (act == DIAG_IGNORED)
+		return;
 	switch (lek) {
 	case TS_LEK_LOCKED_SOME_PREDECESSORS:
 		msg = ts_asprintf("%s%s'%s' is not held on every path through here%s",
@@ -631,7 +652,7 @@ void ts_warn_mutex_held_end_of_scope(struct ts_analyzer *a, const char *kind, co
 	default:
 		return;
 	}
-	struct ts_diag *d = diag_push(a, dl, end_loc, msg, true);
+	struct ts_diag *d = diag_push(a, dl, end_loc, act, msg, true);
 	if (!d)
 		return;
 	if (lock_loc.line)
@@ -646,9 +667,11 @@ static void warn_exclusive_and_shared(struct ts_analyzer *a, const char *kind, c
 				      struct ts_diag_list *dl)
 {
 	loc1 = ts_diag_pos(a, loc1);
-	if (!Wthread_safety_analysis)
+	enum diag_action act = diag_resolve(loc1, DIAG_TS_ANALYSIS, Wthread_safety_analysis);
+
+	if (act == DIAG_IGNORED)
 		return;
-	struct ts_diag *d = diag_push(a, dl, loc1,
+	struct ts_diag *d = diag_push(a, dl, loc1, act,
 		ts_asprintf("%s%s'%s' is acquired exclusively and shared in the same scope",
 			  cap_kind_str(kind), cap_kind_sp(kind), name),
 		false);
@@ -670,10 +693,15 @@ static void warn_no_mutex_held(struct ts_analyzer *a, struct symbol *decl,
 	bool is_ptr_pok = (pok == TS_POK_PASS_PTR || pok == TS_POK_PT_PASS_PTR ||
 			   pok == TS_POK_RETURN_PTR || pok == TS_POK_PT_RETURN_PTR);
 	loc = ts_diag_pos(a, loc);
+	if (is_ptr_pok && !diag_is_enabled(loc, DIAG_TS_ANALYSIS, Wthread_safety_analysis))
+		return;
+	enum diag_action act = is_ptr_pok
+		? diag_resolve(loc, DIAG_TS_POINTER, Wthread_safety_pointer)
+		: diag_resolve(loc, DIAG_TS_ANALYSIS, Wthread_safety_analysis);
 	const char *rw = (ak == TS_AK_WRITTEN) ? "writing" : "reading";
 	const char *excl = (ak == TS_AK_WRITTEN) ? " exclusively" : "";
 
-	if (is_ptr_pok ? !Wthread_safety_pointer : !Wthread_safety_analysis)
+	if (act == DIAG_IGNORED)
 		return;
 	switch (pok) {
 	case TS_POK_VAR_ACCESS:
@@ -694,7 +722,7 @@ static void warn_no_mutex_held(struct ts_analyzer *a, struct symbol *decl,
 			    rw, sym_name(decl), excl)
 		: ts_asprintf("%s variable '%s' requires holding any mutex%s",
 			    rw, sym_name(decl), excl);
-	struct ts_diag *d = diag_push(a, NULL, loc, msg, false);
+	struct ts_diag *d = diag_push(a, NULL, loc, act, msg, false);
 	if (d)
 		diag_append_verbose_fn(a, d);
 }
@@ -707,8 +735,13 @@ static void warn_guarded_by_any_read(struct ts_analyzer *a, struct symbol *decl,
 	bool is_ptr_pok = (pok == TS_POK_PASS_PTR || pok == TS_POK_PT_PASS_PTR ||
 			   pok == TS_POK_RETURN_PTR || pok == TS_POK_PT_RETURN_PTR);
 	loc = ts_diag_pos(a, loc);
+	if (is_ptr_pok && !diag_is_enabled(loc, DIAG_TS_ANALYSIS, Wthread_safety_analysis))
+		return;
+	enum diag_action act = is_ptr_pok
+		? diag_resolve(loc, DIAG_TS_POINTER, Wthread_safety_pointer)
+		: diag_resolve(loc, DIAG_TS_ANALYSIS, Wthread_safety_analysis);
 
-	if ((is_ptr_pok ? !Wthread_safety_pointer : !Wthread_safety_analysis) || nr == 0)
+	if (act == DIAG_IGNORED || nr == 0)
 		return;
 	is_deref = (pok == TS_POK_VAR_DEREF || pok == TS_POK_PT_PASS_PTR ||
 		    pok == TS_POK_PT_RETURN_PTR);
@@ -735,7 +768,7 @@ static void warn_guarded_by_any_read(struct ts_analyzer *a, struct symbol *decl,
 			      is_deref ? "the value pointed to by" : "variable",
 			      sym_name(decl), joined);
 	free(joined);
-	struct ts_diag *d = diag_push(a, NULL, loc, msg, false);
+	struct ts_diag *d = diag_push(a, NULL, loc, act, msg, false);
 	if (d)
 		diag_append_verbose_fn(a, d);
 }
@@ -746,17 +779,20 @@ static void warn_mutex_not_held(struct ts_analyzer *a, const char *kind, struct 
 {
 	bool is_ptr_pok = (pok == TS_POK_PASS_PTR || pok == TS_POK_PT_PASS_PTR ||
 			   pok == TS_POK_RETURN_PTR || pok == TS_POK_PT_RETURN_PTR);
+	enum diag_action act;
+
 	loc = ts_diag_pos(a, loc);
-	if (is_ptr_pok) {
-		if (!Wthread_safety_pointer)
-			return;
-	} else if (near_match) {
-		if (!Wthread_safety_precise)
-			return;
-	} else {
-		if (!Wthread_safety_analysis)
-			return;
-	}
+	if ((is_ptr_pok || near_match) &&
+	    !diag_is_enabled(loc, DIAG_TS_ANALYSIS, Wthread_safety_analysis))
+		return;
+	if (is_ptr_pok)
+		act = diag_resolve(loc, DIAG_TS_POINTER, Wthread_safety_pointer);
+	else if (near_match)
+		act = diag_resolve(loc, DIAG_TS_PRECISE, Wthread_safety_precise);
+	else
+		act = diag_resolve(loc, DIAG_TS_ANALYSIS, Wthread_safety_analysis);
+	if (act == DIAG_IGNORED)
+		return;
 
 	const char *rw = (lk == TS_LK_EXCLUSIVE) ? "writing" : "reading";
 	const char *excl = (lk == TS_LK_EXCLUSIVE) ? " exclusively" : "";
@@ -796,12 +832,13 @@ static void warn_mutex_not_held(struct ts_analyzer *a, const char *kind, struct 
 		break;
 	}
 
-	struct ts_diag *d = diag_push(a, NULL, loc, msg, false);
+	struct ts_diag *d = diag_push(a, NULL, loc, act, msg, false);
 	if (!d)
 		return;
 	if (near_match)
 		diag_add_note(d, loc, ts_asprintf("found near match '%s'", near_match));
-	if (Wthread_safety_verbose && pok == TS_POK_VAR_ACCESS && decl && decl->pos.line)
+	if (diag_is_enabled(loc, DIAG_TS_VERBOSE, Wthread_safety_verbose) &&
+	    pok == TS_POK_VAR_ACCESS && decl && decl->pos.line)
 		diag_add_note(d, decl->pos, ts_xstrdup("guarded_by declared here"));
 	diag_append_verbose_fn(a, d);
 }
@@ -811,9 +848,13 @@ static void warn_acquire_negative(struct ts_analyzer *a, const char *kind, const
 				  struct ts_diag_list *dl)
 {
 	loc = ts_diag_pos(a, loc);
-	if (!Wthread_safety_negative)
+	if (!diag_is_enabled(loc, DIAG_TS_ANALYSIS, Wthread_safety_analysis))
 		return;
-	struct ts_diag *d = diag_push(a, dl, loc,
+	enum diag_action act = diag_resolve(loc, DIAG_TS_NEGATIVE, Wthread_safety_negative);
+
+	if (act == DIAG_IGNORED)
+		return;
+	struct ts_diag *d = diag_push(a, dl, loc, act,
 		ts_asprintf("acquiring %s%s'%s' requires negative capability '%s'",
 			  cap_kind_str(kind), cap_kind_sp(kind), lock_name, neg_name),
 		true);
@@ -825,9 +866,11 @@ static void warn_fun_negative(struct ts_analyzer *a, struct symbol *decl,
 			      const char *neg_name, struct position loc)
 {
 	loc = ts_diag_pos(a, loc);
-	if (!Wthread_safety_analysis)
+	enum diag_action act = diag_resolve(loc, DIAG_TS_ANALYSIS, Wthread_safety_analysis);
+
+	if (act == DIAG_IGNORED)
 		return;
-	struct ts_diag *d = diag_push(a, NULL, loc,
+	struct ts_diag *d = diag_push(a, NULL, loc, act,
 		ts_asprintf("calling function '%s' requires negative capability '%s'",
 			  sym_name(decl), neg_name),
 		false);
@@ -840,9 +883,11 @@ void ts_warn_fun_excludes_lock(struct ts_analyzer *a, const char *kind, const ch
 			       struct ts_diag_list *dl)
 {
 	loc = ts_diag_pos(a, loc);
-	if (!Wthread_safety_analysis)
+	enum diag_action act = diag_resolve(loc, DIAG_TS_ANALYSIS, Wthread_safety_analysis);
+
+	if (act == DIAG_IGNORED)
 		return;
-	struct ts_diag *d = diag_push(a, dl, loc,
+	struct ts_diag *d = diag_push(a, dl, loc, act,
 		ts_asprintf("cannot call function '%s' while %s%s'%s' is held",
 			  fn_name, cap_kind_str(kind), cap_kind_sp(kind), lock_name),
 		true);
@@ -855,9 +900,11 @@ static void warn_acquired_before(struct ts_analyzer *a, const char *kind,
 				 struct ts_diag_list *dl)
 {
 	loc = ts_diag_pos(a, loc);
-	if (!Wthread_safety_analysis)
+	enum diag_action act = diag_resolve(loc, DIAG_TS_ANALYSIS, Wthread_safety_analysis);
+
+	if (act == DIAG_IGNORED)
 		return;
-	struct ts_diag *d = diag_push(a, dl, loc,
+	struct ts_diag *d = diag_push(a, dl, loc, act,
 		ts_asprintf("%s%s'%s' must be acquired before '%s'",
 			  cap_kind_str(kind), cap_kind_sp(kind), l1, l2), true);
 	if (d)
@@ -868,9 +915,11 @@ static void warn_before_after_cycle(struct ts_analyzer *a, const char *l1,
 				    struct position loc, struct ts_diag_list *dl)
 {
 	loc = ts_diag_pos(a, loc);
-	if (!Wthread_safety_analysis)
+	enum diag_action act = diag_resolve(loc, DIAG_TS_ANALYSIS, Wthread_safety_analysis);
+
+	if (act == DIAG_IGNORED)
 		return;
-	struct ts_diag *d = diag_push(a, dl, loc,
+	struct ts_diag *d = diag_push(a, dl, loc, act,
 		ts_asprintf("cycle in acquired_before/after dependencies, starting with '%s'", l1),
 		true);
 	if (d)
@@ -5405,7 +5454,9 @@ struct ts_lockset_builder {
 
 static void lb_set_lookup_ctx(struct ts_lockset_builder *lb, unsigned int ctx_id)
 {
-	if (!Wthread_safety_beta)
+	if (!(lb->a->cur_fn
+	      ? diag_is_enabled(lb->a->cur_fn->pos, DIAG_TS_BETA, Wthread_safety_beta)
+	      : Wthread_safety_beta))
 		return;
 	lb->a->use_var_lookup = true;
 	lb->a->lookup_ctx = ctx_id;
@@ -5932,7 +5983,7 @@ static bool compute_entry_lockset(struct ts_analyzer *a, struct symbol *fn_sym,
 		case TS_ATTR_TRY_ACQUIRE_SHARED_CAPABILITY:
 		case TS_ATTR_TRY_ACQUIRE_CAPABILITY_RANGE:
 		case TS_ATTR_TRY_ACQUIRE_SHARED_CAPABILITY_RANGE:
-			if (!at->args || !Wthread_safety_beta) {
+			if (!at->args || !diag_is_enabled(fn_sym->pos, DIAG_TS_BETA, Wthread_safety_beta)) {
 				free(excl_add);
 				free(sh_add);
 				return false;
@@ -6225,6 +6276,602 @@ static bool seed_pending_consumed(struct ts_pending_list *dst, const struct ts_p
 	return true;
 }
 
+struct ts_ptr_set {
+	const void **slots;
+	unsigned int nr;
+	unsigned int cap;
+};
+
+static bool ptr_set_insert(struct ts_ptr_set *s, const void *ptr)
+{
+	if (!ptr)
+		return false;
+	if (!s->cap || s->nr * 2 >= s->cap) {
+		unsigned int ncap = s->cap ? s->cap * 2 : 64;
+		const void **ns = ts_xcalloc(ncap, sizeof(*ns));
+		unsigned int mask = ncap - 1;
+		for (unsigned int i = 0; i < s->cap; i++) {
+			if (!s->slots[i])
+				continue;
+			uint64_t x = (uintptr_t)s->slots[i];
+			x ^= x >> 17;
+			x *= 0xbf58476d1ce4e5b9ULL;
+			x ^= x >> 31;
+			size_t h = (size_t)x & mask;
+			while (ns[h])
+				h = (h + 1) & mask;
+			ns[h] = s->slots[i];
+		}
+		free(s->slots);
+		s->slots = ns;
+		s->cap = ncap;
+	}
+	uint64_t x = (uintptr_t)ptr;
+	x ^= x >> 17;
+	x *= 0xbf58476d1ce4e5b9ULL;
+	x ^= x >> 31;
+	size_t mask = s->cap - 1;
+	size_t h = (size_t)x & mask;
+	while (s->slots[h]) {
+		if (s->slots[h] == ptr)
+			return false;
+		h = (h + 1) & mask;
+	}
+	s->slots[h] = ptr;
+	s->nr++;
+	return true;
+}
+
+static bool ptr_set_has(const struct ts_ptr_set *s, const void *ptr)
+{
+	uint64_t x = (uintptr_t)ptr;
+	size_t mask, h;
+
+	if (!s->cap)
+		return false;
+	x ^= x >> 17;
+	x *= 0xbf58476d1ce4e5b9ULL;
+	x ^= x >> 31;
+	mask = s->cap - 1;
+	for (h = (size_t)x & mask; s->slots[h]; h = (h + 1) & mask) {
+		if (s->slots[h] == ptr)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * The walks below decide per function whether a pragma enabled the analysis
+ * anywhere in what the function refers to. Without a cache every function
+ * would walk the same struct graph again. A walk that ran to completion
+ * without finding anything proves that all records it visited are "plain";
+ * those are remembered for the rest of the translation unit.
+ */
+static struct ts_ptr_set ts_plain_records;
+static struct symbol **ts_walk_records;
+static unsigned int ts_nr_walk_records, ts_walk_records_cap;
+static bool ts_walk_truncated;
+
+static bool ts_walk_too_deep(unsigned int depth)
+{
+	if (depth < 1024)
+		return false;
+	ts_walk_truncated = true;
+	return true;
+}
+
+static void ts_walk_begin(void)
+{
+	ts_nr_walk_records = 0;
+	ts_walk_truncated = false;
+}
+
+static void ts_walk_end(bool found)
+{
+	if (!found && !ts_walk_truncated) {
+		for (unsigned int i = 0; i < ts_nr_walk_records; i++)
+			ptr_set_insert(&ts_plain_records, ts_walk_records[i]);
+	}
+	ts_nr_walk_records = 0;
+}
+
+static void ts_plain_records_reset(void)
+{
+	free(ts_plain_records.slots);
+	memset(&ts_plain_records, 0, sizeof(ts_plain_records));
+}
+
+static bool decl_has_ts_analysis(struct symbol *d, unsigned int depth, struct ts_ptr_set *vis);
+static bool stmt_has_ts_analysis(struct statement *stmt, unsigned int depth, struct ts_ptr_set *vis);
+static bool expr_has_ts_analysis(struct expression *e, unsigned int depth, struct ts_ptr_set *vis);
+static bool sym_before_after_has_ts_analysis(struct symbol *sym, bool in_order_attr,
+					     unsigned int depth, struct ts_ptr_set *vis);
+
+static bool pos_has_ts_analysis(struct position pos)
+{
+	return diag_is_enabled(pos, DIAG_TS_ANALYSIS, 0);
+}
+
+static bool attr_expr_has_before_after_ts_analysis(struct expression *e, bool in_order_attr,
+						   unsigned int depth, struct ts_ptr_set *vis)
+{
+	while (e && !ts_walk_too_deep(depth)) {
+		if (e->ts_is_member_deref) {
+			struct symbol *m = expr_ts_member_sym(e);
+
+			if (m && sym_before_after_has_ts_analysis(m, in_order_attr,
+								  depth + 1, vis))
+				return true;
+			in_order_attr = false;
+		}
+		switch (e->type) {
+		case EXPR_SYMBOL:
+			return sym_before_after_has_ts_analysis(e->symbol, in_order_attr,
+								depth + 1, vis);
+		case EXPR_PREOP:
+			e = e->unop;
+			depth++;
+			continue;
+		case EXPR_DEREF:
+			in_order_attr = false;
+			e = e->deref;
+			depth++;
+			continue;
+		case EXPR_CAST:
+		case EXPR_FORCE_CAST:
+		case EXPR_IMPLIED_CAST:
+			e = e->cast_expression;
+			depth++;
+			continue;
+		case EXPR_BINOP:
+		case EXPR_COMMA:
+			if (!ptr_set_insert(vis, e))
+				return false;
+			return attr_expr_has_before_after_ts_analysis(e->left, in_order_attr,
+								      depth + 1, vis) ||
+			       attr_expr_has_before_after_ts_analysis(e->right, in_order_attr,
+								      depth + 1, vis);
+		case EXPR_CONDITIONAL:
+		case EXPR_SELECT:
+			if (!ptr_set_insert(vis, e))
+				return false;
+			return attr_expr_has_before_after_ts_analysis(e->cond_true, in_order_attr,
+								      depth + 1, vis) ||
+			       attr_expr_has_before_after_ts_analysis(e->cond_false, in_order_attr,
+								      depth + 1, vis);
+		case EXPR_CALL: {
+			struct expression *arg;
+
+			if (!ptr_set_insert(vis, e))
+				return false;
+			if (attr_expr_has_before_after_ts_analysis(e->fn, false, depth + 1, vis))
+				return true;
+			FOR_EACH_PTR(e->args, arg) {
+				if (attr_expr_has_before_after_ts_analysis(arg, false,
+									   depth + 1, vis))
+					return true;
+			} END_FOR_EACH_PTR(arg);
+			return false;
+		}
+		default:
+			return false;
+		}
+	}
+	return false;
+}
+
+static bool sym_attrs_have_before_after_ts_analysis(struct symbol *sym,
+						    struct ts_attr *attrs,
+						    unsigned int depth,
+						    struct ts_ptr_set *vis)
+{
+	struct ts_attr *at;
+
+	for (at = attrs; at; at = at->next) {
+		struct expression *arg;
+		bool is_order = (at->kind == TS_ATTR_ACQUIRED_BEFORE ||
+				 at->kind == TS_ATTR_ACQUIRED_AFTER);
+
+		if (is_order && pos_has_ts_analysis(sym->pos))
+			return true;
+		FOR_EACH_PTR(at->args, arg) {
+			if (attr_expr_has_before_after_ts_analysis(arg, is_order, depth + 1, vis))
+				return true;
+		} END_FOR_EACH_PTR(arg);
+	}
+	return false;
+}
+
+static bool sym_before_after_has_ts_analysis(struct symbol *sym, bool in_order_attr,
+					     unsigned int depth, struct ts_ptr_set *vis)
+{
+	struct symbol *canon;
+
+	if (!sym || ts_walk_too_deep(depth))
+		return false;
+	canon = ts_canonical_sym(sym);
+	if (canon)
+		sym = canon;
+	if (in_order_attr && pos_has_ts_analysis(sym->pos))
+		return true;
+	if (!ptr_set_insert(vis, sym))
+		return false;
+	if (sym_attrs_have_before_after_ts_analysis(sym, ts_get_decl_attrs(sym),
+						    depth, vis))
+		return true;
+	if (sym->ident && sym_has_redecl_chain(sym) &&
+	    stream_tu_gen(sym->pos.stream) == 0 && input_stream_tu_gen != 0) {
+		for (struct symbol *s = sym->ident->symbols; s; s = s->next_id) {
+			if (s != sym && s->namespace == NS_SYMBOL &&
+			    stream_tu_gen(s->pos.stream) == input_stream_tu_gen &&
+			    s->ts_attrs && ts_canonical_sym(s) == sym &&
+			    sym_attrs_have_before_after_ts_analysis(sym, s->ts_attrs,
+								    depth, vis))
+				return true;
+		}
+	}
+	return false;
+}
+
+static bool type_vla_has_ts_analysis(struct symbol *type, unsigned int depth, struct ts_ptr_set *vis)
+{
+	while (type && !ts_walk_too_deep(depth)) {
+		if (!ptr_set_insert(vis, type))
+			return false;
+		if (type->type == SYM_ARRAY) {
+			if (type->array_size &&
+			    expr_has_ts_analysis(type->array_size, depth + 1, vis))
+				return true;
+			type = type->ctype.base_type;
+			depth++;
+			continue;
+		}
+		if (type->type == SYM_NODE || type->type == SYM_PTR ||
+		    type->type == SYM_RESTRICT || type->type == SYM_FOULED) {
+			type = type->ctype.base_type;
+			depth++;
+			continue;
+		}
+		if (type->type == SYM_TYPEOF || type->type == SYM_TYPEOF_UNQUAL)
+			return expr_has_ts_analysis(type->initializer, depth + 1, vis);
+		if (type->type == SYM_STRUCT || type->type == SYM_UNION) {
+			struct symbol *member;
+
+			if (ptr_set_has(&ts_plain_records, type))
+				return false;
+			if (ts_nr_walk_records == ts_walk_records_cap) {
+				ts_walk_records_cap = ts_walk_records_cap ? ts_walk_records_cap * 2 : 64;
+				ts_walk_records = ts_xrealloc(ts_walk_records,
+							      ts_walk_records_cap * sizeof(*ts_walk_records));
+			}
+			ts_walk_records[ts_nr_walk_records++] = type;
+			FOR_EACH_PTR(type->symbol_list, member) {
+				if (decl_has_ts_analysis(member, depth + 1, vis))
+					return true;
+			} END_FOR_EACH_PTR(member);
+			return false;
+		}
+		break;
+	}
+	return false;
+}
+
+static bool decl_has_ts_analysis(struct symbol *d, unsigned int depth, struct ts_ptr_set *vis)
+{
+	struct ts_attr *attrs;
+
+	if (!d || ts_walk_too_deep(depth) || !ptr_set_insert(vis, d))
+		return false;
+	if (pos_has_ts_analysis(d->pos))
+		return true;
+	if (d->endpos.line && pos_has_ts_analysis(d->endpos))
+		return true;
+	if (type_vla_has_ts_analysis(d->ctype.base_type, depth, vis))
+		return true;
+	if (expr_has_ts_analysis(d->initializer, depth + 1, vis))
+		return true;
+	if (expr_has_ts_analysis(d->cleanup, depth + 1, vis))
+		return true;
+	attrs = ts_get_decl_attrs(d);
+	if (attrs && sym_attrs_have_before_after_ts_analysis(d, attrs, depth, vis))
+		return true;
+	return false;
+}
+
+static bool expr_has_ts_analysis(struct expression *e, unsigned int depth, struct ts_ptr_set *vis)
+{
+	if (!e || ts_walk_too_deep(depth) || !ptr_set_insert(vis, e))
+		return false;
+	if (pos_has_ts_analysis(e->pos))
+		return true;
+	if (e->ts_is_member_deref &&
+	    sym_before_after_has_ts_analysis(expr_ts_member_sym(e), false, depth + 1, vis))
+		return true;
+	if (e->ts_has_prov) {
+		if (expr_has_ts_analysis(expr_ts_orig_base(e), depth + 1, vis))
+			return true;
+		if (expr_has_ts_analysis(expr_ts_orig_index(e), depth + 1, vis))
+			return true;
+	}
+
+	switch (e->type) {
+	case EXPR_PREOP:
+	case EXPR_POSTOP:
+		if (e->type == EXPR_PREOP && e->op == '*' && e->ts_is_lval_deref &&
+		    e->unop && e->unop->type == EXPR_SYMBOL && e->unop->symbol &&
+		    !e->unop->symbol->ident && !e->unop->symbol->string) {
+			if (decl_has_ts_analysis(e->unop->symbol, depth + 1, vis))
+				return true;
+		}
+		return expr_has_ts_analysis(e->unop, depth + 1, vis);
+
+	case EXPR_BINOP:
+	case EXPR_ASSIGNMENT:
+	case EXPR_LOGICAL:
+	case EXPR_COMMA:
+	case EXPR_COMPARE: {
+		struct expression *cur = e;
+
+		while (cur->left &&
+		       (cur->left->type == EXPR_BINOP || cur->left->type == EXPR_COMPARE ||
+			cur->left->type == EXPR_COMMA || cur->left->type == EXPR_LOGICAL)) {
+			if (expr_has_ts_analysis(cur->right, depth + 1, vis))
+				return true;
+			cur = cur->left;
+			if (!ptr_set_insert(vis, cur))
+				return false;
+			if (pos_has_ts_analysis(cur->pos))
+				return true;
+			if (cur->ts_has_prov) {
+				if (expr_has_ts_analysis(expr_ts_orig_base(cur), depth + 1, vis))
+					return true;
+				if (expr_has_ts_analysis(expr_ts_orig_index(cur), depth + 1, vis))
+					return true;
+			}
+		}
+		return expr_has_ts_analysis(cur->left, depth + 1, vis) ||
+		       expr_has_ts_analysis(cur->right, depth + 1, vis);
+	}
+
+	case EXPR_SYMBOL:
+		return sym_before_after_has_ts_analysis(e->symbol, false, depth + 1, vis);
+
+	case EXPR_DEREF:
+		return expr_has_ts_analysis(e->deref, depth + 1, vis);
+
+	case EXPR_SLICE:
+		return expr_has_ts_analysis(e->base, depth + 1, vis);
+
+	case EXPR_CAST:
+	case EXPR_FORCE_CAST:
+	case EXPR_IMPLIED_CAST:
+	case EXPR_SIZEOF:
+	case EXPR_ALIGNOF:
+	case EXPR_PTRSIZEOF:
+		if (e->type != EXPR_IMPLIED_CAST && e->cast_type &&
+		    type_vla_has_ts_analysis(e->cast_type, depth, vis))
+			return true;
+		return expr_has_ts_analysis(e->cast_expression, depth + 1, vis);
+
+	case EXPR_CONDITIONAL:
+	case EXPR_SELECT:
+		return expr_has_ts_analysis(e->conditional, depth + 1, vis) ||
+		       expr_has_ts_analysis(e->cond_true, depth + 1, vis) ||
+		       expr_has_ts_analysis(e->cond_false, depth + 1, vis);
+
+	case EXPR_CALL: {
+		struct expression *arg;
+
+		if (expr_has_ts_analysis(e->fn, depth + 1, vis))
+			return true;
+		FOR_EACH_PTR(e->args, arg) {
+			if (expr_has_ts_analysis(arg, depth + 1, vis))
+				return true;
+		} END_FOR_EACH_PTR(arg);
+		return false;
+	}
+
+	case EXPR_STATEMENT:
+		return stmt_has_ts_analysis(e->statement, depth + 1, vis);
+
+	case EXPR_INITIALIZER: {
+		struct expression *sub;
+
+		FOR_EACH_PTR(e->expr_list, sub) {
+			if (expr_has_ts_analysis(sub, depth + 1, vis))
+				return true;
+		} END_FOR_EACH_PTR(sub);
+		return false;
+	}
+
+	case EXPR_POS:
+		return expr_has_ts_analysis(e->init_expr, depth + 1, vis);
+
+	case EXPR_IDENTIFIER:
+		return expr_has_ts_analysis(e->ident_expression, depth + 1, vis);
+
+	case EXPR_INDEX:
+		return expr_has_ts_analysis(e->idx_expression, depth + 1, vis);
+
+	case EXPR_GENERIC: {
+		struct type_expression *te;
+
+		if (expr_has_ts_analysis(e->control, depth + 1, vis) ||
+		    expr_has_ts_analysis(e->def, depth + 1, vis))
+			return true;
+		for (te = e->map; te; te = te->next) {
+			if (expr_has_ts_analysis(te->expr, depth + 1, vis))
+				return true;
+		}
+		return false;
+	}
+
+	case EXPR_OFFSETOF:
+		if (type_vla_has_ts_analysis(e->in, depth + 1, vis))
+			return true;
+		if (expr_has_ts_analysis(e->down, depth + 1, vis))
+			return true;
+		return e->op != '.' && expr_has_ts_analysis(e->index, depth + 1, vis);
+
+	default:
+		return false;
+	}
+}
+
+static bool stmt_has_ts_analysis(struct statement *stmt, unsigned int depth, struct ts_ptr_set *vis)
+{
+	while (stmt && (stmt->type == STMT_CASE || stmt->type == STMT_LABEL)) {
+		if (!ptr_set_insert(vis, stmt))
+			return false;
+		if (pos_has_ts_analysis(stmt->pos))
+			return true;
+		if (stmt->type == STMT_CASE) {
+			if (expr_has_ts_analysis(stmt->case_expression, depth + 1, vis) ||
+			    expr_has_ts_analysis(stmt->case_to, depth + 1, vis))
+				return true;
+			stmt = stmt->case_statement;
+		} else {
+			if (stmt->label_identifier &&
+			    pos_has_ts_analysis(stmt->label_identifier->pos))
+				return true;
+			stmt = stmt->label_statement;
+		}
+	}
+	if (!stmt || ts_walk_too_deep(depth) || !ptr_set_insert(vis, stmt))
+		return false;
+	if (pos_has_ts_analysis(stmt->pos))
+		return true;
+
+	switch (stmt->type) {
+	case STMT_COMPOUND: {
+		struct statement *s;
+
+		if (stmt_has_ts_analysis(stmt->args, depth + 1, vis))
+			return true;
+		FOR_EACH_PTR(stmt->stmts, s) {
+			if (stmt_has_ts_analysis(s, depth + 1, vis))
+				return true;
+		} END_FOR_EACH_PTR(s);
+		return false;
+	}
+
+	case STMT_DECLARATION: {
+		struct symbol *d;
+
+		FOR_EACH_PTR(stmt->typedefs, d) {
+			if (decl_has_ts_analysis(d, depth, vis))
+				return true;
+		} END_FOR_EACH_PTR(d);
+		FOR_EACH_PTR(stmt->declaration, d) {
+			if (decl_has_ts_analysis(d, depth, vis))
+				return true;
+		} END_FOR_EACH_PTR(d);
+		return false;
+	}
+
+	case STMT_EXPRESSION:
+		return expr_has_ts_analysis(stmt->expression, depth + 1, vis);
+
+	case STMT_CONTEXT:
+		return expr_has_ts_analysis(stmt->expression, depth + 1, vis) ||
+		       expr_has_ts_analysis(stmt->context, depth + 1, vis);
+
+	case STMT_RETURN:
+		return expr_has_ts_analysis(stmt->ret_value, depth + 1, vis);
+
+	case STMT_IF: {
+		struct statement *cur = stmt;
+
+		while (cur) {
+			if (cur != stmt && !ptr_set_insert(vis, cur))
+				return false;
+			if (pos_has_ts_analysis(cur->pos) ||
+			    expr_has_ts_analysis(cur->if_conditional, depth + 1, vis) ||
+			    stmt_has_ts_analysis(cur->if_true, depth + 1, vis))
+				return true;
+			if (cur->if_false && cur->if_false->type == STMT_IF)
+				cur = cur->if_false;
+			else
+				return stmt_has_ts_analysis(cur->if_false, depth + 1, vis);
+		}
+		return false;
+	}
+
+	case STMT_ITERATOR: {
+		struct symbol *d;
+
+		FOR_EACH_PTR(stmt->iterator_syms, d) {
+			if (decl_has_ts_analysis(d, depth, vis))
+				return true;
+		} END_FOR_EACH_PTR(d);
+		return stmt_has_ts_analysis(stmt->iterator_pre_statement, depth + 1, vis) ||
+		       expr_has_ts_analysis(stmt->iterator_pre_condition, depth + 1, vis) ||
+		       stmt_has_ts_analysis(stmt->iterator_statement, depth + 1, vis) ||
+		       stmt_has_ts_analysis(stmt->iterator_post_statement, depth + 1, vis) ||
+		       expr_has_ts_analysis(stmt->iterator_post_condition, depth + 1, vis);
+	}
+
+	case STMT_SWITCH:
+		return expr_has_ts_analysis(stmt->switch_expression, depth + 1, vis) ||
+		       stmt_has_ts_analysis(stmt->switch_statement, depth + 1, vis);
+
+	case STMT_GOTO:
+		return !stmt->goto_label &&
+		       expr_has_ts_analysis(stmt->goto_expression, depth + 1, vis);
+
+	case STMT_ASM: {
+		struct asm_operand *op;
+
+		if (expr_has_ts_analysis(stmt->asm_string, depth + 1, vis))
+			return true;
+		FOR_EACH_PTR(stmt->asm_outputs, op) {
+			if (expr_has_ts_analysis(op->expr, depth + 1, vis))
+				return true;
+		} END_FOR_EACH_PTR(op);
+		FOR_EACH_PTR(stmt->asm_inputs, op) {
+			if (expr_has_ts_analysis(op->expr, depth + 1, vis))
+				return true;
+		} END_FOR_EACH_PTR(op);
+		return false;
+	}
+
+	case STMT_RANGE:
+		return expr_has_ts_analysis(stmt->range_expression, depth + 1, vis) ||
+		       expr_has_ts_analysis(stmt->range_low, depth + 1, vis) ||
+		       expr_has_ts_analysis(stmt->range_high, depth + 1, vis);
+
+	default:
+		return false;
+	}
+}
+
+static bool fn_has_ts_analysis_enabled(struct symbol *fn_sym, struct symbol *fn_t)
+{
+	struct ts_ptr_set vis = { 0 };
+	struct symbol *arg;
+	bool enabled = false;
+
+	if (pos_has_ts_analysis(fn_sym->pos) ||
+	    (fn_sym->endpos.line && pos_has_ts_analysis(fn_sym->endpos)) ||
+	    pos_has_ts_analysis(fn_t->pos) ||
+	    (fn_t->endpos.line && pos_has_ts_analysis(fn_t->endpos)))
+		return true;
+	ts_walk_begin();
+	FOR_EACH_PTR(fn_t->arguments, arg) {
+		if (decl_has_ts_analysis(arg, 0, &vis)) {
+			enabled = true;
+			break;
+		}
+	} END_FOR_EACH_PTR(arg);
+	if (!enabled)
+		enabled = sym_before_after_has_ts_analysis(fn_sym, false, 0, &vis);
+	if (!enabled)
+		enabled = stmt_has_ts_analysis(fn_t->stmt ? fn_t->stmt : fn_t->inline_stmt, 0, &vis);
+	ts_walk_end(enabled);
+	free(vis.slots);
+	return enabled;
+}
+
 static void run_analysis(struct symbol *fn_sym)
 {
 	if (!fn_sym || fn_sym->ts_had_error)
@@ -6234,6 +6881,8 @@ static void run_analysis(struct symbol *fn_sym)
 		return;
 	if (ts_attr_list_has(ts_get_decl_attrs(fn_sym), TS_ATTR_NO_THREAD_SAFETY_ANALYSIS))
 		return;
+	if (!Wthread_safety_analysis && !fn_has_ts_analysis_enabled(fn_sym, fn_t))
+		return;
 
 	struct ts_analyzer a;
 	memset(&a, 0, sizeof(a));
@@ -6242,10 +6891,14 @@ static void run_analysis(struct symbol *fn_sym)
 
 	a.cfg = ts_cfg_build(fn_sym, fn_t->stmt);
 	if (!a.cfg || a.cfg->nr_rpo == 0 || a.cfg->depth_exceeded) {
-		if (a.cfg && a.cfg->depth_exceeded)
-			warning(fn_sym->pos,
-				"function '%s' is too deeply nested for thread-safety analysis",
-				show_ident(fn_sym->ident));
+		if (a.cfg && a.cfg->depth_exceeded) {
+			enum diag_action act = diag_resolve(fn_sym->pos, DIAG_TS_ANALYSIS,
+							    Wthread_safety_analysis);
+			if (act != DIAG_IGNORED)
+				diag_emit(fn_sym->pos, act,
+					  "function '%s' is too deeply nested for thread-safety analysis",
+					  show_ident(fn_sym->ident));
+		}
 		ts_cfg_free(a.cfg);
 		return;
 	}
@@ -6262,7 +6915,7 @@ static void run_analysis(struct symbol *fn_sym)
 	struct symbol **escaped = NULL;
 	unsigned int nr_escaped = 0;
 	bool fn_has_trylock = ts_has_trylock_attr(fn_sym);
-	bool beta_enabled = Wthread_safety_beta != 0;
+	bool beta_enabled = diag_is_enabled(fn_sym->pos, DIAG_TS_BETA, Wthread_safety_beta);
 	if (a.cfg->has_trylock_call || fn_has_trylock || beta_enabled) {
 		vmap_init(&a.vmap, nblocks);
 		struct symbol **mod_unused = NULL;
@@ -6844,6 +7497,8 @@ static void analyze_fn_once(struct symbol *sym, struct ts_sym_set *seen, bool de
 		return;
 	if (ts_attr_list_has(ts_get_decl_attrs(sym), TS_ATTR_NO_THREAD_SAFETY_ANALYSIS))
 		return;
+	if (!Wthread_safety_analysis && !fn_has_ts_analysis_enabled(sym, fn))
+		return;
 	if (!sym_set_insert(seen, sym))
 		return;
 
@@ -6882,6 +7537,7 @@ void check_thread_safety(struct symbol_list *list)
 	struct ts_sym_set seen = { 0 };
 	struct symbol *sym;
 
+	ts_plain_records_reset();
 	FOR_EACH_PTR(list, sym) {
 		analyze_fn_once(sym, &seen, true);
 	} END_FOR_EACH_PTR(sym);
@@ -6934,6 +7590,7 @@ void ts_check_deferred_gen0_inlines(void)
 	if (ts_analysis_enabled()) {
 		struct ts_sym_set seen = { 0 };
 
+		ts_plain_records_reset();
 		FOR_EACH_PTR(pending, sym) {
 			analyze_fn_once(sym, &seen, false);
 		} END_FOR_EACH_PTR(sym);

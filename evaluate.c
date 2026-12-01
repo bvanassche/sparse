@@ -38,6 +38,7 @@
 #include "expand.h"
 #include "simplify.h"
 #include "lib.h"
+#include "diag.h"
 #include "thread-safety.h"
 #include "allocate.h"
 #include "bits.h"
@@ -4455,11 +4456,13 @@ void check_duplicates(struct symbol *sym)
 			return;
 		if (!(mod & MOD_TOPLEVEL))
 			return;
-		if (!Wdecl)
-			return;
 		if (sym->ident == &main_ident)
 			return;
-		warning(sym->pos, "symbol '%s' was not declared. Should it be static?", show_ident(sym->ident));
+		{
+			enum diag_action act = diag_resolve(sym->pos, DIAG_DECL, Wdecl);
+			if (act != DIAG_IGNORED)
+				diag_emit(sym->pos, act, "symbol '%s' was not declared. Should it be static?", show_ident(sym->ident));
+		}
 	}
 }
 

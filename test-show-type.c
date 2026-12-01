@@ -24,5 +24,5 @@ int main(int argc, char **argv)
 		show_symbols(sparse(file));
 	} END_FOR_EACH_PTR(file);
 
-	return has_error;
+	return die_if_error;
 }

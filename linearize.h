@@ -91,6 +91,7 @@ struct instruction {
 	unsigned opcode:7,
 		 tainted:1,
 		 size:24;
+	unsigned ret_edge:1;
 	struct basic_block *bb;
 	struct position pos;
 	struct symbol *type;
@@ -170,6 +171,7 @@ struct basic_block {
 	struct instruction_list *insns;	/* Linear list of instructions */
 	struct basic_block *idom;	/* link to the immediate dominator */
 	unsigned int nr;		/* unique id for label's names */
+	unsigned int context_diag_state;/* inherited caller -Wcontext pragma state */
 	int dom_level;			/* level in the dominance tree */
 	struct basic_block_list *doms;	/* list of BB idominated by this one */
 	struct pseudo_list *needs, *defines;

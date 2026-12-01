@@ -67,16 +67,17 @@ static void ts_attr_error(struct position pos, const char *fmt, ...)
 static void ts_attr_warn(struct position pos, const char *fmt, ...) FORMAT_ATTR(2);
 static void ts_attr_warn(struct position pos, const char *fmt, ...)
 {
+	enum diag_action act = diag_resolve(pos, DIAG_TS_ATTRIBUTES, Wthread_safety_attributes);
 	char buf[1024];
 	va_list ap;
 
-	if (!Wthread_safety_attributes)
+	if (act == DIAG_IGNORED)
 		return;
 	va_start(ap, fmt);
 	vsnprintf(buf, sizeof(buf), fmt, ap);
 	va_end(ap);
 
-	warning(pos, "%s", buf);
+	diag_emit(pos, act, "%s", buf);
 }
 
 const char *ts_clean_spelling(const char *s)
@@ -1655,7 +1656,7 @@ static bool check_contradictory_same_decl(struct symbol *decl, struct ts_attr *e
 			ts_attr_warn(new_attr->pos,
 				     "'%s' attribute conflicts with previous attribute; ignoring the attribute",
 				     ts_clean_spelling(new_attr->spelling));
-			if (Wthread_safety_attributes)
+			if (diag_is_enabled(new_attr->pos, DIAG_TS_ATTRIBUTES, Wthread_safety_attributes))
 				info(a->pos, "note: previous attribute is here");
 			return true;
 		}
@@ -3151,7 +3152,7 @@ void ts_inherit_attrs(struct symbol *sym, struct symbol *prev)
 				ts_attr_warn(na->pos,
 					     "'%s' attribute on redeclaration conflicts with previous declaration; ignoring the attribute",
 					     ts_clean_spelling(na->spelling));
-				if (Wthread_safety_attributes)
+				if (diag_is_enabled(na->pos, DIAG_TS_ATTRIBUTES, Wthread_safety_attributes))
 					info(first_old->pos, "note: previous attribute is here");
 				*pp = na->next;
 				free_ptr_list(&na->args);

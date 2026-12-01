@@ -11,6 +11,7 @@
 #include "expression.h"
 #include "parse.h"
 #include "symbol.h"
+#include "diag.h"
 #include "thread-safety.h"
 
 static inline void *ts_xmalloc(size_t sz)
@@ -352,6 +353,7 @@ struct ts_diag {
 	struct ts_diag_note *notes;
 	unsigned int nr_notes;
 	unsigned int seq;
+	enum diag_action action;
 };
 
 struct ts_diag_list {
