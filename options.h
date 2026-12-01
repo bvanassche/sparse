@@ -53,6 +53,7 @@ extern const char *multiarch_dir;
 extern const char *outfile;
 
 extern enum standard standard;
+extern int standard_specified;
 extern unsigned int tabstop;
 
 extern int arch_big_endian;

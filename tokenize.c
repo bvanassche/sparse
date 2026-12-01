@@ -285,6 +285,12 @@ const char *show_token(const struct token *token)
 	case TOKEN_UTF8_STRING:
 		return show_char(token->string->data, token->string->length - 1,
 				 "u8", '"');
+	case TOKEN_UTF16_STRING:
+		return show_char(token->string->data, token->string->length - 1,
+				 "u", '"');
+	case TOKEN_UTF32_STRING:
+		return show_char(token->string->data, token->string->length - 1,
+				 "U", '"');
 
 	case TOKEN_STREAMBEGIN:
 		snprintf(buffer, sizeof(buffer), "<beginning of '%s'>", stream_name(token->pos.stream));
@@ -364,6 +370,12 @@ const char *quote_token(const struct token *token)
 	case TOKEN_UTF8_STRING:
 		return quote_char(token->string->data,
 				  token->string->length - 1, "u8", '"');
+	case TOKEN_UTF16_STRING:
+		return quote_char(token->string->data,
+				  token->string->length - 1, "u", '"');
+	case TOKEN_UTF32_STRING:
+		return quote_char(token->string->data,
+				  token->string->length - 1, "U", '"');
 	case TOKEN_VA_OPT:
 		return "__VA_OPT__(...)";
 	case TOKEN_STR_VA_OPT:
@@ -1129,6 +1141,18 @@ static int get_one_identifier(int c, stream_t *stream)
 			else
 				return eat_string(nextchar(stream), stream,
 						  TOKEN_UTF8_STRING);
+		}
+		/*
+		 * u"..." and U"..." have been introduced in C11. In strict
+		 * ISO C modes older than C11, 'u' and 'U' are identifiers.
+		 */
+		if (utf_string_prefix_enabled()) {
+			if (len == 1 && buf[0] == 'u' && next == '"')
+				return eat_string(nextchar(stream), stream,
+						  TOKEN_UTF16_STRING);
+			if (len == 1 && buf[0] == 'U' && next == '"')
+				return eat_string(nextchar(stream), stream,
+						  TOKEN_UTF32_STRING);
 		}
 	}
 	hash = ident_hash_end(hash);
