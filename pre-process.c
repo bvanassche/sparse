@@ -405,6 +405,20 @@ out:
 	return 0;
 }
 
+static inline int is_string_token(const struct token *token)
+{
+	switch (token_type(token)) {
+	case TOKEN_STRING:
+	case TOKEN_WIDE_STRING:
+	case TOKEN_UTF8_STRING:
+	case TOKEN_UTF16_STRING:
+	case TOKEN_UTF32_STRING:
+		return 1;
+	default:
+		return 0;
+	}
+}
+
 static struct token *dup_list(struct token *list)
 {
 	struct token *res = NULL;
@@ -412,6 +426,8 @@ static struct token *dup_list(struct token *list)
 
 	while (!eof_token(list)) {
 		struct token *newtok = __alloc_token(0);
+		if (is_string_token(list) && list->string)
+			list->string->immutable = 1;
 		*newtok = *list;
 		*p = newtok;
 		p = &newtok->next;
@@ -549,6 +565,13 @@ static enum token_type combine(struct token *left, struct token *right, char *p)
 			return TOKEN_UTF8_STRING;
 	}
 
+	if (t1 == TOKEN_IDENT && t2 == TOKEN_STRING && utf_string_prefix_enabled()) {
+		if (left->ident == &u_ident)
+			return TOKEN_UTF16_STRING;
+		if (left->ident == &U_ident)
+			return TOKEN_UTF32_STRING;
+	}
+
 	if (t2 != TOKEN_IDENT && t2 != TOKEN_NUMBER && t2 != TOKEN_SPECIAL)
 		return TOKEN_ERROR;
 
@@ -630,8 +653,12 @@ static int merge(struct token *left, struct token *right)
 	case TOKEN_WIDE_STRING:
 	case TOKEN_UTF8_CHAR:
 	case TOKEN_UTF8_STRING:
+	case TOKEN_UTF16_STRING:
+	case TOKEN_UTF32_STRING:
 		token_type(left) = res;
 		left->pos.noexpand = 0;
+		if (right->string)
+			right->string->immutable = 1;
 		left->string = right->string;
 		return 1;
 
@@ -659,9 +686,7 @@ static struct token *dup_token(const struct token *token, struct position *strea
 	alloc->pos.stream = pos.stream;
 	alloc->pos.line = pos.line;
 	alloc->pos.pos = pos.pos;
-	if (token_type(alloc) == TOKEN_STRING ||
-	    token_type(alloc) == TOKEN_WIDE_STRING ||
-	    token_type(alloc) == TOKEN_UTF8_STRING)
+	if (is_string_token(alloc) && token->string)
 		token->string->immutable = 1;
 	return alloc;	
 }
@@ -2335,7 +2360,9 @@ static int token_different(struct token *t1, struct token *t2)
 	case TOKEN_UTF8_CHAR:
 	case TOKEN_STRING:
 	case TOKEN_WIDE_STRING:
-	case TOKEN_UTF8_STRING: {
+	case TOKEN_UTF8_STRING:
+	case TOKEN_UTF16_STRING:
+	case TOKEN_UTF32_STRING: {
 		struct string *s1, *s2;
 
 		s1 = t1->string;

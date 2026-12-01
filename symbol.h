@@ -565,6 +565,38 @@ static inline int is_wchar_type(struct symbol *type)
 	return type == wchar_ctype;
 }
 
+/* Values of the 'wide' member of a string literal expression. */
+enum string_wide_kind {
+	STRING_NARROW,		/* "..." and u8"..." */
+	STRING_WCHAR,		/* L"..." */
+	STRING_UTF16,		/* u"...", array of char16_t */
+	STRING_UTF32,		/* U"...", array of char32_t */
+};
+
+/*
+ * Element type of a wide string literal. char16_t and char32_t are
+ * uint_least16_t and uint_least32_t.
+ */
+static inline struct symbol *wide_string_char_type(int wide)
+{
+	switch (wide) {
+	case STRING_UTF16:
+		return &ushort_ctype;
+	case STRING_UTF32:
+		return uint32_ctype;
+	default:
+		return wchar_ctype;
+	}
+}
+
+/* Can an array of @type be initialized with a string literal of kind @wide? */
+static inline int is_wide_string_elem(struct symbol *type, int wide)
+{
+	if (type->type == SYM_NODE)
+		type = type->ctype.base_type;
+	return wide != STRING_NARROW && type == wide_string_char_type(wide);
+}
+
 static inline int is_void_type(struct symbol *type)
 {
 	if (type->type == SYM_NODE)

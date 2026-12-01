@@ -190,13 +190,72 @@ static void append_string_byte(char **buf, size_t *cap, size_t *len, char ch)
 	(*buf)[(*len)++] = ch;
 }
 
+static int wide_kind(int stringtype)
+{
+	switch (stringtype) {
+	case TOKEN_WIDE_STRING:
+		return STRING_WCHAR;
+	case TOKEN_UTF16_STRING:
+		return STRING_UTF16;
+	case TOKEN_UTF32_STRING:
+		return STRING_UTF32;
+	default:
+		return STRING_NARROW;
+	}
+}
+
+static const char *decode_utf8(const char *p, const char *end, unsigned *val,
+			       struct position pos)
+{
+	unsigned char c0 = (unsigned char)*p;
+
+	if (c0 < 0x80) {
+		*val = c0;
+		return p + 1;
+	}
+	if ((c0 & 0xe0) == 0xc0 && p + 2 <= end &&
+	    ((unsigned char)p[1] & 0xc0) == 0x80) {
+		unsigned cp = ((c0 & 0x1f) << 6) | ((unsigned char)p[1] & 0x3f);
+		if (cp >= 0x80) {
+			*val = cp;
+			return p + 2;
+		}
+	} else if ((c0 & 0xf0) == 0xe0 && p + 3 <= end &&
+		   ((unsigned char)p[1] & 0xc0) == 0x80 &&
+		   ((unsigned char)p[2] & 0xc0) == 0x80) {
+		unsigned cp = ((c0 & 0x0f) << 12) |
+			      (((unsigned char)p[1] & 0x3f) << 6) |
+			      ((unsigned char)p[2] & 0x3f);
+		if (cp >= 0x800 && !(cp >= 0xd800 && cp <= 0xdfff)) {
+			*val = cp;
+			return p + 3;
+		}
+	} else if ((c0 & 0xf8) == 0xf0 && p + 4 <= end &&
+		   ((unsigned char)p[1] & 0xc0) == 0x80 &&
+		   ((unsigned char)p[2] & 0xc0) == 0x80 &&
+		   ((unsigned char)p[3] & 0xc0) == 0x80) {
+		unsigned cp = ((c0 & 0x07) << 18) |
+			      (((unsigned char)p[1] & 0x3f) << 12) |
+			      (((unsigned char)p[2] & 0x3f) << 6) |
+			      ((unsigned char)p[3] & 0x3f);
+		if (cp >= 0x10000 && cp <= 0x10ffff) {
+			*val = cp;
+			return p + 4;
+		}
+	}
+	warning(pos, "invalid UTF-8 sequence in string literal");
+	*val = c0;
+	return p + 1;
+}
+
 struct token *get_string_constant(struct token *token, struct expression *expr)
 {
 	struct string *string = token->string;
 	struct token *next = token->next, *done = NULL;
 	int stringtype = token_type(token);
-	int is_wide = stringtype == TOKEN_WIDE_STRING;
+	int is_wide = wide_kind(stringtype);
 	int is_utf8 = stringtype == TOKEN_UTF8_STRING;
+	int mixed_wide = 0;
 	static char *buffer;
 	static size_t buf_size;
 	size_t len = 0;
@@ -206,7 +265,12 @@ struct token *get_string_constant(struct token *token, struct expression *expr)
 	while (!done) {
 		switch (token_type(next)) {
 		case TOKEN_WIDE_STRING:
-			is_wide = 1;
+		case TOKEN_UTF16_STRING:
+		case TOKEN_UTF32_STRING:
+			if (is_wide && is_wide != wide_kind(token_type(next)))
+				mixed_wide = 1;
+			else
+				is_wide = wide_kind(token_type(next));
 			next = next->next;
 			break;
 		case TOKEN_UTF8_STRING:
@@ -220,12 +284,14 @@ struct token *get_string_constant(struct token *token, struct expression *expr)
 			done = next;
 		}
 	}
-	if (is_wide && is_utf8) {
+	if ((is_wide && is_utf8) || mixed_wide) {
 		sparse_error(token->pos,
 			     "unsupported non-standard concatenation of string literals");
 		is_utf8 = 0;
 	}
-	bits = is_wide ? wchar_ctype->bit_size: bits_in_char;
+	bits = is_wide ? wide_string_char_type(is_wide)->bit_size : bits_in_char;
+	if (token->next != done)
+		esc_count++;
 	while (token != done) {
 		unsigned v;
 		const char *p = token->string->data;
@@ -233,22 +299,39 @@ struct token *get_string_constant(struct token *token, struct expression *expr)
 		while (p < end) {
 			bool is_ucn = (*p == '\\' && p + 1 < end &&
 				       (p[1] == 'u' || p[1] == 'U'));
-			if (*p == '\\')
+			if (*p == '\\') {
 				esc_count++;
-			p = parse_escape(p, &v, end, bits, token->pos);
+				p = parse_escape(p, &v, end, bits, token->pos);
+			} else if (is_wide && (unsigned char)*p >= 0x80) {
+				esc_count++;
+				p = decode_utf8(p, end, &v, token->pos);
+			} else {
+				p = parse_escape(p, &v, end, bits, token->pos);
+			}
 			if (is_ucn && !is_wide) {
 				char utf8[4];
 				int i, n = encode_utf8(v, utf8);
 				for (i = 0; i < n; i++)
 					append_string_byte(&buffer, &buf_size, &len, utf8[i]);
+			} else if (bits == 16 && is_wide && v > 0xffff && v <= 0x10ffff) {
+				/*
+				 * struct string stores one byte per code unit (matching L"...");
+				 * emit two entries so UTF-16 surrogate pairs preserve the element
+				 * count and sizeof().
+				 */
+				unsigned u = v - 0x10000;
+				append_string_byte(&buffer, &buf_size, &len,
+						   (char)(0xd800 + (u >> 10)));
+				append_string_byte(&buffer, &buf_size, &len,
+						   (char)(0xdc00 + (u & 0x3ff)));
 			} else {
-				append_string_byte(&buffer, &buf_size, &len, v);
+				append_string_byte(&buffer, &buf_size, &len, (char)v);
 			}
 		}
 		token = token->next;
 	}
 
-	if (esc_count || len >= string->length) {
+	if (esc_count || len + 1 != string->length) {
 		if (string->immutable || len >= string->length)	/* can't cannibalize */
 			string = __alloc_string(len + 1);
 		string->length = len + 1;

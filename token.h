@@ -129,6 +129,8 @@ enum token_type {
 	TOKEN_STRING,
 	TOKEN_WIDE_STRING,
 	TOKEN_UTF8_STRING,
+	TOKEN_UTF16_STRING,
+	TOKEN_UTF32_STRING,
 	TOKEN_SPECIAL,
 	TOKEN_STREAMBEGIN,
 	TOKEN_STREAMEND,
@@ -266,6 +268,14 @@ struct stat;
 extern struct token * tokenize(const struct position *pos, const char *, int, struct token *, const char **next_path);
 extern struct token * tokenize_stat(const struct position *pos, const char *, int, const struct stat *, struct token *, const char **next_path);
 extern struct token * tokenize_buffer(void *, unsigned long, struct token **);
+
+/* Are the C11 u"..." and U"..." string literal prefixes recognized? */
+static inline bool utf_string_prefix_enabled(void)
+{
+	return standard != STANDARD_C89 && standard != STANDARD_C94 &&
+	       standard != STANDARD_C99 &&
+	       !(standard_specified && standard == STANDARD_GNU89);
+}
 
 extern void show_identifier_stats(void);
 extern struct token *preprocess(struct token *);

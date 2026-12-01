@@ -137,12 +137,12 @@ static struct symbol *evaluate_string(struct expression *expr)
 	struct expression *addr = alloc_expression(expr->pos, EXPR_SYMBOL);
 	struct expression *initstr = alloc_expression(expr->pos, EXPR_STRING);
 	unsigned int length = expr->string->length;
-	struct symbol *char_type = expr->wide ? wchar_ctype :
+	struct symbol *char_type = expr->wide ? wide_string_char_type(expr->wide) :
 		(expr->utf8 && standard >= STANDARD_C23) ? &uchar_ctype : &char_ctype;
 
 	sym->array_size = alloc_const_expression(expr->pos, length);
 	sym->bit_size = length * char_type->bit_size;
-	sym->ctype.alignment = 1;
+	sym->ctype.alignment = char_type->ctype.alignment;
 	sym->string = 1;
 	sym->ctype.modifiers = MOD_STATIC;
 	sym->ctype.base_type = array;
@@ -451,14 +451,25 @@ static inline int classify_type(struct symbol *type, struct symbol **base)
 
 #define is_int(class) ((class & (TYPE_NUM | TYPE_FLOAT)) == TYPE_NUM)
 
-static inline int is_string_type(struct symbol *type)
+/*
+ * Can an object of @type be initialized with the string literal @str? @str
+ * may be NULL if the kind of string literal is not known.
+ */
+static inline int is_string_type(struct symbol *type, struct expression *str)
 {
 	if (type->type == SYM_NODE)
 		type = type->ctype.base_type;
 	if (type->type != SYM_ARRAY)
 		return 0;
 	type = type->ctype.base_type;
-	return is_byte_type(type) || is_wchar_type(type);
+	if (str && str->type == EXPR_STRING) {
+		if (str->wide)
+			return is_wide_string_elem(type, str->wide);
+		return is_byte_type(type);
+	}
+	return is_byte_type(type) || is_wchar_type(type) ||
+	       is_wide_string_elem(type, STRING_UTF16) ||
+	       is_wide_string_elem(type, STRING_UTF32);
 }
 
 static struct symbol *bad_expr_type(struct expression *expr)
@@ -3712,7 +3723,11 @@ static int handle_initializer(struct expression **ep, int nested,
 	 * pathologies, so we don't need anything fancy here.
 	 */
 	if (e->type == EXPR_INITIALIZER) {
-		if (is_string_type(ctype)) {
+		struct expression *first = first_expression(e->expr_list);
+
+		while (first && first->type == EXPR_PREOP && first->op == '(')
+			first = first->unop;
+		if (is_string_type(ctype, first)) {
 			struct expression *v = NULL;
 			int count = 0;
 
@@ -3733,7 +3748,7 @@ static int handle_initializer(struct expression **ep, int nested,
 	/* string */
 	if (is_string_literal(&e)) {
 		/* either we are doing array of char, or we'll have to dig in */
-		if (is_string_type(ctype)) {
+		if (is_string_type(ctype, e)) {
 			*ep = e;
 			goto String;
 		}
@@ -3764,8 +3779,9 @@ String:
 	expr_copy_from(p, e);
 	type = evaluate_expression(p);
 	if (ctype->bit_size != -1) {
-		struct symbol *char_type = e->wide ? wchar_ctype : &char_ctype;
-		unsigned int size_with_null = ctype->bit_size + char_type->bit_size;
+		struct symbol *char_type = e->wide ? wide_string_char_type(e->wide) : &char_ctype;
+		unsigned int size_with_null = (unsigned int)ctype->bit_size +
+					      (unsigned int)char_type->bit_size;
 		if (size_with_null < type->bit_size)
 			warning(e->pos,
 				"too long initializer-string for array of char");

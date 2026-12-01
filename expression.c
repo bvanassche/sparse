@@ -1131,6 +1131,8 @@ struct token *primary_expression(struct token *token, struct expression **tree)
 	case TOKEN_STRING:
 	case TOKEN_WIDE_STRING:
 	case TOKEN_UTF8_STRING:
+	case TOKEN_UTF16_STRING:
+	case TOKEN_UTF32_STRING:
 		expr = alloc_expression(token->pos, EXPR_STRING);
 		token = get_string_constant(token, expr);
 		break;

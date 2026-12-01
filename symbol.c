@@ -456,12 +456,16 @@ void merge_type(struct symbol *sym, struct symbol *base_type)
 		merge_type(sym, sym->ctype.base_type);
 }
 
-static bool is_wstring_expr(struct expression *expr)
+/*
+ * Returns true if @expr is a string literal, possibly in braces or
+ * parentheses, that can initialize an array with element type @t.
+ */
+static bool is_wstring_expr(struct symbol *t, struct expression *expr)
 {
 	while (expr) {
 		switch (expr->type) {
 		case EXPR_STRING:
-			return 1;
+			return is_wide_string_elem(t, expr->wide);
 		case EXPR_INITIALIZER:
 			if (expression_list_size(expr->expr_list) != 1)
 				return 0;
@@ -493,7 +497,8 @@ static int count_array_initializer(struct symbol *t, struct expression *expr)
 	 */
 	if (t->ctype.base_type == &int_type && t->rank == -2 && !is_bitint_type(t))
 		is_char = 1;
-	else if (t == wchar_ctype && is_wstring_expr(expr))
+	else if ((t == wchar_ctype || t == &ushort_ctype || t == uint32_ctype) &&
+		 is_wstring_expr(t, expr))
 		is_char = 1;
 
 	switch (expr->type) {

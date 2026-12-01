@@ -53,6 +53,7 @@ const char *multiarch_dir = MULTIARCH_TRIPLET;
 const char *outfile = NULL;
 
 enum standard standard = STANDARD_GNU89;
+int standard_specified = 0;
 
 int arch_big_endian = ARCH_BIG_ENDIAN;
 int arch_cmodel = CMODEL_UNKNOWN;
@@ -861,6 +862,7 @@ static char **handle_switch_s(const char *arg, char **next)
 
 		else
 			die("Unsupported C dialect");
+		standard_specified = 1;
 	}
 
 	return next;

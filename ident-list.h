@@ -55,9 +55,11 @@ IDENT(static_assert);
 IDENT(thread_local);
 IDENT(true);
 
-/* Special case for L'\t' and u8'a' */
+/* Special case for L'\t', u8'a', u"", U"" */
 IDENT(L);
 IDENT(u8);
+IDENT(u);
+IDENT(U);
 
 /* Extended gcc identifiers */
 IDENT(asm); IDENT_RESERVED(__asm); IDENT_RESERVED(__asm__);
