@@ -86,6 +86,7 @@ LIB_OBJS += target-sh.o
 LIB_OBJS += target-sparc.o
 LIB_OBJS += target-x86.o
 LIB_OBJS += target-xtensa.o
+LIB_OBJS += thread-safety-ranges.o
 LIB_OBJS += tokenize.o
 LIB_OBJS += unssa.o
 LIB_OBJS += utils.o
