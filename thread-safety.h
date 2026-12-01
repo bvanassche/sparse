@@ -181,6 +181,7 @@ void ts_pop_struct_scope(struct symbol *record);
 void ts_save_gen0_record_state(struct symbol *record);
 void ts_save_gen0_type_node(struct symbol *sym);
 void ts_note_typeof_operand(struct expression *operand);
+void ts_save_gen0_fn_args(struct symbol *fn);
 bool ts_attach_record_attrs(struct symbol *record, struct ts_raw_attr *raw,
 			    bool init_saw_cap);
 void ts_warn_post_def_record_attrs(struct ts_raw_attr *raw);

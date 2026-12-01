@@ -1,6 +1,8 @@
 #ifndef EVALUATE_H
 #define EVALUATE_H
 
+#include <stdbool.h>
+
 struct expression;
 struct expression_list;
 struct statement;
@@ -37,5 +39,8 @@ void evaluate_symbol_list(struct symbol_list *list);
 // @argtypes: the list of the types in the prototype
 // @args: the list of the effective arguments
 int evaluate_arguments(struct symbol_list *argtypes, struct expression_list *args);
+
+void examine_fn_arguments(struct symbol *fn);
+bool check_unresolved_fn_expr(struct expression *expr, bool allow_bare_pos);
 
 #endif

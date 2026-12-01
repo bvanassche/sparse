@@ -295,6 +295,14 @@ static struct symbol *examine_base_type(struct symbol *sym)
 			type = evaluate_expression(sym->initializer);
 			if (sym->c23_auto)
 				sym->underspecified = 0;
+			if (type) {
+				if (!check_unresolved_fn_expr(sym->initializer, false)) {
+					type = &bad_ctype;
+					sym->initializer->ctype = &bad_ctype;
+				} else {
+					type = sym->initializer->ctype;
+				}
+			}
 		}
 		if (!type || type == sym || type->ctype.base_type == &autotype_ctype)
 			type = &bad_ctype;
@@ -614,12 +622,25 @@ static struct symbol *typeof_self_redecl_prev(struct symbol *sym)
 
 static struct symbol * examine_node_type(struct symbol *sym)
 {
-	struct symbol *typeof_prev =
-		sym->type == SYM_NODE ? typeof_self_redecl_prev(sym) : NULL;
+	struct symbol *typeof_prev = NULL;
 	struct symbol *base_type;
 	int bit_size;
 	unsigned long alignment;
 
+	if (sym->type == SYM_NODE) {
+		if (sym->typeof_self_redecl) {
+			struct symbol *prev;
+
+			for (prev = sym->same_symbol; prev; prev = prev->same_symbol) {
+				if (!in_earlier_translation_unit(prev)) {
+					typeof_prev = prev;
+					break;
+				}
+			}
+		} else {
+			typeof_prev = typeof_self_redecl_prev(sym);
+		}
+	}
 	if (typeof_prev)
 		examine_symbol_type(typeof_prev);
 	base_type = examine_base_type(sym);
@@ -816,6 +837,13 @@ static struct symbol *examine_typeof_helper(struct symbol *sym, bool qual)
 		init = copy_gen0_expression(init);
 	base = evaluate_expression(init);
 	ts_note_typeof_operand(init);
+
+	if (base) {
+		if (!check_unresolved_fn_expr(init, true))
+			base = &bad_ctype;
+		else
+			base = init->ctype;
+	}
 	if (!base)
 		base = &bad_ctype;
 	while (base->type == SYM_NODE) {
@@ -1016,6 +1044,139 @@ static void inherit_declaration(struct symbol *sym, struct symbol *prev)
 	ts_inherit_attrs(sym, prev);
 }
 
+static bool is_fn_or_typeof(struct symbol *sym)
+{
+	struct symbol *bt = sym ? sym->ctype.base_type : NULL;
+
+	while (bt && bt->type == SYM_NODE)
+		bt = bt->ctype.base_type;
+	return bt && (bt->type == SYM_FN ||
+		      bt->type == SYM_TYPEOF ||
+		      bt->type == SYM_TYPEOF_UNQUAL);
+}
+
+static bool fn_has_untyped_kr_args(struct symbol *sym)
+{
+	struct symbol *fn = sym ? sym->ctype.base_type : NULL;
+	struct symbol *arg;
+
+	while (fn && fn->type == SYM_NODE)
+		fn = fn->ctype.base_type;
+	if (!fn || fn->type != SYM_FN || !fn->kr_args)
+		return false;
+	FOR_EACH_PTR(fn->arguments, arg) {
+		if (arg->ctype.base_type == &incomplete_ctype)
+			return true;
+	} END_FOR_EACH_PTR(arg);
+	return false;
+}
+
+/*
+ * A function can be declared via typeof(), e.g. 'extern typeof(f) g;'. Resolve
+ * such a declaration such that the overloadable checks see a function type.
+ */
+void resolve_typeof_fn_decl(struct symbol *sym)
+{
+	struct symbol *base;
+	unsigned long extra_mods = 0;
+	struct ts_capability *extra_cap = NULL;
+
+	if (!sym || sym->type != SYM_NODE)
+		return;
+	base = sym->ctype.base_type;
+	if (!base || (base->type != SYM_NODE &&
+		      base->type != SYM_TYPEOF &&
+		      base->type != SYM_TYPEOF_UNQUAL))
+		return;
+	while (base && (base->type == SYM_NODE ||
+			base->type == SYM_TYPEOF ||
+			base->type == SYM_TYPEOF_UNQUAL)) {
+		if (base->type == SYM_TYPEOF || base->type == SYM_TYPEOF_UNQUAL)
+			examine_symbol_type(base);
+		extra_mods |= base->ctype.modifiers & ~MOD_STORAGE;
+		if (!extra_cap && base->ctype.ts_cap)
+			extra_cap = base->ctype.ts_cap;
+		base = base->ctype.base_type;
+	}
+	if (base && base->type == SYM_FN) {
+		sym->ctype.base_type = base;
+		sym->ctype.modifiers |= extra_mods;
+		if (!sym->ctype.ts_cap && extra_cap)
+			sym->ctype.ts_cap = extra_cap;
+	}
+}
+
+static void check_pass_obj_size_conflict(struct symbol *sym, struct symbol *prev)
+{
+	struct symbol *fn1 = NULL, *fn2 = NULL;
+	struct symbol *a1, *a2;
+
+	if (!is_fn_or_typeof(sym) || sym->context_dependent)
+		return;
+	for (; prev; prev = prev->same_symbol) {
+		if (!same_tu_pos(sym->pos, prev->pos))
+			continue;
+		if (!is_fn_or_typeof(prev) || prev->context_dependent)
+			return;
+		resolve_typeof_fn_decl(sym);
+		resolve_typeof_fn_decl(prev);
+		fn1 = sym->ctype.base_type;
+		fn2 = prev->ctype.base_type;
+		while (fn1 && fn1->type == SYM_NODE)
+			fn1 = fn1->ctype.base_type;
+		while (fn2 && fn2->type == SYM_NODE)
+			fn2 = fn2->ctype.base_type;
+		if (!fn1 || !fn2 || fn1->type != SYM_FN || fn2->type != SYM_FN)
+			return;
+		if (fn2->no_proto && !fn2->kr_args)
+			continue;
+		break;
+	}
+	if (!prev || !fn1 || !fn2)
+		return;
+	PREPARE_PTR_LIST(fn1->arguments, a1);
+	PREPARE_PTR_LIST(fn2->arguments, a2);
+	for (;;) {
+		if (!a1 || !a2)
+			break;
+		if (a1->pass_obj_size != a2->pass_obj_size) {
+			sparse_error(sym->pos,
+				     "conflicting 'pass_object_size' attribute on redeclaration of '%s'",
+				     show_ident(sym->ident));
+			info(prev->pos, "previous declaration is here");
+			break;
+		}
+		NEXT_PTR_LIST(a1);
+		NEXT_PTR_LIST(a2);
+	}
+	FINISH_PTR_LIST(a2);
+	FINISH_PTR_LIST(a1);
+}
+
+static bool extern_matches_toplevel(struct symbol *sym, struct symbol *next,
+				    bool block_shadow)
+{
+	if (!(sym->ctype.modifiers & MOD_EXTERN))
+		return false;
+	if (!(next->ctype.modifiers & MOD_TOPLEVEL))
+		return false;
+	if (in_earlier_translation_unit(next))
+		return false;
+	if (!(next->ctype.modifiers & MOD_STATIC))
+		return true;
+	/* C11 6.2.2p4: extern links to visible prior file-scope static */
+	return !block_shadow && same_tu_pos(sym->pos, next->pos);
+}
+
+bool same_overload_scope(struct symbol *a, struct symbol *b)
+{
+	if (a->scope == b->scope)
+		return true;
+	if (toplevel(a->scope) && toplevel(b->scope))
+		return true;
+	return false;
+}
+
 /*
  * A declaration with 'extern' at block scope declares an object or a
  * function with external linkage if no declaration at file scope is
@@ -1057,36 +1218,197 @@ static void check_block_extern(struct symbol *sym)
 void check_declaration(struct symbol *sym)
 {
 	int warned = 0;
-	bool file_scope_decl = false;
 	struct symbol *next = sym;
+	bool sym_is_fn;
+	bool overload_ctx = false;
+	bool block_shadow = false;
+	bool file_scope_decl = false;
+
+	if (sym->ident && sym->ident->has_overloadable) {
+		struct symbol *scan;
+
+		resolve_typeof_fn_decl(sym);
+		for (scan = sym->next_id; scan; scan = scan->next_id) {
+			if (scan->namespace == sym->namespace &&
+			    same_tu_pos(sym->pos, scan->pos))
+				resolve_typeof_fn_decl(scan);
+		}
+	}
+	sym_is_fn = is_fn_sym(sym);
+
+	if (sym_is_fn && sym->ident && sym->ident->has_overloadable) {
+		if (sym->overloadable) {
+			overload_ctx = true;
+		} else {
+			struct symbol *scan = sym;
+			bool scan_shadow = false;
+			while ((scan = scan->next_id) != NULL) {
+				bool match_scope = same_overload_scope(sym, scan);
+				if (scan->namespace != sym->namespace)
+					continue;
+				if (!same_tu_pos(sym->pos, scan->pos))
+					continue;
+				if (!match_scope && extern_matches_toplevel(sym, scan, scan_shadow))
+					match_scope = true;
+				if (!match_scope) {
+					if (!toplevel(scan->scope) &&
+					    !(scan->ctype.modifiers & MOD_EXTERN))
+						scan_shadow = true;
+					continue;
+				}
+				if (is_fn_sym(scan) && scan->overloadable) {
+					overload_ctx = true;
+					break;
+				}
+			}
+		}
+	}
+
+	if (overload_ctx) {
+		struct symbol *other_unmarked = NULL;
+		struct symbol *stack_cands[16];
+		struct symbol **cands = stack_cands;
+		unsigned int nr_cands = 0, cap_cands = 16, i;
+
+		/*
+		 * Pass 1: collect non-superseded matching-scope declarations
+		 * and check shadowing in O(N) without calling fn_params_same()
+		 * while ov_seen marks are live.
+		 */
+		while ((next = next->next_id) != NULL) {
+			bool match_scope;
+
+			if (next->namespace != sym->namespace)
+				continue;
+			if (!same_tu_pos(sym->pos, next->pos))
+				continue;
+			match_scope = same_overload_scope(sym, next);
+			if (!match_scope && extern_matches_toplevel(sym, next, block_shadow))
+				match_scope = true;
+			if (match_scope) {
+				if (!next->ov_seen) {
+					struct symbol *p;
+					if (nr_cands == cap_cands) {
+						unsigned int ncap = cap_cands * 2;
+						struct symbol **nc = (cands == stack_cands)
+							? malloc(ncap * sizeof(*nc))
+							: realloc(cands, ncap * sizeof(*nc));
+						if (!nc)
+							die("out of memory");
+						if (cands == stack_cands)
+							memcpy(nc, stack_cands, nr_cands * sizeof(*nc));
+						cands = nc;
+						cap_cands = ncap;
+					}
+					cands[nr_cands++] = next;
+					for (p = next->same_symbol; p; p = p->same_symbol)
+						p->ov_seen = 1;
+				}
+				continue;
+			}
+			if (!toplevel(next->scope) && !(next->ctype.modifiers & MOD_EXTERN))
+				block_shadow = true;
+			if (warned || is_fn_sym(next))
+				continue;
+			{
+				enum diag_action act = diag_resolve(sym->pos, DIAG_SHADOW, Wshadow);
+				if (act == DIAG_IGNORED)
+					continue;
+				warned = 1;
+				diag_emit(sym->pos, act, "symbol '%s' shadows an earlier one", show_ident(sym->ident));
+				info(next->pos, "originally declared here");
+			}
+		}
+		for (i = 0; i < nr_cands; i++) {
+			struct symbol *p;
+			for (p = cands[i]->same_symbol; p; p = p->same_symbol)
+				p->ov_seen = 0;
+		}
+
+		for (i = 0; i < nr_cands; i++) {
+			next = cands[i];
+			if (!is_fn_sym(next)) {
+				sym->same_symbol = next;
+				inherit_declaration(sym, next);
+				sym->decl_checked = 1;
+				if (cands != stack_cands)
+					free(cands);
+				return;
+			}
+			if (fn_params_same(sym, next)) {
+				if (sym->overloadable && !next->overloadable) {
+					sparse_error(sym->pos,
+						     "redeclaration of '%s' must not have the 'overloadable' attribute",
+						     show_ident(sym->ident));
+					sym->overloadable = next->overloadable;
+				} else if (!sym->overloadable && next->overloadable) {
+					sparse_error(sym->pos,
+						     "redeclaration of '%s' must have the 'overloadable' attribute",
+						     show_ident(sym->ident));
+					sym->overloadable = next->overloadable;
+				}
+				check_pass_obj_size_conflict(sym, next);
+				sym->same_symbol = next;
+				inherit_declaration(sym, next);
+				sym->decl_checked = 1;
+				if (cands != stack_cands)
+					free(cands);
+				return;
+			}
+			if (!sym->overloadable && !next->overloadable && !other_unmarked)
+				other_unmarked = next;
+		}
+		if (cands != stack_cands)
+			free(cands);
+		if (!sym->overloadable && other_unmarked) {
+			sparse_error(sym->pos,
+				     "at most one overload for a given name may lack the 'overloadable' attribute");
+			info(other_unmarked->pos, "previous unmarked overload is here");
+		}
+		sym->decl_checked = 1;
+		return;
+	}
 
 	while ((next = next->next_id) != NULL) {
 		if (next->namespace != sym->namespace)
+			continue;
+		if (!same_tu_pos(sym->pos, next->pos) && next->overloadable)
 			continue;
 		if (sym->scope == next->scope ||
 		    (sym->namespace == NS_TYPEDEF &&
 		     same_tu_pos(sym->pos, next->pos) &&
 		     toplevel(sym->scope) && toplevel(next->scope))) {
 			sym->same_symbol = next;
+			if (sym->namespace == NS_SYMBOL) {
+				if (typeof_self_redecl_prev(sym))
+					sym->typeof_self_redecl = 1;
+				check_pass_obj_size_conflict(sym, next);
+			}
 			inherit_declaration(sym, next);
+			sym->decl_checked = 1;
 			return;
 		}
-		/* Extern in block level matches a TOPLEVEL non-static symbol */
-		if (sym->ctype.modifiers & MOD_EXTERN) {
-			if ((next->ctype.modifiers & (MOD_TOPLEVEL|MOD_STATIC)) == MOD_TOPLEVEL &&
-			    !in_earlier_translation_unit(next)) {
-				sym->same_symbol = next;
-				inherit_declaration(sym, next);
-				return;
+		/* Extern in block level matches a visible TOPLEVEL symbol */
+		if (extern_matches_toplevel(sym, next, block_shadow)) {
+			sym->same_symbol = next;
+			if (sym->namespace == NS_SYMBOL) {
+				if (typeof_self_redecl_prev(sym))
+					sym->typeof_self_redecl = 1;
+				check_pass_obj_size_conflict(sym, next);
 			}
+			inherit_declaration(sym, next);
+			sym->decl_checked = 1;
+			return;
 		}
 		if ((next->ctype.modifiers & MOD_TOPLEVEL) &&
 		    !in_earlier_translation_unit(next))
 			file_scope_decl = true;
+		if (!toplevel(next->scope) && !(next->ctype.modifiers & MOD_EXTERN))
+			block_shadow = true;
 
 		if (warned)
 			continue;
-		if (get_sym_type(next) == SYM_FN)
+		if (is_fn_sym(next))
 			continue;
 		{
 			enum diag_action act = diag_resolve(sym->pos, DIAG_SHADOW, Wshadow);
@@ -1099,6 +1421,7 @@ void check_declaration(struct symbol *sym)
 	}
 	if (!file_scope_decl)
 		check_block_extern(sym);
+	sym->decl_checked = 1;
 }
 
 static void inherit_static(struct symbol *sym)
@@ -1108,6 +1431,65 @@ static void inherit_static(struct symbol *sym)
 	// only 'plain' symbols are concerned
 	if (sym->ctype.modifiers & (MOD_STATIC|MOD_EXTERN))
 		return;
+
+	if (sym->ident && sym->ident->has_overloadable) {
+		struct symbol *stack_cands[16];
+		struct symbol **cands = stack_cands;
+		unsigned int nr_cands = 0, cap_cands = 16, i;
+
+		resolve_typeof_fn_decl(sym);
+		if (fn_has_untyped_kr_args(sym))
+			return;
+		for (prev = sym->next_id; prev; prev = prev->next_id) {
+			struct symbol *p;
+			if (prev->namespace != NS_SYMBOL || !toplevel(prev->scope))
+				continue;
+			if (!same_tu_pos(sym->pos, prev->pos))
+				continue;
+			if (prev->ov_seen)
+				continue;
+			if (nr_cands == cap_cands) {
+				unsigned int ncap = cap_cands * 2;
+				struct symbol **nc = (cands == stack_cands)
+					? malloc(ncap * sizeof(*nc))
+					: realloc(cands, ncap * sizeof(*nc));
+				if (!nc)
+					die("out of memory");
+				if (cands == stack_cands)
+					memcpy(nc, stack_cands, nr_cands * sizeof(*nc));
+				cands = nc;
+				cap_cands = ncap;
+			}
+			cands[nr_cands++] = prev;
+			for (p = prev->same_symbol; p; p = p->same_symbol)
+				p->ov_seen = 1;
+		}
+		for (i = 0; i < nr_cands; i++) {
+			struct symbol *p;
+			for (p = cands[i]->same_symbol; p; p = p->same_symbol)
+				p->ov_seen = 0;
+		}
+		for (i = 0; i < nr_cands; i++) {
+			struct symbol *p;
+			prev = cands[i];
+			resolve_typeof_fn_decl(prev);
+			if (is_fn_sym(sym) && is_fn_sym(prev) &&
+			    (sym->overloadable || prev->overloadable) &&
+			    (fn_has_untyped_kr_args(prev) || !fn_params_same(sym, prev)))
+				continue;
+			for (p = prev; p; p = p->same_symbol) {
+				if (same_tu_pos(sym->pos, p->pos) &&
+				    (p->ctype.modifiers & MOD_STATIC)) {
+					sym->ctype.modifiers |= MOD_STATIC;
+					break;
+				}
+			}
+			break;
+		}
+		if (cands != stack_cands)
+			free(cands);
+		return;
+	}
 
 	for (prev = sym->next_id; prev; prev = prev->next_id) {
 		if (prev->namespace != NS_SYMBOL)

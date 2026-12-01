@@ -138,6 +138,8 @@ struct decl_state {
 	unsigned char designated_init;
 	unsigned char transparent_union;
 	unsigned char opaque_fixed_enum;
+	unsigned char overloadable;
+	unsigned char pass_obj_size;
 	long long bitint_width;
 	struct position bitint_pos;
 	struct position opaque_fixed_enum_pos;
@@ -237,7 +239,17 @@ struct symbol {
 			unsigned int c23_auto : 1;
 			unsigned int has_mode : 1;
 			unsigned int has_aligned : 1;
+			unsigned int overloadable : 1;
+			unsigned int decl_checked : 1;
+			unsigned int typeof_self_redecl : 1;
+			unsigned int ov_seen : 1;
+			unsigned int has_pass_obj_size : 1;
+			unsigned int fn_args_examined : 1;
 			unsigned int explicit_extern : 1;
+			unsigned int pass_obj_size : 4;
+			unsigned int arr_const : 1;
+			unsigned int arr_volatile : 1;
+			unsigned int arr_restrict : 1;
 			int		rank:3;	// arithmetic's rank
 			struct expression *array_size;
 			struct ctype ctype;
@@ -396,6 +408,9 @@ extern void access_symbol(struct symbol *);
 
 extern const char * type_difference(struct ctype *c1, struct ctype *c2,
 	unsigned long mod1, unsigned long mod2);
+extern bool fn_params_same(struct symbol *s1, struct symbol *s2);
+extern void resolve_typeof_fn_decl(struct symbol *sym);
+extern bool same_overload_scope(struct symbol *a, struct symbol *b);
 
 extern struct symbol *lookup_symbol(struct ident *, enum namespace);
 extern struct symbol *create_symbol(int stream, const char *name, int type, int namespace);

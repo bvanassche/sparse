@@ -263,6 +263,33 @@ void ts_save_gen0_record_state(struct symbol *record)
 	cap_undo_list = u;
 }
 
+/*
+ * Parameters of functions from an -include header are rolled back between
+ * translation units like any other gen-0 type node, so the "arguments
+ * already examined" state of the function has to be rolled back with them.
+ */
+struct ts_fn_args_undo {
+	struct symbol *fn;
+	unsigned int old_has_pass_obj_size:1;
+	struct ts_fn_args_undo *next;
+};
+
+static struct ts_fn_args_undo *fn_args_undo_list = NULL;
+
+void ts_save_gen0_fn_args(struct symbol *fn)
+{
+	struct ts_fn_args_undo *fu;
+
+	if (!fn || input_stream_tu_gen == 0 ||
+	    stream_tu_gen(fn->pos.stream) != 0)
+		return;
+	fu = ts_xcalloc(1, sizeof(*fu));
+	fu->fn = fn;
+	fu->old_has_pass_obj_size = fn->has_pass_obj_size;
+	fu->next = fn_args_undo_list;
+	fn_args_undo_list = fu;
+}
+
 void ts_save_gen0_type_node(struct symbol *sym)
 {
 	struct symbol *walk;
@@ -478,6 +505,20 @@ void ts_clear_tu_state(void)
 		tu->sym->array_size = tu->old_array_size;
 		tu->sym->initializer = tu->old_initializer;
 		free(tu);
+	}
+	/* After the type nodes: those restore the arguments' evaluated bit. */
+	while (fn_args_undo_list) {
+		struct ts_fn_args_undo *fu = fn_args_undo_list;
+		struct symbol *arg;
+
+		fn_args_undo_list = fu->next;
+		fu->fn->fn_args_examined = 0;
+		/* examine_fn_arguments() relies on evaluate_symbol() */
+		FOR_EACH_PTR(fu->fn->arguments, arg) {
+			arg->evaluated = 0;
+		} END_FOR_EACH_PTR(arg);
+		fu->fn->has_pass_obj_size = fu->old_has_pass_obj_size;
+		free(fu);
 	}
 	ts_attr_pos = (struct position){ 0 };
 	ts_tu_had_error = false;

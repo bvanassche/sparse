@@ -100,7 +100,8 @@ struct ident {
 	unsigned short len;	/* Length of identifier name */
 	unsigned char tainted:1,
 	              reserved:1,
-		      keyword:1;
+		      keyword:1,
+		      has_overloadable:1;
 	char name[];		/* Actual identifier */
 };
 

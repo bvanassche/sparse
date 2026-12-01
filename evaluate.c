@@ -27,6 +27,7 @@
 #include <stdlib.h>
 #include <stdarg.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <ctype.h>
@@ -45,6 +46,7 @@
 #include "parse.h"
 #include "token.h"
 #include "symbol.h"
+#include "scope.h"
 #include "target.h"
 #include "expression.h"
 
@@ -1000,7 +1002,998 @@ static struct symbol *evaluate_ptr_add(struct expression *expr, struct symbol *i
 	return ctype;
 }
 
-static void examine_fn_arguments(struct symbol *fn);
+/* ========================================================================
+ * C function overloading (__attribute__((overloadable)))
+ * ======================================================================== */
+
+static struct symbol *ov_unwrap_type(struct symbol *sym, unsigned long *quals,
+				     struct ident **as)
+{
+	while (sym) {
+		if (sym->type == SYM_TYPEOF || sym->type == SYM_TYPEOF_UNQUAL)
+			examine_symbol_type(sym);
+		if (sym->type == SYM_NODE) {
+			if (quals)
+				*quals |= sym->ctype.modifiers & (MOD_QUALIFIER | MOD_ATOMIC);
+			if (as && sym->ctype.as)
+				*as = sym->ctype.as;
+			sym = sym->ctype.base_type;
+			continue;
+		}
+		break;
+	}
+	return sym;
+}
+
+static struct symbol *ov_ptr_target(struct symbol *ptr, unsigned long *quals,
+				    struct ident **as)
+{
+	struct symbol *target;
+
+	*quals = ptr->ctype.modifiers & (MOD_QUALIFIER | MOD_ATOMIC);
+	*as = ptr->ctype.as;
+	target = examine_pointer_target(ptr);
+	return ov_unwrap_type(target, quals, as);
+}
+
+static bool ov_basetypes_same(struct symbol *t1, struct symbol *t2)
+{
+	if (t1 == t2)
+		return true;
+	if (!t1 || !t2 || t1->type != SYM_BASETYPE || t2->type != SYM_BASETYPE)
+		return false;
+	if (t1->ctype.base_type != t2->ctype.base_type)
+		return false;
+	/* char, signed char, and unsigned char are three distinct types in C */
+	if (t1 == &char_ctype || t2 == &char_ctype ||
+	    t1 == &schar_ctype || t2 == &schar_ctype ||
+	    t1 == &uchar_ctype || t2 == &uchar_ctype)
+		return t1 == t2;
+	if (t1->ctype.base_type == &int_type) {
+		bool bi1 = !!(t1->ctype.modifiers & MOD_BITINT);
+		bool bi2 = !!(t2->ctype.modifiers & MOD_BITINT);
+		if (bi1 != bi2)
+			return false;
+		if (bi1 && t1->bitint_width != t2->bitint_width)
+			return false;
+		if (t1->rank != t2->rank)
+			return false;
+		if (t1->bit_size != t2->bit_size)
+			return false;
+		return ((t1->ctype.modifiers & MOD_UNSIGNED) ==
+			(t2->ctype.modifiers & MOD_UNSIGNED));
+	}
+	return false;
+}
+
+static bool ov_types_same_ext(struct symbol *s1, struct symbol *s2,
+			      bool ignore_top_qual,
+			      unsigned long extra_q1, struct ident *extra_as1,
+			      unsigned long extra_q2, struct ident *extra_as2);
+
+static bool ov_types_same(struct symbol *s1, struct symbol *s2, bool ignore_top_qual)
+{
+	return ov_types_same_ext(s1, s2, ignore_top_qual, 0, NULL, 0, NULL);
+}
+
+static bool ov_fn_types_same(struct symbol *t1, struct symbol *t2,
+			     bool ignore_pos)
+{
+	struct symbol *a1, *a2;
+	unsigned long rq1, rq2;
+	bool same = true;
+
+	if (t1->variadic != t2->variadic || t1->no_proto != t2->no_proto)
+		return false;
+	rq1 = t1->ctype.modifiers & (MOD_QUALIFIER | MOD_ATOMIC);
+	rq2 = t2->ctype.modifiers & (MOD_QUALIFIER | MOD_ATOMIC);
+	if (!ov_types_same_ext(t1->ctype.base_type, t2->ctype.base_type,
+			       false, rq1, t1->ctype.as, rq2, t2->ctype.as))
+		return false;
+	examine_fn_arguments(t1);
+	examine_fn_arguments(t2);
+	PREPARE_PTR_LIST(t1->arguments, a1);
+	PREPARE_PTR_LIST(t2->arguments, a2);
+	for (;;) {
+		if (!a1 && !a2)
+			break;
+		if (!a1 || !a2 ||
+		    (!ignore_pos && !!a1->pass_obj_size != !!a2->pass_obj_size) ||
+		    !ov_types_same(a1, a2, true)) {
+			same = false;
+			break;
+		}
+		NEXT_PTR_LIST(a1);
+		NEXT_PTR_LIST(a2);
+	}
+	FINISH_PTR_LIST(a2);
+	FINISH_PTR_LIST(a1);
+	return same;
+}
+
+static bool ov_types_same_ext(struct symbol *s1, struct symbol *s2,
+			      bool ignore_top_qual,
+			      unsigned long extra_q1, struct ident *extra_as1,
+			      unsigned long extra_q2, struct ident *extra_as2)
+{
+	unsigned long q1 = extra_q1, q2 = extra_q2;
+	struct ident *as1 = extra_as1, *as2 = extra_as2;
+	struct symbol *t1, *t2;
+
+	t1 = ov_unwrap_type(s1, &q1, &as1);
+	t2 = ov_unwrap_type(s2, &q2, &as2);
+	if (!t1 || !t2 || t1->type != t2->type) {
+		if (t1 == t2)
+			return ((q1 & MOD_ATOMIC) == (q2 & MOD_ATOMIC)) &&
+			       (ignore_top_qual || (q1 == q2 && as1 == as2));
+		return false;
+	}
+	if (t1->type == SYM_ARRAY) {
+		unsigned long eq1, eq2;
+		struct ident *eas1, *eas2;
+		struct symbol *b1, *b2;
+
+		examine_symbol_type(t1);
+		examine_symbol_type(t2);
+		if ((t1->array_size == NULL) != (t2->array_size == NULL))
+			return false;
+		if (t1->array_size) {
+			bool c1 = (t1->array_size->type == EXPR_VALUE);
+			bool c2 = (t2->array_size->type == EXPR_VALUE);
+			if (c1 != c2)
+				return false;
+			if (c1 && (t1->array_size->value != t2->array_size->value ||
+				   t1->array_size->value_hi != t2->array_size->value_hi))
+				return false;
+		}
+		eq1 = q1 | (t1->ctype.modifiers & (MOD_QUALIFIER | MOD_ATOMIC));
+		eq2 = q2 | (t2->ctype.modifiers & (MOD_QUALIFIER | MOD_ATOMIC));
+		eas1 = t1->ctype.as ? t1->ctype.as : as1;
+		eas2 = t2->ctype.as ? t2->ctype.as : as2;
+		b1 = ov_unwrap_type(t1->ctype.base_type, &eq1, &eas1);
+		b2 = ov_unwrap_type(t2->ctype.base_type, &eq2, &eas2);
+		return ov_types_same_ext(b1, b2, false, eq1, eas1, eq2, eas2);
+	}
+	if ((q1 & MOD_ATOMIC) != (q2 & MOD_ATOMIC))
+		return false;
+	if (!ignore_top_qual && (q1 != q2 || as1 != as2))
+		return false;
+	if (t1 == t2)
+		return true;
+
+	switch (t1->type) {
+	case SYM_BASETYPE:
+		return ov_basetypes_same(t1, t2);
+	case SYM_ENUM:
+	case SYM_RESTRICT:
+	case SYM_FOULED:
+	case SYM_STRUCT:
+	case SYM_UNION:
+		return t1 == t2;
+	case SYM_PTR: {
+		unsigned long pq1 = 0, pq2 = 0;
+		struct ident *pas1 = NULL, *pas2 = NULL;
+		struct symbol *b1 = ov_ptr_target(t1, &pq1, &pas1);
+		struct symbol *b2 = ov_ptr_target(t2, &pq2, &pas2);
+		return ov_types_same_ext(b1, b2, false, pq1, pas1, pq2, pas2);
+	}
+	case SYM_FN:
+		return ov_fn_types_same(t1, t2, false);
+	default:
+		return false;
+	}
+}
+
+bool fn_params_same(struct symbol *s1, struct symbol *s2)
+{
+	struct symbol *fn1 = ov_unwrap_type(s1, NULL, NULL);
+	struct symbol *fn2 = ov_unwrap_type(s2, NULL, NULL);
+	struct symbol *a1, *a2;
+	bool same = true;
+	bool has_pos1 = false, has_pos2 = false;
+
+	if (!fn1 || !fn2 || fn1->type != SYM_FN || fn2->type != SYM_FN)
+		return false;
+	if ((fn1->no_proto && !fn1->kr_args) || (fn2->no_proto && !fn2->kr_args))
+		return true;
+	if (fn1->variadic != fn2->variadic)
+		return false;
+	examine_fn_arguments(fn1);
+	examine_fn_arguments(fn2);
+	PREPARE_PTR_LIST(fn1->arguments, a1);
+	PREPARE_PTR_LIST(fn2->arguments, a2);
+	for (;;) {
+		if (!a1 && !a2)
+			break;
+		if (!a1 || !a2 || !ov_types_same(a1, a2, true)) {
+			same = false;
+			break;
+		}
+		if (a1->pass_obj_size)
+			has_pos1 = true;
+		if (a2->pass_obj_size)
+			has_pos2 = true;
+		NEXT_PTR_LIST(a1);
+		NEXT_PTR_LIST(a2);
+	}
+	FINISH_PTR_LIST(a2);
+	FINISH_PTR_LIST(a1);
+	if (!same)
+		return false;
+	return has_pos1 == has_pos2;
+}
+
+static bool sym_has_overloads(struct symbol *sym)
+{
+	struct symbol *cand;
+
+	if (!sym || sym->namespace != NS_SYMBOL)
+		return false;
+	if (!sym->ident || !sym->ident->has_overloadable)
+		return false;
+	if (!is_fn_sym(sym))
+		return false;
+	if (sym->overloadable)
+		return true;
+	for (cand = sym->next_id; cand; cand = cand->next_id) {
+		if (cand->namespace != NS_SYMBOL)
+			continue;
+		if (!stream_in_current_tu(cand->pos.stream))
+			continue;
+		if (!same_overload_scope(sym, cand))
+			continue;
+		if (is_fn_sym(cand) && cand->overloadable)
+			return true;
+	}
+	return false;
+}
+
+static unsigned int collect_overload_candidates(struct symbol *sym,
+						struct symbol ***out_cands)
+{
+	struct symbol **cands = NULL;
+	unsigned int nr = 0, cap = 0, i;
+	struct symbol *cand, *p;
+	bool has_unchecked = false;
+
+	/*
+	 * Pass 1: deduplicate via same_symbol chains in O(N) without calling
+	 * fn_params_same() so ov_seen cannot be observed re-entrantly.
+	 */
+	for (cand = sym; cand; cand = cand->next_id) {
+		if (cand->namespace != NS_SYMBOL)
+			continue;
+		if (!stream_in_current_tu(cand->pos.stream))
+			continue;
+		if (!same_overload_scope(sym, cand))
+			continue;
+		if (!is_fn_sym(cand))
+			continue;
+		if (cand->ov_seen)
+			continue;
+		if (nr == cap) {
+			cap = cap ? cap * 2 : 8;
+			cands = realloc(cands, cap * sizeof(*cands));
+			if (!cands)
+				die("out of memory");
+		}
+		cands[nr++] = cand;
+		for (p = cand->same_symbol; p; p = p->same_symbol)
+			p->ov_seen = 1;
+		if (!cand->decl_checked)
+			has_unchecked = true;
+	}
+	for (i = 0; i < nr; i++) {
+		for (p = cands[i]->same_symbol; p; p = p->same_symbol)
+			p->ov_seen = 0;
+	}
+
+	/*
+	 * Pass 2: only needed for declarations not yet linked by
+	 * check_declaration() (e.g. parse-time ICE inside a function's own
+	 * body).
+	 */
+	if (has_unchecked) {
+		unsigned int out = 0;
+
+		for (i = 0; i < nr; i++) {
+			unsigned int j;
+			bool dup = false;
+
+			for (j = 0; j < out; j++) {
+				if ((!cands[j]->decl_checked || !cands[i]->decl_checked) &&
+				    fn_params_same(cands[j], cands[i])) {
+					dup = true;
+					break;
+				}
+			}
+			if (!dup)
+				cands[out++] = cands[i];
+		}
+		nr = out;
+	}
+
+	*out_cands = cands;
+	return nr;
+}
+
+enum ov_ics_rank {
+	OV_ICS_EXACT = 0,
+	OV_ICS_QUAL_ADJUST = 1,
+	OV_ICS_PROMOTION = 2,
+	OV_ICS_CONVERSION = 3,
+	OV_ICS_ELLIPSIS = 4,
+	OV_ICS_INCOMPAT_PTR = 5,
+	OV_ICS_INVALID = 6,
+};
+
+enum ov_ics_ord {
+	OV_ORD_BETTER = -1,
+	OV_ORD_EQUAL = 0,
+	OV_ORD_WORSE = 1,
+};
+
+struct ov_ics {
+	unsigned char rank;
+	unsigned char subrank;
+	uint64_t qual_mask;
+};
+
+static enum ov_ics_ord ov_ics_cmp(struct ov_ics a, struct ov_ics b)
+{
+	if (a.rank != b.rank)
+		return a.rank < b.rank ? OV_ORD_BETTER : OV_ORD_WORSE;
+	if (a.subrank != b.subrank)
+		return a.subrank < b.subrank ? OV_ORD_BETTER : OV_ORD_WORSE;
+	if (a.qual_mask == b.qual_mask)
+		return OV_ORD_EQUAL;
+	if ((a.qual_mask & ~b.qual_mask) == 0)
+		return OV_ORD_BETTER;
+	if ((b.qual_mask & ~a.qual_mask) == 0)
+		return OV_ORD_WORSE;
+	return OV_ORD_EQUAL;
+}
+
+static uint64_t ov_encode_quals(unsigned long q)
+{
+	uint64_t m = 0;
+	if (q & MOD_CONST)
+		m |= 1ULL;
+	if (q & MOD_VOLATILE)
+		m |= 2ULL;
+	if (q & MOD_RESTRICT)
+		m |= 4ULL;
+	return m;
+}
+
+static bool ov_is_int_type(struct symbol *t)
+{
+	return t && ((t->type == SYM_BASETYPE && t->ctype.base_type == &int_type) ||
+		     t->type == SYM_ENUM || t->type == SYM_BITFIELD);
+}
+
+static bool ov_is_float_type(struct symbol *t)
+{
+	return t && t->type == SYM_BASETYPE && t->ctype.base_type == &fp_type;
+}
+
+static struct symbol *ov_decay_arg_type(struct symbol *sym)
+{
+	unsigned long q = 0;
+	struct ident *as = NULL;
+	struct symbol *t = ov_unwrap_type(sym, &q, &as);
+
+	if (!t)
+		return NULL;
+	if (t->type == SYM_ARRAY) {
+		struct symbol *ptr = alloc_symbol(t->pos, SYM_PTR);
+		ptr->ctype = t->ctype;
+		ptr->ctype.modifiers |= q;
+		if (as && !ptr->ctype.as)
+			ptr->ctype.as = as;
+		ptr->bit_size = bits_in_pointer;
+		ptr->examined = 1;
+		return ptr;
+	}
+	if (t->type == SYM_FN) {
+		struct symbol *ptr = alloc_symbol(t->pos, SYM_PTR);
+		ptr->ctype.base_type = t;
+		ptr->bit_size = bits_in_pointer;
+		ptr->examined = 1;
+		return ptr;
+	}
+	return t;
+}
+
+static void ov_collect_array_quals(struct symbol *t, unsigned long *quals,
+				   struct ident **as)
+{
+	while (t && t->type == SYM_ARRAY) {
+		*quals |= t->ctype.modifiers & (MOD_QUALIFIER | MOD_ATOMIC);
+		if (t->ctype.as)
+			*as = t->ctype.as;
+		t = ov_unwrap_type(t->ctype.base_type, quals, as);
+	}
+}
+
+static bool ov_unwrap_matching_arrays(struct symbol **t1p, struct symbol **t2p,
+				      bool allow_outer_unsized)
+{
+	struct symbol *t1 = *t1p, *t2 = *t2p;
+	bool outer = true;
+
+	while (t1 && t2 && t1->type == SYM_ARRAY && t2->type == SYM_ARRAY) {
+		examine_symbol_type(t1);
+		examine_symbol_type(t2);
+		if (outer && allow_outer_unsized &&
+		    ((t1->array_size == NULL) != (t2->array_size == NULL))) {
+			/* sized <-> unsized outermost array compatibility */
+		} else {
+			if ((t1->array_size == NULL) != (t2->array_size == NULL))
+				return false;
+			if (t1->array_size) {
+				bool c1 = (t1->array_size->type == EXPR_VALUE);
+				bool c2 = (t2->array_size->type == EXPR_VALUE);
+				if (c1 != c2)
+					return false;
+				if (c1 && (t1->array_size->value != t2->array_size->value ||
+					   t1->array_size->value_hi != t2->array_size->value_hi))
+					return false;
+			}
+		}
+		outer = false;
+		t1 = ov_unwrap_type(t1->ctype.base_type, NULL, NULL);
+		t2 = ov_unwrap_type(t2->ctype.base_type, NULL, NULL);
+	}
+	if (!t1 || !t2 || t1->type == SYM_ARRAY || t2->type == SYM_ARRAY)
+		return false;
+	*t1p = t1;
+	*t2p = t2;
+	return true;
+}
+
+static bool ov_array_types_same_unqual_ext(struct symbol *t1, struct symbol *t2,
+					   bool allow_outer_unsized)
+{
+	if (!ov_unwrap_matching_arrays(&t1, &t2, allow_outer_unsized))
+		return false;
+	return ov_types_same(t1, t2, true);
+}
+
+static bool ov_array_types_same_unqual(struct symbol *t1, struct symbol *t2)
+{
+	return ov_array_types_same_unqual_ext(t1, t2, false);
+}
+
+static bool ov_multilevel_ptr_qual_ok(struct symbol *a, struct symbol *p,
+				      bool all_const_so_far, unsigned int level,
+				      uint64_t *qual_mask)
+{
+	unsigned long qa = 0, qp = 0;
+	unsigned long qa_cvr, qp_cvr, added;
+	struct ident *asa = NULL, *asp = NULL;
+	struct symbol *ta = ov_ptr_target(a, &qa, &asa);
+	struct symbol *tp = ov_ptr_target(p, &qp, &asp);
+
+	if (ta && ta->type == SYM_ARRAY)
+		ov_collect_array_quals(ta, &qa, &asa);
+	if (tp && tp->type == SYM_ARRAY)
+		ov_collect_array_quals(tp, &qp, &asp);
+	if (asa != asp)
+		return false;
+	if ((qa & MOD_ATOMIC) != (qp & MOD_ATOMIC))
+		return false;
+	qa_cvr = qa & MOD_QUALIFIER;
+	qp_cvr = qp & MOD_QUALIFIER;
+	if (qa_cvr & ~qp_cvr)
+		return false;
+	added = qp_cvr & ~qa_cvr;
+	if (added && !all_const_so_far)
+		return false;
+	if (added) {
+		/* Levels >= 15 saturate into the top nibble (bits 60..63). */
+		if (level < 15)
+			*qual_mask |= ov_encode_quals(added) << (level * 4);
+		else
+			*qual_mask |= (ov_encode_quals(added) | 8ULL) << 60;
+	}
+	if (ta && tp && ta->type == SYM_PTR && tp->type == SYM_PTR)
+		return ov_multilevel_ptr_qual_ok(ta, tp,
+						 all_const_so_far && !!(qp_cvr & MOD_CONST),
+						 level + 1, qual_mask);
+	if (ta && tp && ta->type == SYM_ARRAY && tp->type == SYM_ARRAY) {
+		struct symbol *e1 = ta, *e2 = tp;
+		if (!ov_unwrap_matching_arrays(&e1, &e2, false))
+			return false;
+		if (e1->type == SYM_PTR && e2->type == SYM_PTR)
+			return ov_multilevel_ptr_qual_ok(e1, e2,
+							 all_const_so_far && !!(qp_cvr & MOD_CONST),
+							 level + 1, qual_mask);
+		return ov_types_same(e1, e2, true);
+	}
+	return ov_types_same(ta, tp, true);
+}
+
+static bool ov_has_pass_obj_size(struct symbol *cand);
+
+static struct symbol *ov_find_fn_arg_symbol(struct expression *arg)
+{
+	while (arg && arg->type == EXPR_PREOP && arg->op == '(')
+		arg = arg->unop;
+	if (!arg || arg->ov_resolved)
+		return NULL;
+	if (arg->type == EXPR_SYMBOL && arg->symbol &&
+	    (arg->ts_is_fn_decay || arg->ts_is_addrof) &&
+	    is_fn_sym(arg->symbol))
+		return arg->symbol;
+	if (arg->type == EXPR_PREOP && arg->op == '*' &&
+	    arg->ts_is_lval_deref && arg->unop &&
+	    arg->unop->type == EXPR_SYMBOL && arg->unop->symbol &&
+	    is_fn_sym(arg->unop->symbol))
+		return arg->unop->symbol;
+	return NULL;
+}
+
+static bool ov_is_str_lit_arg(struct symbol *arg_type)
+{
+	if (!arg_type || arg_type->type != SYM_NODE || !arg_type->string)
+		return false;
+	if (arg_type->initializer && arg_type->initializer->type == EXPR_STRING &&
+	    (arg_type->initializer->utf8 ||
+	     arg_type->initializer->wide == STRING_UTF16 ||
+	     arg_type->initializer->wide == STRING_UTF32))
+		return false;
+	return true;
+}
+
+static bool ov_enum_int_compatible(struct symbol *t1, struct symbol *t2)
+{
+	if (!t1 || !t2)
+		return false;
+	if (t1->type == SYM_ENUM && t2->type != SYM_ENUM)
+		return t1->ctype.base_type &&
+		       ov_types_same(t1->ctype.base_type, t2, true);
+	if (t2->type == SYM_ENUM && t1->type != SYM_ENUM)
+		return t2->ctype.base_type &&
+		       ov_types_same(t2->ctype.base_type, t1, true);
+	return false;
+}
+
+static bool ov_fn_types_compatible_rec(struct symbol *t1, struct symbol *t2, int depth);
+
+static bool ov_types_compatible_ext(struct symbol *t1, struct symbol *t2,
+				    int depth, bool qualified)
+{
+	unsigned long q1 = 0, q2 = 0;
+
+	if (depth > 32)
+		return false;
+	t1 = ov_unwrap_type(t1, &q1, NULL);
+	t2 = ov_unwrap_type(t2, &q2, NULL);
+	if (!t1 || !t2)
+		return false;
+	if ((q1 & MOD_ATOMIC) != (q2 & MOD_ATOMIC))
+		return false;
+	if (ov_types_same(t1, t2, true))
+		return true;
+	if (!qualified && ov_enum_int_compatible(t1, t2))
+		return true;
+	if (t1->type == SYM_ARRAY && t2->type == SYM_ARRAY) {
+		if (!ov_unwrap_matching_arrays(&t1, &t2, true))
+			return false;
+		return ov_types_compatible_ext(t1, t2, depth + 1, qualified);
+	}
+	if (t1->type == SYM_FN && t2->type == SYM_FN)
+		return ov_fn_types_compatible_rec(t1, t2, depth + 1);
+	if (t1->type == SYM_PTR && t2->type == SYM_PTR) {
+		unsigned long pq1 = 0, pq2 = 0;
+		struct ident *pas1 = NULL, *pas2 = NULL;
+		struct symbol *p1 = ov_ptr_target(t1, &pq1, &pas1);
+		struct symbol *p2 = ov_ptr_target(t2, &pq2, &pas2);
+
+		if (p1 && p1->type == SYM_ARRAY)
+			ov_collect_array_quals(p1, &pq1, &pas1);
+		if (p2 && p2->type == SYM_ARRAY)
+			ov_collect_array_quals(p2, &pq2, &pas2);
+		if (pas1 != pas2)
+			return false;
+		if ((pq1 & (MOD_QUALIFIER | MOD_ATOMIC)) !=
+		    (pq2 & (MOD_QUALIFIER | MOD_ATOMIC)))
+			return false;
+		return ov_types_compatible_ext(p1, p2, depth + 1,
+					       !!((pq1 | pq2) & MOD_QUALIFIER));
+	}
+	return false;
+}
+
+static bool ov_types_compatible(struct symbol *t1, struct symbol *t2, int depth)
+{
+	return ov_types_compatible_ext(t1, t2, depth, false);
+}
+
+static bool ov_fn_types_compatible_rec(struct symbol *t1, struct symbol *t2, int depth)
+{
+	unsigned long rq1, rq2;
+	struct ident *ras1, *ras2;
+	struct symbol *rb1, *rb2;
+	struct symbol *proto;
+
+	if (depth > 32 || !t1 || !t2 || t1->type != SYM_FN || t2->type != SYM_FN)
+		return false;
+	rq1 = t1->ctype.modifiers & (MOD_QUALIFIER | MOD_ATOMIC);
+	rq2 = t2->ctype.modifiers & (MOD_QUALIFIER | MOD_ATOMIC);
+	ras1 = t1->ctype.as;
+	ras2 = t2->ctype.as;
+	rb1 = ov_unwrap_type(t1->ctype.base_type, &rq1, &ras1);
+	rb2 = ov_unwrap_type(t2->ctype.base_type, &rq2, &ras2);
+	if (!ov_types_same_ext(rb1, rb2, false, rq1, ras1, rq2, ras2) &&
+	    !(rq1 == rq2 && ras1 == ras2 &&
+	      ov_types_compatible_ext(rb1, rb2, depth + 1,
+				      !!(rq1 & MOD_QUALIFIER))))
+		return false;
+	if (t1->no_proto && t2->no_proto)
+		return true;
+	if (!t1->no_proto && !t2->no_proto) {
+		struct symbol *a1, *a2;
+		bool ok = true;
+
+		if (t1->variadic != t2->variadic)
+			return false;
+		examine_fn_arguments(t1);
+		examine_fn_arguments(t2);
+		if (symbol_list_size(t1->arguments) != symbol_list_size(t2->arguments))
+			return false;
+		PREPARE_PTR_LIST(t1->arguments, a1);
+		PREPARE_PTR_LIST(t2->arguments, a2);
+		while (a1 && a2) {
+			if (!!a1->pass_obj_size != !!a2->pass_obj_size ||
+			    !ov_types_compatible(a1, a2, depth + 1)) {
+				ok = false;
+				break;
+			}
+			NEXT_PTR_LIST(a1);
+			NEXT_PTR_LIST(a2);
+		}
+		FINISH_PTR_LIST(a2);
+		FINISH_PTR_LIST(a1);
+		return ok;
+	}
+	proto = t1->no_proto ? t2 : t1;
+	if (proto->variadic)
+		return false;
+	examine_fn_arguments(proto);
+	{
+		struct symbol *a;
+		FOR_EACH_PTR(proto->arguments, a) {
+			struct symbol *u = ov_unwrap_type(a, NULL, NULL);
+			if (!u)
+				return false;
+			if (u == &float_ctype || u == &bool_ctype)
+				return false;
+			if (ov_is_int_type(u) && !(u->ctype.modifiers & MOD_BITINT) &&
+			    u->bit_size > 0 && u->bit_size < bits_in_int)
+				return false;
+		} END_FOR_EACH_PTR(a);
+	}
+	return true;
+}
+
+static bool ov_fn_types_compatible(struct symbol *t1, struct symbol *t2)
+{
+	return ov_fn_types_compatible_rec(t1, t2, 0);
+}
+
+/*
+ * @allow_tu: look inside a transparent union parameter. Only the outermost
+ * union is transparent, as in compatible_transparent_union(); this also
+ * bounds the recursion for (invalid) self-referential unions.
+ */
+static struct ov_ics __rank_overload_arg(struct expression *arg, struct symbol *arg_type,
+					 struct symbol *decayed_arg,
+					 int arg_is_null, struct symbol *param,
+					 bool allow_tu)
+{
+	struct ov_ics invalid = { OV_ICS_INVALID, 0, 0 };
+	struct symbol *a = decayed_arg ? decayed_arg : ov_decay_arg_type(arg_type);
+	struct symbol *p = ov_unwrap_type(param, NULL, NULL);
+	struct symbol *ov_fn;
+
+	if (!a || !p)
+		return invalid;
+
+	ov_fn = ov_find_fn_arg_symbol(arg);
+	if (ov_fn && sym_has_overloads(ov_fn)) {
+		struct symbol **cands = NULL;
+		unsigned int nr, i, nr_plain = 0, nr_match = 0;
+
+		nr = collect_overload_candidates(ov_fn, &cands);
+		if (p->type == SYM_PTR) {
+			unsigned long qp = 0;
+			struct ident *asp = NULL;
+			struct symbol *tp = ov_ptr_target(p, &qp, &asp);
+
+			if (tp && tp->type == SYM_FN && !asp) {
+				for (i = 0; i < nr; i++) {
+					struct symbol *cfn = ov_unwrap_type(cands[i], NULL, NULL);
+					if (ov_has_pass_obj_size(cands[i]))
+						continue;
+					if (cfn && cfn->type == SYM_FN &&
+					    ov_types_same(cfn, tp, true))
+						nr_match++;
+				}
+				free(cands);
+				if (nr_match == 1)
+					return (struct ov_ics){ OV_ICS_EXACT, 0, 0 };
+				return invalid;
+			}
+			free(cands);
+			return invalid;
+		}
+		if (p == &bool_ctype) {
+			for (i = 0; i < nr; i++) {
+				if (!ov_has_pass_obj_size(cands[i]))
+					nr_plain++;
+			}
+			free(cands);
+			if (nr_plain == 1)
+				return (struct ov_ics){ OV_ICS_CONVERSION, 2, 0 };
+			return invalid;
+		}
+		free(cands);
+		return invalid;
+	}
+
+	if (!ov_is_str_lit_arg(arg_type) && ov_types_same(a, p, true))
+		return (struct ov_ics){ OV_ICS_EXACT, 0, 0 };
+
+	if (a->type == SYM_BITFIELD) {
+		struct symbol *bf_base = ov_unwrap_type(a->ctype.base_type, NULL, NULL);
+		if (bf_base && ov_types_same(bf_base, p, true))
+			return (struct ov_ics){ OV_ICS_EXACT, 0, 0 };
+	}
+
+	/* Transparent union parameter: rank against each member and take the best */
+	if (allow_tu && p->type == SYM_UNION && p->transparent_union) {
+		struct ov_ics best = invalid;
+		struct symbol *member;
+
+		FOR_EACH_PTR(p->symbol_list, member) {
+			struct ov_ics m = __rank_overload_arg(arg, arg_type, decayed_arg,
+							      arg_is_null, member, false);
+			if (m.rank != OV_ICS_INVALID &&
+			    (best.rank == OV_ICS_INVALID ||
+			     ov_ics_cmp(m, best) == OV_ORD_BETTER))
+				best = m;
+		} END_FOR_EACH_PTR(member);
+		return best;
+	}
+
+	/* Bitwise / restricted types */
+	if (p->type == SYM_RESTRICT) {
+		if (a->type == SYM_FOULED && unfoul(a) == p)
+			return (struct ov_ics){ OV_ICS_CONVERSION, 0, 0 };
+		if (ov_is_int_type(a) && !restricted_value(arg, p))
+			return (struct ov_ics){ OV_ICS_CONVERSION, 0, 0 };
+		return invalid;
+	}
+	if (a->type == SYM_RESTRICT || a->type == SYM_FOULED) {
+		if (p == &bool_ctype)
+			return (struct ov_ics){ OV_ICS_CONVERSION, 1, 0 };
+		return invalid;
+	}
+
+	/* Pointer target */
+	if (p->type == SYM_PTR) {
+		unsigned long qa = 0, qp = 0;
+		struct ident *asa = NULL, *asp = NULL;
+		struct symbol *tp = ov_ptr_target(p, &qp, &asp);
+
+		if (arg_is_null && a == &null_ctype) {
+			if (tp == &void_ctype) {
+				if (qp == 0 && asp == NULL)
+					return (struct ov_ics){ OV_ICS_EXACT, 0, 0 };
+				/*
+				 * Like Clang, rank a conversion to a pointer
+				 * to void, whether or not qualified or in
+				 * another address space, below a conversion
+				 * to another pointer type.
+				 */
+				return (struct ov_ics){ OV_ICS_CONVERSION, 1, 0 };
+			}
+			return (struct ov_ics){ OV_ICS_CONVERSION, 0, 0 };
+		}
+
+		if (a->type == SYM_PTR) {
+			struct symbol *ta = ov_ptr_target(a, &qa, &asa);
+			bool same_target;
+
+			if (ta && ta->type == SYM_ARRAY)
+				ov_collect_array_quals(ta, &qa, &asa);
+			if (tp && tp->type == SYM_ARRAY)
+				ov_collect_array_quals(tp, &qp, &asp);
+			if (asa != asp)
+				return invalid;
+			same_target = (ta && tp && ta->type == SYM_ARRAY && tp->type == SYM_ARRAY)
+				? ov_array_types_same_unqual(ta, tp)
+				: ov_types_same(ta, tp, true);
+			if (same_target) {
+				unsigned long qa_cvr = qa & MOD_QUALIFIER;
+				unsigned long qp_cvr = qp & MOD_QUALIFIER;
+				if ((qa & MOD_ATOMIC) != (qp & MOD_ATOMIC))
+					return (struct ov_ics){ OV_ICS_INCOMPAT_PTR, 0, 0 };
+				if (qa_cvr & ~qp_cvr)
+					return (struct ov_ics){ OV_ICS_INCOMPAT_PTR, 0, 0 };
+				if (qa_cvr == qp_cvr) {
+					if (ov_is_str_lit_arg(arg_type))
+						return (struct ov_ics){ OV_ICS_QUAL_ADJUST, 0, 8ULL };
+					return (struct ov_ics){ OV_ICS_EXACT, 0, 0 };
+				}
+				return (struct ov_ics){ OV_ICS_QUAL_ADJUST, 0,
+							ov_encode_quals(qp_cvr & ~qa_cvr) };
+			}
+			if (ta && tp &&
+			    ((ta->type == SYM_PTR && tp->type == SYM_PTR) ||
+			     (ta->type == SYM_ARRAY && tp->type == SYM_ARRAY))) {
+				uint64_t qmask = 0;
+				unsigned long qa_cvr = qa & MOD_QUALIFIER;
+				unsigned long qp_cvr = qp & MOD_QUALIFIER;
+				bool arr_qual = (ta->type == SYM_ARRAY) &&
+						(qa_cvr || qp_cvr);
+
+				if (ov_multilevel_ptr_qual_ok(a, p, true, 0, &qmask))
+					return (struct ov_ics){ OV_ICS_QUAL_ADJUST, 0, qmask };
+				if (ov_types_compatible_ext(ta, tp, 0, arr_qual)) {
+					if ((qa & MOD_ATOMIC) != (qp & MOD_ATOMIC))
+						return (struct ov_ics){ OV_ICS_INCOMPAT_PTR, 0, 0 };
+					if (qa_cvr & ~qp_cvr)
+						return (struct ov_ics){ OV_ICS_INCOMPAT_PTR, 0, 0 };
+					if (qp_cvr & ~qa_cvr)
+						return (struct ov_ics){ OV_ICS_CONVERSION, 3, 0 };
+					return (struct ov_ics){ OV_ICS_CONVERSION, 0, 0 };
+				}
+				if (arr_qual) {
+					struct symbol *e1 = ta, *e2 = tp;
+					if (ov_unwrap_matching_arrays(&e1, &e2, true) &&
+					    ov_enum_int_compatible(e1, e2)) {
+						if ((qa & MOD_ATOMIC) != (qp & MOD_ATOMIC))
+							return (struct ov_ics){ OV_ICS_INCOMPAT_PTR, 0, 0 };
+						if (qa_cvr & ~qp_cvr)
+							return (struct ov_ics){ OV_ICS_INCOMPAT_PTR, 0, 0 };
+						return (struct ov_ics){ OV_ICS_CONVERSION, 3, 0 };
+					}
+				}
+			}
+			if (ov_enum_int_compatible(ta, tp)) {
+				unsigned long qa_cvr = qa & MOD_QUALIFIER;
+				unsigned long qp_cvr = qp & MOD_QUALIFIER;
+				if ((qa & MOD_ATOMIC) != (qp & MOD_ATOMIC))
+					return (struct ov_ics){ OV_ICS_INCOMPAT_PTR, 0, 0 };
+				if (qa_cvr & ~qp_cvr)
+					return (struct ov_ics){ OV_ICS_INCOMPAT_PTR, 0, 0 };
+				if (qa_cvr || qp_cvr)
+					return (struct ov_ics){ OV_ICS_CONVERSION, 3, 0 };
+				return (struct ov_ics){ OV_ICS_CONVERSION, 0, 0 };
+			}
+			if (ta && tp && ta->type == SYM_FN && tp->type == SYM_FN &&
+			    ov_fn_types_compatible(ta, tp))
+				return (struct ov_ics){ OV_ICS_CONVERSION, 0, 0 };
+			if ((ta && ta->type == SYM_FN) || (tp && tp->type == SYM_FN))
+				return invalid;
+			if (tp == &void_ctype) {
+				unsigned long qa_cvr = qa & MOD_QUALIFIER;
+				unsigned long qp_cvr = qp & MOD_QUALIFIER;
+				if (qa_cvr & ~qp_cvr)
+					return (struct ov_ics){ OV_ICS_INCOMPAT_PTR, 0, 0 };
+				return (struct ov_ics){ OV_ICS_CONVERSION, 1,
+							ov_encode_quals(qp_cvr & ~qa_cvr) };
+			}
+			if (ta == &void_ctype) {
+				unsigned long qa_cvr = qa & MOD_QUALIFIER;
+				unsigned long qp_cvr = qp & MOD_QUALIFIER;
+				if (qa_cvr & ~qp_cvr)
+					return (struct ov_ics){ OV_ICS_INCOMPAT_PTR, 0, 0 };
+				return (struct ov_ics){ OV_ICS_CONVERSION, 3, 0 };
+			}
+			return (struct ov_ics){ OV_ICS_INCOMPAT_PTR, 0, 0 };
+		}
+		if (arg_is_null || a == &nullptr_ctype)
+			return (struct ov_ics){ OV_ICS_CONVERSION, 0, 0 };
+		return invalid;
+	}
+
+	/* nullptr_t target */
+	if (p == &nullptr_ctype) {
+		if (arg_is_null)
+			return (struct ov_ics){ OV_ICS_CONVERSION, 0, 0 };
+		return invalid;
+	}
+
+	/* Pointer / nullptr_t -> _Bool (worse than T* -> void*) */
+	if (a->type == SYM_PTR || a == &nullptr_ctype) {
+		if (p == &bool_ctype)
+			return (struct ov_ics){ OV_ICS_CONVERSION, 2, 0 };
+		return invalid;
+	}
+
+	/* Arithmetic / enum conversions */
+	if ((ov_is_int_type(a) || ov_is_float_type(a)) &&
+	    (ov_is_int_type(p) || ov_is_float_type(p))) {
+		/* C99 floating-point promotions (per Clang OverloadableDocs) */
+		if (ov_is_float_type(a) && ov_is_float_type(p)) {
+			if ((a == &float_ctype && (p == &double_ctype || p == &ldouble_ctype)) ||
+			    (a == &double_ctype && p == &ldouble_ctype))
+				return (struct ov_ics){ OV_ICS_PROMOTION, 0, 0 };
+			return (struct ov_ics){ OV_ICS_CONVERSION, 0, 0 };
+		}
+		/* Integer promotions */
+		if (ov_is_int_type(a) && p->type == SYM_BASETYPE &&
+		    p->ctype.base_type == &int_type && !(p->ctype.modifiers & MOD_BITINT)) {
+			if (a->type == SYM_BITFIELD) {
+				struct symbol *promo = NULL;
+				if (a->bit_size >= 0 && a->bit_size < bits_in_int)
+					promo = &int_ctype;
+				else if (a->bit_size == bits_in_int)
+					promo = (a->ctype.modifiers & MOD_UNSIGNED)
+						? &uint_ctype : &int_ctype;
+				if (promo && ov_basetypes_same(promo, p))
+					return (struct ov_ics){ OV_ICS_PROMOTION, 0, 0 };
+			} else {
+				struct symbol *ae = (a->type == SYM_ENUM) ? a->ctype.base_type : a;
+				if (ae && ae->type == SYM_BASETYPE && ae->ctype.base_type == &int_type) {
+					struct symbol *promo = NULL;
+					if (a->type == SYM_ENUM) {
+						if (a->fixed_type) {
+							if (ov_basetypes_same(ae, p))
+								return (struct ov_ics){ OV_ICS_PROMOTION, 0, 0 };
+							if (ae->rank < 0)
+								promo = ((ae->ctype.modifiers & MOD_UNSIGNED) &&
+									 ae->bit_size == bits_in_int)
+									? &uint_ctype : &int_ctype;
+							if (promo && ov_basetypes_same(promo, p))
+								return (struct ov_ics){ OV_ICS_PROMOTION, 1, 0 };
+							promo = NULL;
+						} else if (ae->rank < 0) {
+							promo = ((ae->ctype.modifiers & MOD_UNSIGNED) &&
+								 ae->bit_size == bits_in_int)
+								? &uint_ctype : &int_ctype;
+						} else {
+							promo = ae;
+						}
+					} else if (ae->rank < 0 && !(ae->ctype.modifiers & MOD_BITINT)) {
+						promo = ((ae->ctype.modifiers & MOD_UNSIGNED) &&
+							 ae->bit_size == bits_in_int)
+							? &uint_ctype : &int_ctype;
+					}
+					if (promo && ov_basetypes_same(promo, p))
+						return (struct ov_ics){ OV_ICS_PROMOTION, 0, 0 };
+				}
+			}
+		}
+		return (struct ov_ics){ OV_ICS_CONVERSION, 0, 0 };
+	}
+
+	return invalid;
+}
+
+static struct ov_ics rank_overload_arg(struct expression *arg, struct symbol *arg_type,
+				       struct symbol *decayed_arg,
+				       int arg_is_null, struct symbol *param)
+{
+	return __rank_overload_arg(arg, arg_type, decayed_arg, arg_is_null,
+				   param, true);
+}
+
+enum fn_resolve_status {
+	FN_RESOLVE_NONE = 0,
+	FN_RESOLVE_UPDATED,
+	FN_RESOLVE_ERROR,
+};
+
+static struct expression *unwrap_fn_addr_expr(struct expression *e);
+static enum fn_resolve_status resolve_overload_for_target(struct symbol *target_ptr,
+							  struct expression **rp);
+static enum fn_resolve_status resolve_unresolved_fn_expr(struct expression *e, bool allow_bare_pos);
+static bool check_unresolved_fn_addr(struct expression *e);
 
 /*
  * Whether the default argument promotions change @type. Arguments of
@@ -1345,6 +2338,15 @@ static struct symbol *evaluate_conditional(struct expression *expr, int iterator
 	}
 
 	ctype = degenerate(expr);
+	{
+		enum fn_resolve_status st = resolve_unresolved_fn_expr(expr, false);
+		if (st == FN_RESOLVE_ERROR) {
+			expr->ctype = &bad_ctype;
+			return NULL;
+		}
+		if (st == FN_RESOLVE_UPDATED)
+			ctype = expr->ctype;
+	}
 	return ctype;
 }
 
@@ -1436,7 +2438,19 @@ static struct symbol *evaluate_binop(struct expression *expr)
 
 static struct symbol *evaluate_comma(struct expression *expr)
 {
-	expr->ctype = unqualify_type(degenerate(expr->right));
+	struct symbol *ctype;
+	enum fn_resolve_status st;
+
+	check_unresolved_fn_expr(expr->left, false);
+	ctype = degenerate(expr->right);
+	st = resolve_unresolved_fn_expr(expr->right, false);
+	if (st == FN_RESOLVE_ERROR) {
+		expr->ctype = &bad_ctype;
+		return NULL;
+	}
+	if (st == FN_RESOLVE_UPDATED)
+		ctype = expr->right->ctype;
+	expr->ctype = unqualify_type(ctype);
 	if (expr->ctype == &null_ctype)
 		expr->ctype = &ptr_ctype;
 	expr->flags &= expr->left->flags & expr->right->flags;
@@ -1483,6 +2497,23 @@ static struct symbol *evaluate_compare(struct expression *expr)
 	int rclass = classify_type(degenerate(right), &rtype);
 	struct symbol *ctype;
 	const char *typediff;
+
+	if (lclass == TYPE_PTR && unwrap_fn_addr_expr(left)) {
+		if (resolve_unresolved_fn_expr(expr->left, false) == FN_RESOLVE_ERROR) {
+			expr->ctype = &bad_ctype;
+			return NULL;
+		}
+		left = expr->left;
+		lclass = classify_type(left->ctype, &ltype);
+	}
+	if (rclass == TYPE_PTR && unwrap_fn_addr_expr(right)) {
+		if (resolve_unresolved_fn_expr(expr->right, false) == FN_RESOLVE_ERROR) {
+			expr->ctype = &bad_ctype;
+			return NULL;
+		}
+		right = expr->right;
+		rclass = classify_type(right->ctype, &rtype);
+	}
 
 	/* Type types? */
 	if (is_type_type(ltype) && is_type_type(rtype)) {
@@ -1679,14 +2710,31 @@ static struct symbol *evaluate_conditional_expression(struct expression *expr)
 
 	ctype = degenerate(expr->conditional);
 	rtype = degenerate(expr->cond_false);
+	{
+		bool fn_err = false;
+		enum fn_resolve_status st = resolve_unresolved_fn_expr(expr->cond_false, false);
+		if (st == FN_RESOLVE_ERROR)
+			fn_err = true;
+		else if (st == FN_RESOLVE_UPDATED)
+			rtype = expr->cond_false->ctype;
 
-	cond = &expr->conditional;
-	ltype = ctype;
-	if (expr->cond_true) {
-		if (!evaluate_expression(expr->cond_true))
+		cond = &expr->conditional;
+		ltype = ctype;
+		if (expr->cond_true) {
+			if (!evaluate_expression(expr->cond_true))
+				return NULL;
+			ltype = degenerate(expr->cond_true);
+			st = resolve_unresolved_fn_expr(expr->cond_true, false);
+			if (st == FN_RESOLVE_ERROR)
+				fn_err = true;
+			else if (st == FN_RESOLVE_UPDATED)
+				ltype = expr->cond_true->ctype;
+			cond = &expr->cond_true;
+		}
+		if (fn_err) {
+			expr->ctype = &bad_ctype;
 			return NULL;
-		ltype = degenerate(expr->cond_true);
-		cond = &expr->cond_true;
+		}
 	}
 
 	expr->flags = (expr->conditional->flags & (*cond)->flags &
@@ -2000,6 +3048,11 @@ static int check_assignment_types(struct symbol *target, struct expression **rp,
 				bad_null(*rp);
 			goto Cast;
 		}
+		if ((sclass & TYPE_PTR) &&
+		    resolve_unresolved_fn_expr(*rp, false) == FN_RESOLVE_ERROR) {
+			*typediff = NULL;
+			return 0;
+		}
 		*typediff = "different base types";
 		return 0;
 	}
@@ -2029,6 +3082,15 @@ static int check_assignment_types(struct symbol *target, struct expression **rp,
 		unsigned long mod1, mod2;
 		unsigned long modl, modr;
 		struct symbol *b1, *b2;
+		enum fn_resolve_status st = resolve_overload_for_target(t, rp);
+		if (st == FN_RESOLVE_ERROR ||
+		    (st == FN_RESOLVE_NONE &&
+		     resolve_unresolved_fn_expr(*rp, false) == FN_RESOLVE_ERROR)) {
+			*typediff = NULL;
+			return 0;
+		}
+		source = degenerate(*rp);
+		sclass = classify_type(source, &s);
 		// NULL pointer is always OK
 		int is_null = is_null_pointer_constant(*rp);
 		if (is_null) {
@@ -2094,10 +3156,20 @@ static int check_assignment_types(struct symbol *target, struct expression **rp,
 		return 1;
 
 	if (tclass & TYPE_NUM) {
+		if ((sclass & TYPE_PTR) &&
+		    resolve_unresolved_fn_expr(*rp, false) == FN_RESOLVE_ERROR) {
+			*typediff = NULL;
+			return 0;
+		}
 		/* XXX: need to turn into comparison with NULL */
 		if (is_bool_type(t) && ((sclass & TYPE_PTR) || s == &nullptr_ctype))
 			goto Cast;
 		*typediff = "different base types";
+		return 0;
+	}
+	if ((sclass & TYPE_PTR) &&
+	    resolve_unresolved_fn_expr(*rp, false) == FN_RESOLVE_ERROR) {
+		*typediff = NULL;
 		return 0;
 	}
 	*typediff = "invalid types";
@@ -2111,13 +3183,15 @@ Cast:
 static int compatible_assignment_types(struct expression *expr, struct symbol *target,
 	struct expression **rp, const char *where)
 {
-	const char *typediff;
+	const char *typediff = NULL;
 
 	if (!check_assignment_types(target, rp, &typediff)) {
 		struct symbol *source = *rp ? (*rp)->ctype : NULL;
-		warning(expr->pos, "incorrect type in %s (%s)", where, typediff);
-		info(expr->pos, "   expected %s", show_typename(target));
-		info(expr->pos, "   got %s", show_typename(source));
+		if (typediff) {
+			warning(expr->pos, "incorrect type in %s (%s)", where, typediff);
+			info(expr->pos, "   expected %s", show_typename(target));
+			info(expr->pos, "   got %s", show_typename(source));
+		}
 		*rp = cast_to(*rp, target);
 		return 0;
 	}
@@ -2133,10 +3207,15 @@ static int compatible_transparent_union(struct symbol *target,
 	if (t->type != SYM_UNION || !t->transparent_union)
 		return 0;
 
+	if (rp && resolve_unresolved_fn_expr(*rp, false) == FN_RESOLVE_ERROR)
+		return -1;
+
 	FOR_EACH_PTR(t->symbol_list, member) {
-		const char *typediff;
+		const char *typediff = NULL;
 		if (check_assignment_types(member, rp, &typediff))
 			return 1;
+		if (!typediff)
+			return -1;
 	} END_FOR_EACH_PTR(member);
 
 	return 0;
@@ -2145,8 +3224,9 @@ static int compatible_transparent_union(struct symbol *target,
 static int compatible_argument_type(struct expression *expr, struct symbol *target,
 	struct expression **rp, const char *where)
 {
-	if (compatible_transparent_union(target, rp))
-		return 1;
+	int tu = compatible_transparent_union(target, rp);
+	if (tu)
+		return tu > 0;
 
 	return compatible_assignment_types(expr, target, rp, where);
 }
@@ -2229,10 +3309,14 @@ static struct symbol *evaluate_assignment(struct expression *expr)
 	return ltype;
 }
 
-static void examine_fn_arguments(struct symbol *fn)
+void examine_fn_arguments(struct symbol *fn)
 {
 	struct symbol *s;
 
+	if (fn->fn_args_examined)
+		return;
+	ts_save_gen0_fn_args(fn);
+	fn->fn_args_examined = 1;
 	FOR_EACH_PTR(fn->arguments, s) {
 		struct symbol *arg = evaluate_symbol(s);
 		/* Array/function arguments silently degenerate into pointers */
@@ -2252,13 +3336,50 @@ static void examine_fn_arguments(struct symbol *fn)
 				s->ctype.base_type = ptr;
 				s->ctype.as = NULL;
 				s->ctype.modifiers &= ~MOD_PTRINHERIT;
+				if (arg->type == SYM_ARRAY) {
+					if (arg->arr_const)
+						s->ctype.modifiers |= MOD_CONST;
+					if (arg->arr_volatile)
+						s->ctype.modifiers |= MOD_VOLATILE;
+					if (arg->arr_restrict)
+						s->ctype.modifiers |= MOD_RESTRICT;
+				}
 				s->bit_size = 0;
 				s->examined = 0;
 				examine_symbol_type(s);
+				arg = ptr;
 				break;
 			default:
 				/* nothing */
 				break;
+			}
+		}
+		if (s->pass_obj_size) {
+			struct symbol *bt = arg;
+			unsigned long mods = s->ctype.modifiers;
+			while (bt && bt->type == SYM_NODE) {
+				mods |= bt->ctype.modifiers;
+				bt = bt->ctype.base_type;
+			}
+			if (!bt || (bt != &bad_ctype &&
+				    (bt->type != SYM_PTR || (mods & MOD_ATOMIC)))) {
+				const char *pos_name = s->pass_obj_size >= 5 ?
+					"pass_dynamic_object_size" : "pass_object_size";
+				sparse_error(s->pos,
+					     "'%s' attribute only applies to pointer parameters",
+					     pos_name);
+				s->pass_obj_size = 0;
+			} else {
+				if ((fn->stmt || fn->inline_stmt) &&
+				    bt != &bad_ctype &&
+				    !(s->ctype.modifiers & MOD_CONST)) {
+					const char *pos_name = s->pass_obj_size >= 5 ?
+						"pass_dynamic_object_size" : "pass_object_size";
+					sparse_error(s->pos,
+						     "'%s' attribute only applies to constant pointer arguments",
+						     pos_name);
+				}
+				fn->has_pass_obj_size = 1;
 			}
 		}
 	} END_FOR_EACH_PTR(s);
@@ -2391,6 +3512,7 @@ static struct symbol *degenerate(struct expression *expr)
 			sparse_error(expr->pos, "taking the address of built-in function '%s'", show_ident(ctype->ident)); 
 		{
 			struct expression *orig = NULL;
+			bool was_resolved = expr->ov_resolved;
 			unsigned int was_tu_local = expr->ts_tu_local;
 			if (ts_track_provenance()) {
 				orig = __alloc_expression(0);
@@ -2400,6 +3522,7 @@ static struct symbol *degenerate(struct expression *expr)
 			*expr = *expr->unop;
 			clear_ts_provenance(expr);
 			expr->ts_tu_local = was_tu_local;
+			expr->ov_resolved = was_resolved || expr->ov_resolved;
 			ctype = create_pointer(expr, ctype, 1);
 			expr->ctype = ctype;
 			expr->ts_is_array_decay = (base->type == SYM_ARRAY);
@@ -2426,8 +3549,12 @@ static struct symbol *evaluate_addressof(struct expression *expr)
 	ctype = op->ctype;
 	if (ctype->builtin)
 		sparse_error(expr->pos, "taking the address of built-in function '%s'", show_ident(ctype->ident));
-	*expr = *op->unop;
-	clear_ts_provenance(expr);
+	{
+		bool was_resolved = op->ov_resolved;
+		*expr = *op->unop;
+		clear_ts_provenance(expr);
+		expr->ov_resolved = was_resolved || expr->ov_resolved;
+	}
 	expr->ts_is_addrof = 1;
 	if (ts_track_provenance())
 		expr_ts_prov_alloc(expr)->orig_base = op;
@@ -2472,9 +3599,20 @@ static struct symbol *evaluate_dereference(struct expression *expr)
 		expression_error(expr, "cannot dereference this type");
 		return NULL;
 	case SYM_FN:
+		if (!check_unresolved_fn_expr(op, false))
+			return NULL;
 		expr_copy_from(expr, op);
+		expr->ov_resolved = 1;
 		return expr->ctype;
 	case SYM_PTR:
+		if (!check_unresolved_fn_expr(op, false))
+			return NULL;
+		if (op->ctype != ctype) {
+			ctype = op->ctype;
+			if (ctype->type == SYM_NODE)
+				ctype = ctype->ctype.base_type;
+			target = ctype->ctype.base_type;
+		}
 		examine_symbol_type(target);
 		node = alloc_symbol(expr->pos, SYM_NODE);
 		node->ctype.modifiers = target->ctype.modifiers & MOD_SPECIFIER;
@@ -2632,8 +3770,16 @@ static struct symbol *evaluate_preop(struct expression *expr)
 		 */
 		return evaluate_postop(expr);
 
-	case '!':
+	case '!': {
+		enum fn_resolve_status st;
 		ctype = degenerate(expr->unop);
+		st = resolve_unresolved_fn_expr(expr->unop, false);
+		if (st == FN_RESOLVE_ERROR) {
+			expr->ctype = &bad_ctype;
+			return NULL;
+		}
+		if (st == FN_RESOLVE_UPDATED)
+			ctype = expr->unop->ctype;
 		expr->flags = expr->unop->flags & ~CEF_CONST_MASK;
 		/*
 		 * A logical negation never yields an address constant
@@ -2662,6 +3808,7 @@ static struct symbol *evaluate_preop(struct expression *expr)
 		/* the result is int [6.5.3.3(5)]*/
 		ctype = &int_ctype;
 		break;
+	}
 
 	default:
 		break;
@@ -2889,6 +4036,9 @@ static struct symbol *evaluate_type_information(struct expression *expr)
 		sym = evaluate_expression(expr->cast_expression);
 		if (!sym)
 			return NULL;
+		if (!check_unresolved_fn_expr(expr->cast_expression, true))
+			return NULL;
+		sym = expr->cast_expression->ctype;
 		/*
 		 * Expressions of restricted types will possibly get
 		 * promoted - check that here
@@ -3045,7 +4195,9 @@ static struct symbol *evaluate_alignof(struct expression *expr)
 	return size_t_ctype;
 }
 
-int evaluate_arguments(struct symbol_list *argtypes, struct expression_list *head)
+static int evaluate_arguments_inner(struct symbol_list *argtypes,
+				    struct expression_list *head,
+				    bool already_evaluated)
 {
 	struct expression *expr;
 	struct symbol *argtype;
@@ -3055,7 +4207,7 @@ int evaluate_arguments(struct symbol_list *argtypes, struct expression_list *hea
 	FOR_EACH_PTR (head, expr) {
 		struct expression **p = THIS_ADDRESS(expr);
 		struct symbol *ctype, *target;
-		ctype = evaluate_expression(expr);
+		ctype = already_evaluated ? expr->ctype : evaluate_expression(expr);
 
 		if (!ctype)
 			return 0;
@@ -3072,16 +4224,30 @@ int evaluate_arguments(struct symbol_list *argtypes, struct expression_list *hea
 			} else if (class & TYPE_PTR) {
 				if (expr->ctype == &null_ctype)
 					*p = cast_to(expr, &ptr_ctype);
-				else
+				else {
 					degenerate(expr);
+					check_unresolved_fn_addr(expr);
+				}
 			} else if (type == &nullptr_ctype) {
 				degenerate(expr);
 			}
-		} else if (!target->forced_arg){
+		} else if (!target->forced_arg) {
 			static char where[30];
 			examine_symbol_type(target);
 			sprintf(where, "argument %d", i);
 			compatible_argument_type(expr, target, p, where);
+		} else {
+			struct symbol *t;
+			examine_symbol_type(target);
+			if (is_func_type(ctype) || unwrap_fn_addr_expr(expr)) {
+				degenerate(expr);
+				if (classify_type(target, &t) == TYPE_PTR) {
+					if (resolve_overload_for_target(t, p) == FN_RESOLVE_NONE)
+						check_unresolved_fn_addr(*p);
+				} else {
+					check_unresolved_fn_addr(*p);
+				}
+			}
 		}
 
 		i++;
@@ -3089,6 +4255,11 @@ int evaluate_arguments(struct symbol_list *argtypes, struct expression_list *hea
 	} END_FOR_EACH_PTR(expr);
 	FINISH_PTR_LIST(argtype);
 	return 1;
+}
+
+int evaluate_arguments(struct symbol_list *argtypes, struct expression_list *head)
+{
+	return evaluate_arguments_inner(argtypes, head, false);
 }
 
 static void convert_index(struct expression *e)
@@ -3980,6 +5151,21 @@ static struct symbol *evaluate_cast(struct expression *expr)
 	degenerate(source);
 
 	tclass = classify_type(ctype, &ttype);
+	if (tclass == TYPE_PTR) {
+		enum fn_resolve_status st = resolve_overload_for_target(ttype, &expr->cast_expression);
+		if (st == FN_RESOLVE_NONE)
+			st = resolve_unresolved_fn_expr(expr->cast_expression, false);
+		if (st == FN_RESOLVE_ERROR) {
+			expr->ctype = &bad_ctype;
+			return NULL;
+		}
+		source = expr->cast_expression;
+	} else {
+		if (resolve_unresolved_fn_expr(source, false) == FN_RESOLVE_ERROR) {
+			expr->ctype = &bad_ctype;
+			return NULL;
+		}
+	}
 
 	expr->flags = cast_flags(expr, source);
 
@@ -4165,15 +5351,590 @@ static int evaluate_symbol_call(struct expression *expr)
 	return 0;
 }
 
+static struct expression *find_overload_fn_expr(struct expression *fn,
+						bool *had_addrof)
+{
+	bool addrof = false;
+
+	while (fn) {
+		if (fn->type == EXPR_PREOP &&
+		    (fn->op == '(' || fn->op == '&')) {
+			if (fn->op == '&')
+				addrof = true;
+			fn = fn->unop;
+			continue;
+		}
+		if (fn->type == EXPR_SYMBOL && fn->symbol &&
+		    is_fn_sym(fn->symbol) &&
+		    (sym_has_overloads(fn->symbol) ||
+		     (addrof && ov_has_pass_obj_size(fn->symbol)))) {
+			if (had_addrof)
+				*had_addrof = addrof;
+			return fn;
+		}
+		break;
+	}
+	return NULL;
+}
+
+static bool sym_own_pass_obj_size(struct symbol *cand)
+{
+	struct symbol *fn = ov_unwrap_type(cand, NULL, NULL);
+	struct symbol *param;
+
+	if (!fn || fn->type != SYM_FN)
+		return false;
+	if (fn->fn_args_examined)
+		return fn->has_pass_obj_size != 0;
+	FOR_EACH_PTR(fn->arguments, param) {
+		if (param->pass_obj_size > 0)
+			return true;
+	} END_FOR_EACH_PTR(param);
+	return false;
+}
+
+static bool ov_has_pass_obj_size(struct symbol *cand)
+{
+	struct symbol *s;
+
+	if (!cand)
+		return false;
+	if (sym_own_pass_obj_size(cand))
+		return true;
+	if (cand->type != SYM_NODE || cand->namespace != NS_SYMBOL ||
+	    (cand->ts_parent && (cand->ts_parent->type == SYM_STRUCT ||
+				 cand->ts_parent->type == SYM_UNION)))
+		return false;
+	for (s = cand->same_symbol; s; s = s->same_symbol) {
+		if (s->namespace != NS_SYMBOL ||
+		    (s->ts_parent && (s->ts_parent->type == SYM_STRUCT ||
+				      s->ts_parent->type == SYM_UNION)))
+			break;
+		if (!same_tu_pos(cand->pos, s->pos))
+			continue;
+		if (sym_own_pass_obj_size(s))
+			return true;
+	}
+	return false;
+}
+
+static struct expression *unwrap_fn_addr_expr(struct expression *e)
+{
+	while (e && e->type == EXPR_PREOP && e->op == '(')
+		e = e->unop;
+	if (!e || e->type != EXPR_SYMBOL || !e->symbol)
+		return NULL;
+	if (!(e->ts_is_fn_decay || e->ts_is_addrof))
+		return NULL;
+	if (!is_fn_sym(e->symbol))
+		return NULL;
+	return e;
+}
+
+static void rewrite_fn_addr_symbol(struct expression *e, struct symbol *match)
+{
+	struct expression *orig_base;
+
+	if (match == e->symbol)
+		return;
+	examine_symbol_type(match);
+	e->symbol = match;
+	e->ctype = create_pointer(e, match, 1);
+	mark_addressable(e);
+	orig_base = expr_ts_orig_base(e);
+	if (orig_base) {
+		if (orig_base->type == EXPR_SYMBOL) {
+			orig_base->symbol = match;
+			orig_base->ctype = match;
+		} else if (orig_base->type == EXPR_PREOP &&
+			   orig_base->op == '*' &&
+			   orig_base->unop &&
+			   orig_base->unop->type == EXPR_SYMBOL) {
+			orig_base->ctype = match;
+			orig_base->unop->symbol = match;
+			if (orig_base->unop->ctype &&
+			    orig_base->unop->ctype != &lazy_ptr_ctype)
+				orig_base->unop->ctype = create_pointer(orig_base->unop, match, 1);
+		}
+	}
+}
+
+static enum fn_resolve_status resolve_unresolved_fn_expr(struct expression *e,
+							 bool allow_bare_pos)
+{
+	struct expression *orig = e, *w;
+	struct symbol **cands = NULL;
+	struct symbol *sym, *unique_plain = NULL;
+	unsigned int nr, i, nr_plain = 0, nr_pos = 0;
+	bool is_bare = false;
+
+	while (e && e->type == EXPR_PREOP && e->op == '(')
+		e = e->unop;
+	if (!e || e->ov_resolved)
+		return FN_RESOLVE_NONE;
+	if (e->type == EXPR_SYMBOL && e->symbol &&
+	    (e->ts_is_fn_decay || e->ts_is_addrof) &&
+	    is_fn_sym(e->symbol)) {
+		sym = e->symbol;
+	} else if (e->type == EXPR_PREOP && e->op == '*' &&
+		   e->ts_is_lval_deref && e->unop &&
+		   e->unop->type == EXPR_SYMBOL && e->unop->symbol &&
+		   is_fn_sym(e->unop->symbol)) {
+		sym = e->unop->symbol;
+		is_bare = true;
+	} else {
+		return FN_RESOLVE_NONE;
+	}
+
+	if (!sym_has_overloads(sym)) {
+		if (!(allow_bare_pos && is_bare) && ov_has_pass_obj_size(sym)) {
+			sparse_error(e->pos,
+				     "cannot take address of function '%s' with pass_object_size attribute",
+				     show_ident(sym->ident));
+			return FN_RESOLVE_ERROR;
+		}
+		return FN_RESOLVE_NONE;
+	}
+
+	nr = collect_overload_candidates(sym, &cands);
+	if (allow_bare_pos && is_bare && nr <= 1) {
+		if (nr == 1 && cands[0] != sym) {
+			struct symbol *match = cands[0];
+			free(cands);
+			examine_symbol_type(match);
+			e->unop->symbol = match;
+			e->unop->ctype = create_pointer(e->unop, match, 1);
+			e->ctype = match;
+			for (w = orig; w != e; w = w->unop)
+				w->ctype = e->ctype;
+			return FN_RESOLVE_UPDATED;
+		}
+		free(cands);
+		return FN_RESOLVE_NONE;
+	}
+	for (i = 0; i < nr; i++) {
+		if (ov_has_pass_obj_size(cands[i])) {
+			nr_pos++;
+		} else {
+			nr_plain++;
+			unique_plain = cands[i];
+		}
+	}
+	if (nr_plain == 1) {
+		free(cands);
+		e->ov_resolved = 1;
+		if (unique_plain != sym) {
+			if (is_bare) {
+				examine_symbol_type(unique_plain);
+				e->unop->symbol = unique_plain;
+				e->unop->ctype = create_pointer(e->unop, unique_plain, 1);
+				e->ctype = unique_plain;
+			} else {
+				rewrite_fn_addr_symbol(e, unique_plain);
+			}
+			for (w = orig; w != e; w = w->unop)
+				w->ctype = e->ctype;
+			return FN_RESOLVE_UPDATED;
+		}
+		return FN_RESOLVE_NONE;
+	}
+	if (nr_plain == 0 && nr_pos > 0 && !(allow_bare_pos && is_bare)) {
+		sparse_error(e->pos,
+			     "cannot take address of function '%s' with pass_object_size attribute",
+			     show_ident(sym->ident));
+	} else {
+		sparse_error(e->pos,
+			     "address of overloaded function '%s' is ambiguous",
+			     show_ident(sym->ident));
+		for (i = 0; i < nr; i++) {
+			if ((allow_bare_pos && is_bare && nr_plain == 0) ||
+			    !ov_has_pass_obj_size(cands[i]))
+				info(cands[i]->pos, "candidate function");
+		}
+	}
+	free(cands);
+	return FN_RESOLVE_ERROR;
+}
+
+bool check_unresolved_fn_expr(struct expression *e, bool allow_bare_pos)
+{
+	return resolve_unresolved_fn_expr(e, allow_bare_pos) != FN_RESOLVE_ERROR;
+}
+
+static bool check_unresolved_fn_addr(struct expression *e)
+{
+	return resolve_unresolved_fn_expr(e, false) == FN_RESOLVE_UPDATED;
+}
+
+static enum fn_resolve_status resolve_overload_for_target(struct symbol *target_ptr,
+							  struct expression **rp)
+{
+	struct expression *e = rp ? *rp : NULL;
+	struct symbol *target_fn;
+	struct symbol **cands = NULL;
+	unsigned int nr, i, nr_plain = 0, nr_pos = 0;
+	struct symbol *match = NULL;
+	bool matched_pos = false;
+
+	if (!e || !target_ptr || target_ptr->type != SYM_PTR || target_ptr->ctype.as)
+		return FN_RESOLVE_NONE;
+	target_fn = examine_pointer_target(target_ptr);
+	target_fn = ov_unwrap_type(target_fn, NULL, NULL);
+	if (!target_fn || target_fn->type != SYM_FN)
+		return FN_RESOLVE_NONE;
+
+	e = unwrap_fn_addr_expr(e);
+	if (!e || e->ov_resolved)
+		return FN_RESOLVE_NONE;
+	if (!sym_has_overloads(e->symbol)) {
+		if (ov_has_pass_obj_size(e->symbol)) {
+			sparse_error(e->pos,
+				     "cannot take address of function '%s' with pass_object_size attribute",
+				     show_ident(e->symbol->ident));
+			return FN_RESOLVE_ERROR;
+		}
+		return FN_RESOLVE_NONE;
+	}
+
+	nr = collect_overload_candidates(e->symbol, &cands);
+	for (i = 0; i < nr; i++) {
+		struct symbol *cfn = ov_unwrap_type(cands[i], NULL, NULL);
+		bool is_pos = ov_has_pass_obj_size(cands[i]);
+		if (is_pos)
+			nr_pos++;
+		else
+			nr_plain++;
+		if (cfn && cfn->type == SYM_FN &&
+		    ov_fn_types_same(cfn, target_fn, is_pos)) {
+			if (is_pos) {
+				matched_pos = true;
+				continue;
+			}
+			if (match) {
+				match = NULL;
+				break;
+			}
+			match = cands[i];
+		}
+	}
+	free(cands);
+	if (!match) {
+		if (matched_pos || (nr_plain == 0 && nr_pos > 0)) {
+			sparse_error(e->pos,
+				     "cannot take address of function '%s' with pass_object_size attribute",
+				     show_ident(e->symbol->ident));
+			return FN_RESOLVE_ERROR;
+		}
+		return FN_RESOLVE_NONE;
+	}
+	rewrite_fn_addr_symbol(e, match);
+	e->ov_resolved = 1;
+	return FN_RESOLVE_UPDATED;
+}
+
+static bool ov_cand_is_better(const struct ov_ics *a, const struct ov_ics *b,
+			      unsigned int nargs)
+{
+	bool any_better = false;
+	unsigned int i;
+
+	for (i = 0; i < nargs; i++) {
+		enum ov_ics_ord c = ov_ics_cmp(a[i], b[i]);
+		if (c == OV_ORD_WORSE)
+			return false;
+		if (c == OV_ORD_BETTER)
+			any_better = true;
+	}
+	return any_better;
+}
+
+static bool ov_cand_is_better_full(const struct ov_ics *a, struct symbol *ca,
+				   const struct ov_ics *b, struct symbol *cb,
+				   unsigned int nargs)
+{
+	unsigned int i;
+
+	if (ov_cand_is_better(a, b, nargs))
+		return true;
+	if (ov_cand_is_better(b, a, nargs))
+		return false;
+	for (i = 0; i < nargs; i++) {
+		if (ov_ics_cmp(a[i], b[i]) != OV_ORD_EQUAL)
+			return false;
+	}
+	/* Indistinguishable ICS on every arg: Clang prefers pass_object_size / pass_dynamic_object_size overloads */
+	return ov_has_pass_obj_size(ca) && !ov_has_pass_obj_size(cb);
+}
+
+static bool ov_forced_arg_viable(struct symbol *decayed_arg, struct symbol *param)
+{
+	struct symbol *p = ov_unwrap_type(param, NULL, NULL);
+
+	if (!decayed_arg || !p)
+		return false;
+	if (p->type == SYM_PTR && decayed_arg->type == SYM_PTR)
+		return true;
+	if ((p->type == SYM_RESTRICT || ov_is_int_type(p)) &&
+	    (decayed_arg->type == SYM_RESTRICT || decayed_arg->type == SYM_FOULED ||
+	     ov_is_int_type(decayed_arg)))
+		return true;
+	return false;
+}
+
+static struct symbol *resolve_overload_call(struct expression *expr,
+					    struct symbol *sym,
+					    struct expression_list *arglist,
+					    bool exclude_pos,
+					    bool *args_evaluated)
+{
+	struct symbol **cands = NULL;
+	unsigned int orig_nr_cands = collect_overload_candidates(sym, &cands);
+	unsigned int nr_cands = orig_nr_cands;
+	unsigned int nargs = expression_list_size(arglist);
+	struct expression **arg_exprs = NULL;
+	struct symbol **arg_types = NULL;
+	struct symbol **arg_decayed = NULL;
+	int *arg_null = NULL;
+	struct ov_ics *ics_table = NULL;
+	bool *viable = NULL;
+	struct expression *arg;
+	unsigned int i, j, idx = 0, nr_viable = 0;
+	int best_idx = -1;
+	struct symbol *result = NULL;
+
+	if (exclude_pos) {
+		unsigned int nr_plain = 0;
+		for (i = 0; i < nr_cands; i++) {
+			if (!ov_has_pass_obj_size(cands[i]))
+				cands[nr_plain++] = cands[i];
+		}
+		if (nr_plain == 0 && nr_cands > 0) {
+			sparse_error(expr->fn->pos,
+				     "cannot take address of function '%s' with pass_object_size attribute",
+				     show_ident(sym->ident));
+			expr->ctype = &bad_ctype;
+			free(cands);
+			return NULL;
+		}
+		nr_cands = nr_plain;
+	}
+
+	if (orig_nr_cands <= 1) {
+		result = nr_cands ? cands[0] : sym;
+		free(cands);
+		return result;
+	}
+
+	if (nargs) {
+		arg_exprs = calloc(nargs, sizeof(*arg_exprs));
+		arg_types = calloc(nargs, sizeof(*arg_types));
+		arg_decayed = calloc(nargs, sizeof(*arg_decayed));
+		arg_null = calloc(nargs, sizeof(*arg_null));
+		if (!arg_exprs || !arg_types || !arg_decayed || !arg_null)
+			die("out of memory");
+	}
+
+	FOR_EACH_PTR(arglist, arg) {
+		struct symbol *at = evaluate_expression(arg);
+		if (!at)
+			goto out;
+		arg_exprs[idx] = arg;
+		arg_types[idx] = at;
+		arg_decayed[idx] = ov_decay_arg_type(at);
+		arg_null[idx] = is_null_pointer_constant(arg);
+		idx++;
+	} END_FOR_EACH_PTR(arg);
+	*args_evaluated = true;
+
+	viable = calloc(nr_cands, sizeof(*viable));
+	if (nargs)
+		ics_table = calloc((size_t)nr_cands * nargs, sizeof(*ics_table));
+	if (!viable || (nargs && !ics_table))
+		die("out of memory");
+
+	for (i = 0; i < nr_cands; i++) {
+		struct symbol *fn = ov_unwrap_type(cands[i], NULL, NULL);
+		struct symbol *param;
+		unsigned int fnargs;
+		bool ok = true;
+
+		if (!fn || fn->type != SYM_FN)
+			continue;
+		examine_fn_arguments(fn);
+		fnargs = symbol_list_size(fn->arguments);
+		if (nargs < fnargs || (nargs > fnargs && !fn->variadic))
+			continue;
+
+		j = 0;
+		PREPARE_PTR_LIST(fn->arguments, param);
+		for (; j < nargs; j++) {
+			struct ov_ics r;
+			if (j < fnargs) {
+				r = rank_overload_arg(arg_exprs[j], arg_types[j],
+						      arg_decayed[j],
+						      arg_null[j], param);
+				if (r.rank == OV_ICS_INVALID && param->forced_arg &&
+				    ov_forced_arg_viable(arg_decayed[j], param))
+					r = (struct ov_ics){ OV_ICS_INCOMPAT_PTR, 1, 0 };
+				NEXT_PTR_LIST(param);
+			} else {
+				r = (struct ov_ics){ OV_ICS_ELLIPSIS, 0, 0 };
+			}
+			if (r.rank == OV_ICS_INVALID) {
+				ok = false;
+				break;
+			}
+			ics_table[(size_t)i * nargs + j] = r;
+		}
+		FINISH_PTR_LIST(param);
+
+		if (ok) {
+			viable[i] = true;
+			nr_viable++;
+		}
+	}
+
+	if (nr_viable == 0) {
+		expression_error(expr, "no matching function for call to '%s'",
+				 show_ident(sym->ident));
+		for (i = 0; i < nr_cands; i++)
+			info(cands[i]->pos, "candidate function");
+		goto out;
+	}
+
+	if (nr_viable == 1) {
+		for (i = 0; i < nr_cands; i++) {
+			if (viable[i]) {
+				best_idx = (int)i;
+				break;
+			}
+		}
+	} else {
+		/* First pass: find a candidate not beaten by any later candidate */
+		for (i = 0; i < nr_cands; i++) {
+			if (!viable[i])
+				continue;
+			if (best_idx < 0 ||
+			    ov_cand_is_better_full(ics_table ? &ics_table[(size_t)i * nargs] : NULL,
+						   cands[i],
+						   ics_table ? &ics_table[(size_t)best_idx * nargs] : NULL,
+						   cands[best_idx],
+						   nargs))
+				best_idx = (int)i;
+		}
+		/* Second pass: verify best_idx strictly beats every other viable candidate */
+		for (i = 0; i < nr_cands; i++) {
+			if (!viable[i] || (int)i == best_idx)
+				continue;
+			if (!ov_cand_is_better_full(ics_table ? &ics_table[(size_t)best_idx * nargs] : NULL,
+						    cands[best_idx],
+						    ics_table ? &ics_table[(size_t)i * nargs] : NULL,
+						    cands[i],
+						    nargs)) {
+				best_idx = -1;
+				break;
+			}
+		}
+		if (best_idx < 0) {
+			expression_error(expr, "call to '%s' is ambiguous",
+					 show_ident(sym->ident));
+			for (i = 0; i < nr_cands; i++) {
+				if (viable[i])
+					info(cands[i]->pos, "candidate function");
+			}
+			goto out;
+		}
+	}
+
+	result = cands[best_idx];
+
+out:
+	free(viable);
+	free(ics_table);
+	free(arg_null);
+	free(arg_decayed);
+	free(arg_types);
+	free(arg_exprs);
+	free(cands);
+	return result;
+}
+
 static struct symbol *evaluate_call(struct expression *expr)
 {
 	int args, fnargs;
 	struct symbol *ctype, *sym;
 	struct expression *fn = expr->fn;
 	struct expression_list *arglist = expr->args;
+	bool had_addrof = false;
+	struct expression *ov_sym_expr = find_overload_fn_expr(fn, &had_addrof);
+	bool args_evaluated = false;
+
+	if (ov_sym_expr) {
+		if (!sym_has_overloads(ov_sym_expr->symbol)) {
+			sparse_error(ov_sym_expr->pos,
+				     "cannot take address of function '%s' with pass_object_size attribute",
+				     show_ident(ov_sym_expr->symbol->ident));
+			expr->ctype = &bad_ctype;
+			return NULL;
+		}
+		struct symbol *best = resolve_overload_call(expr, ov_sym_expr->symbol,
+							    arglist, had_addrof,
+							    &args_evaluated);
+		if (!best) {
+			expr->ctype = &bad_ctype;
+			return NULL;
+		}
+		ov_sym_expr->symbol = best;
+	}
 
 	if (!evaluate_expression(fn))
 		return NULL;
+	if (!ov_sym_expr) {
+		struct expression *e = fn;
+		struct symbol *ov_sym = NULL;
+		bool post_addrof = false;
+
+		while (e && e->type == EXPR_PREOP && e->op == '(')
+			e = e->unop;
+		if (e && !e->ov_resolved && e->type == EXPR_PREOP && e->op == '*' &&
+		    e->ts_is_lval_deref && e->unop &&
+		    e->unop->type == EXPR_SYMBOL && e->unop->symbol &&
+		    is_fn_sym(e->unop->symbol)) {
+			ov_sym = e->unop->symbol;
+		} else if (e && !e->ov_resolved && e->type == EXPR_SYMBOL && e->symbol &&
+			   (e->ts_is_addrof || e->ts_is_fn_decay) &&
+			   is_fn_sym(e->symbol)) {
+			ov_sym = e->symbol;
+			post_addrof = true;
+		}
+		if (ov_sym && (sym_has_overloads(ov_sym) ||
+			       (post_addrof && ov_has_pass_obj_size(ov_sym)))) {
+			if (!sym_has_overloads(ov_sym)) {
+				sparse_error(e->pos,
+					     "cannot take address of function '%s' with pass_object_size attribute",
+					     show_ident(ov_sym->ident));
+				expr->ctype = &bad_ctype;
+				return NULL;
+			}
+			struct symbol *best = resolve_overload_call(expr, ov_sym,
+								    arglist, post_addrof,
+								    &args_evaluated);
+			if (!best) {
+				expr->ctype = &bad_ctype;
+				return NULL;
+			}
+			if (e->type == EXPR_PREOP) {
+				examine_symbol_type(best);
+				e->unop->symbol = best;
+				e->unop->ctype = create_pointer(e->unop, best, 1);
+				e->ctype = best;
+			} else {
+				rewrite_fn_addr_symbol(e, best);
+			}
+			for (struct expression *w = fn; w != e; w = w->unop)
+				w->ctype = e->ctype;
+		}
+	}
 	sym = ctype = fn->ctype;
 	if (ctype->type == SYM_NODE)
 		ctype = ctype->ctype.base_type;
@@ -4189,9 +5950,11 @@ static struct symbol *evaluate_call(struct expression *expr)
 		expression_error(expr, "not a function %s",
 			     show_ident(sym->ident));
 		/* do typechecking in arguments */
-		FOR_EACH_PTR (arglist, arg) {
-			evaluate_expression(arg);
-		} END_FOR_EACH_PTR(arg);
+		if (!args_evaluated) {
+			FOR_EACH_PTR (arglist, arg) {
+				evaluate_expression(arg);
+			} END_FOR_EACH_PTR(arg);
+		}
 		return NULL;
 	}
 
@@ -4201,7 +5964,7 @@ static struct symbol *evaluate_call(struct expression *expr)
 		if (!sym->op->args(expr))
 			return NULL;
 	} else {
-		if (!evaluate_arguments(ctype->arguments, arglist))
+		if (!evaluate_arguments_inner(ctype->arguments, arglist, args_evaluated))
 			return NULL;
 		args = expression_list_size(expr->args);
 		fnargs = symbol_list_size(ctype->arguments);
@@ -4362,6 +6125,15 @@ static struct symbol *evaluate_generic_selection(struct expression *expr)
 	if (!(ctrl = degenerate(expr->control))) {
 		expr->ctype = &bad_ctype;
 		return NULL;
+	}
+	{
+		enum fn_resolve_status st = resolve_unresolved_fn_expr(expr->control, false);
+		if (st == FN_RESOLVE_ERROR) {
+			expr->ctype = &bad_ctype;
+			return NULL;
+		}
+		if (st == FN_RESOLVE_UPDATED)
+			ctrl = expr->control->ctype;
 	}
 
 	struct symbol *sel_ctrl = ctrl;
@@ -4640,6 +6412,19 @@ static void evaluate_cleanup(struct symbol *sym)
 		sparse_error(sym->pos, "cleanup attribute may only be applied to local variables");
 		sym->cleanup = NULL;
 		return;
+	}
+
+	if (sym->cleanup->symbol && sym_has_overloads(sym->cleanup->symbol)) {
+		struct symbol **cands = NULL;
+		unsigned int nr = collect_overload_candidates(sym->cleanup->symbol, &cands);
+		free(cands);
+		if (nr > 1) {
+			sparse_error(sym->cleanup->pos,
+				     "'cleanup' argument '%s' is not a single function",
+				     show_ident(sym->cleanup->symbol->ident));
+			sym->cleanup = NULL;
+			return;
+		}
 	}
 
 	var_expr = alloc_expression(sym->pos, EXPR_SYMBOL);
@@ -4998,9 +6783,11 @@ static void evaluate_asm_memop(struct asm_operand *op)
 
 		evaluate_addressof(addr);
 		op->expr = addr;
+		check_unresolved_fn_addr(op->expr);
 	} else {
 		evaluate_expression(op->expr);
 		degenerate(op->expr);
+		check_unresolved_fn_addr(op->expr);
 	}
 }
 
@@ -5150,7 +6937,10 @@ static void evaluate_goto_statement(struct statement *stmt)
 
 	if (!label) {
 		// no label associated, may be a computed goto
-		evaluate_expression(stmt->goto_expression);
+		if (evaluate_expression(stmt->goto_expression)) {
+			degenerate(stmt->goto_expression);
+			check_unresolved_fn_addr(stmt->goto_expression);
+		}
 		return;
 	}
 
@@ -5179,12 +6969,23 @@ struct symbol *evaluate_statement(struct statement *stmt)
 	case STMT_RETURN:
 		return evaluate_return_expression(stmt);
 
-	case STMT_EXPRESSION:
+	case STMT_EXPRESSION: {
+		struct symbol *ctype;
+		enum fn_resolve_status st;
 		if (!evaluate_expression(stmt->expression))
 			return NULL;
 		if (stmt->expression->ctype == &null_ctype)
 			stmt->expression = cast_to(stmt->expression, &ptr_ctype);
-		return unqualify_type(degenerate(stmt->expression));
+		ctype = degenerate(stmt->expression);
+		st = resolve_unresolved_fn_expr(stmt->expression, false);
+		if (st == FN_RESOLVE_ERROR) {
+			stmt->expression->ctype = &bad_ctype;
+			return &bad_ctype;
+		}
+		if (st == FN_RESOLVE_UPDATED)
+			ctype = stmt->expression->ctype;
+		return unqualify_type(ctype);
+	}
 
 	case STMT_COMPOUND: {
 		struct statement *s;

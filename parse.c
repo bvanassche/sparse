@@ -42,6 +42,7 @@
 #include "symbol.h"
 #include "scope.h"
 #include "expression.h"
+#include "evaluate.h"
 #include "target.h"
 #include "diag.h"
 #include "thread-safety.h"
@@ -52,6 +53,14 @@ struct statement_list *function_computed_goto_list;
 
 static struct token *statement(struct token *token, struct statement **tree);
 static struct token *handle_attributes(struct token *token, struct decl_state *ctx);
+static struct token *handle_trailing_attributes(struct token *token,
+						struct decl_state *ctx);
+static void warn_ignored_overload_attrs(struct position pos,
+					struct decl_state *ctx);
+static void reject_c23_non_type_attrs(struct position attr_pos,
+				      struct decl_state *ctx,
+				      unsigned int saved_ov,
+				      unsigned int saved_pos);
 static bool match_attribute(struct token *token);
 static inline bool match_c23_attribute(struct token *token)
 {
@@ -435,8 +444,87 @@ static struct symbol_op transparent_union_op = {
 	.attribute = attribute_transparent_union,
 };
 
+static struct token *skip_parens(struct token *token);
+
 static struct symbol_op ignore_attr_op = {
 	.attribute = ignore_attribute,
+};
+
+struct token *parse_overloadable_attribute(struct token *token,
+					   struct symbol *attr,
+					   struct decl_state *ctx)
+{
+	if (match_op(token, '(')) {
+		warning(token->pos, "'overloadable' attribute takes no arguments");
+		token = skip_parens(token);
+	}
+	ctx->overloadable = 1;
+	return token;
+}
+
+static struct symbol_op attr_overloadable_op = {
+	.attribute = parse_overloadable_attribute,
+};
+
+struct token *parse_pass_object_size_attr(struct token *token,
+					  struct symbol *attr,
+					  struct decl_state *ctx)
+{
+	const char *name = attr->op->class ? "pass_dynamic_object_size" : "pass_object_size";
+	struct position pos = token->pos;
+	struct expression *expr = NULL;
+	long long val = 0;
+	bool closed;
+
+	if (!match_op(token, '(')) {
+		sparse_error(pos, "'%s' attribute takes one argument", name);
+		return token;
+	}
+	token = conditional_expression(token->next, &expr);
+	closed = match_op(token, ')');
+	if (!expr)
+		sparse_error(pos, "'%s' attribute takes one argument", name);
+	else
+		val = const_expression_value(expr);
+	token = expect(token, ')', "after pass_object_size argument");
+	if (!closed) {
+		int depth = 1;
+		while (depth && !eof_token(token)) {
+			if (match_op(token, '('))
+				depth++;
+			else if (match_op(token, ')'))
+				depth--;
+			token = token->next;
+		}
+		return token;
+	}
+	if (!expr)
+		return token;
+	if (expr->type != EXPR_VALUE || !(expr->flags & CEF_ICE) ||
+	    (expr->taint & Taint_comma))
+		return token;
+	if (val < 0 || val > 3 || expr->value_hi) {
+		sparse_error(expr->pos,
+			     "'%s' attribute requires an integer constant between 0 and 3 inclusive",
+			     name);
+		return token;
+	}
+	if (ctx->pass_obj_size) {
+		sparse_error(pos, "'%s' attribute can only be applied once per parameter", name);
+		return token;
+	}
+	ctx->pass_obj_size = (unsigned char)((attr->op->class ? 5 : 1) + val);
+	return token;
+}
+
+static struct symbol_op attr_pass_object_size_op = {
+	.attribute = parse_pass_object_size_attr,
+	.class = 0,
+};
+
+static struct symbol_op attr_pass_dynamic_object_size_op = {
+	.attribute = parse_pass_object_size_attr,
+	.class = 1,
 };
 
 #define TS_ATTR_OP(name, kind) \
@@ -679,6 +767,9 @@ static struct init_keyword {
 	D("locks_excluded",			&ts_locks_excluded_op),
 	D("lock_returned",			&ts_lock_returned_op),
 	D("no_thread_safety_analysis",		&ts_no_thread_safety_analysis_op),
+	D("overloadable",			&attr_overloadable_op),
+	D("pass_object_size",			&attr_pass_object_size_op),
+	D("pass_dynamic_object_size",		&attr_pass_dynamic_object_size_op),
 
 	/* Modes */
 	D("mode",		&mode_op),
@@ -922,8 +1013,10 @@ static struct token *struct_union_enum_specifier(enum type type,
 	struct decl_state attr = { };
 	struct symbol *sym;
 	struct position *repos;
+	struct position attr_pos = token->pos;
 
 	token = handle_attributes(token, &attr);
+	warn_ignored_overload_attrs(attr_pos, &attr);
 	if (token_type(token) == TOKEN_IDENT) {
 		sym = lookup_symbol(token->ident, NS_STRUCT);
 		if (!sym ||
@@ -986,7 +1079,9 @@ static struct token *struct_union_enum_specifier(enum type type,
 					underlying->ctype.alignment;
 				sym->rank = underlying->rank;
 			}
-			token = handle_attributes(token, &attr);
+			attr_pos = token->pos;
+			token = handle_trailing_attributes(token, &attr);
+			warn_ignored_overload_attrs(attr_pos, &attr);
 			if (attr.packed || attr.has_aligned)
 				ts_save_gen0_record_state(sym);
 			sym->packed |= attr.packed;
@@ -1070,7 +1165,9 @@ static struct token *struct_union_enum_specifier(enum type type,
 				sym->bit_size = underlying->bit_size;
 			sym->ctype.alignment = underlying->ctype.alignment;
 			sym->rank = underlying->rank;
-			token = handle_attributes(token, &attr);
+			attr_pos = token->pos;
+			token = handle_trailing_attributes(token, &attr);
+			warn_ignored_overload_attrs(attr_pos, &attr);
 			if (!match_op(token, '{')) {
 				ts_free_raw_attrs(attr.ts_raw_attrs);
 				sparse_error(
@@ -1104,11 +1201,14 @@ static struct token *struct_union_enum_specifier(enum type type,
 		sym->examined = 0;
 		attr.ctype.base_type = sym;
 		while (match_attribute(token) || match_c23_attribute(token)) {
+			attr_pos = token->pos;
 			if (match_attribute(token)) {
 				token = attribute_specifier(token->next, NULL, &attr);
+				warn_ignored_overload_attrs(attr_pos, &attr);
 			} else {
 				struct decl_state c23_attr = {};
 				token = c23_attribute_specifier(token, &c23_attr);
+				reject_c23_non_type_attrs(attr_pos, &c23_attr, 0, 0);
 				if (c23_attr.ts_raw_attrs) {
 					if (is_record)
 						ts_warn_ignored_record_attrs(sym, c23_attr.ts_raw_attrs);
@@ -1317,7 +1417,11 @@ static struct token *parse_enum_declaration(struct token *token, struct symbol *
 		bool overflowed = false;
 
 		// FIXME: only 'deprecated' should be accepted
-		next = handle_attributes(next, &ctx);
+		{
+			struct position attr_pos = next->pos;
+			next = handle_attributes(next, &ctx);
+			warn_ignored_overload_attrs(attr_pos, &ctx);
+		}
 		if (ctx.ts_raw_attrs) {
 			ts_attach_record_attrs(NULL, ctx.ts_raw_attrs, false);
 			ctx.ts_raw_attrs = NULL;
@@ -2138,14 +2242,64 @@ struct symbol *ctype_integer(int size, int want_unsigned)
 	return types[want_unsigned ? CUInt : CInt][size];
 }
 
+static void warn_ignored_overload_attrs(struct position pos,
+					struct decl_state *ctx)
+{
+	if (ctx->overloadable) {
+		warning(pos, "'overloadable' attribute only applies to functions");
+		ctx->overloadable = 0;
+	}
+	if (ctx->pass_obj_size) {
+		const char *pos_name = ctx->pass_obj_size >= 5 ?
+			"pass_dynamic_object_size" : "pass_object_size";
+		warning(pos, "'%s' attribute only applies to parameters", pos_name);
+		ctx->pass_obj_size = 0;
+	}
+}
+
+static void reject_c23_overload_attrs(struct position attr_pos,
+				      struct decl_state *ctx,
+				      unsigned int saved_ov,
+				      unsigned int saved_pos,
+				      const char *target)
+{
+	if (ctx->overloadable)
+		sparse_error(attr_pos,
+			     "'clang::overloadable' attribute cannot be applied to %s",
+			     target);
+	if (ctx->pass_obj_size) {
+		const char *pos_name = ctx->pass_obj_size >= 5 ?
+			"pass_dynamic_object_size" : "pass_object_size";
+		sparse_error(attr_pos,
+			     "'clang::%s' attribute cannot be applied to %s",
+			     pos_name, target);
+	}
+	ctx->overloadable = saved_ov;
+	ctx->pass_obj_size = saved_pos;
+}
+
+static void reject_c23_non_type_attrs(struct position attr_pos,
+				      struct decl_state *ctx,
+				      unsigned int saved_ov,
+				      unsigned int saved_pos)
+{
+	reject_c23_overload_attrs(attr_pos, ctx, saved_ov, saved_pos, "types");
+}
+
 static struct token *parse_c23_type_attributes(struct token *token,
 					       struct decl_state *ctx)
 {
 	struct ts_raw_attr **tail = &ctx->ts_raw_attrs;
+	unsigned int prev_ov = ctx->overloadable;
+	unsigned int prev_pos = ctx->pass_obj_size;
+	struct position attr_pos = token->pos;
 
 	while (*tail)
 		tail = &(*tail)->next;
+	ctx->overloadable = 0;
+	ctx->pass_obj_size = 0;
 	token = c23_attribute_specifier(token, ctx);
+	reject_c23_non_type_attrs(attr_pos, ctx, prev_ov, prev_pos);
 	if (*tail) {
 		struct ts_raw_attr *added = *tail;
 		*tail = NULL;
@@ -2158,15 +2312,7 @@ static struct token *handle_qualifiers(struct token *t, struct decl_state *ctx)
 {
 	while (token_type(t) == TOKEN_IDENT || match_c23_attribute(t)) {
 		if (match_c23_attribute(t)) {
-			struct ts_raw_attr **tail = &ctx->ts_raw_attrs;
-			while (*tail)
-				tail = &(*tail)->next;
-			t = c23_attribute_specifier(t, ctx);
-			if (*tail) {
-				struct ts_raw_attr *added = *tail;
-				*tail = NULL;
-				ts_warn_ignored_attrs(added);
-			}
+			t = parse_c23_type_attributes(t, ctx);
 			continue;
 		}
 		struct symbol *s = lookup_keyword(t->ident, NS_TYPEDEF);
@@ -2186,10 +2332,11 @@ static struct token *declaration_specifiers(struct token *token, struct decl_sta
 	int seen = 0;
 	int class = CInt;
 	int rank = 0;
+	bool saw_spec = false;
 
 	while (token_type(token) == TOKEN_IDENT || match_c23_attribute(token)) {
 		if (match_c23_attribute(token)) {
-			if (seen)
+			if (seen || saw_spec)
 				token = parse_c23_type_attributes(token, ctx);
 			else
 				token = c23_attribute_specifier(token, ctx);
@@ -2204,6 +2351,7 @@ static struct token *declaration_specifiers(struct token *token, struct decl_sta
 				break;
 			unsigned long prev_mods = ctx->ctype.modifiers;
 			seen |= Set_S | Set_T;
+			saw_spec = true;
 			ctx->ctype.base_type = s->ctype.base_type;
 			apply_ctype(token->pos, &ctx->ctype, &s->ctype);
 			ctx->typedef_mods |= (s->ctype.modifiers & ~prev_mods) &
@@ -2213,6 +2361,8 @@ static struct token *declaration_specifiers(struct token *token, struct decl_sta
 			token = token->next;
 			continue;
 		}
+		if (!(s->op->type & KW_ATTRIBUTE))
+			saw_spec = true;
 		if (s->op->type & KW_SPECIFIER) {
 			if (seen & s->op->test) {
 				specifier_conflict(token->pos,
@@ -2331,12 +2481,18 @@ static struct token *abstract_array_declarator(struct token *token, struct symbo
 	int has_static = 0;
 
 	while (token_type(token) == TOKEN_IDENT) {
-		struct symbol *sym = lookup_keyword(token->ident, NS_TYPEDEF);
-		if (!sym || !(sym->op->type & (KW_STATIC|KW_QUALIFIER)))
+		struct symbol *kw = lookup_keyword(token->ident, NS_TYPEDEF);
+		if (!kw || !(kw->op->type & (KW_STATIC|KW_QUALIFIER)))
 			break;
-		if (has_static && (sym->op->type & KW_STATIC))
+		if (has_static && (kw->op->type & KW_STATIC))
 			sparse_error(token->pos, "duplicate array static declarator");
-		has_static |= (sym->op->type & KW_STATIC);
+		has_static |= (kw->op->type & KW_STATIC);
+		if (kw->op == &const_op)
+			sym->arr_const = 1;
+		else if (kw->op == &volatile_op)
+			sym->arr_volatile = 1;
+		else if (kw->op == &restrict_op)
+			sym->arr_restrict = 1;
 		token = token->next;
 	}
 	if (match_op(token, '*') && match_op(token->next, ']')) {
@@ -2459,7 +2615,9 @@ static struct token *c23_attribute_specifier(struct token *token,
 			struct symbol *attr =
 				lookup_keyword(attr_ident, NS_KEYWORD);
 			if (attr && attr->op && attr->op->attribute &&
-			    attr->op->attribute != ts_parse_attribute)
+			    attr->op->attribute != ts_parse_attribute &&
+			    attr->op->attribute != parse_overloadable_attribute &&
+			    attr->op->attribute != parse_pass_object_size_attr)
 				token = attr->op->attribute(token, attr, ctx);
 			else {
 				enum diag_action act = diag_resolve(id_tok->pos, DIAG_UNKNOWN_ATTRIBUTE, Wunknown_attribute);
@@ -2469,16 +2627,21 @@ static struct token *c23_attribute_specifier(struct token *token,
 						show_ident(attr_ident));
 				token = skip_parens(token);
 			}
-		} else if (!strcmp(show_ident(prefix), "clang") ||
-			   !strcmp(show_ident(prefix), "__clang__")) {
+		} else if (prefix == &clang_ident || prefix == &__clang___ident) {
 			struct symbol *attr =
 				lookup_keyword(attr_ident, NS_KEYWORD);
 			if (attr && attr->op &&
-			    attr->op->attribute == ts_parse_attribute) {
-				struct position saved_pos = ts_attr_pos;
-				ts_attr_pos = id_tok->pos;
-				token = attr->op->attribute(token, attr, ctx);
-				ts_attr_pos = saved_pos;
+			    (attr->op->attribute == ts_parse_attribute ||
+			     attr->op->attribute == parse_overloadable_attribute ||
+			     attr->op->attribute == parse_pass_object_size_attr)) {
+				if (attr->op->attribute == ts_parse_attribute) {
+					struct position saved_pos = ts_attr_pos;
+					ts_attr_pos = id_tok->pos;
+					token = attr->op->attribute(token, attr, ctx);
+					ts_attr_pos = saved_pos;
+				} else {
+					token = attr->op->attribute(token, attr, ctx);
+				}
 			} else
 				token = skip_parens(token);
 		} else {
@@ -2536,6 +2699,25 @@ static struct token *handle_attributes(struct token *token, struct decl_state *c
 	return token;
 }
 
+static struct token *handle_trailing_attributes(struct token *token,
+						struct decl_state *ctx)
+{
+	while (match_attribute(token) || match_c23_attribute(token)) {
+		if (match_attribute(token)) {
+			token = attribute_specifier(token->next, NULL, ctx);
+		} else {
+			unsigned int prev_ov = ctx->overloadable;
+			unsigned int prev_pos = ctx->pass_obj_size;
+			struct position attr_pos = token->pos;
+			ctx->overloadable = 0;
+			ctx->pass_obj_size = 0;
+			token = c23_attribute_specifier(token, ctx);
+			reject_c23_non_type_attrs(attr_pos, ctx, prev_ov, prev_pos);
+		}
+	}
+	return token;
+}
+
 static struct token *handle_nested_decl_attributes(struct token *token,
 						   struct decl_state *ctx)
 {
@@ -2543,10 +2725,15 @@ static struct token *handle_nested_decl_attributes(struct token *token,
 		if (match_attribute(token)) {
 			token = attribute_specifier(token->next, NULL, ctx);
 		} else {
+			unsigned int prev_ov = ctx->overloadable;
+			unsigned int prev_pos = ctx->pass_obj_size;
 			struct ts_raw_attr *prev_ts = ctx->ts_raw_attrs;
 			struct position attr_pos = token->pos;
+			ctx->overloadable = 0;
+			ctx->pass_obj_size = 0;
 			ctx->ts_raw_attrs = NULL;
 			token = c23_attribute_specifier(token, ctx);
+			reject_c23_non_type_attrs(attr_pos, ctx, prev_ov, prev_pos);
 			if (ctx->ts_raw_attrs) {
 				sparse_error(attr_pos, "an attribute list cannot appear here");
 				ts_free_raw_attrs(ctx->ts_raw_attrs);
@@ -2646,6 +2833,7 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 		token = token->next;
 		if (match_c23_attribute(token)) {
 			struct decl_state attr = { };
+			struct position attr_pos = token->pos;
 			token = handle_attributes(token, &attr);
 			ctx->ident_modifiers |= (attr.ctype.modifiers & MOD_DECLARE) |
 						attr.f_modifiers;
@@ -2657,6 +2845,19 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 				ctx->transparent_union = attr.transparent_union;
 			if (attr.designated_init)
 				ctx->designated_init = attr.designated_init;
+			if (attr.overloadable)
+				ctx->overloadable = 1;
+			if (attr.pass_obj_size) {
+				if (ctx->pass_obj_size) {
+					const char *pos_name = attr.pass_obj_size >= 5 ?
+						"pass_dynamic_object_size" : "pass_object_size";
+					sparse_error(attr_pos,
+						     "'%s' attribute can only be applied once per parameter",
+						     pos_name);
+				} else {
+					ctx->pass_obj_size = attr.pass_obj_size;
+				}
+			}
 			if (attr.ctype.alignment > ctx->ctype.alignment)
 				ctx->ctype.alignment = attr.ctype.alignment;
 			attr.ctype.modifiers &= ~MOD_DECLARE;
@@ -2710,9 +2911,11 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 		}
 		token = expect(token, ')', "in function declarator");
 		fn->endpos = token->pos;
-		if (match_c23_attribute(token)) {
+		while (match_c23_attribute(token)) {
 			struct decl_state attr = { };
-			token = handle_attributes(token, &attr);
+			struct position attr_pos = token->pos;
+			token = c23_attribute_specifier(token, &attr);
+			reject_c23_non_type_attrs(attr_pos, &attr, 0, 0);
 			ctype->modifiers |= attr.f_modifiers;
 			apply_ctype(token->pos, ctype, &attr.ctype);
 			ts_append_raw_attrs(&ctx->ts_raw_attrs, attr.ts_raw_attrs);
@@ -2729,18 +2932,8 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 		array->endpos = token->pos;
 		ctype = &array->ctype;
 		saw_array = true;
-		if (match_c23_attribute(token)) {
-			struct ts_raw_attr **tail = &ctx->ts_raw_attrs;
-			while (*tail)
-				tail = &(*tail)->next;
-			while (match_c23_attribute(token))
-				token = c23_attribute_specifier(token, ctx);
-			if (*tail) {
-				struct ts_raw_attr *added = *tail;
-				*tail = NULL;
-				ts_warn_ignored_attrs(added);
-			}
-		}
+		while (match_c23_attribute(token))
+			token = parse_c23_type_attributes(token, ctx);
 	}
 	if (saw_array && ctx->typedef_alignment > ctype->alignment)
 		ctype->alignment = ctx->typedef_alignment;
@@ -2846,6 +3039,67 @@ static void apply_fn_ptr_modifiers(struct symbol *decl, unsigned long f_modifier
 		base->ctype.modifiers |= f_modifiers;
 }
 
+static void validate_pass_obj_size_param(struct symbol *sym,
+					 unsigned char pass_obj_size)
+{
+	const char *pos_name = pass_obj_size >= 5 ?
+		"pass_dynamic_object_size" : "pass_object_size";
+	struct symbol *bt = sym;
+	unsigned long mods = 0;
+
+	while (bt && (bt->type == SYM_NODE ||
+		      bt->type == SYM_TYPEOF || bt->type == SYM_TYPEOF_UNQUAL)) {
+		if (bt->type == SYM_TYPEOF || bt->type == SYM_TYPEOF_UNQUAL)
+			examine_symbol_type(bt);
+		mods |= bt->ctype.modifiers;
+		bt = bt->ctype.base_type;
+	}
+	if (bt && bt != &bad_ctype &&
+	    ((bt->type != SYM_PTR && bt->type != SYM_ARRAY &&
+	      bt->type != SYM_FN) ||
+	     (bt->type == SYM_PTR && (mods & MOD_ATOMIC)))) {
+		sparse_error(sym->pos,
+			     "'%s' attribute only applies to pointer parameters",
+			     pos_name);
+	} else {
+		sym->pass_obj_size = pass_obj_size;
+	}
+}
+
+static void apply_overloadable_decl(struct symbol *decl, bool is_typedef)
+{
+	struct symbol *bt = is_typedef ? NULL : decl->ctype.base_type;
+	unsigned long extra_mods = 0;
+	struct ts_capability *extra_cap = NULL;
+
+	while (bt && (bt->type == SYM_NODE ||
+		      bt->type == SYM_TYPEOF || bt->type == SYM_TYPEOF_UNQUAL)) {
+		if (bt->type == SYM_TYPEOF || bt->type == SYM_TYPEOF_UNQUAL)
+			examine_symbol_type(bt);
+		extra_mods |= bt->ctype.modifiers & ~MOD_STORAGE;
+		if (!extra_cap && bt->ctype.ts_cap)
+			extra_cap = bt->ctype.ts_cap;
+		bt = bt->ctype.base_type;
+	}
+	if (!bt || bt->type != SYM_FN) {
+		warning(decl->pos, "'overloadable' attribute only applies to functions");
+		return;
+	}
+	if (decl->ctype.base_type != bt) {
+		decl->ctype.base_type = bt;
+		decl->ctype.modifiers |= extra_mods;
+		if (!decl->ctype.ts_cap && extra_cap)
+			decl->ctype.ts_cap = extra_cap;
+	}
+	decl->overloadable = 1;
+	if (decl->ident)
+		decl->ident->has_overloadable = 1;
+	if (bt->no_proto)
+		sparse_error(decl->pos,
+			     "'overloadable' function '%s' must have a prototype",
+			     show_ident(decl->ident));
+}
+
 static bool decl_has_direct_fn_params(struct symbol *decl,
 				      struct symbol *spec_base)
 {
@@ -2870,7 +3124,7 @@ static struct token *declaration_list(struct token *token, struct symbol_list **
 	struct ts_raw_attr *saved_ts_raw;
 	unsigned long mod, saved_f_modifiers;
 	unsigned int saved_explicit_alignment, saved_td_align;
-	unsigned char saved_packed;
+	unsigned char saved_packed, saved_overloadable, saved_pass_obj_size;
 
 	token = declaration_specifiers(token, &ctx);
 	if (ctx.opaque_fixed_enum)
@@ -2880,6 +3134,8 @@ static struct token *declaration_list(struct token *token, struct symbol_list **
 	saved = ctx.ctype;
 	saved_ts_raw = ctx.ts_raw_attrs;
 	saved_packed = ctx.packed;
+	saved_overloadable = ctx.overloadable;
+	saved_pass_obj_size = ctx.pass_obj_size;
 	saved_explicit_alignment = ctx.explicit_alignment;
 	saved_td_align = ctx.typedef_alignment;
 	saved_f_modifiers = ctx.f_modifiers;
@@ -2889,6 +3145,8 @@ static struct token *declaration_list(struct token *token, struct symbol_list **
 		ctx.ts_raw_attrs = ts_clone_raw_attrs(saved_ts_raw);
 		ctx.ident_modifiers = 0;
 		ctx.packed = saved_packed;
+		ctx.overloadable = saved_overloadable;
+		ctx.pass_obj_size = saved_pass_obj_size;
 		ctx.explicit_alignment = saved_explicit_alignment;
 		ctx.typedef_alignment = saved_td_align;
 		ctx.f_modifiers = saved_f_modifiers;
@@ -2898,7 +3156,7 @@ static struct token *declaration_list(struct token *token, struct symbol_list **
 		if (match_op(token, ':'))
 			token = handle_bitfield(token, &ctx);
 
-		token = handle_attributes(token, &ctx);
+		token = handle_trailing_attributes(token, &ctx);
 		ctx.ctype.modifiers |= ctx.ident_modifiers;
 		apply_modifiers(token->pos, &ctx);
 
@@ -2910,6 +3168,18 @@ static struct token *declaration_list(struct token *token, struct symbol_list **
 		decl->explicit_alignment = ctx.explicit_alignment;
 		apply_fn_ptr_modifiers(decl, ctx.f_modifiers);
 		decl->endpos = token->pos;
+		if (ctx.overloadable)
+			warning(decl->pos, "'overloadable' attribute only applies to functions");
+		if (ctx.pass_obj_size) {
+			if (!is_kr_param) {
+				const char *pos_name = ctx.pass_obj_size >= 5 ?
+					"pass_dynamic_object_size" : "pass_object_size";
+				warning(decl->pos, "'%s' attribute only applies to parameters",
+					pos_name);
+			} else {
+				validate_pass_obj_size_param(decl, ctx.pass_obj_size);
+			}
+		}
 		if (is_kr_param)
 			ts_attach_param_attrs(decl, NULL, ctx.ts_raw_attrs,
 					      decl_has_direct_fn_params(decl, saved.base_type));
@@ -2982,7 +3252,7 @@ static struct token *parameter_declaration(struct token *token, struct symbol *s
 	struct symbol *spec_base = ctx.ctype.base_type;
 	ctx.ident = &sym->ident;
 	token = declarator(token, &ctx);
-	token = handle_attributes(token, &ctx);
+	token = handle_trailing_attributes(token, &ctx);
 	ctx.ctype.modifiers |= ctx.ident_modifiers;
 	apply_modifiers(token->pos, &ctx);
 	sym->ctype = ctx.ctype;
@@ -2992,6 +3262,10 @@ static struct token *parameter_declaration(struct token *token, struct symbol *s
 	apply_fn_ptr_modifiers(sym, ctx.f_modifiers);
 	sym->endpos = token->pos;
 	sym->forced_arg = ctx.forced;
+	if (ctx.pass_obj_size)
+		validate_pass_obj_size_param(sym, ctx.pass_obj_size);
+	if (ctx.overloadable)
+		warning(sym->pos, "'overloadable' attribute only applies to functions");
 	ts_attach_param_attrs(sym, NULL, ctx.ts_raw_attrs,
 			      decl_has_direct_fn_params(sym, spec_base));
 	if (ctx.cleanup)
@@ -3058,7 +3332,7 @@ struct token *typename(struct token *token, struct symbol **p, int *forced)
 		sparse_error(ctx.opaque_fixed_enum_pos,
 			     "'enum' underlying type may not be specified here");
 	token = declarator(token, &ctx);
-	token = handle_attributes(token, &ctx);
+	token = handle_trailing_attributes(token, &ctx);
 	ctx.ctype.modifiers |= ctx.ident_modifiers;
 	apply_modifiers(token->pos, &ctx);
 	sym->ctype = ctx.ctype;
@@ -3081,6 +3355,13 @@ struct token *typename(struct token *token, struct symbol **p, int *forced)
 		apply_fn_ptr_modifiers(sym, ctx.f_modifiers);
 	if (forced)
 		*forced = ctx.forced;
+	if (ctx.overloadable)
+		warning(sym->pos, "'overloadable' attribute only applies to functions");
+	if (ctx.pass_obj_size) {
+		const char *pos_name = ctx.pass_obj_size >= 5 ?
+			"pass_dynamic_object_size" : "pass_object_size";
+		warning(sym->pos, "'%s' attribute only applies to parameters", pos_name);
+	}
 	ts_warn_ignored_attrs(ctx.ts_raw_attrs);
 	return token;
 }
@@ -3533,8 +3814,10 @@ static struct token *parse_range_statement(struct token *token, struct statement
 static struct token *handle_label_attributes(struct token *token, struct symbol *label)
 {
 	struct decl_state ctx = { };
+	struct position attr_pos = token->pos;
 
 	token = handle_attributes(token, &ctx);
+	warn_ignored_overload_attrs(attr_pos, &ctx);
 	label->label_modifiers |= ctx.ctype.modifiers;
 	ts_warn_ignored_attrs(ctx.ts_raw_attrs);
 	return token;
@@ -3562,6 +3845,7 @@ static struct token *parse_one_label(struct token *token,
 				     bool *is_case)
 {
 	struct decl_state attr_state = { };
+	struct position attr_pos = token->pos;
 	struct statement *stmt;
 
 	*stmtp = NULL;
@@ -3573,6 +3857,7 @@ static struct token *parse_one_label(struct token *token,
 	}
 
 	if (token->ident == &case_ident) {
+		reject_c23_overload_attrs(attr_pos, &attr_state, 0, 0, "a statement");
 		stmt = alloc_statement(token->pos, STMT_CASE);
 		token = parse_expression(token->next, &stmt->case_expression);
 		if (match_op(token, SPECIAL_ELLIPSIS))
@@ -3584,6 +3869,7 @@ static struct token *parse_one_label(struct token *token,
 		return token;
 	}
 	if (token->ident == &default_ident) {
+		reject_c23_overload_attrs(attr_pos, &attr_state, 0, 0, "a statement");
 		stmt = alloc_statement(token->pos, STMT_CASE);
 		token = expect(token->next, ':', "after default/case");
 		add_case_statement(stmt);
@@ -3591,6 +3877,7 @@ static struct token *parse_one_label(struct token *token,
 		*is_case = true;
 		return token;
 	}
+	warn_ignored_overload_attrs(attr_pos, &attr_state);
 
 	{
 		struct position pos = token->pos;
@@ -3656,7 +3943,9 @@ static struct token *statement(struct token *token, struct statement **tree)
 			return token;
 		}
 		struct decl_state attr_state = {};
+		struct position attr_pos = token->pos;
 		token = handle_attributes(token, &attr_state);
+		reject_c23_overload_attrs(attr_pos, &attr_state, 0, 0, "a statement");
 		ts_warn_ignored_attrs(attr_state.ts_raw_attrs);
 		if (match_op(token, ';')) {
 			stmt = alloc_statement(token->pos, STMT_NONE);
@@ -4059,6 +4348,8 @@ static struct token *parse_function_body(struct token *token, struct symbol *dec
 
 	stmt = start_function(decl);
 	*p = stmt;
+	if (base_type->fn_args_examined && base_type->has_pass_obj_size)
+		base_type->fn_args_examined = 0;
 
 	FOR_EACH_PTR (base_type->arguments, arg) {
 		declare_argument(arg, base_type);
@@ -4072,6 +4363,14 @@ static struct token *parse_function_body(struct token *token, struct symbol *dec
 	else if (ts_analysis_enabled())
 		ts_register_inline_fn(decl);
 	check_declaration(decl);
+	if (decl->ctype.modifiers & MOD_INLINE) {
+		FOR_EACH_PTR(base_type->arguments, arg) {
+			if (arg->pass_obj_size) {
+				examine_fn_arguments(base_type);
+				break;
+			}
+		} END_FOR_EACH_PTR(arg);
+	}
 	decl->definition = decl;
 	prev = decl->same_symbol;
 	if (prev && prev->definition) {
@@ -4138,6 +4437,7 @@ match:
 		promote_k_r_types(type);
 
 		arg->ctype = type->ctype;
+		arg->pass_obj_size = type->pass_obj_size;
 		arg->ts_parent = fn_type;
 	} END_FOR_EACH_PTR(arg);
 
@@ -4158,6 +4458,74 @@ match:
 			warning(arg->pos, "nonsensical parameter declaration '%s'", show_ident(arg->ident));
 	} END_FOR_EACH_PTR(arg);
 
+}
+
+static void inherit_k_r_static(struct symbol *decl)
+{
+	struct symbol *stack_cands[16];
+	struct symbol **cands = stack_cands;
+	unsigned int nr_cands = 0, cap_cands = 16, i;
+	struct symbol *prev;
+
+	if (!decl->ident || !decl->ident->has_overloadable)
+		return;
+	if (!toplevel(decl->scope))
+		return;
+	if (decl->ctype.modifiers & (MOD_STATIC | MOD_EXTERN))
+		return;
+	for (prev = decl->next_id; prev; prev = prev->next_id) {
+		struct symbol *p;
+		if (prev->namespace != NS_SYMBOL || !toplevel(prev->scope))
+			continue;
+		if (!same_tu_pos(decl->pos, prev->pos))
+			continue;
+		if (prev->ov_seen)
+			continue;
+		if (nr_cands == cap_cands) {
+			unsigned int ncap = cap_cands * 2;
+			struct symbol **nc = (cands == stack_cands)
+				? malloc(ncap * sizeof(*nc))
+				: realloc(cands, ncap * sizeof(*nc));
+			if (!nc)
+				die("out of memory");
+			if (cands == stack_cands)
+				memcpy(nc, stack_cands, nr_cands * sizeof(*nc));
+			cands = nc;
+			cap_cands = ncap;
+		}
+		cands[nr_cands++] = prev;
+		for (p = prev->same_symbol; p; p = p->same_symbol)
+			p->ov_seen = 1;
+	}
+	for (i = 0; i < nr_cands; i++) {
+		struct symbol *p;
+		for (p = cands[i]->same_symbol; p; p = p->same_symbol)
+			p->ov_seen = 0;
+	}
+	for (i = 0; i < nr_cands; i++) {
+		struct symbol *p;
+		bool is_static = false;
+		prev = cands[i];
+		resolve_typeof_fn_decl(prev);
+		if (is_fn_sym(prev) && (decl->overloadable || prev->overloadable) &&
+		    !fn_params_same(decl, prev))
+			continue;
+		for (p = prev; p; p = p->same_symbol) {
+			if (same_tu_pos(decl->pos, p->pos) &&
+			    (p->ctype.modifiers & MOD_STATIC)) {
+				is_static = true;
+				break;
+			}
+		}
+		if (is_static) {
+			decl->ctype.modifiers |= MOD_STATIC;
+			decl->ctype.modifiers &= ~MOD_ADDRESSABLE;
+			rebind_scope(decl, file_scope);
+		}
+		break;
+	}
+	if (cands != stack_cands)
+		free(cands);
 }
 
 static struct token *parse_k_r_arguments(struct token *token, struct symbol *decl,
@@ -4183,6 +4551,7 @@ static struct token *parse_k_r_arguments(struct token *token, struct symbol *dec
 	} while (lookup_type(token));
 
 	apply_k_r_types(args, decl);
+	inherit_k_r_static(decl);
 	ts_attach_decl_attrs(decl, false, ts_raw_attrs, has_direct_params);
 
 	if (!match_op(token, '{')) {
@@ -4240,7 +4609,7 @@ static struct token *external_declaration_list(struct token *token,
 	struct symbol *base_type;
 	unsigned long mod, saved_f_modifiers;
 	unsigned int saved_explicit_alignment, saved_td_align;
-	unsigned char saved_packed;
+	unsigned char saved_packed, saved_overloadable, saved_pass_obj_size;
 	int is_typedef;
 	bool delay_bind = false;
 	unsigned int ctx_exprs = context_dependent_exprs;
@@ -4273,6 +4642,13 @@ static struct token *external_declaration_list(struct token *token,
 			sparse_error(token->pos,
 				     "constexpr in empty declaration");
 		apply_modifiers(token->pos, &ctx);
+		if (ctx.overloadable)
+			warning(token->pos, "'overloadable' attribute only applies to functions");
+		if (ctx.pass_obj_size) {
+			const char *pos_name = ctx.pass_obj_size >= 5 ?
+				"pass_dynamic_object_size" : "pass_object_size";
+			warning(token->pos, "'%s' attribute only applies to parameters", pos_name);
+		}
 		if (ctx.ts_raw_attrs) {
 			if (ctx.ctype.base_type &&
 			    (ctx.ctype.base_type->type == SYM_STRUCT ||
@@ -4291,6 +4667,8 @@ static struct token *external_declaration_list(struct token *token,
 			     "'enum' underlying type may not be specified here");
 
 	saved_packed = ctx.packed;
+	saved_overloadable = ctx.overloadable;
+	saved_pass_obj_size = ctx.pass_obj_size;
 	saved_explicit_alignment = ctx.explicit_alignment;
 	saved_td_align = ctx.typedef_alignment;
 	saved_f_modifiers = ctx.f_modifiers;
@@ -4308,7 +4686,7 @@ static struct token *external_declaration_list(struct token *token,
 	decl->context_dependent = spec_ctx_dep ||
 				  ctx_exprs != context_dependent_exprs;
 	token = handle_asm_name(token, &ctx);
-	token = handle_attributes(token, &ctx);
+	token = handle_trailing_attributes(token, &ctx);
 	ctx.ctype.modifiers |= ctx.ident_modifiers;
 	apply_modifiers(token->pos, &ctx);
 
@@ -4342,9 +4720,18 @@ static struct token *external_declaration_list(struct token *token,
 
 	decl->ident = ident;
 	base_type = decl->ctype.base_type;
+	if (ctx.overloadable) {
+		apply_overloadable_decl(decl, is_typedef);
+		base_type = decl->ctype.base_type;
+	}
 	if (!(!is_typedef && base_type && base_type->type == SYM_FN && lookup_type(token))) {
 		ts_attach_decl_attrs(decl, is_typedef, ctx.ts_raw_attrs, has_direct_params);
 		ctx.ts_raw_attrs = NULL;
+	}
+	if (ctx.pass_obj_size) {
+		const char *pos_name = ctx.pass_obj_size >= 5 ?
+			"pass_dynamic_object_size" : "pass_object_size";
+		warning(decl->pos, "'%s' attribute only applies to parameters", pos_name);
 	}
 	if (ctx.is_constexpr && !is_typedef &&
 	    (!base_type || base_type->type != SYM_FN))
@@ -4626,6 +5013,8 @@ static struct token *external_declaration_list(struct token *token,
 		ident = NULL;
 		decl = alloc_symbol(token->pos, SYM_NODE);
 		ctx.packed = saved_packed;
+		ctx.overloadable = saved_overloadable;
+		ctx.pass_obj_size = saved_pass_obj_size;
 		ctx.explicit_alignment = saved_explicit_alignment;
 		ctx.typedef_alignment = saved_td_align;
 		ctx.f_modifiers = saved_f_modifiers;
@@ -4633,13 +5022,13 @@ static struct token *external_declaration_list(struct token *token,
 		ctx.cleanup = saved_cleanup;
 		ctx.ts_raw_attrs = ts_clone_raw_attrs(saved_ts_raw);
 		ctx.ident_modifiers = 0;
-		token = handle_attributes(token, &ctx);
+		token = handle_trailing_attributes(token, &ctx);
 		ctx_exprs = context_dependent_exprs;
 		token = declarator(token, &ctx);
 		decl->context_dependent = spec_ctx_dep ||
 					  ctx_exprs != context_dependent_exprs;
 		token = handle_asm_name(token, &ctx);
-		token = handle_attributes(token, &ctx);
+		token = handle_trailing_attributes(token, &ctx);
 		ctx.ctype.modifiers |= ctx.ident_modifiers;
 		apply_modifiers(token->pos, &ctx);
 		decl->ctype = ctx.ctype;
@@ -4665,10 +5054,18 @@ static struct token *external_declaration_list(struct token *token,
 		has_direct_params = decl_has_direct_fn_params(decl, saved.base_type);
 
 		decl->ident = ident;
+		base_type = decl->ctype.base_type;
+		if (ctx.overloadable) {
+			apply_overloadable_decl(decl, is_typedef);
+			base_type = decl->ctype.base_type;
+		}
 		ts_attach_decl_attrs(decl, is_typedef, ctx.ts_raw_attrs, has_direct_params);
 		ctx.ts_raw_attrs = NULL;
-
-		base_type = decl->ctype.base_type;
+		if (ctx.pass_obj_size) {
+			const char *pos_name = ctx.pass_obj_size >= 5 ?
+				"pass_dynamic_object_size" : "pass_object_size";
+			warning(decl->pos, "'%s' attribute only applies to parameters", pos_name);
+		}
 		if (ctx.is_constexpr && !is_typedef &&
 		    (!base_type || base_type->type != SYM_FN))
 			apply_constexpr_const(decl);
