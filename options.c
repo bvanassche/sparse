@@ -82,6 +82,7 @@ unsigned long long fmemcpy_max_count = 100000;
 unsigned long fpasses = ~0UL;
 int fpic = 0;
 int fpie = 0;
+int fexperimental_late_parse_attributes = 0;
 int fshort_wchar = 0;
 int funsigned_bitfields = 0;
 int funsigned_char = 0;
@@ -133,6 +134,13 @@ int Wsizeof_bool = 0;
 int Wsparse_error = FLAG_FORCE_OFF;
 int Wstrict_prototypes = 1;
 int Wtautological_compare = 0;
+int Wthread_safety_attributes = 0;
+int Wthread_safety_analysis = 0;
+int Wthread_safety_precise = 0;
+int Wthread_safety_pointer = 0;
+int Wthread_safety_negative = 0;
+int Wthread_safety_beta = 0;
+int Wthread_safety_verbose = 0;
 int Wtransparent_union = 0;
 int Wtypesign = 0;
 int Wundef = 0;
@@ -519,6 +527,7 @@ static int handle_fmax_warnings(const char *arg, const char *opt, const struct f
 static struct flag fflags[] = {
 	{ "diagnostic-prefix",	NULL,	handle_fdiagnostic_prefix },
 	{ "dump-ir",		NULL,	handle_fdump_ir },
+	{ "experimental-late-parse-attributes", &fexperimental_late_parse_attributes },
 	{ "freestanding",	&fhosted, NULL, OPT_INVERSE },
 	{ "hosted",		&fhosted },
 	{ "linearize",		NULL,	handle_fpasses,	PASS_LINEARIZE },
@@ -956,11 +965,48 @@ static const struct flag warnings[] = {
 	{ }
 };
 
+/* Accepted for Clang compatibility (no-op in C, which lacks C++ references) */
+static int Wthread_safety_reference = 0;
+static int Wthread_safety_reference_return = 0;
+
+static const struct flag ts_warnings[] = {
+	{ "thread-safety-attributes", &Wthread_safety_attributes },
+	{ "thread-safety-analysis", &Wthread_safety_analysis },
+	{ "thread-safety-precise", &Wthread_safety_precise },
+	{ "thread-safety-reference", &Wthread_safety_reference },
+	{ "thread-safety-reference-return", &Wthread_safety_reference_return },
+	{ "thread-safety-pointer", &Wthread_safety_pointer },
+	{ "thread-safety-negative", &Wthread_safety_negative },
+	{ "thread-safety-beta", &Wthread_safety_beta },
+	{ "thread-safety-verbose", &Wthread_safety_verbose },
+	{ }
+};
+
 static char **handle_switch_W(char *arg, char **next)
 {
 	char ** ret = handle_onoff_switch(arg, next, warnings);
 	if (ret)
 		return ret;
+
+	ret = handle_onoff_switch(arg, next, ts_warnings);
+	if (ret)
+		return ret;
+
+	if (!strcmp(arg, "Wthread-safety")) {
+		Wthread_safety_attributes = FLAG_ON;
+		Wthread_safety_analysis = FLAG_ON;
+		Wthread_safety_precise = FLAG_ON;
+		Wthread_safety_reference = FLAG_ON;
+		return next;
+	}
+	if (!strcmp(arg, "Wno-thread-safety") || !strcmp(arg, "Wnothread-safety")) {
+		Wthread_safety_attributes = FLAG_FORCE_OFF;
+		Wthread_safety_analysis = FLAG_FORCE_OFF;
+		Wthread_safety_precise = FLAG_FORCE_OFF;
+		Wthread_safety_reference = FLAG_FORCE_OFF;
+		Wthread_safety_reference_return = FLAG_FORCE_OFF;
+		return next;
+	}
 
 	if (!strcmp(arg, "Wsparse-all")) {
 		int i;
@@ -977,6 +1023,7 @@ static char **handle_switch_W(char *arg, char **next)
 static void handle_switch_W_finalize(void)
 {
 	handle_onoff_switch_finalize(warnings);
+	handle_onoff_switch_finalize(ts_warnings);
 
 	/* default Wdeclarationafterstatement based on the C dialect */
 	if (-1 == Wdeclarationafterstatement) {

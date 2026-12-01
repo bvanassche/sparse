@@ -114,7 +114,7 @@ static int evaluate_choose(struct expression *expr)
 		args[n++] = arg;
 	} END_FOR_EACH_PTR(arg);
 
-	*expr = get_expression_value(args[0]) ? *args[1] : *args[2];
+	expr_copy_from(expr, get_expression_value(args[0]) ? args[1] : args[2]);
 
 	return 1;
 }
@@ -124,7 +124,7 @@ static int expand_expect(struct expression *expr, int cost)
 	struct expression *arg = first_ptr_list((struct ptr_list *) expr->args);
 
 	if (arg)
-		*expr = *arg;
+		expr_copy_from(expr, arg);
 	return 0;
 }
 

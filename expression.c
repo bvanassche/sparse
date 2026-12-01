@@ -33,6 +33,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <limits.h>
+#include <stdint.h>
 
 #include "lib.h"
 #include "allocate.h"
@@ -45,6 +46,215 @@
 #include "char.h"
 
 ALLOCATOR(type_expression, "type-expr-maps");
+ALLOCATOR(ts_expr_prov, "ts-expr-prov");
+
+static struct allocator_struct ts_expr_prov_gen0_allocator = {
+	.name = "ts-expr-prov-gen0",
+	.alignment = __alignof__(struct ts_expr_prov),
+	.chunking = CHUNK,
+};
+
+struct ts_prov_entry {
+	const struct expression *key;
+	struct ts_expr_prov *val;
+	unsigned int tu_gen;
+};
+
+static struct ts_prov_entry *ts_prov_tab;
+static size_t ts_prov_cap;
+static size_t ts_prov_cnt;
+
+static inline size_t ts_prov_hash(const struct expression *e)
+{
+	uint64_t h = (uint64_t)(uintptr_t)e;
+	h ^= h >> 33;
+	h *= 0xff51afd7ed558ccdULL;
+	h ^= h >> 33;
+	return (size_t)h;
+}
+
+static void ts_prov_grow(void)
+{
+	size_t new_cap = ts_prov_cap ? ts_prov_cap * 2 : 256;
+	struct ts_prov_entry *new_tab = calloc(new_cap, sizeof(*new_tab));
+	size_t mask = new_cap - 1;
+	size_t i;
+
+	if (!new_tab)
+		die("out of memory");
+	for (i = 0; i < ts_prov_cap; i++) {
+		if (!ts_prov_tab[i].key)
+			continue;
+		size_t idx = ts_prov_hash(ts_prov_tab[i].key) & mask;
+		while (new_tab[idx].key)
+			idx = (idx + 1) & mask;
+		new_tab[idx] = ts_prov_tab[i];
+	}
+	free(ts_prov_tab);
+	ts_prov_tab = new_tab;
+	ts_prov_cap = new_cap;
+}
+
+void ts_prov_clear(void)
+{
+	size_t gen0_cnt = 0;
+	size_t i;
+
+	for (i = 0; i < ts_prov_cap; i++) {
+		if (ts_prov_tab[i].key && ts_prov_tab[i].tu_gen == 0)
+			gen0_cnt++;
+	}
+
+	if (gen0_cnt == 0) {
+		free(ts_prov_tab);
+		ts_prov_tab = NULL;
+		ts_prov_cap = 0;
+		ts_prov_cnt = 0;
+	} else {
+		size_t new_cap = 256;
+		struct ts_prov_entry *new_tab;
+		size_t mask;
+
+		while ((gen0_cnt + 1) * 10 >= new_cap * 7)
+			new_cap *= 2;
+		new_tab = calloc(new_cap, sizeof(*new_tab));
+		if (!new_tab)
+			die("out of memory");
+		mask = new_cap - 1;
+		for (i = 0; i < ts_prov_cap; i++) {
+			if (!ts_prov_tab[i].key || ts_prov_tab[i].tu_gen != 0)
+				continue;
+			size_t idx = ts_prov_hash(ts_prov_tab[i].key) & mask;
+			while (new_tab[idx].key)
+				idx = (idx + 1) & mask;
+			new_tab[idx] = ts_prov_tab[i];
+		}
+		free(ts_prov_tab);
+		ts_prov_tab = new_tab;
+		ts_prov_cap = new_cap;
+		ts_prov_cnt = gen0_cnt;
+	}
+	clear_ts_expr_prov_alloc();
+}
+
+struct ts_expr_prov *expr_ts_prov_lookup(const struct expression *e)
+{
+	size_t mask, idx;
+
+	if (!e || !e->ts_has_prov || !ts_prov_tab)
+		return NULL;
+	mask = ts_prov_cap - 1;
+	idx = ts_prov_hash(e) & mask;
+	while (ts_prov_tab[idx].key) {
+		if (ts_prov_tab[idx].key == e)
+			return ts_prov_tab[idx].val;
+		idx = (idx + 1) & mask;
+	}
+	return NULL;
+}
+
+struct ts_expr_prov *expr_ts_prov_alloc(struct expression *e)
+{
+	unsigned int tu_gen = (input_stream_tu_gen == 0 ||
+			       (!e->ts_tu_local &&
+				stream_tu_gen(e->pos.stream) == 0))
+			      ? 0 : input_stream_tu_gen;
+	size_t mask, idx;
+	struct ts_expr_prov *val;
+
+	if (ts_prov_tab) {
+		mask = ts_prov_cap - 1;
+		idx = ts_prov_hash(e) & mask;
+		while (ts_prov_tab[idx].key) {
+			if (ts_prov_tab[idx].key == e) {
+				val = ts_prov_tab[idx].val;
+				if (!e->ts_has_prov) {
+					memset(val, 0, sizeof(*val));
+					e->ts_has_prov = 1;
+				}
+				if (tu_gen == 0 && ts_prov_tab[idx].tu_gen != 0) {
+					struct ts_expr_prov *persist =
+						allocate(&ts_expr_prov_gen0_allocator,
+							 sizeof(*persist));
+					*persist = *val;
+					ts_prov_tab[idx].val = persist;
+					ts_prov_tab[idx].tu_gen = 0;
+					val = persist;
+				}
+				return val;
+			}
+			idx = (idx + 1) & mask;
+		}
+	}
+
+	if ((ts_prov_cnt + 1) * 10 >= ts_prov_cap * 7)
+		ts_prov_grow();
+
+	if (tu_gen == 0)
+		val = allocate(&ts_expr_prov_gen0_allocator, sizeof(*val));
+	else
+		val = __alloc_ts_expr_prov(0);
+	mask = ts_prov_cap - 1;
+	idx = ts_prov_hash(e) & mask;
+	while (ts_prov_tab[idx].key)
+		idx = (idx + 1) & mask;
+	ts_prov_tab[idx].key = e;
+	ts_prov_tab[idx].val = val;
+	ts_prov_tab[idx].tu_gen = tu_gen;
+	ts_prov_cnt++;
+	e->ts_has_prov = 1;
+	return val;
+}
+
+void expr_ts_prov_remove(struct expression *e)
+{
+	size_t mask, idx, hole;
+
+	if (!e)
+		return;
+	e->ts_has_prov = 0;
+	if (!ts_prov_tab)
+		return;
+	mask = ts_prov_cap - 1;
+	idx = ts_prov_hash(e) & mask;
+	while (ts_prov_tab[idx].key) {
+		if (ts_prov_tab[idx].key == e)
+			goto found;
+		idx = (idx + 1) & mask;
+	}
+	return;
+
+found:
+	ts_prov_cnt--;
+	hole = idx;
+	for (;;) {
+		size_t natural;
+
+		idx = (idx + 1) & mask;
+		if (!ts_prov_tab[idx].key) {
+			ts_prov_tab[hole].key = NULL;
+			ts_prov_tab[hole].val = NULL;
+			ts_prov_tab[hole].tu_gen = 0;
+			return;
+		}
+		natural = ts_prov_hash(ts_prov_tab[idx].key) & mask;
+		if (((hole - natural) & mask) < ((idx - natural) & mask)) {
+			ts_prov_tab[hole] = ts_prov_tab[idx];
+			hole = idx;
+		}
+	}
+}
+
+void expr_ts_prov_copy(struct expression *dst, const struct expression *src)
+{
+	const struct ts_expr_prov *sp = expr_ts_prov_lookup(src);
+	struct ts_expr_prov *dp;
+
+	if (!sp)
+		return;
+	dp = expr_ts_prov_alloc(dst);
+	*dp = *sp;
+}
 
 static int match_oplist(int op, ...)
 {
@@ -863,8 +1073,18 @@ struct token *primary_expression(struct token *token, struct expression **tree)
 				break;
 			}
 		} else if (sym->enum_member) {
+			unsigned int tu_local;
+
 			expr = alloc_expression(token->pos, EXPR_VALUE);
+			/*
+			 * An enumerator is a plain constant where it is used:
+			 * do not copy how its value was computed, or every
+			 * use would share (and re-walk) that provenance.
+			 */
+			tu_local = expr->ts_tu_local;
 			*expr = *sym->initializer;
+			clear_ts_provenance(expr);
+			expr->ts_tu_local = tu_local;
 			/* we want the right position reported, thus the copy */
 			expr->pos = token->pos;
 			expr->flags = CEF_SET_ENUM;
@@ -960,6 +1180,7 @@ static struct token *postfix_expression(struct token *token, struct expression *
 			struct expression *add = alloc_expression(token->pos, EXPR_BINOP);
 
 			deref->op = '*';
+			deref->ts_is_subscript = 1;
 			deref->unop = add;
 
 			add->op = '+';
@@ -982,6 +1203,7 @@ static struct token *postfix_expression(struct token *token, struct expression *
 			/* "x->y" is just shorthand for "(*x).y" */
 			struct expression *inner = alloc_expression(token->pos, EXPR_PREOP);
 			inner->op = '*';
+			inner->ts_is_arrow = 1;
 			inner->unop = expr;
 			expr = inner;
 		}

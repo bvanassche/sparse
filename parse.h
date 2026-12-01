@@ -53,6 +53,7 @@ struct statement {
 	union {
 		struct /* declaration */ {
 			struct symbol_list *declaration;
+			struct symbol_list *typedefs;
 		};
 		struct /* context */ {
 			struct expression *expression;

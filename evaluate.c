@@ -51,7 +51,7 @@ struct symbol *current_fn;
 struct ident bad_address_space = { .len = 6, .name = "bad AS", };
 
 static struct symbol *degenerate(struct expression *expr);
-static struct symbol *evaluate_symbol(struct symbol *sym);
+struct symbol *evaluate_symbol(struct symbol *sym);
 
 static inline int valid_expr_type(struct expression *expr)
 {
@@ -112,6 +112,7 @@ static struct symbol *evaluate_symbol_expression(struct expression *expr)
 	addr->flags = expr->flags;
 	expr->type = EXPR_PREOP;
 	expr->op = '*';
+	expr->ts_is_lval_deref = 1;
 	expr->unop = addr;
 	expr->flags = CEF_NONE;
 	if (sym->ctype.modifiers & MOD_CONSTEXPR) {
@@ -167,6 +168,7 @@ static struct symbol *evaluate_string(struct expression *expr)
 
 	expr->type = EXPR_PREOP;
 	expr->op = '*';
+	expr->ts_is_lval_deref = 1;
 	expr->unop = addr;  
 	expr->ctype = sym;
 	return sym;
@@ -748,12 +750,33 @@ static inline int lvalue_expression(struct expression *expr)
 	return expr->type == EXPR_PREOP && expr->op == '*';
 }
 
+static inline bool ts_track_provenance(void)
+{
+	return Wthread_safety_analysis != 0;
+}
+
+static void ts_preserve_folded_compare(struct expression *expr,
+				       struct expression *left,
+				       struct expression *right)
+{
+	if (!ts_track_provenance())
+		return;
+	if ((left && (left->type != EXPR_VALUE || left->ts_has_prov)) ||
+	    (right && (right->type != EXPR_VALUE || right->ts_has_prov))) {
+		struct ts_expr_prov *p = expr_ts_prov_alloc(expr);
+		p->orig_base = left;
+		p->orig_index = right;
+	}
+}
+
 static struct symbol *evaluate_ptr_add(struct expression *expr, struct symbol *itype)
 {
 	struct expression *index = expr->right;
 	struct symbol *ctype, *base;
 	int multiply;
 
+	if (ts_track_provenance())
+		expr_ts_prov_alloc(expr)->orig_index = index;
 	classify_type(degenerate(expr->left), &ctype);
 	base = examine_pointer_target(ctype);
 
@@ -799,6 +822,8 @@ static struct symbol *evaluate_ptr_add(struct expression *expr, struct symbol *i
 		v &= bits_mask(bits_in_pointer);
 		val->value = v;
 		val->ctype = ssize_t_ctype;
+		if (ts_track_provenance() && index->ts_has_prov)
+			expr_ts_prov_copy(val, index);
 		expr->right = val;
 		return ctype;
 	}
@@ -1122,6 +1147,8 @@ static struct symbol *evaluate_ptr_sub(struct expression *expr)
 		div->op = '/';
 		div->left = sub;
 		div->right = val;
+		if (ts_track_provenance())
+			expr_ts_prov_alloc(div)->orig_base = sub;
 	}
 		
 	return ssize_t_ctype;
@@ -1333,6 +1360,7 @@ static struct symbol *evaluate_compare(struct expression *expr)
 		is_null2 = is_null_pointer_constant(right);
 		if (ltype == &nullptr_ctype && rtype == &nullptr_ctype) {
 			if (is_null1 && is_null2) {
+				ts_preserve_folded_compare(expr, left, right);
 				expr_set_value(expr, expr->op == SPECIAL_EQUAL);
 				expr->flags |= CEF_ACE;
 			}
@@ -1343,6 +1371,7 @@ static struct symbol *evaluate_compare(struct expression *expr)
 				if (is_null1 && is_null2) {
 					if (is_null2 == NULL_ZERO)
 						bad_null(right);
+					ts_preserve_folded_compare(expr, left, right);
 					expr_set_value(expr, expr->op == SPECIAL_EQUAL);
 					expr->flags |= CEF_ACE;
 					goto OK;
@@ -1359,6 +1388,7 @@ static struct symbol *evaluate_compare(struct expression *expr)
 				if (is_null2 == NULL_ZERO)
 					bad_null(right);
 				if (is_null1) {
+					ts_preserve_folded_compare(expr, left, right);
 					expr_set_value(expr, expr->op == SPECIAL_EQUAL);
 					expr->flags |= CEF_ACE;
 				} else {
@@ -1372,6 +1402,7 @@ static struct symbol *evaluate_compare(struct expression *expr)
 			if (is_null1 && is_null2) {
 				if (is_null1 == NULL_ZERO)
 					bad_null(left);
+				ts_preserve_folded_compare(expr, left, right);
 				expr_set_value(expr, expr->op == SPECIAL_EQUAL);
 				expr->flags |= CEF_ACE;
 				goto OK;
@@ -1388,6 +1419,7 @@ static struct symbol *evaluate_compare(struct expression *expr)
 			if (is_null1 == NULL_ZERO)
 				bad_null(left);
 			if (is_null2) {
+				ts_preserve_folded_compare(expr, left, right);
 				expr_set_value(expr, expr->op == SPECIAL_EQUAL);
 				expr->flags |= CEF_ACE;
 			} else {
@@ -1412,6 +1444,7 @@ static struct symbol *evaluate_compare(struct expression *expr)
 			bad_null(right);
 		if (is_null1 && is_null2) {
 			int positive = expr->op == SPECIAL_EQUAL;
+			ts_preserve_folded_compare(expr, left, right);
 			expr_set_value(expr, positive);
 			goto OK;
 		}
@@ -2107,11 +2140,15 @@ static struct symbol *create_pointer(struct expression *expr, struct symbol *sym
 	if (sym->type == SYM_NODE) {
 		combine_address_space(sym->pos, &ptr->ctype.as, sym->ctype.as);
 		ptr->ctype.modifiers |= sym->ctype.modifiers & MOD_PTRINHERIT;
+		if (sym->ctype.ts_cap)
+			ptr->ctype.ts_cap = sym->ctype.ts_cap;
 		sym = sym->ctype.base_type;
 	}
 	if (degenerate && sym->type == SYM_ARRAY) {
 		combine_address_space(sym->pos, &ptr->ctype.as, sym->ctype.as);
 		ptr->ctype.modifiers |= sym->ctype.modifiers & MOD_PTRINHERIT;
+		if (sym->ctype.ts_cap)
+			ptr->ctype.ts_cap = sym->ctype.ts_cap;
 		sym = sym->ctype.base_type;
 	}
 	ptr->ctype.base_type = sym;
@@ -2191,9 +2228,24 @@ static struct symbol *degenerate(struct expression *expr)
 		}
 		if (ctype->builtin)
 			sparse_error(expr->pos, "taking the address of built-in function '%s'", show_ident(ctype->ident)); 
-		*expr = *expr->unop;
-		ctype = create_pointer(expr, ctype, 1);
-		expr->ctype = ctype;
+		{
+			struct expression *orig = NULL;
+			unsigned int was_tu_local = expr->ts_tu_local;
+			if (ts_track_provenance()) {
+				orig = __alloc_expression(0);
+				orig->ts_tu_local = was_tu_local;
+				expr_copy_from(orig, expr);
+			}
+			*expr = *expr->unop;
+			clear_ts_provenance(expr);
+			expr->ts_tu_local = was_tu_local;
+			ctype = create_pointer(expr, ctype, 1);
+			expr->ctype = ctype;
+			expr->ts_is_array_decay = (base->type == SYM_ARRAY);
+			expr->ts_is_fn_decay = (base->type == SYM_FN);
+			if (orig)
+				expr_ts_prov_alloc(expr)->orig_base = orig;
+		}
 		mark_addressable(expr);
 	default:
 		/* nothing */;
@@ -2214,6 +2266,10 @@ static struct symbol *evaluate_addressof(struct expression *expr)
 	if (ctype->builtin)
 		sparse_error(expr->pos, "taking the address of built-in function '%s'", show_ident(ctype->ident));
 	*expr = *op->unop;
+	clear_ts_provenance(expr);
+	expr->ts_is_addrof = 1;
+	if (ts_track_provenance())
+		expr_ts_prov_alloc(expr)->orig_base = op;
 
 	mark_addressable(expr);
 
@@ -2237,7 +2293,7 @@ static struct symbol *evaluate_dereference(struct expression *expr)
 
 	/* Simplify: *&(expr) => (expr) */
 	if (op->type == EXPR_PREOP && op->op == '&') {
-		*expr = *op->unop;
+		expr_copy_from(expr, op->unop);
 		expr->flags = CEF_NONE;
 		return expr->ctype;
 	}
@@ -2255,7 +2311,7 @@ static struct symbol *evaluate_dereference(struct expression *expr)
 		expression_error(expr, "cannot dereference this type");
 		return NULL;
 	case SYM_FN:
-		*expr = *op;
+		expr_copy_from(expr, op);
 		return expr->ctype;
 	case SYM_PTR:
 		examine_symbol_type(target);
@@ -2271,7 +2327,21 @@ static struct symbol *evaluate_dereference(struct expression *expr)
 		}
 
 		/* Do the implied "addressof" on the array */
-		*op = *op->unop;
+		{
+			struct expression *orig = NULL;
+			unsigned int was_tu_local = op->ts_tu_local;
+			if (ts_track_provenance()) {
+				orig = __alloc_expression(0);
+				orig->ts_tu_local = was_tu_local;
+				expr_copy_from(orig, op);
+			}
+			*op = *op->unop;
+			clear_ts_provenance(op);
+			op->ts_tu_local = was_tu_local;
+			op->ts_is_array_decay = 1;
+			if (orig)
+				expr_ts_prov_alloc(op)->orig_base = orig;
+		}
 
 		/*
 		 * When an array is dereferenced, we need to pick
@@ -2351,9 +2421,10 @@ Normal:
 		return bad_expr_type(expr);
 	}
 	if (expr->op == '+') {
-		*expr = *expr->unop;
+		expr_copy_from(expr, expr->unop);
 		expr->flags = flags;
 		expr->ctype = ctype;
+		expr->ts_is_unary_plus = 1;
 		return ctype;
 	}
 	expr->flags = flags;
@@ -2378,7 +2449,7 @@ static struct symbol *evaluate_preop(struct expression *expr)
 
 	switch (expr->op) {
 	case '(':
-		*expr = *expr->unop;
+		expr_copy_from(expr, expr->unop);
 		return ctype;
 
 	case '+':
@@ -2560,6 +2631,11 @@ static struct symbol *evaluate_member_dereference(struct expression *expr)
 	 * The member needs to take on the address space and modifiers of
 	 * the "parent" type.
 	 */
+	struct symbol *orig_member = member;
+	struct symbol *parent_record = ctype;
+	struct expression *orig_deref = deref;
+	unsigned int was_arrow = !orig_deref->ts_is_member_deref && orig_deref->ts_is_arrow;
+
 	member = convert_to_as_mod(member, address_space,
 				    mod & (MOD_PTRINHERIT | MOD_CONSTEXPR));
 	ctype = get_base_type(member);
@@ -2576,6 +2652,14 @@ static struct symbol *evaluate_member_dereference(struct expression *expr)
 		expr->type = EXPR_SLICE;
 		expr->r_bitpos += member->bit_offset;
 		expr->ctype = member;
+		expr->ts_is_member_deref = 1;
+		expr->ts_is_arrow = was_arrow;
+		if (ts_track_provenance()) {
+			struct ts_expr_prov *p = expr_ts_prov_alloc(expr);
+			p->member_sym = orig_member;
+			p->member_parent = parent_record;
+			p->orig_base = was_arrow ? orig_deref->unop : orig_deref;
+		}
 		return member;
 	}
 
@@ -2586,6 +2670,14 @@ static struct symbol *evaluate_member_dereference(struct expression *expr)
 	expr->type = EXPR_PREOP;
 	expr->op = '*';
 	expr->unop = add;
+	expr->ts_is_member_deref = 1;
+	expr->ts_is_arrow = was_arrow;
+	if (ts_track_provenance()) {
+		struct ts_expr_prov *p = expr_ts_prov_alloc(expr);
+		p->member_sym = orig_member;
+		p->member_parent = parent_record;
+		p->orig_base = was_arrow ? orig_deref->unop : orig_deref;
+	}
 	if (mod & MOD_CONSTEXPR) {
 		if (is_float_type(ctype))
 			expr->flags = CEF_SET_FLOAT;
@@ -2711,10 +2803,12 @@ static struct symbol *evaluate_sizeof(struct expression *expr)
 		size->cast_expression = type->array_size;
 		if (!evaluate_expression(size))
 			goto error;
+		size->ts_sizeof_vla = 1;
 		expr->left = size;
 		expr->right = base;
 		expr->type = EXPR_BINOP;
 		expr->op = '*';
+		expr->ts_sizeof_vla = 1;
 		return expr->ctype = size_t_ctype;
 	}
 
@@ -3247,11 +3341,13 @@ static void check_constexpr_scalar_init(struct expression *orig,
 			return;
 		}
 		tmp = *orig;
+		tmp.ts_has_prov = 0;
 		if (!is_null_pointer_constant(&tmp) &&
 		    !(((sclass & TYPE_PTR) || is_nullptr_type(stype)) &&
 		      is_zero_constant(&tmp)))
 			sparse_error(orig->pos,
 				     "constexpr pointer initializer is not null");
+		expr_ts_prov_remove(&tmp);
 		return;
 	}
 
@@ -3271,7 +3367,9 @@ static void check_constexpr_scalar_init(struct expression *orig,
 			return;
 		}
 		tmp = *orig;
+		tmp.ts_has_prov = 0;
 		expand_constexpr_initializer(&tmp);
+		expr_ts_prov_remove(&tmp);
 		if (tmp.type != EXPR_VALUE) {
 			sparse_error(orig->pos,
 				     "non-constant initializer for constexpr object");
@@ -3351,7 +3449,9 @@ static void check_constexpr_scalar_init(struct expression *orig,
 			return;
 		}
 		tmp = *orig;
+		tmp.ts_has_prov = 0;
 		expand_constexpr_initializer(&tmp);
+		expr_ts_prov_remove(&tmp);
 		if (sclass & TYPE_FLOAT) {
 			long double fv;
 			if (tmp.type != EXPR_FVALUE) {
@@ -3512,7 +3612,7 @@ static int handle_initializer(struct expression **ep, int nested,
 
 String:
 	p = alloc_expression(e->pos, EXPR_STRING);
-	*p = *e;
+	expr_copy_from(p, e);
 	type = evaluate_expression(p);
 	if (ctype->bit_size != -1) {
 		struct symbol *char_type = e->wide ? wchar_ctype : &char_ctype;
@@ -3560,6 +3660,7 @@ static struct symbol *cast_to_bool(struct expression *expr)
 		expr->type = EXPR_COMPARE;
 		expr->left = old;
 		expr->right = zero;
+		expr->ts_is_bool_cast = 1;
 		return expr->ctype;
 	}
 	if (oclass & TYPE_PTR)
@@ -3570,6 +3671,7 @@ static struct symbol *cast_to_bool(struct expression *expr)
 	expr->type = EXPR_COMPARE;
 	expr->left = cast_to(old, ctype);
 	expr->right = cast_to(zero, ctype);
+	expr->ts_is_bool_cast = 1;
 
 	return expr->ctype;
 }
@@ -3664,6 +3766,7 @@ static struct symbol *evaluate_compound_literal(struct expression *expr, struct 
 	expr->op = '*';
 	expr->deref = addr;
 	expr->ctype = sym;
+	expr->ts_is_lval_deref = 1;
 	if (sym->ctype.modifiers & MOD_CONSTEXPR) {
 		struct symbol *base_type = get_base_type(sym);
 		if (is_float_type(base_type))
@@ -3820,9 +3923,30 @@ static struct symbol *evaluate_cast(struct expression *expr)
 
 	if (!(ttype->ctype.modifiers & MOD_PTRINHERIT) && tclass == TYPE_PTR &&
 	    !tas && (source->flags & CEF_ICE)) {
-		if (ttype->ctype.base_type == &void_ctype) {
+		struct symbol *csym = expr->cast_type;
+		bool has_ts_cap = false;
+
+		while (csym) {
+			if (csym->ctype.ts_cap) {
+				has_ts_cap = true;
+				break;
+			}
+			if (csym->type != SYM_NODE)
+				break;
+			csym = csym->ctype.base_type;
+		}
+		/*
+		 * A zero cast to a capability-annotated 'void *' keeps its
+		 * type only while that type matters to the thread-safety
+		 * code; otherwise it is an ordinary null pointer constant.
+		 */
+		if ((!has_ts_cap || !ts_track_provenance()) &&
+		    ttype->ctype.base_type == &void_ctype) {
 			if (is_zero_constant(source)) {
 				/* NULL */
+				if (ts_track_provenance() &&
+				    (source->type != EXPR_VALUE || source->ts_has_prov))
+					expr_ts_prov_alloc(expr)->orig_base = source;
 				expr_set_value(expr, 0);
 				expr->ctype = &null_ctype;
 				return expr->ctype;
@@ -3927,6 +4051,13 @@ static struct symbol *evaluate_call(struct expression *expr)
 				     show_ident(sym->ident));
 	}
 	expr->ctype = ctype->ctype.base_type;
+	if (ctype->ctype.ts_cap && expr->ctype && expr->ctype != &void_ctype) {
+		struct symbol *node = alloc_symbol(expr->pos, SYM_NODE);
+		node->ctype.base_type = expr->ctype;
+		node->ctype.ts_cap = ctype->ctype.ts_cap;
+		examine_symbol_type(node);
+		expr->ctype = node;
+	}
 	if (sym->type == SYM_NODE) {
 		if (evaluate_symbol_call(expr))
 			return expr->ctype;
@@ -4011,7 +4142,8 @@ static struct symbol *evaluate_offsetof(struct expression *expr)
 	}
 	if (e) {
 		struct expression *copy = __alloc_expression(0);
-		*copy = *expr;
+		copy->ts_tu_local = expr->ts_tu_local;
+		expr_copy_from(copy, expr);
 		if (e->type == EXPR_OFFSETOF)
 			e->in = ctype;
 		if (!evaluate_expression(e))
@@ -4123,7 +4255,7 @@ static struct symbol *evaluate_generic_selection(struct expression *expr)
 	}
 
 found:
-	*expr = *res;
+	expr_copy_from(expr, res);
 	return evaluate_expression(expr);
 }
 
@@ -4398,7 +4530,7 @@ static bool has_invalid_constexpr_qualifiers(struct symbol *type)
 	return false;
 }
 
-static struct symbol *evaluate_symbol(struct symbol *sym)
+struct symbol *evaluate_symbol(struct symbol *sym)
 {
 	struct symbol *base_type;
 
@@ -4837,6 +4969,11 @@ struct symbol *evaluate_statement(struct statement *stmt)
 		FOR_EACH_PTR(stmt->declaration, s) {
 			evaluate_symbol(s);
 		} END_FOR_EACH_PTR(s);
+		if (Wthread_safety_analysis) {
+			FOR_EACH_PTR(stmt->typedefs, s) {
+				examine_symbol_type(s);
+			} END_FOR_EACH_PTR(s);
+		}
 		return NULL;
 	}
 

@@ -107,6 +107,7 @@ extern void info(struct position, const char *, ...) FORMAT_ATTR(2);
 extern void warning(struct position, const char *, ...) FORMAT_ATTR(2);
 extern void sparse_error(struct position, const char *, ...) FORMAT_ATTR(2);
 extern void expression_error(struct expression *, const char *, ...) FORMAT_ATTR(2);
+extern void mute_diagnostics(bool mute);
 
 #define	ERROR_CURR_PHASE	(1 << 0)
 #define	ERROR_PREV_PHASE	(1 << 1)

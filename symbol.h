@@ -101,12 +101,17 @@ extern struct context *alloc_context(void);
 
 DECLARE_PTR_LIST(context_list, struct context);
 
+struct ts_capability;
+struct ts_raw_attr;
+struct ts_attr;
+
 struct ctype {
 	struct symbol *base_type;
 	unsigned long modifiers;
 	unsigned long alignment;
 	struct context_list *contexts;
 	struct ident *as;
+	struct ts_capability *ts_cap;
 };
 
 struct decl_state {
@@ -114,6 +119,7 @@ struct decl_state {
 	struct ident **ident;
 	struct symbol_op *mode;
 	struct expression *cleanup;
+	struct ts_raw_attr *ts_raw_attrs;
 	unsigned long f_modifiers;		// function attributes
 	unsigned long ident_modifiers;		// declarator-id C23 attributes
 	unsigned long storage_class;
@@ -209,6 +215,7 @@ struct symbol {
 			unsigned int examined : 1;
 			unsigned int expanding : 1;
 			unsigned int init_expanded : 2;
+			unsigned int ts_had_error : 1;
 			unsigned int evaluated : 1;
 			unsigned int has_flex_array : 1;
 			unsigned int string : 1;
@@ -242,6 +249,8 @@ struct symbol {
 			struct range range;
 			struct entrypoint *ep;
 			struct symbol *definition;
+			struct ts_attr *ts_attrs;
+			struct symbol *ts_parent;
 		};
 	};
 	union /* backend */ {
