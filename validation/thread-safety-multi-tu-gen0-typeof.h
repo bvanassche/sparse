@@ -1,0 +1,10 @@
+struct Gen0TypeofInc;
+typedef __typeof__(*(struct Gen0TypeofInc *)0) gen0_typeof_t;
+extern gen0_typeof_t gen0_typeof_var;
+extern gen0_typeof_t gen0_typeof_var2;
+extern gen0_typeof_t gen0_typeof_arr[2];
+typedef __typeof_unqual__(*(const struct Gen0TypeofInc *)0) gen0_typeof_unqual_t;
+extern gen0_typeof_unqual_t gen0_typeof_uvar;
+extern struct Gen0TypeofInc *gen0_typeof_p;
+typedef __typeof__(gen0_typeof_p->x) gen0_typeof_field_t;
+extern gen0_typeof_field_t gen0_typeof_fv1, gen0_typeof_fv2;

@@ -43,6 +43,7 @@
 #include "scope.h"
 #include "expression.h"
 #include "target.h"
+#include "thread-safety.h"
 
 static struct symbol_list **function_symbol_list;
 struct symbol_list *function_computed_target_list;
@@ -50,6 +51,7 @@ struct statement_list *function_computed_goto_list;
 
 static struct token *statement(struct token *token, struct statement **tree);
 static struct token *handle_attributes(struct token *token, struct decl_state *ctx);
+static bool match_attribute(struct token *token);
 static inline bool match_c23_attribute(struct token *token)
 {
 	return match_op(token, '[') && match_op(token->next, '[');
@@ -436,6 +438,41 @@ static struct symbol_op ignore_attr_op = {
 	.attribute = ignore_attribute,
 };
 
+#define TS_ATTR_OP(name, kind) \
+	static struct symbol_op ts_##name##_op = { \
+		.attribute = ts_parse_attribute, \
+		.class = kind, \
+	}
+
+TS_ATTR_OP(capability, TS_ATTR_CAPABILITY);
+TS_ATTR_OP(shared_capability, TS_ATTR_SHARED_CAPABILITY);
+TS_ATTR_OP(lockable, TS_ATTR_LOCKABLE);
+TS_ATTR_OP(scoped_lockable, TS_ATTR_SCOPED_LOCKABLE);
+TS_ATTR_OP(reentrant_capability, TS_ATTR_REENTRANT_CAPABILITY);
+TS_ATTR_OP(guarded_by, TS_ATTR_GUARDED_BY);
+TS_ATTR_OP(pt_guarded_by, TS_ATTR_PT_GUARDED_BY);
+TS_ATTR_OP(guarded_var, TS_ATTR_GUARDED_VAR);
+TS_ATTR_OP(pt_guarded_var, TS_ATTR_PT_GUARDED_VAR);
+TS_ATTR_OP(acquired_before, TS_ATTR_ACQUIRED_BEFORE);
+TS_ATTR_OP(acquired_after, TS_ATTR_ACQUIRED_AFTER);
+TS_ATTR_OP(requires_capability, TS_ATTR_REQUIRES_CAPABILITY);
+TS_ATTR_OP(requires_shared_capability, TS_ATTR_REQUIRES_SHARED_CAPABILITY);
+TS_ATTR_OP(acquire_capability, TS_ATTR_ACQUIRE_CAPABILITY);
+TS_ATTR_OP(acquire_shared_capability, TS_ATTR_ACQUIRE_SHARED_CAPABILITY);
+TS_ATTR_OP(release_capability, TS_ATTR_RELEASE_CAPABILITY);
+TS_ATTR_OP(release_shared_capability, TS_ATTR_RELEASE_SHARED_CAPABILITY);
+TS_ATTR_OP(release_generic_capability, TS_ATTR_RELEASE_GENERIC_CAPABILITY);
+TS_ATTR_OP(try_acquire_capability, TS_ATTR_TRY_ACQUIRE_CAPABILITY);
+TS_ATTR_OP(try_acquire_shared_capability, TS_ATTR_TRY_ACQUIRE_SHARED_CAPABILITY);
+TS_ATTR_OP(try_acquire_capability_range, TS_ATTR_TRY_ACQUIRE_CAPABILITY_RANGE);
+TS_ATTR_OP(try_acquire_shared_capability_range, TS_ATTR_TRY_ACQUIRE_SHARED_CAPABILITY_RANGE);
+TS_ATTR_OP(assert_capability, TS_ATTR_ASSERT_CAPABILITY);
+TS_ATTR_OP(assert_shared_capability, TS_ATTR_ASSERT_SHARED_CAPABILITY);
+TS_ATTR_OP(locks_excluded, TS_ATTR_LOCKS_EXCLUDED);
+TS_ATTR_OP(lock_returned, TS_ATTR_LOCK_RETURNED);
+TS_ATTR_OP(no_thread_safety_analysis, TS_ATTR_NO_THREAD_SAFETY_ANALYSIS);
+#undef TS_ATTR_OP
+
 static struct symbol_op mode_QI_op = {
 	.type = KW_MODE,
 	.to_mode = to_QI_mode
@@ -604,6 +641,44 @@ static struct init_keyword {
 	D("unsequenced",	&attr_fun_op,		.mods = MOD_FCONST),
 	D("reproducible",	&attr_fun_op,		.mods = MOD_PURE),
 
+	/* Thread-safety attributes */
+	D("capability",				&ts_capability_op),
+	D("shared_capability",			&ts_shared_capability_op),
+	D("lockable",				&ts_lockable_op),
+	D("scoped_lockable",			&ts_scoped_lockable_op),
+	D("reentrant_capability",		&ts_reentrant_capability_op),
+	D("guarded_by",				&ts_guarded_by_op),
+	D("pt_guarded_by",			&ts_pt_guarded_by_op),
+	D("guarded_var",			&ts_guarded_var_op),
+	D("pt_guarded_var",			&ts_pt_guarded_var_op),
+	D("acquired_before",			&ts_acquired_before_op),
+	D("acquired_after",			&ts_acquired_after_op),
+	D("requires_capability",		&ts_requires_capability_op),
+	D("requires_shared_capability",		&ts_requires_shared_capability_op),
+	D("exclusive_locks_required",		&ts_requires_capability_op),
+	D("shared_locks_required",		&ts_requires_shared_capability_op),
+	D("acquire_capability",			&ts_acquire_capability_op),
+	D("acquire_shared_capability",		&ts_acquire_shared_capability_op),
+	D("exclusive_lock_function",		&ts_acquire_capability_op),
+	D("shared_lock_function",		&ts_acquire_shared_capability_op),
+	D("release_capability",			&ts_release_capability_op),
+	D("release_shared_capability",		&ts_release_shared_capability_op),
+	D("release_generic_capability",		&ts_release_generic_capability_op),
+	D("unlock_function",			&ts_release_generic_capability_op),
+	D("try_acquire_capability",		&ts_try_acquire_capability_op),
+	D("try_acquire_shared_capability",	&ts_try_acquire_shared_capability_op),
+	D("exclusive_trylock_function",		&ts_try_acquire_capability_op),
+	D("shared_trylock_function",		&ts_try_acquire_shared_capability_op),
+	D("try_acquire_capability_range",	&ts_try_acquire_capability_range_op),
+	D("try_acquire_shared_capability_range",&ts_try_acquire_shared_capability_range_op),
+	D("assert_capability",			&ts_assert_capability_op),
+	D("assert_shared_capability",		&ts_assert_shared_capability_op),
+	D("assert_exclusive_lock",		&ts_assert_capability_op),
+	D("assert_shared_lock",			&ts_assert_shared_capability_op),
+	D("locks_excluded",			&ts_locks_excluded_op),
+	D("lock_returned",			&ts_lock_returned_op),
+	D("no_thread_safety_analysis",		&ts_no_thread_safety_analysis_op),
+
 	/* Modes */
 	D("mode",		&mode_op),
 	D("QI",			&mode_QI_op),
@@ -703,6 +778,21 @@ static struct token *skip_to(struct token *token, int op)
 }
 
 static struct token bad_token = { .pos.type = TOKEN_BAD };
+
+/*
+ * expect() records where to resume in bad_token.next. Parsing a detached
+ * token list (e.g. saved attribute arguments) must not clobber that.
+ */
+struct token *save_bad_token_next(void)
+{
+	return bad_token.next;
+}
+
+void restore_bad_token_next(struct token *next)
+{
+	bad_token.next = next;
+}
+
 struct token *expect(struct token *token, int op, const char *where)
 {
 	if (!match_op(token, op)) {
@@ -772,9 +862,11 @@ static struct symbol * alloc_indirect_symbol(struct position pos, struct ctype *
 
 	sym->ctype.base_type = ctype->base_type;
 	sym->ctype.modifiers = ctype->modifiers;
+	sym->ctype.ts_cap = ctype->ts_cap;
 
 	ctype->base_type = sym;
 	ctype->modifiers = 0;
+	ctype->ts_cap = NULL;
 	return sym;
 }
 
@@ -879,6 +971,7 @@ static struct token *struct_union_enum_specifier(enum type type,
 					token->pos,
 					"'enum' declared both with and without fixed underlying type");
 			} else {
+				ts_save_gen0_record_state(sym);
 				sym->fixed_type = 1;
 				sym->ctype.base_type = underlying;
 				sym->ctype.modifiers |=
@@ -893,6 +986,8 @@ static struct token *struct_union_enum_specifier(enum type type,
 				sym->rank = underlying->rank;
 			}
 			token = handle_attributes(token, &attr);
+			if (attr.packed || attr.has_aligned)
+				ts_save_gen0_record_state(sym);
 			sym->packed |= attr.packed;
 			sym->has_aligned |= attr.has_aligned;
 			if (!match_op(token, '{')) {
@@ -908,16 +1003,27 @@ static struct token *struct_union_enum_specifier(enum type type,
 
 		if (!match_op(token, '{')) {
 			if (attr.designated_init) {
-				if (sym->type == SYM_STRUCT)
+				if (sym->type == SYM_STRUCT) {
+					ts_save_gen0_record_state(sym);
 					sym->designated_init = 1;
-				else
+				} else {
 					warning(token->pos, "attribute designated_init applied to non-structure type");
+				}
 			}
 			if (attr.transparent_union) {
-				if (sym->type == SYM_UNION)
+				if (sym->type == SYM_UNION) {
+					ts_save_gen0_record_state(sym);
 					sym->transparent_union = 1;
-				else
+				} else {
 					warning(token->pos, "attribute __transparent_union__ applied to non-union type");
+				}
+			}
+			if (attr.ts_raw_attrs) {
+				if (sym->defined)
+					ts_warn_post_def_record_attrs(attr.ts_raw_attrs);
+				else
+					ts_attach_record_attrs(sym, attr.ts_raw_attrs, false);
+				attr.ts_raw_attrs = NULL;
 			}
 			return token;
 		}
@@ -927,6 +1033,7 @@ static struct token *struct_union_enum_specifier(enum type type,
 		// the same thing, and (3) it's easier.
 		if (sym->symbol_list)
 			error_die(token->pos, "redefinition of %s", show_typename (sym));
+		ts_save_gen0_record_state(sym);
 		sym->pos = *repos;
 
 		// Mark the structure as needing re-examination
@@ -964,6 +1071,7 @@ static struct token *struct_union_enum_specifier(enum type type,
 			sym->rank = underlying->rank;
 			token = handle_attributes(token, &attr);
 			if (!match_op(token, '{')) {
+				ts_free_raw_attrs(attr.ts_raw_attrs);
 				sparse_error(
 					token->pos,
 					"expected '{' after enum type specifier");
@@ -971,19 +1079,64 @@ static struct token *struct_union_enum_specifier(enum type type,
 			}
 		}
 	} else {
+		ts_free_raw_attrs(attr.ts_raw_attrs);
 		sparse_error(token->pos, "expected declaration");
 		ctx->ctype.base_type = &bad_ctype;
 		return token;
 	}
 
-	sym->packed |= attr.packed;
-	sym->has_aligned |= attr.has_aligned;
-	token = parse(token->next, sym);
-	token = expect(token, '}', "at end of specifier");
-	sym->defined = 1;
-	sym->examined = 0;
-	attr.ctype.base_type = sym;
-	token = handle_attributes(token, &attr);
+	{
+		bool is_record = (sym->type == SYM_STRUCT || sym->type == SYM_UNION);
+		bool had_lead_cap = false;
+
+		sym->packed |= attr.packed;
+		sym->has_aligned |= attr.has_aligned;
+		if (attr.ts_raw_attrs) {
+			had_lead_cap = ts_attach_record_attrs(sym, attr.ts_raw_attrs, false);
+			attr.ts_raw_attrs = NULL;
+		}
+		if (is_record)
+			ts_push_struct_scope(sym);
+		token = parse(token->next, sym);
+		token = expect(token, '}', "at end of specifier");
+		sym->defined = 1;
+		sym->examined = 0;
+		attr.ctype.base_type = sym;
+		while (match_attribute(token) || match_c23_attribute(token)) {
+			if (match_attribute(token)) {
+				token = attribute_specifier(token->next, NULL, &attr);
+			} else {
+				struct decl_state c23_attr = {};
+				token = c23_attribute_specifier(token, &c23_attr);
+				if (c23_attr.ts_raw_attrs) {
+					if (is_record)
+						ts_warn_ignored_record_attrs(sym, c23_attr.ts_raw_attrs);
+					else
+						ts_attach_record_attrs(sym, c23_attr.ts_raw_attrs, false);
+					c23_attr.ts_raw_attrs = NULL;
+				}
+				c23_attr.ctype.modifiers &= ~MOD_DECLARE;
+				apply_ctype(token->pos, &attr.ctype, &c23_attr.ctype);
+				attr.packed |= c23_attr.packed;
+				attr.has_aligned |= c23_attr.has_aligned;
+				if (c23_attr.explicit_alignment > attr.explicit_alignment)
+					attr.explicit_alignment = c23_attr.explicit_alignment;
+				attr.designated_init |= c23_attr.designated_init;
+				attr.transparent_union |= c23_attr.transparent_union;
+				if (c23_attr.mode && !attr.mode)
+					attr.mode = c23_attr.mode;
+			}
+		}
+		if (attr.ts_raw_attrs) {
+			ts_attach_record_attrs(sym, attr.ts_raw_attrs,
+					       had_lead_cap ||
+					       (sym->ctype.ts_cap &&
+						sym->ctype.ts_cap->has_capability));
+			attr.ts_raw_attrs = NULL;
+		}
+		if (is_record)
+			ts_pop_struct_scope(sym);
+	}
 	apply_ctype(token->pos, &sym->ctype, &attr.ctype);
 	sym->packed |= attr.packed;
 	sym->has_aligned |= attr.has_aligned;
@@ -1037,8 +1190,7 @@ static struct token *struct_union_enum_specifier(enum type type,
 static struct token *parse_struct_declaration(struct token *token, struct symbol *sym)
 {
 	struct symbol *field, *last = NULL;
-	struct token *res;
-	res = struct_declaration_list(token, &sym->symbol_list);
+	struct token *res = struct_declaration_list(token, &sym->symbol_list);
 	FOR_EACH_PTR(sym->symbol_list, field) {
 		if (!field->ident) {
 			struct symbol *base = field->ctype.base_type;
@@ -1165,6 +1317,10 @@ static struct token *parse_enum_declaration(struct token *token, struct symbol *
 
 		// FIXME: only 'deprecated' should be accepted
 		next = handle_attributes(next, &ctx);
+		if (ctx.ts_raw_attrs) {
+			ts_attach_record_attrs(NULL, ctx.ts_raw_attrs, false);
+			ctx.ts_raw_attrs = NULL;
+		}
 
 		if (match_op(next, '=')) {
 			next = constant_expression(next->next, &expr);
@@ -1777,9 +1933,16 @@ static struct token *attribute_specifier(struct token *token, struct symbol *sym
 
 	while (token_type(token) == TOKEN_IDENT) {
 		struct symbol *attr = lookup_keyword(token->ident, NS_KEYWORD);
-		if (attr && attr->op->attribute)
-			token = attr->op->attribute(token->next, attr, ctx);
-		else
+		if (attr && attr->op->attribute) {
+			if (attr->op->attribute == ts_parse_attribute) {
+				struct position saved_pos = ts_attr_pos;
+				ts_attr_pos = token->pos;
+				token = attr->op->attribute(token->next, attr, ctx);
+				ts_attr_pos = saved_pos;
+			} else {
+				token = attr->op->attribute(token->next, attr, ctx);
+			}
+		} else
 			token = recover_unknown_attribute(token);
 
 		if (!match_op(token, ','))
@@ -1906,6 +2069,10 @@ static void apply_ctype(struct position pos, struct ctype *dst, struct ctype *sr
 	/* Address space */
 	if (src->as)
 		dst->as = src->as;
+
+	/* Thread-safety capability */
+	if (src->ts_cap)
+		dst->ts_cap = src->ts_cap;
 }
 
 static void specifier_conflict(struct position pos, int what, struct ident *new)
@@ -1959,11 +2126,35 @@ struct symbol *ctype_integer(int size, int want_unsigned)
 	return types[want_unsigned ? CUInt : CInt][size];
 }
 
+static struct token *parse_c23_type_attributes(struct token *token,
+					       struct decl_state *ctx)
+{
+	struct ts_raw_attr **tail = &ctx->ts_raw_attrs;
+
+	while (*tail)
+		tail = &(*tail)->next;
+	token = c23_attribute_specifier(token, ctx);
+	if (*tail) {
+		struct ts_raw_attr *added = *tail;
+		*tail = NULL;
+		ts_warn_ignored_attrs(added);
+	}
+	return token;
+}
+
 static struct token *handle_qualifiers(struct token *t, struct decl_state *ctx)
 {
 	while (token_type(t) == TOKEN_IDENT || match_c23_attribute(t)) {
 		if (match_c23_attribute(t)) {
+			struct ts_raw_attr **tail = &ctx->ts_raw_attrs;
+			while (*tail)
+				tail = &(*tail)->next;
 			t = c23_attribute_specifier(t, ctx);
+			if (*tail) {
+				struct ts_raw_attr *added = *tail;
+				*tail = NULL;
+				ts_warn_ignored_attrs(added);
+			}
 			continue;
 		}
 		struct symbol *s = lookup_keyword(t->ident, NS_TYPEDEF);
@@ -1986,7 +2177,10 @@ static struct token *declaration_specifiers(struct token *token, struct decl_sta
 
 	while (token_type(token) == TOKEN_IDENT || match_c23_attribute(token)) {
 		if (match_c23_attribute(token)) {
-			token = c23_attribute_specifier(token, ctx);
+			if (seen)
+				token = parse_c23_type_attributes(token, ctx);
+			else
+				token = c23_attribute_specifier(token, ctx);
 			continue;
 		}
 		struct symbol *s = lookup_symbol(token->ident,
@@ -2252,7 +2446,8 @@ static struct token *c23_attribute_specifier(struct token *token,
 		    prefix == &__gnu___ident) {
 			struct symbol *attr =
 				lookup_keyword(attr_ident, NS_KEYWORD);
-			if (attr && attr->op && attr->op->attribute)
+			if (attr && attr->op && attr->op->attribute &&
+			    attr->op->attribute != ts_parse_attribute)
 				token = attr->op->attribute(token, attr, ctx);
 			else {
 				if (Wunknown_attribute)
@@ -2261,8 +2456,20 @@ static struct token *c23_attribute_specifier(struct token *token,
 						show_ident(attr_ident));
 				token = skip_parens(token);
 			}
+		} else if (!strcmp(show_ident(prefix), "clang") ||
+			   !strcmp(show_ident(prefix), "__clang__")) {
+			struct symbol *attr =
+				lookup_keyword(attr_ident, NS_KEYWORD);
+			if (attr && attr->op &&
+			    attr->op->attribute == ts_parse_attribute) {
+				struct position saved_pos = ts_attr_pos;
+				ts_attr_pos = id_tok->pos;
+				token = attr->op->attribute(token, attr, ctx);
+				ts_attr_pos = saved_pos;
+			} else
+				token = skip_parens(token);
 		} else {
-			/* Other vendor prefixes (e.g. clang::...): ignore */
+			/* Other vendor prefixes: ignore */
 			token = skip_parens(token);
 		}
 
@@ -2312,6 +2519,27 @@ static struct token *handle_attributes(struct token *token, struct decl_state *c
 			token = attribute_specifier(token->next, NULL, ctx);
 		else
 			token = c23_attribute_specifier(token, ctx);
+	}
+	return token;
+}
+
+static struct token *handle_nested_decl_attributes(struct token *token,
+						   struct decl_state *ctx)
+{
+	while (match_attribute(token) || match_c23_attribute(token)) {
+		if (match_attribute(token)) {
+			token = attribute_specifier(token->next, NULL, ctx);
+		} else {
+			struct ts_raw_attr *prev_ts = ctx->ts_raw_attrs;
+			struct position attr_pos = token->pos;
+			ctx->ts_raw_attrs = NULL;
+			token = c23_attribute_specifier(token, ctx);
+			if (ctx->ts_raw_attrs) {
+				sparse_error(attr_pos, "an attribute list cannot appear here");
+				ts_free_raw_attrs(ctx->ts_raw_attrs);
+			}
+			ctx->ts_raw_attrs = prev_ts;
+		}
 	}
 	return token;
 }
@@ -2419,13 +2647,14 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 				ctx->ctype.alignment = attr.ctype.alignment;
 			attr.ctype.modifiers &= ~MOD_DECLARE;
 			apply_ctype(token->pos, &ctx->ctype, &attr.ctype);
+			ts_append_raw_attrs(&ctx->ts_raw_attrs, attr.ts_raw_attrs);
 		}
 	} else if (match_op(token, '(') &&
 	    is_nested(token, &next, ctx->prefer_abstract)) {
 		struct symbol *base_type = ctype->base_type;
 		unsigned int saved_td_align = ctx->typedef_alignment;
 		if (token->next != next)
-			next = handle_attributes(token->next, ctx);
+			next = handle_nested_decl_attributes(token->next, ctx);
 		token = declarator(next, ctx);
 		token = expect(token, ')', "in nested declarator");
 		while (ctype->base_type != base_type)
@@ -2462,6 +2691,7 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 			token = handle_attributes(token, &attr);
 			ctype->modifiers |= attr.f_modifiers;
 			apply_ctype(token->pos, ctype, &attr.ctype);
+			ts_append_raw_attrs(&ctx->ts_raw_attrs, attr.ts_raw_attrs);
 		}
 		return token;
 	}
@@ -2475,8 +2705,18 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 		array->endpos = token->pos;
 		ctype = &array->ctype;
 		saw_array = true;
-		if (match_c23_attribute(token))
-			token = handle_attributes(token, ctx);
+		if (match_c23_attribute(token)) {
+			struct ts_raw_attr **tail = &ctx->ts_raw_attrs;
+			while (*tail)
+				tail = &(*tail)->next;
+			while (match_c23_attribute(token))
+				token = c23_attribute_specifier(token, ctx);
+			if (*tail) {
+				struct ts_raw_attr *added = *tail;
+				*tail = NULL;
+				ts_warn_ignored_attrs(added);
+			}
+		}
 	}
 	if (saw_array && ctx->typedef_alignment > ctype->alignment)
 		ctype->alignment = ctx->typedef_alignment;
@@ -2491,10 +2731,12 @@ static struct token *pointer(struct token *token, struct decl_state *ctx)
 		ptr->ctype.base_type = ctx->ctype.base_type;
 		ptr->ctype.as = ctx->ctype.as;
 		ptr->ctype.contexts = ctx->ctype.contexts;
+		ptr->ctype.ts_cap = ctx->ctype.ts_cap;
 		ctx->ctype.modifiers = 0;
 		ctx->ctype.base_type = ptr;
 		ctx->ctype.as = NULL;
 		ctx->ctype.contexts = NULL;
+		ctx->ctype.ts_cap = NULL;
 		ctx->ctype.alignment = 0;
 		ctx->explicit_alignment = 0;
 		ctx->typedef_alignment = 0;
@@ -2570,16 +2812,38 @@ static void apply_fn_ptr_modifiers(struct symbol *decl, unsigned long f_modifier
 	f_modifiers |= decl->ctype.modifiers & MOD_FUN_ATTR;
 	if (!f_modifiers)
 		return;
+	/* Find the innermost pointer, e.g. for 'void (**fpp)(void)'. */
 	base = decl->ctype.base_type;
+	while (base && base->type == SYM_PTR && base->ctype.base_type &&
+	       base->ctype.base_type->type == SYM_PTR)
+		base = base->ctype.base_type;
 	if (base && base->type == SYM_PTR &&
 	    base->ctype.base_type && base->ctype.base_type->type == SYM_FN)
 		base->ctype.modifiers |= f_modifiers;
 }
 
-static struct token *declaration_list(struct token *token, struct symbol_list **list)
+static bool decl_has_direct_fn_params(struct symbol *decl,
+				      struct symbol *spec_base)
+{
+	struct symbol *t = decl ? decl->ctype.base_type : NULL;
+
+	if (!t || t == spec_base)
+		return false;
+	if (t->type == SYM_FN)
+		return true;
+	if (t->type == SYM_PTR) {
+		t = t->ctype.base_type;
+		return t && t != spec_base && t->type == SYM_FN;
+	}
+	return false;
+}
+
+static struct token *declaration_list(struct token *token, struct symbol_list **list,
+				      bool is_kr_param)
 {
 	struct decl_state ctx = {.prefer_abstract = 0};
 	struct ctype saved;
+	struct ts_raw_attr *saved_ts_raw;
 	unsigned long mod, saved_f_modifiers;
 	unsigned int saved_explicit_alignment, saved_td_align;
 	unsigned char saved_packed;
@@ -2590,6 +2854,7 @@ static struct token *declaration_list(struct token *token, struct symbol_list **
 			     "'enum' underlying type may not be specified here");
 	mod = decl_modifiers(&ctx);
 	saved = ctx.ctype;
+	saved_ts_raw = ctx.ts_raw_attrs;
 	saved_packed = ctx.packed;
 	saved_explicit_alignment = ctx.explicit_alignment;
 	saved_td_align = ctx.typedef_alignment;
@@ -2597,6 +2862,7 @@ static struct token *declaration_list(struct token *token, struct symbol_list **
 	for (;;) {
 		struct symbol *decl = alloc_symbol(token->pos, SYM_NODE);
 		ctx.cleanup = NULL;
+		ctx.ts_raw_attrs = ts_clone_raw_attrs(saved_ts_raw);
 		ctx.ident_modifiers = 0;
 		ctx.packed = saved_packed;
 		ctx.explicit_alignment = saved_explicit_alignment;
@@ -2620,6 +2886,19 @@ static struct token *declaration_list(struct token *token, struct symbol_list **
 		decl->explicit_alignment = ctx.explicit_alignment;
 		apply_fn_ptr_modifiers(decl, ctx.f_modifiers);
 		decl->endpos = token->pos;
+		if (is_kr_param)
+			ts_attach_param_attrs(decl, NULL, ctx.ts_raw_attrs,
+					      decl_has_direct_fn_params(decl, saved.base_type));
+		else if (!decl->ident && ctx.ts_raw_attrs &&
+			 decl->ctype.base_type &&
+			 (decl->ctype.base_type->type == SYM_STRUCT ||
+			  decl->ctype.base_type->type == SYM_UNION) &&
+			 decl->ctype.base_type->ident)
+			ts_warn_ignored_record_attrs(decl->ctype.base_type,
+						     ctx.ts_raw_attrs);
+		else
+			ts_attach_field_attrs(decl, NULL, ctx.ts_raw_attrs,
+					      decl_has_direct_fn_params(decl, saved.base_type));
 		if (ctx.has_auto) {
 			sparse_error(
 				decl->pos,
@@ -2644,6 +2923,7 @@ static struct token *declaration_list(struct token *token, struct symbol_list **
 		token = token->next;
 		ctx.ctype = saved;
 	}
+	ts_free_raw_attrs(saved_ts_raw);
 	return token;
 }
 
@@ -2657,7 +2937,7 @@ static struct token *struct_declaration_list(struct token *token, struct symbol_
 			continue;
 		}
 		if (!match_op(token, ';'))
-			token = declaration_list(token, list);
+			token = declaration_list(token, list, false);
 		if (!match_op(token, ';')) {
 			sparse_error(token->pos, "expected ; at end of declaration");
 			break;
@@ -2675,6 +2955,7 @@ static struct token *parameter_declaration(struct token *token, struct symbol *s
 	if (ctx.opaque_fixed_enum)
 		sparse_error(ctx.opaque_fixed_enum_pos,
 			     "'enum' underlying type may not be specified here");
+	struct symbol *spec_base = ctx.ctype.base_type;
 	ctx.ident = &sym->ident;
 	token = declarator(token, &ctx);
 	token = handle_attributes(token, &ctx);
@@ -2687,6 +2968,8 @@ static struct token *parameter_declaration(struct token *token, struct symbol *s
 	apply_fn_ptr_modifiers(sym, ctx.f_modifiers);
 	sym->endpos = token->pos;
 	sym->forced_arg = ctx.forced;
+	ts_attach_param_attrs(sym, NULL, ctx.ts_raw_attrs,
+			      decl_has_direct_fn_params(sym, spec_base));
 	if (ctx.cleanup)
 		sparse_error(sym->pos, "cleanup attribute may only be applied to local variables");
 	if (ctx.has_auto || ctx.autotype) {
@@ -2774,6 +3057,7 @@ struct token *typename(struct token *token, struct symbol **p, int *forced)
 		apply_fn_ptr_modifiers(sym, ctx.f_modifiers);
 	if (forced)
 		*forced = ctx.forced;
+	ts_warn_ignored_attrs(ctx.ts_raw_attrs);
 	return token;
 }
 
@@ -3228,6 +3512,7 @@ static struct token *handle_label_attributes(struct token *token, struct symbol 
 
 	token = handle_attributes(token, &ctx);
 	label->label_modifiers |= ctx.ctype.modifiers;
+	ts_warn_ignored_attrs(ctx.ts_raw_attrs);
 	return token;
 }
 
@@ -3257,8 +3542,11 @@ static struct token *parse_one_label(struct token *token,
 
 	*stmtp = NULL;
 	*is_case = false;
-	if (match_c23_attribute(token))
+	if (match_c23_attribute(token)) {
 		token = handle_attributes(token, &attr_state);
+		ts_warn_ignored_attrs(attr_state.ts_raw_attrs);
+		attr_state.ts_raw_attrs = NULL;
+	}
 
 	if (token->ident == &case_ident) {
 		stmt = alloc_statement(token->pos, STMT_CASE);
@@ -3304,6 +3592,10 @@ static struct token *parse_one_label(struct token *token,
 	}
 }
 
+static struct token *external_declaration_list(struct token *token,
+		struct symbol_list **list, struct symbol_list **td_list,
+		validate_decl_t validate_decl);
+
 static struct token *statement(struct token *token, struct statement **tree)
 {
 	struct statement *stmt;
@@ -3334,12 +3626,14 @@ static struct token *statement(struct token *token, struct statement **tree)
 			stmt = alloc_statement(token->pos, STMT_DECLARATION);
 			*tree = stmt;
 			start_block_scope();
-			token = external_declaration(token, &stmt->declaration, NULL);
+			token = external_declaration_list(token, &stmt->declaration,
+							  &stmt->typedefs, NULL);
 			end_block_scope();
 			return token;
 		}
 		struct decl_state attr_state = {};
 		token = handle_attributes(token, &attr_state);
+		ts_warn_ignored_attrs(attr_state.ts_raw_attrs);
 		if (match_op(token, ';')) {
 			stmt = alloc_statement(token->pos, STMT_NONE);
 			*tree = stmt;
@@ -3372,7 +3666,8 @@ static struct token *statement(struct token *token, struct statement **tree)
 		sparse_error(token->pos, "declaration is not a statement");
 		stmt->type = STMT_DECLARATION;
 		start_block_scope();
-		token = external_declaration(token, &stmt->declaration, NULL);
+		token = external_declaration_list(token, &stmt->declaration,
+						  &stmt->typedefs, NULL);
 		end_block_scope();
 		return token;
 	}
@@ -3471,7 +3766,8 @@ static struct token * statement_list(struct token *token, struct statement_list 
 				seen_statement = 0;
 			}
 			stmt = alloc_statement(token->pos, STMT_DECLARATION);
-			token = external_declaration(token, &stmt->declaration, NULL);
+			token = external_declaration_list(token, &stmt->declaration,
+							  &stmt->typedefs, NULL);
 		} else {
 			seen_statement = Wdeclarationafterstatement;
 			token = statement(token, &stmt);
@@ -3508,6 +3804,7 @@ static struct token *parameter_type_list(struct token *token, struct symbol *fn)
 	if (match_op(token, ')'))
 		return token;
 
+	ts_push_param_scope(fn);
 	for (;;) {
 		struct symbol *sym;
 
@@ -3532,6 +3829,7 @@ static struct token *parameter_type_list(struct token *token, struct symbol *fn)
 			break;
 		token = token->next;
 	}
+	ts_pop_param_scope(fn);
 	return token;
 }
 
@@ -3731,6 +4029,8 @@ static struct token *parse_function_body(struct token *token, struct symbol *dec
 
 	if (!(decl->ctype.modifiers & MOD_INLINE))
 		add_symbol(list, decl);
+	else if (Wthread_safety_analysis)
+		ts_register_inline_fn(decl);
 	check_declaration(decl);
 	decl->definition = decl;
 	prev = decl->same_symbol;
@@ -3755,9 +4055,12 @@ static struct token *parse_function_body(struct token *token, struct symbol *dec
 			} END_FOR_EACH_PTR(stmt);
 		}
 	}
-	if (match_op(token, '}'))
+	bool closed = match_op(token, '}');
+	if (closed)
 		decl->endpos = token->pos;
-	return expect(token, '}', "at end of function");
+	token = expect(token, '}', "at end of function");
+	decl->ts_had_error |= !closed || (has_error != 0) || ts_has_tu_error();
+	return token;
 }
 
 static void promote_k_r_types(struct symbol *arg)
@@ -3770,7 +4073,8 @@ static void promote_k_r_types(struct symbol *arg)
 
 static void apply_k_r_types(struct symbol_list *argtypes, struct symbol *fn)
 {
-	struct symbol_list *real_args = fn->ctype.base_type->arguments;
+	struct symbol *fn_type = fn->ctype.base_type;
+	struct symbol_list *real_args = fn_type->arguments;
 	struct symbol *arg;
 
 	FOR_EACH_PTR(real_args, arg) {
@@ -3794,6 +4098,19 @@ match:
 		promote_k_r_types(type);
 
 		arg->ctype = type->ctype;
+		arg->ts_parent = fn_type;
+	} END_FOR_EACH_PTR(arg);
+
+	ts_pop_param_scope(fn_type);
+
+	FOR_EACH_PTR(real_args, arg) {
+		struct symbol *type;
+		FOR_EACH_PTR(argtypes, type) {
+			if (type->ident == arg->ident) {
+				arg->ts_attrs = type->ts_attrs;
+				break;
+			}
+		} END_FOR_EACH_PTR(type);
 	} END_FOR_EACH_PTR(arg);
 
 	FOR_EACH_PTR(argtypes, arg) {
@@ -3804,7 +4121,8 @@ match:
 }
 
 static struct token *parse_k_r_arguments(struct token *token, struct symbol *decl,
-	struct symbol_list **list)
+	struct symbol_list **list, struct ts_raw_attr *ts_raw_attrs,
+	bool has_direct_params)
 {
 	struct symbol_list *args = NULL;
 
@@ -3814,8 +4132,9 @@ static struct token *parse_k_r_arguments(struct token *token, struct symbol *dec
 	else if (Wold_style_definition)
 		warning(token->pos, "non-ANSI definition of function '%s'", show_ident(decl->ident));
 
+	ts_push_kr_param_scope(decl->ctype.base_type);
 	do {
-		token = declaration_list(token, &args);
+		token = declaration_list(token, &args, true);
 		if (!match_op(token, ';')) {
 			sparse_error(token->pos, "expected ';' at end of parameter declaration");
 			break;
@@ -3824,6 +4143,7 @@ static struct token *parse_k_r_arguments(struct token *token, struct symbol *dec
 	} while (lookup_type(token));
 
 	apply_k_r_types(args, decl);
+	ts_attach_decl_attrs(decl, false, ts_raw_attrs, has_direct_params);
 
 	if (!match_op(token, '{')) {
 		sparse_error(token->pos, "expected function body");
@@ -3848,7 +4168,8 @@ static struct token *toplevel_asm_declaration(struct token *token, struct symbol
 	return token;
 }
 
-struct token *external_declaration(struct token *token, struct symbol_list **list,
+static struct token *external_declaration_list(struct token *token,
+		struct symbol_list **list, struct symbol_list **td_list,
 		validate_decl_t validate_decl)
 {
 	struct ident *ident = NULL;
@@ -3856,6 +4177,7 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 	struct decl_state ctx = { .ident = &ident };
 	struct ctype saved;
 	struct expression *saved_cleanup;
+	struct ts_raw_attr *saved_ts_raw;
 	struct symbol *base_type;
 	unsigned long mod, saved_f_modifiers;
 	unsigned int saved_explicit_alignment, saved_td_align;
@@ -3889,6 +4211,17 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 			sparse_error(token->pos,
 				     "constexpr in empty declaration");
 		apply_modifiers(token->pos, &ctx);
+		if (ctx.ts_raw_attrs) {
+			if (ctx.ctype.base_type &&
+			    (ctx.ctype.base_type->type == SYM_STRUCT ||
+			     ctx.ctype.base_type->type == SYM_UNION))
+				ts_warn_ignored_record_attrs(ctx.ctype.base_type,
+							     ctx.ts_raw_attrs);
+			else
+				ts_attach_record_attrs(ctx.ctype.base_type,
+						       ctx.ts_raw_attrs, false);
+			ctx.ts_raw_attrs = NULL;
+		}
 		return token->next;
 	}
 	if (ctx.opaque_fixed_enum)
@@ -3901,6 +4234,8 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 	saved_f_modifiers = ctx.f_modifiers;
 	saved = ctx.ctype;
 	saved_cleanup = ctx.cleanup;
+	saved_ts_raw = ctx.ts_raw_attrs;
+	ctx.ts_raw_attrs = ts_clone_raw_attrs(saved_ts_raw);
 	token = declarator(token, &ctx);
 	token = handle_asm_name(token, &ctx);
 	token = handle_attributes(token, &ctx);
@@ -3920,6 +4255,8 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 
 	/* Just a type declaration? */
 	if (!ident) {
+		ts_free_raw_attrs(ctx.ts_raw_attrs);
+		ts_free_raw_attrs(saved_ts_raw);
 		warning(token->pos, "missing identifier in declaration");
 		return expect(token, ';', "at the end of type declaration");
 	}
@@ -3931,7 +4268,14 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 	if (is_typedef)
 		decl->ctype.modifiers |= MOD_USERTYPE;
 
+	bool has_direct_params = decl_has_direct_fn_params(decl, saved.base_type);
+
+	decl->ident = ident;
 	base_type = decl->ctype.base_type;
+	if (!(!is_typedef && base_type && base_type->type == SYM_FN && lookup_type(token))) {
+		ts_attach_decl_attrs(decl, is_typedef, ctx.ts_raw_attrs, has_direct_params);
+		ctx.ts_raw_attrs = NULL;
+	}
 	if (ctx.is_constexpr && !is_typedef &&
 	    (!base_type || base_type->type != SYM_FN))
 		apply_constexpr_const(decl);
@@ -3946,6 +4290,12 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 		bind_symbol(decl, ident, is_typedef ? NS_TYPEDEF: NS_SYMBOL);
 
 	if (is_typedef) {
+		/*
+		 * Keep function attributes such as noreturn that follow the
+		 * declarator of a function type typedef.
+		 */
+		if (base_type && base_type->type == SYM_FN)
+			decl->ctype.modifiers |= ctx.f_modifiers;
 		if (base_type && !base_type->ident) {
 			switch (base_type->type) {
 			case SYM_STRUCT:
@@ -3994,9 +4344,14 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 					     "function '%s' cannot be thread-local",
 					     show_ident(decl->ident));
 		}
-		if (lookup_type(token))
-			return parse_k_r_arguments(token, decl, list);
+		if (lookup_type(token)) {
+			struct ts_raw_attr *kr_ts = ctx.ts_raw_attrs;
+			ctx.ts_raw_attrs = NULL;
+			ts_free_raw_attrs(saved_ts_raw);
+			return parse_k_r_arguments(token, decl, list, kr_ts, has_direct_params);
+		}
 		if (match_op(token, '{')) {
+			ts_free_raw_attrs(saved_ts_raw);
 			if (standard >= STANDARD_C23 && base_type->kr_args)
 				sparse_error(decl->pos,
 					     "old-style function definition is invalid in C23");
@@ -4051,9 +4406,13 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 				add_symbol(list, decl);
 				fn_local_symbol(decl);
 			}
-		} else if (decl->cleanup) {
-			sparse_error(decl->pos, "cleanup attribute may only be applied to local variables");
-			decl->cleanup = NULL;
+		} else {
+			if (td_list)
+				add_symbol(td_list, decl);
+			if (decl->cleanup) {
+				sparse_error(decl->pos, "cleanup attribute may only be applied to local variables");
+				decl->cleanup = NULL;
+			}
 		}
 		check_declaration(decl);
 		if (decl->same_symbol) {
@@ -4193,6 +4552,7 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 		ctx.f_modifiers = saved_f_modifiers;
 		ctx.ctype = saved;
 		ctx.cleanup = saved_cleanup;
+		ctx.ts_raw_attrs = ts_clone_raw_attrs(saved_ts_raw);
 		ctx.ident_modifiers = 0;
 		token = handle_attributes(token, &ctx);
 		token = declarator(token, &ctx);
@@ -4211,12 +4571,20 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 		apply_fn_ptr_modifiers(decl, ctx.f_modifiers);
 		decl->endpos = token->pos;
 		if (!ident) {
+			ts_free_raw_attrs(ctx.ts_raw_attrs);
+			ts_free_raw_attrs(saved_ts_raw);
 			sparse_error(token->pos, "expected identifier name in type definition");
 			return token;
 		}
 
 		if (is_typedef)
 			decl->ctype.modifiers |= MOD_USERTYPE;
+
+		has_direct_params = decl_has_direct_fn_params(decl, saved.base_type);
+
+		decl->ident = ident;
+		ts_attach_decl_attrs(decl, is_typedef, ctx.ts_raw_attrs, has_direct_params);
+		ctx.ts_raw_attrs = NULL;
 
 		base_type = decl->ctype.base_type;
 		if (ctx.is_constexpr && !is_typedef &&
@@ -4238,7 +4606,16 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 					     "identifier list not in function definition");
 			if (!(decl->ctype.modifiers & MOD_STATIC))
 				decl->ctype.modifiers |= MOD_EXTERN;
+		} else if (is_typedef && base_type && base_type->type == SYM_FN) {
+			decl->ctype.modifiers |= ctx.f_modifiers;
 		}
 	}
+	ts_free_raw_attrs(saved_ts_raw);
 	return expect(token, ';', "at end of declaration");
+}
+
+struct token *external_declaration(struct token *token, struct symbol_list **list,
+		validate_decl_t validate_decl)
+{
+	return external_declaration_list(token, list, NULL, validate_decl);
 }

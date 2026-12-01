@@ -874,6 +874,31 @@ struct expression *copy_cleanup_expression(struct expression *expr)
 	return dup;
 }
 
+struct expression *copy_gen0_expression(struct expression *expr)
+{
+	struct symbol_list *syms = NULL;
+	struct symbol_list *saved_types = copied_types;
+	bool saved_tu_local = copy_set_tu_local;
+	struct expression *dup;
+
+	if (!expr)
+		return NULL;
+
+	copy_set_tu_local = (input_stream_tu_gen != 0);
+	copied_types = NULL;
+	collect_expr_local_symbols(expr, &syms);
+	copy_allow_unreplaced = true;
+	dup = copy_expression(expr);
+	copy_allow_unreplaced = false;
+	copy_set_tu_local = saved_tu_local;
+	unset_replace_list(copied_types);
+	free_ptr_list(&copied_types);
+	copied_types = saved_types;
+	unset_replace_list(syms);
+	free_ptr_list(&syms);
+	return dup;
+}
+
 int inline_function(struct expression *expr, struct symbol *sym)
 {
 	struct symbol_list * fn_symbol_list;

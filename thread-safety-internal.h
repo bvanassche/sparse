@@ -45,6 +45,11 @@ static inline char *ts_xstrdup(const char *s)
 	return p;
 }
 
+extern struct symbol_list *ts_inline_fn_list;
+
+struct symbol *ts_canonical_sym(struct symbol *sym);
+bool ts_is_try_return_type(struct symbol *type);
+
 /* Shared type & growth helpers */
 static inline struct symbol *unwrap_node(struct symbol *t)
 {

@@ -37,6 +37,7 @@
 #include "evaluate.h"
 
 #include "target.h"
+#include "thread-safety.h"
 
 /*
  * Secondary symbol list for stuff that needs to be output because it
@@ -312,6 +313,7 @@ static struct symbol *examine_base_type(struct symbol *sym)
 			combine_address_space(sym->pos, &ptr->ctype.as, type->ctype.as);
 			combine_address_space(sym->pos, &ptr->ctype.as, array->ctype.as);
 			ptr->ctype.modifiers |= (type->ctype.modifiers | array->ctype.modifiers) & MOD_PTRINHERIT;
+			ptr->ctype.ts_cap = array->ctype.ts_cap ? array->ctype.ts_cap : type->ctype.ts_cap;
 			ptr->bit_size = bits_in_pointer;
 			ptr->ctype.alignment = pointer_alignment;
 			type = ptr;
@@ -320,6 +322,7 @@ static struct symbol *examine_base_type(struct symbol *sym)
 			ptr->ctype.base_type = type->ctype.base_type;
 			combine_address_space(sym->pos, &ptr->ctype.as, type->ctype.as);
 			ptr->ctype.modifiers |= type->ctype.modifiers & MOD_PTRINHERIT;
+			ptr->ctype.ts_cap = type->ctype.ts_cap;
 			ptr->bit_size = bits_in_pointer;
 			ptr->ctype.alignment = pointer_alignment;
 			type = ptr;
@@ -343,8 +346,11 @@ static struct symbol *examine_base_type(struct symbol *sym)
 			 * or function-to-pointer conversion (stripping top-level
 			 * qualifiers and atomic).
 			 */
-			while (type->type == SYM_NODE)
+			while (type->type == SYM_NODE) {
+				if (!sym->ctype.ts_cap && type->ctype.ts_cap)
+					sym->ctype.ts_cap = type->ctype.ts_cap;
 				type = type->ctype.base_type;
+			}
 		}
 		sym->ctype.base_type = type;
 	}
@@ -358,6 +364,8 @@ static struct symbol *examine_base_type(struct symbol *sym)
 	concat_ptr_list((struct ptr_list *)base_type->ctype.contexts,
 			(struct ptr_list **)&sym->ctype.contexts);
 	if (base_type->type == SYM_NODE) {
+		if (!sym->ctype.ts_cap && base_type->ctype.ts_cap)
+			sym->ctype.ts_cap = base_type->ctype.ts_cap;
 		base_type = base_type->ctype.base_type;
 		sym->ctype.base_type = base_type;
 		sym->rank = base_type->rank;
@@ -441,6 +449,8 @@ void merge_type(struct symbol *sym, struct symbol *base_type)
 	sym->ctype.modifiers |= (base_type->ctype.modifiers & ~MOD_STORAGE);
 	concat_ptr_list((struct ptr_list *)base_type->ctype.contexts,
 	                (struct ptr_list **)&sym->ctype.contexts);
+	if (!sym->ctype.ts_cap && base_type->ctype.ts_cap)
+		sym->ctype.ts_cap = base_type->ctype.ts_cap;
 	sym->ctype.base_type = base_type->ctype.base_type;
 	if (sym->ctype.base_type->type == SYM_NODE)
 		merge_type(sym, sym->ctype.base_type);
@@ -740,13 +750,21 @@ struct symbol *strip_array_qualifiers(struct symbol *type)
 
 static struct symbol *examine_typeof_helper(struct symbol *sym, bool qual)
 {
-	struct symbol *base = evaluate_expression(sym->initializer);
+	struct expression *init = sym->initializer;
+	struct symbol *base;
 	unsigned long mod = 0;
 
+	if (init && input_stream_tu_gen != 0 &&
+	    stream_tu_gen(sym->pos.stream) == 0)
+		init = copy_gen0_expression(init);
+	base = evaluate_expression(init);
+	ts_note_typeof_operand(init);
 	if (!base)
 		base = &bad_ctype;
 	while (base->type == SYM_NODE) {
 		mod |= base->ctype.modifiers & MOD_TYPEOF;
+		if (!sym->ctype.ts_cap && base->ctype.ts_cap)
+			sym->ctype.ts_cap = base->ctype.ts_cap;
 		base = base->ctype.base_type;
 	}
 	if (!qual) {
@@ -787,6 +805,9 @@ struct symbol *examine_symbol_type(struct symbol * sym)
 	/* Already done? */
 	if (sym->examined)
 		return sym;
+	if (sym->type == SYM_NODE || sym->type == SYM_ARRAY ||
+	    sym->type == SYM_TYPEOF || sym->type == SYM_TYPEOF_UNQUAL)
+		ts_save_gen0_type_node(sym);
 	sym->examined = 1;
 
 	switch (sym->type) {
@@ -921,7 +942,13 @@ struct symbol *befoul(struct symbol *type)
 
 static void inherit_declaration(struct symbol *sym, struct symbol *prev)
 {
-	unsigned long mods = prev->ctype.modifiers;
+	unsigned long mods;
+
+	while (prev && !same_tu_pos(sym->pos, prev->pos))
+		prev = prev->same_symbol;
+	if (!prev)
+		return;
+	mods = prev->ctype.modifiers;
 
 	// inherit function and declaration attributes
 	sym->ctype.modifiers |= mods & (MOD_FUN_ATTR | MOD_WEAK | MOD_ALIGNED | MOD_NONSTRING);
@@ -939,6 +966,7 @@ static void inherit_declaration(struct symbol *sym, struct symbol *prev)
 		sym->ctype.as = prev->ctype.as;
 		sym->ctype.modifiers |= mods & MOD_NODEREF;
 	}
+	ts_inherit_attrs(sym, prev);
 }
 
 void check_declaration(struct symbol *sym)
@@ -949,7 +977,10 @@ void check_declaration(struct symbol *sym)
 	while ((next = next->next_id) != NULL) {
 		if (next->namespace != sym->namespace)
 			continue;
-		if (sym->scope == next->scope) {
+		if (sym->scope == next->scope ||
+		    (sym->namespace == NS_TYPEDEF &&
+		     same_tu_pos(sym->pos, next->pos) &&
+		     toplevel(sym->scope) && toplevel(next->scope))) {
 			sym->same_symbol = next;
 			inherit_declaration(sym, next);
 			return;

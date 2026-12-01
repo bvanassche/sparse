@@ -45,6 +45,7 @@
 #include "expression.h"
 #include "evaluate.h"
 #include "expand.h"
+#include "thread-safety.h"
 #include "simplify.h"
 
 
@@ -60,7 +61,7 @@ static int conservative;
 
 static inline bool ts_preserve_ast(void)
 {
-	return Wthread_safety_analysis;
+	return Wthread_safety_analysis || ts_in_attr_eval();
 }
 
 struct ts_init_memo_entry {
