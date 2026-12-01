@@ -891,7 +891,7 @@ static inline int lvalue_expression(struct expression *expr)
 
 static inline bool ts_track_provenance(void)
 {
-	return Wthread_safety_analysis || ts_in_attr_eval();
+	return ts_analysis_enabled() || ts_in_attr_eval();
 }
 
 static void ts_preserve_folded_compare(struct expression *expr,
@@ -5149,7 +5149,7 @@ struct symbol *evaluate_statement(struct statement *stmt)
 		FOR_EACH_PTR(stmt->declaration, s) {
 			evaluate_symbol(s);
 		} END_FOR_EACH_PTR(s);
-		if (Wthread_safety_analysis) {
+		if (ts_analysis_enabled()) {
 			FOR_EACH_PTR(stmt->typedefs, s) {
 				examine_symbol_type(s);
 			} END_FOR_EACH_PTR(s);

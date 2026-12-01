@@ -4066,7 +4066,7 @@ static struct token *parse_function_body(struct token *token, struct symbol *dec
 
 	if (!(decl->ctype.modifiers & MOD_INLINE))
 		add_symbol(list, decl);
-	else if (Wthread_safety_analysis)
+	else if (ts_analysis_enabled())
 		ts_register_inline_fn(decl);
 	check_declaration(decl);
 	decl->definition = decl;

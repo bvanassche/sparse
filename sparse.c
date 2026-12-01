@@ -39,6 +39,7 @@
 #include "symbol.h"
 #include "expression.h"
 #include "linearize.h"
+#include "thread-safety.h"
 
 static int context_increase(struct basic_block *bb, int entry)
 {
@@ -486,6 +487,9 @@ static void check_symbols(struct symbol_list *list)
 {
 	struct symbol *sym;
 
+	if (ts_analysis_enabled())
+		check_thread_safety(list);
+
 	FOR_EACH_PTR(list, sym) {
 		struct entrypoint *ep;
 
@@ -518,6 +522,9 @@ int main(int argc, char **argv)
 	FOR_EACH_PTR(filelist, file) {
 		check_symbols(sparse(file));
 	} END_FOR_EACH_PTR(file);
+	ts_check_deferred_gen0_inlines();
+	if (Wsparse_error && die_if_error)
+		exit(1);
 
 	report_stats();
 	return 0;

@@ -482,6 +482,8 @@ void ts_clear_tu_state(void)
 	ts_tu_had_error = false;
 	ts_eval_attr_depth = 0;
 	ts_prov_clear();
+	ts_clear_analysis_caches();
+	ts_clear_value_caches();
 }
 
 /* ========================================================================
