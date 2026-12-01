@@ -143,12 +143,26 @@ static void do_warn(const char *type, struct position pos, const char * fmt, va_
 }
 
 static int show_info = 1;
+static int diag_muted;
+
+/*
+ * Suppress all diagnostics while code is evaluated speculatively, e.g. the
+ * body of an inline function that is not called. Errors still set has_error
+ * such that the caller can detect a failed evaluation.
+ */
+void mute_diagnostics(bool mute)
+{
+	if (mute)
+		diag_muted++;
+	else if (diag_muted > 0)
+		diag_muted--;
+}
 
 void info(struct position pos, const char * fmt, ...)
 {
 	va_list args;
 
-	if (!show_info)
+	if (!show_info || diag_muted)
 		return;
 	va_start(args, fmt);
 	do_warn("", pos, fmt, args);
@@ -158,6 +172,12 @@ void info(struct position pos, const char * fmt, ...)
 static void do_error(struct position pos, const char * fmt, va_list args)
 {
 	static int errors = 0;
+
+	if (diag_muted) {
+		if (pos.type != TOKEN_BAD)
+			has_error |= ERROR_CURR_PHASE;
+		return;
+	}
         die_if_error = 1;
 	show_info = 1;
 	/* Shut up warnings if position is bad_token.pos */
@@ -184,6 +204,8 @@ void warning(struct position pos, const char * fmt, ...)
 	static unsigned int warnings = 0;
 	const char *warn_fmt = fmt;
 
+	if (diag_muted)
+		return;
 	if (Wsparse_error) {
 		va_start(args, fmt);
 		do_error(pos, fmt, args);
@@ -479,9 +501,11 @@ struct symbol_list * sparse_keep_tokens(char *filename)
 	translation_unit_used_list = NULL;
 	tu_first_stream = input_stream_nr;
 	clear_deferred_duplicate_checks();
+	has_error = 0;
 	if (!++input_stream_tu_gen)
 		input_stream_tu_gen = 1;
 	reset_tu_stream_hashes();
+	ts_prov_clear();
 
 	new_file_scope();
 	res = sparse_file(filename);

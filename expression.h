@@ -157,11 +157,32 @@ struct type_expression {
 
 DECLARE_ALLOCATOR(type_expression);
 
+struct ts_expr_prov {
+	struct symbol *member_sym;
+	struct symbol *member_parent;
+	struct expression *orig_base;
+	struct expression *orig_index;
+};
+
+DECLARE_ALLOCATOR(ts_expr_prov);
+
 struct expression {
 	enum expression_type type:8;
 	unsigned flags:8;
 	unsigned zero_init:1;
 	unsigned value_neg:1;
+	unsigned ts_is_arrow:1;
+	unsigned ts_is_subscript:1;
+	unsigned ts_is_addrof:1;
+	unsigned ts_is_array_decay:1;
+	unsigned ts_is_fn_decay:1;
+	unsigned ts_is_lval_deref:1;
+	unsigned ts_is_member_deref:1;
+	unsigned ts_is_unary_plus:1;
+	unsigned ts_sizeof_vla:1;
+	unsigned ts_is_bool_cast:1;
+	unsigned ts_has_prov:1;
+	unsigned ts_tu_local:1;
 	int op;
 	struct position pos;
 	struct symbol *ctype;
@@ -285,6 +306,7 @@ struct expression {
 // @return: ``1`` if @expr evaluate to ``0``,
 //	``0`` otherwise.
 int is_zero_constant(struct expression *expr);
+int compare_types(int op, struct symbol *left, struct symbol *right);
 
 ///
 // test the compile time truth value of an expression
@@ -315,6 +337,7 @@ static inline struct expression *alloc_expression(struct position pos, int type)
 	expr->type = type;
 	expr->pos = pos;
 	expr->flags = CEF_NONE;
+	expr->ts_tu_local = (stream_tu_gen(pos.stream) != 0);
 	return expr;
 }
 
@@ -335,7 +358,74 @@ static inline struct expression *alloc_const_expression(struct position pos, int
 	expr->value = value;
 	expr->ctype = &int_ctype;
 	expr->flags = CEF_SET_INT;
+	expr->ts_tu_local = (stream_tu_gen(pos.stream) != 0);
 	return expr;
+}
+
+struct ts_expr_prov *expr_ts_prov_lookup(const struct expression *e);
+struct ts_expr_prov *expr_ts_prov_alloc(struct expression *e);
+void expr_ts_prov_copy(struct expression *dst, const struct expression *src);
+void expr_ts_prov_remove(struct expression *e);
+
+static inline const struct ts_expr_prov *expr_ts_prov_get(const struct expression *e)
+{
+	return (e && e->ts_has_prov) ? expr_ts_prov_lookup(e) : NULL;
+}
+
+static inline struct symbol *expr_ts_member_sym(const struct expression *e)
+{
+	const struct ts_expr_prov *p = expr_ts_prov_get(e);
+	return p ? p->member_sym : NULL;
+}
+
+static inline struct symbol *expr_ts_member_parent(const struct expression *e)
+{
+	const struct ts_expr_prov *p = expr_ts_prov_get(e);
+	return p ? p->member_parent : NULL;
+}
+
+static inline struct expression *expr_ts_orig_base(const struct expression *e)
+{
+	const struct ts_expr_prov *p = expr_ts_prov_get(e);
+	return p ? p->orig_base : NULL;
+}
+
+static inline struct expression *expr_ts_orig_index(const struct expression *e)
+{
+	const struct ts_expr_prov *p = expr_ts_prov_get(e);
+	return p ? p->orig_index : NULL;
+}
+
+void ts_prov_clear(void);
+
+static inline void clear_ts_provenance(struct expression *e)
+{
+	e->ts_is_arrow = 0;
+	e->ts_is_subscript = 0;
+	e->ts_is_addrof = 0;
+	e->ts_is_array_decay = 0;
+	e->ts_is_fn_decay = 0;
+	e->ts_is_lval_deref = 0;
+	e->ts_is_member_deref = 0;
+	e->ts_is_unary_plus = 0;
+	e->ts_sizeof_vla = 0;
+	e->ts_is_bool_cast = 0;
+	e->ts_has_prov = 0;
+}
+
+static inline void expr_copy_from(struct expression *dst, const struct expression *src)
+{
+	unsigned int dst_tu_local;
+
+	if (dst == src)
+		return;
+	dst_tu_local = dst->ts_tu_local;
+	*dst = *src;
+	dst->ts_tu_local = dst_tu_local;
+	if (src->ts_has_prov) {
+		dst->ts_has_prov = 0;
+		expr_ts_prov_copy(dst, src);
+	}
 }
 
 /* Type name parsing */

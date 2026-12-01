@@ -22,6 +22,12 @@ struct symbol *evaluate_expression(struct expression *expr);
 struct symbol *evaluate_statement(struct statement *stmt);
 
 ///
+// evaluate the type of a symbol
+// @sym: the symbol to be evaluated
+// @return: the base type of the symbol or ``NULL``
+struct symbol *evaluate_symbol(struct symbol *sym);
+
+///
 // evaluate the type of a set of symbols
 // @list: the list of the symbol to be evaluated
 void evaluate_symbol_list(struct symbol_list *list);

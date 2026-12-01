@@ -33,6 +33,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stdint.h>
 
 #include "lib.h"
 #include "allocate.h"
@@ -49,12 +50,121 @@
 
 static int expand_expression(struct expression *);
 static int expand_statement(struct statement *);
+static struct expression *clone_expr_for_truth(struct expression *expr, int depth);
 
 // If set, don't issue a warning on divide-by-0, invalid shift, ...
 // and don't mark the expression as erroneous but leave it as-is.
 // This allows testing some characteristics of the expression
 // without creating any side-effects (e.g.: is_zero_constant()).
 static int conservative;
+
+static inline bool ts_preserve_ast(void)
+{
+	return Wthread_safety_analysis;
+}
+
+struct ts_init_memo_entry {
+	const struct symbol *sym;
+	struct expression *val;
+	unsigned int want;
+};
+
+static struct ts_init_memo_entry *ts_init_memo_tab;
+static size_t ts_init_memo_cap;
+static size_t ts_init_memo_cnt;
+static int ts_init_memo_depth;
+
+static inline size_t ts_init_memo_hash(const struct symbol *sym)
+{
+	uint64_t h = (uint64_t)(uintptr_t)sym;
+	h ^= h >> 33;
+	h *= 0xff51afd7ed558ccdULL;
+	h ^= h >> 33;
+	return (size_t)h;
+}
+
+static struct expression *ts_init_memo_lookup(const struct symbol *sym,
+					      unsigned int want)
+{
+	size_t mask, idx;
+
+	if (!ts_init_memo_tab)
+		return NULL;
+	mask = ts_init_memo_cap - 1;
+	idx = ts_init_memo_hash(sym) & mask;
+	while (ts_init_memo_tab[idx].sym) {
+		if (ts_init_memo_tab[idx].sym == sym) {
+			if (ts_init_memo_tab[idx].want >= want)
+				return ts_init_memo_tab[idx].val;
+			return NULL;
+		}
+		idx = (idx + 1) & mask;
+	}
+	return NULL;
+}
+
+static void ts_init_memo_insert(const struct symbol *sym,
+				struct expression *val, unsigned int want)
+{
+	size_t mask, idx;
+
+	if (!ts_init_memo_depth)
+		return;
+	if ((ts_init_memo_cnt + 1) * 10 >= ts_init_memo_cap * 7) {
+		size_t new_cap = ts_init_memo_cap ? ts_init_memo_cap * 2 : 64;
+		struct ts_init_memo_entry *new_tab = calloc(new_cap, sizeof(*new_tab));
+		size_t i;
+
+		if (!new_tab)
+			die("out of memory");
+		mask = new_cap - 1;
+		for (i = 0; i < ts_init_memo_cap; i++) {
+			if (!ts_init_memo_tab[i].sym)
+				continue;
+			idx = ts_init_memo_hash(ts_init_memo_tab[i].sym) & mask;
+			while (new_tab[idx].sym)
+				idx = (idx + 1) & mask;
+			new_tab[idx] = ts_init_memo_tab[i];
+		}
+		free(ts_init_memo_tab);
+		ts_init_memo_tab = new_tab;
+		ts_init_memo_cap = new_cap;
+	}
+	mask = ts_init_memo_cap - 1;
+	idx = ts_init_memo_hash(sym) & mask;
+	while (ts_init_memo_tab[idx].sym) {
+		if (ts_init_memo_tab[idx].sym == sym) {
+			if (want >= ts_init_memo_tab[idx].want) {
+				ts_init_memo_tab[idx].val = val;
+				ts_init_memo_tab[idx].want = want;
+			}
+			return;
+		}
+		idx = (idx + 1) & mask;
+	}
+	ts_init_memo_tab[idx].sym = sym;
+	ts_init_memo_tab[idx].val = val;
+	ts_init_memo_tab[idx].want = want;
+	ts_init_memo_cnt++;
+}
+
+static void expand_speculative_clone(struct expression *expr,
+				     bool set_conservative)
+{
+	const int saved = conservative;
+
+	ts_init_memo_depth++;
+	if (set_conservative)
+		conservative = 1;
+	expand_expression(expr);
+	conservative = saved;
+	if (--ts_init_memo_depth == 0) {
+		free(ts_init_memo_tab);
+		ts_init_memo_tab = NULL;
+		ts_init_memo_cap = 0;
+		ts_init_memo_cnt = 0;
+	}
+}
 
 static int expand_symbol_expression(struct expression *expr)
 {
@@ -71,8 +181,12 @@ static int expand_symbol_expression(struct expression *expr)
 	// FIXME: is this the correct way to identify them?
 	//	All compound literals are anonymous but is
 	//	the reverse true?
-	if (sym->initializer && !expr->symbol_name)
-		return expand_expression(sym->initializer);
+	if (sym->initializer && !expr->symbol_name) {
+		struct expression *init = sym->initializer;
+		if ((conservative || ts_init_memo_depth > 0) && ts_preserve_ast())
+			init = clone_expr_for_truth(init, 0);
+		return expand_expression(init);
+	}
 
 	/* The cost of a symbol expression is lower for on-stack symbols */
 	return (sym->ctype.modifiers & (MOD_STATIC | MOD_EXTERN)) ? 2 : 1;
@@ -776,7 +890,7 @@ static int expand_comma(struct expression *expr)
 		unsigned flags = expr->flags;
 		unsigned taint;
 		taint = expr->left->type == EXPR_VALUE ? expr->left->taint : 0;
-		*expr = *expr->right;
+		expr_copy_from(expr, expr->right);
 		expr->flags = flags;
 		if (expr->type == EXPR_VALUE)
 			expr->taint |= Taint_comma | taint;
@@ -786,7 +900,7 @@ static int expand_comma(struct expression *expr)
 
 #define MOD_IGN (MOD_QUALIFIER)
 
-static int compare_types(int op, struct symbol *left, struct symbol *right)
+int compare_types(int op, struct symbol *left, struct symbol *right)
 {
 	struct ctype c1 = left->type == SYM_NODE ? left->ctype : (struct ctype){.base_type = left};
 	struct ctype c2 = right->type == SYM_NODE ? right->ctype : (struct ctype){.base_type = right};
@@ -855,7 +969,7 @@ static int expand_conditional(struct expression *expr)
 		if (!valt)
 			valt = cond;
 		cost = expand_expression(valt);
-		*expr = *valt;
+		expr_copy_from(expr, valt);
 		expr->flags = flags;
 		if (expr->type == EXPR_VALUE)
 			expr->taint |= cond->taint;
@@ -865,7 +979,8 @@ static int expand_conditional(struct expression *expr)
 				expr->ctype = &void_ctype;
 			} else {
 				struct expression *sub = alloc_expression(expr->pos, expr->type);
-				*sub = *expr;
+				expr_copy_from(sub, expr);
+				clear_ts_provenance(expr);
 				expr->type = EXPR_CAST;
 				expr->ctype = &void_ctype;
 				expr->cast_type = &void_ctype;
@@ -1038,11 +1153,24 @@ static struct expression *constant_symbol_value(struct symbol *sym, int offset)
 	{
 		unsigned int want = conservative ? 1 : 2;
 		if (sym->init_expanded < want) {
-			sym->expanding = 1;
-			expand_expression(value);
-			sym->expanding = 0;
-			if (sym->init_expanded < want)
-				sym->init_expanded = want;
+			if ((conservative || ts_init_memo_depth > 0) && ts_preserve_ast()) {
+				struct expression *cached = ts_init_memo_lookup(sym, want);
+				if (cached) {
+					value = cached;
+				} else {
+					value = clone_expr_for_truth(value, 0);
+					sym->expanding = 1;
+					expand_expression(value);
+					sym->expanding = 0;
+					ts_init_memo_insert(sym, value, want);
+				}
+			} else {
+				sym->expanding = 1;
+				expand_expression(value);
+				sym->expanding = 0;
+				if (sym->init_expanded < want)
+					sym->init_expanded = want;
+			}
 		}
 	}
 	if (value->type == EXPR_PREOP && value->op == '*' &&
@@ -1109,6 +1237,7 @@ static int expand_dereference(struct expression *expr)
 					return UNSAFE;
 				if (is_bitfield_type(ctype) || is_bitfield_type(value->ctype))
 					return UNSAFE;
+				clear_ts_provenance(expr);
 				expr->type = EXPR_VALUE;
 				expr->value = value->value;
 				expr->value_hi = value->value_hi;
@@ -1120,6 +1249,7 @@ static int expand_dereference(struct expression *expr)
 			} else if (value->type == EXPR_FVALUE) {
 				if (!is_float_type(ctype))
 					return UNSAFE;
+				clear_ts_provenance(expr);
 				expr->type = EXPR_FVALUE;
 				expr->fvalue = value->fvalue;
 				if (sym->ctype.modifiers & MOD_CONSTEXPR)
@@ -1163,13 +1293,19 @@ int early_simplify_preop(struct expression *expr)
 		switch (expr->op) {
 		case '+':
 			break;
-		case '!':
+		case '!': {
+			unsigned up = expr->ts_is_unary_plus;
+			clear_ts_provenance(expr);
+			expr->ts_is_unary_plus = up;
+			if (op->ts_has_prov)
+				expr_ts_prov_copy(expr, op);
 			expr->value = (u == 0);
 			expr->value_hi = 0;
 			expr->value_neg = 0;
 			expr->type = EXPR_VALUE;
 			expr->taint = op->taint;
 			return 1;
+		}
 		case '-':
 			u = -u;
 			break;
@@ -1181,6 +1317,13 @@ int early_simplify_preop(struct expression *expr)
 		}
 		if (!store_int128(expr, expr->ctype, u))
 			return 0;
+		{
+			unsigned up = expr->ts_is_unary_plus;
+			clear_ts_provenance(expr);
+			expr->ts_is_unary_plus = up;
+			if (op->ts_has_prov)
+				expr_ts_prov_copy(expr, op);
+		}
 		expr->type = EXPR_VALUE;
 		expr->taint = op->taint;
 		return 1;
@@ -1203,6 +1346,13 @@ int early_simplify_preop(struct expression *expr)
 	default: return 0;
 	}
 	mask = bits_mask(bits);
+	{
+		unsigned up = expr->ts_is_unary_plus;
+		clear_ts_provenance(expr);
+		expr->ts_is_unary_plus = up;
+		if (op->ts_has_prov)
+			expr_ts_prov_copy(expr, op);
+	}
 	expr->value = v & mask;
 	expr->value_hi = 0;
 	expr->value_neg = 0;
@@ -1235,6 +1385,11 @@ static int simplify_float_preop(struct expression *expr)
 	case '+': break;
 	case '-': v = -v; break;
 	default: return 0;
+	}
+	{
+		unsigned up = expr->ts_is_unary_plus;
+		clear_ts_provenance(expr);
+		expr->ts_is_unary_plus = up;
 	}
 	expr->fvalue = v;
 	expr->type = EXPR_FVALUE;
@@ -1398,7 +1553,7 @@ static int expand_pos_expression(struct expression *expr)
 		switch (nested->type) {
 		case EXPR_POS:
 			offset += nested->init_offset;
-			*expr = *nested;
+			expr_copy_from(expr, nested);
 			expr->init_offset = offset;
 			nested = expr;
 			break;
@@ -1414,7 +1569,7 @@ static int expand_pos_expression(struct expression *expr)
 			 */
 			if (!nested->expr_list)
 				break;
-			*expr = *nested;
+			expr_copy_from(expr, nested);
 			FOR_EACH_PTR(expr->expr_list, entry) {
 				if (entry->type == EXPR_POS) {
 					entry->init_offset += offset;
@@ -1704,10 +1859,14 @@ static int expand_expression(struct expression *expr)
 
 	case EXPR_STATEMENT: {
 		struct statement *stmt = expr->statement;
-		int cost = expand_statement(stmt);
+		int cost;
 
+		/* clone_expr_for_truth() detaches the statement of a clone. */
+		if (!stmt)
+			return UNSAFE;
+		cost = expand_statement(stmt);
 		if (stmt->type == STMT_EXPRESSION && stmt->expression)
-			*expr = *stmt->expression;
+			expr_copy_from(expr, stmt->expression);
 		return cost;
 	}
 
@@ -1771,11 +1930,18 @@ int expand_symbol(struct symbol *sym)
 	if (sym->initializer && !sym->expanding) {
 		unsigned int want = conservative ? 1 : 2;
 		if (sym->init_expanded < want) {
-			sym->expanding = 1;
-			retval = expand_expression(sym->initializer);
-			sym->expanding = 0;
-			if (sym->init_expanded < want)
-				sym->init_expanded = want;
+			if ((conservative || ts_init_memo_depth > 0) && ts_preserve_ast()) {
+				struct expression *clone = clone_expr_for_truth(sym->initializer, 0);
+				sym->expanding = 1;
+				retval = expand_expression(clone);
+				sym->expanding = 0;
+			} else {
+				sym->expanding = 1;
+				retval = expand_expression(sym->initializer);
+				sym->expanding = 0;
+				if (sym->init_expanded < want)
+					sym->init_expanded = want;
+			}
 		}
 	}
 	expand_expression(sym->cleanup);
@@ -1965,6 +2131,7 @@ static long long __get_expression_value(struct expression *expr, int strict)
 	long long value;
 	unsigned long long mask;
 	struct symbol *ctype;
+	struct expression *work;
 	int bits;
 
 	if (!expr)
@@ -1974,18 +2141,43 @@ static long long __get_expression_value(struct expression *expr, int strict)
 		expression_error(expr, "bad constant expression type");
 		return 0;
 	}
-	expand_expression(expr);
-	if (expr->type != EXPR_VALUE) {
+	work = expr;
+	if (strict == 2 && ts_preserve_ast() &&
+	    expr->type != EXPR_VALUE && expr->type != EXPR_FVALUE) {
+		work = clone_expr_for_truth(expr, 0);
+		expand_speculative_clone(work, false);
+		if (work->type == EXPR_VALUE) {
+			bool keep_orig = bad_integer_constant_expression(expr) ||
+					 bad_integer_constant_expression(work);
+			struct expression *saved = NULL;
+			if (keep_orig) {
+				saved = alloc_expression(expr->pos, expr->type);
+				saved->ts_tu_local = expr->ts_tu_local;
+				expr_copy_from(saved, expr);
+			}
+			clear_ts_provenance(expr);
+			expr_set_value(expr, work->value);
+			expr->value_hi = work->value_hi;
+			expr->value_neg = work->value_neg;
+			expr->taint = work->taint;
+			expr->flags = work->flags;
+			if (saved)
+				expr_ts_prov_alloc(expr)->orig_base = saved;
+		}
+	} else {
+		expand_expression(work);
+	}
+	if (work->type != EXPR_VALUE) {
 		if (strict != 2)
 			expression_error(expr, "bad constant expression");
 		return 0;
 	}
-	if ((strict == 1) && bad_integer_constant_expression(expr)) {
+	if ((strict == 1) && bad_integer_constant_expression(work)) {
 		expression_error(expr, "bad integer constant expression");
 		return 0;
 	}
 
-	value = expr->value;
+	value = work->value;
 	if (effective_int_width(ctype) > 64)
 		return value;
 	bits = clamp_mask_bits(effective_int_width(ctype));
@@ -2018,6 +2210,113 @@ long long get_expression_value_silent(struct expression *expr)
 	return __get_expression_value(expr, 2);
 }
 
+static struct statement *clone_simple_stmt_for_truth(struct statement *orig,
+						     int depth)
+{
+	if (!orig || depth > 1024)
+		return NULL;
+	if (orig->type == STMT_NONE)
+		return alloc_statement(orig->pos, STMT_NONE);
+	if (orig->type == STMT_EXPRESSION) {
+		struct statement *cs = alloc_statement(orig->pos, STMT_EXPRESSION);
+		cs->expression = clone_expr_for_truth(orig->expression, depth + 1);
+		return cs;
+	}
+	if (orig->type == STMT_COMPOUND && !orig->args) {
+		struct statement *ns = alloc_statement(orig->pos, STMT_COMPOUND);
+		struct statement *s;
+		FOR_EACH_PTR(orig->stmts, s) {
+			struct statement *cs = clone_simple_stmt_for_truth(s, depth + 1);
+			if (!cs) {
+				free_ptr_list(&ns->stmts);
+				return NULL;
+			}
+			add_statement(&ns->stmts, cs);
+		} END_FOR_EACH_PTR(s);
+		ns->ret = orig->ret;
+		return ns;
+	}
+	return NULL;
+}
+
+static struct expression *clone_expr_for_truth(struct expression *expr, int depth)
+{
+	struct expression *copy;
+
+	if (!expr)
+		return NULL;
+	if (depth > 1024) {
+		copy = alloc_expression(expr->pos, EXPR_STATEMENT);
+		copy->ctype = expr->ctype;
+		return copy;
+	}
+	if (expr->type == EXPR_VALUE || expr->type == EXPR_FVALUE ||
+	    expr->type == EXPR_SYMBOL || expr->type == EXPR_STRING ||
+	    expr->type == EXPR_LABEL)
+		return expr;
+
+	copy = __alloc_expression(0);
+	*copy = *expr;
+	copy->ts_has_prov = 0;
+	copy->ts_tu_local = (input_stream_tu_gen != 0);
+	switch (expr->type) {
+	case EXPR_PREOP:
+	case EXPR_POSTOP:
+		copy->unop = clone_expr_for_truth(expr->unop, depth + 1);
+		break;
+	case EXPR_BINOP:
+	case EXPR_COMMA:
+	case EXPR_COMPARE:
+	case EXPR_LOGICAL:
+	case EXPR_ASSIGNMENT:
+		copy->left = clone_expr_for_truth(expr->left, depth + 1);
+		copy->right = clone_expr_for_truth(expr->right, depth + 1);
+		break;
+	case EXPR_SLICE:
+		copy->base = clone_expr_for_truth(expr->base, depth + 1);
+		break;
+	case EXPR_CAST:
+	case EXPR_FORCE_CAST:
+	case EXPR_IMPLIED_CAST:
+		copy->cast_expression = clone_expr_for_truth(expr->cast_expression, depth + 1);
+		break;
+	case EXPR_CONDITIONAL:
+	case EXPR_SELECT:
+		copy->conditional = clone_expr_for_truth(expr->conditional, depth + 1);
+		copy->cond_true = clone_expr_for_truth(expr->cond_true, depth + 1);
+		copy->cond_false = clone_expr_for_truth(expr->cond_false, depth + 1);
+		break;
+	case EXPR_CALL: {
+		struct expression *arg;
+		copy->fn = clone_expr_for_truth(expr->fn, depth + 1);
+		copy->args = NULL;
+		FOR_EACH_PTR(expr->args, arg) {
+			add_expression(&copy->args, clone_expr_for_truth(arg, depth + 1));
+		} END_FOR_EACH_PTR(arg);
+		break;
+	}
+	case EXPR_STATEMENT: {
+		/* Avoid mutating original statements during speculative expansion. */
+		copy->statement = clone_simple_stmt_for_truth(expr->statement, depth + 1);
+		break;
+	}
+	case EXPR_INITIALIZER: {
+		struct expression *entry;
+		copy->expr_list = NULL;
+		FOR_EACH_PTR(expr->expr_list, entry) {
+			add_expression(&copy->expr_list, clone_expr_for_truth(entry, depth + 1));
+		} END_FOR_EACH_PTR(entry);
+		break;
+	}
+	case EXPR_POS:
+		copy->init_expr = clone_expr_for_truth(expr->init_expr, depth + 1);
+		break;
+	default:
+		break;
+	}
+	return copy;
+}
+
 int expr_truth_value(struct expression *expr)
 {
 	const int saved = conservative;
@@ -2030,9 +2329,20 @@ int expr_truth_value(struct expression *expr)
 	if (!ctype)
 		return -1;
 
-	conservative = 1;
-	expand_expression(expr);
-	conservative = saved;
+	/*
+	 * Preserve evaluated AST provenance (e.g. guarded member dereferences
+	 * on C23 constexpr objects) when thread-safety analysis or attribute
+	 * evaluation is active.
+	 */
+	if (ts_preserve_ast()) {
+		if (expr->type != EXPR_VALUE && expr->type != EXPR_FVALUE)
+			expr = clone_expr_for_truth(expr, 0);
+		expand_speculative_clone(expr, true);
+	} else {
+		conservative = 1;
+		expand_expression(expr);
+		conservative = saved;
+	}
 
 redo:
 	switch (expr->type) {
@@ -2051,16 +2361,33 @@ redo:
 int is_zero_constant(struct expression *expr)
 {
 	const int saved = conservative;
-	conservative = 1;
-	expand_expression(expr);
-	conservative = saved;
+	if (ts_preserve_ast()) {
+		if (expr->type != EXPR_VALUE && expr->type != EXPR_FVALUE)
+			expr = clone_expr_for_truth(expr, 0);
+		expand_speculative_clone(expr, true);
+	} else {
+		conservative = 1;
+		expand_expression(expr);
+		conservative = saved;
+	}
 	return expr->type == EXPR_VALUE && !expr->value && !expr->value_hi;
 }
 
 void expand_constexpr_initializer(struct expression *expr)
 {
 	const int saved = conservative;
-	conservative = 1;
-	expand_expression(expr);
-	conservative = saved;
+	struct expression *target = expr;
+	if (ts_preserve_ast()) {
+		if (expr->type != EXPR_VALUE && expr->type != EXPR_FVALUE)
+			expr = clone_expr_for_truth(expr, 0);
+		expand_speculative_clone(expr, true);
+	} else {
+		conservative = 1;
+		expand_expression(expr);
+		conservative = saved;
+	}
+	if (expr != target) {
+		*target = *expr;
+		target->ts_has_prov = 0;
+	}
 }
