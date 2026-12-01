@@ -417,9 +417,17 @@ struct ts_trivial_inline {
 	int identity_param; /* -2 = uncomputed, -1 = none, >= 0 = param idx */
 };
 
+#define TS_CONSUMED_ALL_CAPS (-1)
+
 struct ts_acquired_key {
 	struct expression *call;
 	const struct ts_attr *attr;
+};
+
+struct ts_consumed_key {
+	struct expression *call;
+	const struct ts_attr *attr;
+	int cap_idx; /* TS_CONSUMED_ALL_CAPS (-1) for whole attr, >= 0 for single cap */
 };
 
 struct ts_mat_attr_cov {
@@ -475,7 +483,7 @@ struct ts_val_state {
 	struct ts_acquired_key *acquired_attrs;
 	unsigned int nr_acquired_attrs;
 
-	struct ts_acquired_key *consumed_attrs;
+	struct ts_consumed_key *consumed_attrs;
 	unsigned int nr_consumed_attrs;
 
 	struct ts_mat_attr_cov *mat_attr_cov;
@@ -866,8 +874,17 @@ bool ts_val_state_has_acquired(const struct ts_val_state *s, struct expression *
 			       const struct ts_attr *attr);
 void ts_val_state_add_acquired(struct ts_val_state *s, struct expression *call,
 			       const struct ts_attr *attr);
+bool ts_val_state_has_consumed_cap(const struct ts_val_state *s, struct expression *call,
+				   const struct ts_attr *attr, int cap_idx);
+bool ts_val_state_has_any_consumed(const struct ts_val_state *s, struct expression *call,
+				   const struct ts_attr *attr);
 bool ts_val_state_has_consumed(const struct ts_val_state *s, struct expression *call,
 			       const struct ts_attr *attr);
+void ts_val_state_add_consumed_cap(struct ts_val_state *s, struct expression *call,
+				   const struct ts_attr *attr, int cap_idx);
+void ts_val_state_add_consumed_cap_n(struct ts_val_state *s, struct expression *call,
+				     const struct ts_attr *attr, int cap_idx,
+				     unsigned int ncaps);
 void ts_val_state_add_consumed(struct ts_val_state *s, struct expression *call,
 			       const struct ts_attr *attr);
 void ts_val_state_add_discarded(struct ts_val_state *s, struct expression *call);
@@ -948,5 +965,51 @@ void ts_check_pt_access(struct ts_analyzer *a, const struct ts_fact_set *fset,
 			struct expression *e, enum ts_access_kind ak, enum ts_pok pok);
 bool ts_call_result_cannot_alias_args(struct expression *call);
 bool ts_callee_has_escape_sibling_param(struct symbol_list *params, int self_idx);
+
+/* ========================================================================
+ * Callee-side Trylock Body Verifier (thread-safety-verify.c)
+ * ======================================================================== */
+
+bool ts_add_trylock_exit_specs(struct ts_analyzer *a, const struct ts_attr *attr,
+			       struct symbol *fn_sym,
+			       struct ts_trylock_exit_spec **specs_out, unsigned int *nr_specs_out,
+			       struct ts_domain *ret_dom_out);
+struct ts_verifier *ts_verifier_create(struct ts_analyzer *a,
+				       struct ts_trylock_exit_spec *specs, unsigned int nr_specs,
+				       struct ts_domain ret_dom,
+				       struct symbol **escaped, unsigned int nr_escaped);
+void ts_verifier_free(struct ts_verifier *v);
+void ts_verifier_record_call_ctx(struct ts_verifier *v, struct expression *call, unsigned int ctx);
+bool ts_verifier_is_pure_block(const struct ts_verifier *v);
+void ts_verifier_get_exit_caps(const struct ts_verifier *v,
+			       struct ts_cap_expr **out_caps, unsigned int *out_nr);
+void ts_verifier_visit_exit_block(struct ts_verifier *v, struct ts_block_info *binfo,
+				  const bool *visited);
+void ts_verifier_begin_block(struct ts_verifier *v, const struct ts_cfg_block *b);
+void ts_verifier_add_back_pred(struct ts_verifier *v, const struct ts_cfg_block *pred);
+bool ts_verifier_join_pred(struct ts_verifier *v, const struct ts_cfg_block *pred,
+			   struct ts_fact_set *prev_lockset, bool *pred_is_pure);
+bool ts_verifier_pred_acquired_attr(struct ts_verifier *v, unsigned int pred_idx,
+				    struct expression *call, const struct ts_attr *at,
+				    int cap_idx);
+bool ts_verifier_get_edge_lockset(struct ts_verifier *v, const struct ts_cfg_block *pred,
+				  const struct ts_cfg_block *succ,
+				  struct ts_fact_set *lockset_out);
+void ts_verifier_add_pure_pred_lockset(struct ts_verifier *v, const struct ts_fact_set *ls);
+void ts_verifier_report_overflowed_join(struct ts_verifier *v, const struct ts_block_info *binfo);
+void ts_verifier_enter_block(struct ts_verifier *v, struct ts_block_info *binfo,
+			     const bool *visited);
+void ts_verifier_handle_elem(struct ts_verifier *v, const struct ts_cfg_elem *elem,
+			     const struct ts_fact_set *fset);
+void ts_verifier_handle_cleanup(struct ts_verifier *v, const struct ts_cfg_elem *elem,
+				const struct ts_fact_set *fset);
+void ts_verifier_advance_ctx(struct ts_verifier *v, const struct ts_cfg_elem *elem);
+void ts_verifier_add_returned_trylock_caps(struct ts_verifier *v, struct statement *ret_stmt,
+					   struct symbol *cleanup_callee, struct symbol *cleanup_var,
+					   struct ts_fact_set *fset);
+void ts_verifier_exit_block(struct ts_verifier *v, const struct ts_block_info *binfo,
+			    const bool *visited);
+void ts_verifier_verify_exits(struct ts_verifier *v, const struct ts_fact_set *expected_exit,
+			      const struct ts_block_info *final_info, const bool *visited);
 
 #endif /* THREAD_SAFETY_INTERNAL_H */
