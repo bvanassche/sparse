@@ -9,6 +9,7 @@ struct builtin_fn {
 	unsigned int variadic:1;
 	struct symbol *args[6];
 	struct symbol_op *op;
+	unsigned long mods;
 };
 
 void declare_builtins(int stream, const struct builtin_fn tbl[]);
