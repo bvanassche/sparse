@@ -143,9 +143,12 @@ extern struct symbol *ctype_integer(int size, int want_unsigned);
 extern int inline_function(struct expression *expr, struct symbol *sym);
 extern void uninline(struct symbol *sym);
 extern struct expression *copy_cleanup_expression(struct expression *expr);
+extern struct expression *copy_gen0_expression(struct expression *expr);
 extern void init_parser(int);
 extern void init_parser_finalize(void);
 
 struct token *expect(struct token *, int, const char *);
+struct token *save_bad_token_next(void);
+void restore_bad_token_next(struct token *next);
 
 #endif /* PARSE_H */

@@ -43,6 +43,7 @@
 #include "allocate.h"
 #include "parse.h"
 #include "token.h"
+#include "thread-safety.h"
 #include "symbol.h"
 #include "expression.h"
 #include "scope.h"
@@ -3525,7 +3526,13 @@ static bool expand_has_c_attribute(struct token *token, struct arg *args)
 		}
 		if (arg->ident == &gnu_ident || arg->ident == &__gnu___ident) {
 			struct symbol *sym = lookup_symbol(attr->ident, NS_KEYWORD);
-			if (sym && sym->op && sym->op->attribute)
+			if (sym && sym->op && sym->op->attribute &&
+			    sym->op->attribute != ts_parse_attribute)
+				val = "1";
+		} else if (!strcmp(show_ident(arg->ident), "clang") ||
+			   !strcmp(show_ident(arg->ident), "__clang__")) {
+			struct symbol *sym = lookup_symbol(attr->ident, NS_KEYWORD);
+			if (sym && sym->op && sym->op->attribute == ts_parse_attribute)
 				val = "1";
 		}
 		token_type(token) = TOKEN_NUMBER;

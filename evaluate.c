@@ -38,6 +38,7 @@
 #include "expand.h"
 #include "simplify.h"
 #include "lib.h"
+#include "thread-safety.h"
 #include "allocate.h"
 #include "bits.h"
 #include "parse.h"
@@ -890,7 +891,7 @@ static inline int lvalue_expression(struct expression *expr)
 
 static inline bool ts_track_provenance(void)
 {
-	return Wthread_safety_analysis != 0;
+	return Wthread_safety_analysis || ts_in_attr_eval();
 }
 
 static void ts_preserve_folded_compare(struct expression *expr,

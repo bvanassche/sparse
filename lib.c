@@ -45,6 +45,7 @@
 #include "scope.h"
 #include "linearize.h"
 #include "target.h"
+#include "thread-safety.h"
 #include "machine.h"
 #include "bits.h"
 
@@ -505,7 +506,7 @@ struct symbol_list * sparse_keep_tokens(char *filename)
 	if (!++input_stream_tu_gen)
 		input_stream_tu_gen = 1;
 	reset_tu_stream_hashes();
-	ts_prov_clear();
+	ts_clear_tu_state();
 
 	new_file_scope();
 	res = sparse_file(filename);

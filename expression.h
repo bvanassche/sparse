@@ -183,6 +183,7 @@ struct expression {
 	unsigned ts_is_bool_cast:1;
 	unsigned ts_has_prov:1;
 	unsigned ts_tu_local:1;
+	unsigned ts_is_param_idx:1;
 	int op;
 	struct position pos;
 	struct symbol *ctype;
@@ -411,6 +412,7 @@ static inline void clear_ts_provenance(struct expression *e)
 	e->ts_sizeof_vla = 0;
 	e->ts_is_bool_cast = 0;
 	e->ts_has_prov = 0;
+	e->ts_is_param_idx = 0;
 }
 
 static inline void expr_copy_from(struct expression *dst, const struct expression *src)
