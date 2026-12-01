@@ -61,7 +61,7 @@ static int conservative;
 
 static inline bool ts_preserve_ast(void)
 {
-	return Wthread_safety_analysis || ts_in_attr_eval();
+	return ts_analysis_enabled() || ts_in_attr_eval();
 }
 
 struct ts_init_memo_entry {

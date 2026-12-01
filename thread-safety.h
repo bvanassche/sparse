@@ -226,4 +226,10 @@ static inline bool ts_is_bool_type(const struct symbol *t)
 	return t == &bool_ctype;
 }
 
+/* ---------- thread-safety.c ---------- */
+
+bool ts_analysis_enabled(void);
+void check_thread_safety(struct symbol_list *list);
+void ts_check_deferred_gen0_inlines(void);
+
 #endif /* THREAD_SAFETY_H */

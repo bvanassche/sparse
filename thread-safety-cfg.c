@@ -324,7 +324,7 @@ static bool ts_static_bool_value_rec(struct expression *expr, bool *val_out,
 		    !(expr->type != EXPR_IMPLIED_CAST && expr->cast_type &&
 		      !known_pure &&
 		      type_vlas_have_side_effects(expr->cast_type, depth, steps)) &&
-		    (ts_is_bool_type(expr->ctype) ||
+		    (ts_is_bool_type(expr->ctype) || ts_is_value_preserving_cast(expr) ||
 		     (expr->cast_expression->ctype &&
 		      is_float_type(expr->cast_expression->ctype) &&
 		      is_float_type(expr->ctype) &&
@@ -3222,7 +3222,7 @@ struct ts_cfg *ts_cfg_build(struct symbol *fn_sym, struct statement *body)
 {
 	struct ts_cfg *cfg = ts_xcalloc(1, sizeof(*cfg));
 	struct ts_cfg_builder b = { .cfg = cfg };
-	struct symbol *fn_t = (fn_sym && fn_sym->ctype.base_type && fn_sym->ctype.base_type->type == SYM_FN) ? fn_sym->ctype.base_type : NULL;
+	struct symbol *fn_t = ts_get_callable_fn(fn_sym);
 
 	cfg->fn_sym = fn_sym;
 	cfg->entry = new_block(cfg, fn_sym->pos);
