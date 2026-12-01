@@ -150,5 +150,11 @@ extern void init_parser_finalize(void);
 struct token *expect(struct token *, int, const char *);
 struct token *save_bad_token_next(void);
 void restore_bad_token_next(struct token *next);
+extern struct token *parse_overloadable_attribute(struct token *token,
+						  struct symbol *attr,
+						  struct decl_state *ctx);
+extern struct token *parse_pass_object_size_attr(struct token *token,
+						 struct symbol *attr,
+						 struct decl_state *ctx);
 
 #endif /* PARSE_H */

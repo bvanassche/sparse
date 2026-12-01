@@ -114,9 +114,9 @@ static void end_scope(struct scope **s)
 
 	*s = scope->next;
 	scope->symbols = NULL;
-	FOR_EACH_PTR(symbols, sym) {
+	FOR_EACH_PTR_REVERSE(symbols, sym) {
 		remove_symbol_scope(sym);
-	} END_FOR_EACH_PTR(sym);
+	} END_FOR_EACH_PTR_REVERSE(sym);
 }
 
 void end_file_scope(void)

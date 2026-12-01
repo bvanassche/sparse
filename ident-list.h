@@ -72,6 +72,8 @@ IDENT(__builtin_has_attribute);
 IDENT_RESERVED(__label__);
 IDENT(gnu);
 IDENT(__gnu__);
+IDENT(clang);
+IDENT(__clang__);
 
 /* Preprocessor idents.  Direct use of __IDENT avoids mentioning the keyword
  * itself by name, preventing these tokens from expanding when compiling
@@ -82,6 +84,7 @@ IDENT(c_alignas);
 IDENT(c_alignof);
 IDENT(c_generic_selections);
 IDENT(c_static_assert);
+IDENT(overloadable_unmarked);
 __IDENT(pragma_ident, "__pragma__", 0);
 __IDENT(_Pragma_ident, "_Pragma", 0);
 __IDENT(__VA_ARGS___ident, "__VA_ARGS__", 0);

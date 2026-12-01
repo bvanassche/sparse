@@ -3567,12 +3567,17 @@ static bool expand_has_c_attribute(struct token *token, struct arg *args)
 		if (arg->ident == &gnu_ident || arg->ident == &__gnu___ident) {
 			struct symbol *sym = lookup_symbol(attr->ident, NS_KEYWORD);
 			if (sym && sym->op && sym->op->attribute &&
-			    sym->op->attribute != ts_parse_attribute)
+			    sym->op->attribute != ts_parse_attribute &&
+			    sym->op->attribute != parse_overloadable_attribute &&
+			    sym->op->attribute != parse_pass_object_size_attr)
 				val = "1";
-		} else if (!strcmp(show_ident(arg->ident), "clang") ||
-			   !strcmp(show_ident(arg->ident), "__clang__")) {
+		} else if (arg->ident == &clang_ident ||
+			   arg->ident == &__clang___ident) {
 			struct symbol *sym = lookup_symbol(attr->ident, NS_KEYWORD);
-			if (sym && sym->op && sym->op->attribute == ts_parse_attribute)
+			if (sym && sym->op &&
+			    (sym->op->attribute == ts_parse_attribute ||
+			     sym->op->attribute == parse_overloadable_attribute ||
+			     sym->op->attribute == parse_pass_object_size_attr))
 				val = "1";
 		}
 		token_type(token) = TOKEN_NUMBER;
@@ -3665,6 +3670,15 @@ static bool expand_has_extension(struct token *token, struct arg *args)
 		val = true;
 	else if (ident == &c_static_assert_ident)
 		val = true;
+	else if (ident == &overloadable_unmarked_ident)
+		val = true;
+	else {
+		const char *name = show_ident(ident);
+		if (!strcmp(name, "__overloadable_unmarked__") ||
+		    !strcmp(name, "attribute_overloadable") ||
+		    !strcmp(name, "__attribute_overloadable__"))
+			val = true;
+	}
 
 	replace_with_bool(token, val);
 	return 1;
@@ -3690,6 +3704,12 @@ static bool expand_has_feature(struct token *token, struct arg *args)
 		else if (ident == &c_generic_selections_ident)
 			val = true;
 		else if (ident == &c_static_assert_ident)
+			val = true;
+	}
+	if (!val) {
+		const char *name = show_ident(ident);
+		if (!strcmp(name, "attribute_overloadable") ||
+		    !strcmp(name, "__attribute_overloadable__"))
 			val = true;
 	}
 

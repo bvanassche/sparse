@@ -184,6 +184,7 @@ struct expression {
 	unsigned ts_has_prov:1;
 	unsigned ts_tu_local:1;
 	unsigned ts_is_param_idx:1;
+	unsigned ov_resolved:1;
 	int op;
 	struct position pos;
 	struct symbol *ctype;

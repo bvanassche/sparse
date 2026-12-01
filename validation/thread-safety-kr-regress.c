@@ -28,6 +28,12 @@ static void kr_param_fnptr_leak(m, cb)
 	cb();
 }
 
+static int kr_pos_fn(fp)
+	void (*const fp)(void) __attribute__((pass_object_size(0)));
+{
+	return fp != (void *)0;
+}
+
 static void test_kr_call(void)
 {
 	kr_fn(&mu1);
@@ -36,6 +42,7 @@ static void test_kr_call(void)
 	unlock(&mu1);
 	kr_param_fnptr(&mu1, (void (*)(void))0);
 	kr_param_fnptr_leak(&mu1, (void (*)(void))0);
+	(void)kr_pos_fn((void (*)(void))0);
 }
 
 /*
@@ -45,6 +52,6 @@ static void test_kr_call(void)
  * check-error-start
 thread-safety-kr-regress.c:29:1: warning: mutex 'm' is still held at the end of function
 thread-safety-kr-regress.c:28:11: note: mutex acquired here
-thread-safety-kr-regress.c:33:14: warning: calling function 'kr_fn' requires holding mutex 'mu1' exclusively
+thread-safety-kr-regress.c:39:14: warning: calling function 'kr_fn' requires holding mutex 'mu1' exclusively
  * check-error-end
  */
