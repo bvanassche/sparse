@@ -3282,8 +3282,47 @@ void ts_val_state_add_acquired(struct ts_val_state *s, struct expression *call,
 	s->nr_acquired_attrs++;
 }
 
-bool ts_val_state_has_consumed(const struct ts_val_state *s, struct expression *call,
-			       const struct ts_attr *attr)
+static void add_consumed_key_nodup(struct ts_consumed_key **arr, unsigned int *nr,
+				   struct ts_consumed_key k)
+{
+	int replace_idx = -1;
+	for (unsigned int i = 0; i < *nr; i++) {
+		if ((*arr)[i].call != k.call || (*arr)[i].attr != k.attr)
+			continue;
+		if ((*arr)[i].cap_idx == TS_CONSUMED_ALL_CAPS ||
+		    (k.cap_idx != TS_CONSUMED_ALL_CAPS && (*arr)[i].cap_idx == k.cap_idx))
+			return;
+		if (k.cap_idx == TS_CONSUMED_ALL_CAPS) {
+			if (replace_idx < 0) {
+				(*arr)[i].cap_idx = TS_CONSUMED_ALL_CAPS;
+				replace_idx = (int)i;
+			} else {
+				(*arr)[i] = (*arr)[--(*nr)];
+				i--;
+			}
+		}
+	}
+	if (replace_idx >= 0)
+		return;
+	*arr = ts_pow2_grow_buf(*arr, *nr, sizeof(**arr));
+	(*arr)[(*nr)++] = k;
+}
+
+bool ts_val_state_has_consumed_cap(const struct ts_val_state *s, struct expression *call,
+				   const struct ts_attr *attr, int cap_idx)
+{
+	for (unsigned int i = 0; i < s->nr_consumed_attrs; i++) {
+		if (s->consumed_attrs[i].call == call && s->consumed_attrs[i].attr == attr &&
+		    (s->consumed_attrs[i].cap_idx == TS_CONSUMED_ALL_CAPS ||
+		     (cap_idx != TS_CONSUMED_ALL_CAPS &&
+		      s->consumed_attrs[i].cap_idx == cap_idx)))
+			return true;
+	}
+	return false;
+}
+
+bool ts_val_state_has_any_consumed(const struct ts_val_state *s, struct expression *call,
+				   const struct ts_attr *attr)
 {
 	for (unsigned int i = 0; i < s->nr_consumed_attrs; i++) {
 		if (s->consumed_attrs[i].call == call && s->consumed_attrs[i].attr == attr)
@@ -3292,16 +3331,43 @@ bool ts_val_state_has_consumed(const struct ts_val_state *s, struct expression *
 	return false;
 }
 
+bool ts_val_state_has_consumed(const struct ts_val_state *s, struct expression *call,
+			       const struct ts_attr *attr)
+{
+	return ts_val_state_has_consumed_cap(s, call, attr, TS_CONSUMED_ALL_CAPS);
+}
+
+void ts_val_state_add_consumed_cap(struct ts_val_state *s, struct expression *call,
+				   const struct ts_attr *attr, int cap_idx)
+{
+	add_consumed_key_nodup(&s->consumed_attrs, &s->nr_consumed_attrs,
+			       (struct ts_consumed_key){
+				       .call = call,
+				       .attr = attr,
+				       .cap_idx = cap_idx,
+			       });
+}
+
+void ts_val_state_add_consumed_cap_n(struct ts_val_state *s, struct expression *call,
+				     const struct ts_attr *attr, int cap_idx,
+				     unsigned int ncaps)
+{
+	if (cap_idx == TS_CONSUMED_ALL_CAPS || ncaps <= 1) {
+		ts_val_state_add_consumed_cap(s, call, attr, TS_CONSUMED_ALL_CAPS);
+		return;
+	}
+	ts_val_state_add_consumed_cap(s, call, attr, cap_idx);
+	for (unsigned int i = 0; i < ncaps; i++) {
+		if (!ts_val_state_has_consumed_cap(s, call, attr, (int)i))
+			return;
+	}
+	ts_val_state_add_consumed_cap(s, call, attr, TS_CONSUMED_ALL_CAPS);
+}
+
 void ts_val_state_add_consumed(struct ts_val_state *s, struct expression *call,
 			       const struct ts_attr *attr)
 {
-	if (ts_val_state_has_consumed(s, call, attr))
-		return;
-	s->consumed_attrs = ts_pow2_grow_buf(s->consumed_attrs, s->nr_consumed_attrs,
-					     sizeof(*s->consumed_attrs));
-	s->consumed_attrs[s->nr_consumed_attrs].call = call;
-	s->consumed_attrs[s->nr_consumed_attrs].attr = attr;
-	s->nr_consumed_attrs++;
+	ts_val_state_add_consumed_cap(s, call, attr, TS_CONSUMED_ALL_CAPS);
 }
 
 void ts_val_state_add_discarded(struct ts_val_state *s, struct expression *call)
@@ -3692,7 +3758,8 @@ void ts_val_state_union(struct ts_val_state *dst, const struct ts_val_state *src
 	 * the sibling branch also acquired/consumed it or constrains the call
 	 * so that it cannot acquire that attribute.
 	 */
-	struct ts_acquired_key *new_acq = NULL, *new_cons = NULL;
+	struct ts_acquired_key *new_acq = NULL;
+	struct ts_consumed_key *new_cons = NULL;
 	unsigned int nr_new_acq = 0, nr_new_cons = 0;
 	struct ts_mat_attr_cov *new_cov = NULL;
 	unsigned int nr_new_cov = 0;
@@ -3765,21 +3832,16 @@ void ts_val_state_union(struct ts_val_state *dst, const struct ts_val_state *src
 		}
 	}
 	for (unsigned int i = 0; i < dst->nr_consumed_attrs; i++) {
-		struct ts_acquired_key k = dst->consumed_attrs[i];
-		if (ts_val_state_has_consumed(src, k.call, k.attr) ||
-		    state_call_attr_impossible(src, k.call, k.attr)) {
-			new_cons = ts_pow2_grow_buf(new_cons, nr_new_cons, sizeof(*new_cons));
-			new_cons[nr_new_cons++] = k;
-		}
+		struct ts_consumed_key k = dst->consumed_attrs[i];
+		if (ts_val_state_has_consumed_cap(src, k.call, k.attr, k.cap_idx) ||
+		    state_call_attr_impossible(src, k.call, k.attr))
+			add_consumed_key_nodup(&new_cons, &nr_new_cons, k);
 	}
 	for (unsigned int j = 0; j < src->nr_consumed_attrs; j++) {
-		struct ts_acquired_key k = src->consumed_attrs[j];
-		if (ts_val_state_has_consumed(dst, k.call, k.attr))
-			continue;
-		if (state_call_attr_impossible(dst, k.call, k.attr)) {
-			new_cons = ts_pow2_grow_buf(new_cons, nr_new_cons, sizeof(*new_cons));
-			new_cons[nr_new_cons++] = k;
-		}
+		struct ts_consumed_key k = src->consumed_attrs[j];
+		if (ts_val_state_has_consumed_cap(dst, k.call, k.attr, k.cap_idx) ||
+		    state_call_attr_impossible(dst, k.call, k.attr))
+			add_consumed_key_nodup(&new_cons, &nr_new_cons, k);
 	}
 
 	/* Handle unmaterialized trylock var defs that differ across paths */
@@ -7324,7 +7386,7 @@ static bool collect_cap_handled_ranges(struct ts_analyzer *a, struct expression 
 		if (other == at || !ts_is_trylock_attr(other))
 			continue;
 		bool v_cons = verifier_state &&
-			      ts_val_state_has_consumed(verifier_state, call, other);
+			      ts_val_state_has_any_consumed(verifier_state, call, other);
 		bool v_acq = verifier_state &&
 			     ts_val_state_has_acquired(verifier_state, call, other) &&
 			     other->is_shared == at->is_shared;
@@ -7350,9 +7412,15 @@ static bool collect_cap_handled_ranges(struct ts_analyzer *a, struct expression 
 		struct ts_cap_expr *ocaps = NULL;
 		unsigned int nocaps = 0;
 		ts_get_attr_caps(a, other, call, callee, &ocaps, &nocaps);
-		if ((v_cons || v_acq) && cap_in_cap_vec(ocaps, nocaps, cap)) {
-			free(ocaps);
-			return true;
+		if (v_cons || v_acq) {
+			for (unsigned int oi = 0; oi < nocaps; oi++) {
+				if (ts_cap_equals(&ocaps[oi], cap) &&
+				    (v_acq || ts_val_state_has_consumed_cap(verifier_state, call,
+									    other, (int)oi))) {
+					free(ocaps);
+					return true;
+				}
+			}
 		}
 		for (unsigned int k = 0; k < nr_pc; k++) {
 			if (pend_cons[k].attr == other && pend_cons[k].cap_idx < nocaps &&
@@ -7856,6 +7924,10 @@ bool ts_get_edge_lockset(struct ts_analyzer *a, struct ts_fact_set *out_set,
 			ts_get_attr_caps(a, at, cond.call, cond.callee, &at_caps, &n_at);
 			if (n_at > 0) {
 				for (unsigned int ci = 0; ci < n_at; ci++) {
+					if (verifier_state &&
+					    ts_val_state_has_consumed_cap(verifier_state, cond.call,
+									  at, (int)ci))
+						continue;
 					struct ts_range_set acq_cov, cons_cov;
 					bool v_handled = collect_cap_handled_ranges(
 						a, cond.call, cond.callee, at, ci, &at_caps[ci],
@@ -7927,8 +7999,11 @@ bool ts_get_edge_lockset(struct ts_analyzer *a, struct ts_fact_set *out_set,
 						ue->values = rem;
 					}
 				}
-				if (verifier_state)
+				if (verifier_state) {
 					ts_val_state_add_acquired(verifier_state, cond.call, at);
+					if (a->verifier)
+						ts_verifier_record_call_ctx(a->verifier, cond.call, cond.call_ctx);
+				}
 			}
 			free(at_caps);
 			ts_rs_free(&succ_set);
@@ -8218,7 +8293,7 @@ void ts_get_terminator_trylock_caps(struct ts_analyzer *a, const struct ts_cfg_b
 			if (!clean)
 				continue;
 
-			if (pred_lsets && pred_pendings && nr_preds > 0) {
+			if (pred_lsets && (pred_pendings || a->verifier) && nr_preds > 0) {
 				enum ts_lock_kind want_kind =
 					at->is_shared ? TS_LK_SHARED : TS_LK_EXCLUSIVE;
 				bool all_accounted = true;
@@ -8233,17 +8308,22 @@ void ts_get_terminator_trylock_caps(struct ts_analyzer *a, const struct ts_cfg_b
 						break;
 					}
 					bool pred_has_at = false;
-					for (unsigned int qi = 0; qi < pred_pendings[pk].nr; qi++) {
-						const struct ts_pending_trylock *pq =
-							&pred_pendings[pk].items[qi];
-						if (pq->call != cond.call)
-							continue;
-						if (pending_cap_has_nonempty(
-							    a, cond.call, cond.callee, at, ci,
-							    &at_caps[ci], pq->acquired,
-							    pq->nr_acquired, true))
-							pred_has_at = true;
-						break;
+					if (a->verifier) {
+						pred_has_at = ts_verifier_pred_acquired_attr(
+							a->verifier, pk, cond.call, at, (int)ci);
+					} else {
+						for (unsigned int qi = 0; qi < pred_pendings[pk].nr; qi++) {
+							const struct ts_pending_trylock *pq =
+								&pred_pendings[pk].items[qi];
+							if (pq->call != cond.call)
+								continue;
+							if (pending_cap_has_nonempty(
+								    a, cond.call, cond.callee, at, ci,
+								    &at_caps[ci], pq->acquired,
+								    pq->nr_acquired, true))
+								pred_has_at = true;
+							break;
+						}
 					}
 					if (!pred_has_at) {
 						all_accounted = false;

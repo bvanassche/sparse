@@ -4620,7 +4620,7 @@ static void before_dfs(struct symbol *start_vd,
 				continue;
 			int cidx = get_before_info_idx(vdb, a);
 			if (before_table[cidx].visited == 1) {
-				if (dl ? !cycle_is_warned(vd) : cycle_mark_warned(vd))
+				if (cycle_mark_warned(vd))
 					warn_before_after_cycle(a, sym_name(vd), vd->pos, dl);
 				continue;
 			}
@@ -5762,19 +5762,29 @@ static void lb_visit_elem(struct ts_lockset_builder *lb, const struct ts_cfg_ele
 		if (var && ts_cfg_is_unevaluated(a->cfg, var))
 			return;
 		callee = unwrap_cleanup_callee(el->expr, &call_expr);
+		if (a->verifier && !*visited_ret)
+			ts_verifier_handle_cleanup(a->verifier, el, &lb->fset);
 		if (callee && var) {
+			if (a->verifier && *visited_ret)
+				ts_verifier_add_returned_trylock_caps(a->verifier, *visited_ret,
+								      callee, var, &lb->fset);
 			struct ts_sexpr *self_se = call_expr ? NULL : ts_translate_var_sexpr(a, var);
 			lb_handle_call(lb, el, call_expr, callee, self_se,
 				       call_expr ? NULL : var, var->pos);
 		} else {
 			lb_move_ctx(lb, el);
 		}
+		if (a->verifier)
+			ts_verifier_advance_ctx(a->verifier, el);
 		return;
 	}
 
 	const void *key = elem_ctx_key(el);
 	if (key && ts_cfg_is_unevaluated(a->cfg, key))
 		return;
+
+	if (a->verifier)
+		ts_verifier_handle_elem(a->verifier, el, &lb->fset);
 
 	if (el->kind == TS_ELEM_DECL) {
 		lb_move_ctx(lb, el->decl);
@@ -5868,7 +5878,12 @@ static bool compute_entry_lockset(struct ts_analyzer *a, struct symbol *fn_sym,
 				  struct ts_fact_set *init_set,
 				  struct ts_cap_expr **excl_acq, unsigned int *n_ea,
 				  struct ts_cap_expr **sh_acq, unsigned int *n_sa,
-				  struct ts_cap_expr **locks_rel, unsigned int *n_rel)
+				  struct ts_cap_expr **locks_rel, unsigned int *n_rel,
+				  struct ts_trylock_exit_spec **specs, unsigned int *n_specs,
+				  struct ts_domain *ret_dom, bool *unmodeled_try,
+				  bool *unmodeled_try_wildcard,
+				  struct ts_cap_expr **unmodeled_try_caps,
+				  unsigned int *nr_unmodeled_try_caps)
 {
 	struct ts_cap_expr *excl_add = NULL, *sh_add = NULL;
 	unsigned int n_eadd = 0, n_sadd = 0;
@@ -5917,12 +5932,43 @@ static bool compute_entry_lockset(struct ts_analyzer *a, struct symbol *fn_sym,
 		case TS_ATTR_TRY_ACQUIRE_SHARED_CAPABILITY:
 		case TS_ATTR_TRY_ACQUIRE_CAPABILITY_RANGE:
 		case TS_ATTR_TRY_ACQUIRE_SHARED_CAPABILITY_RANGE:
-			free(excl_add);
-			free(sh_add);
-			return false;
+			if (!at->args || !Wthread_safety_beta) {
+				free(excl_add);
+				free(sh_add);
+				return false;
+			}
+			if (!ts_add_trylock_exit_specs(a, at, fn_sym, specs, n_specs, ret_dom))
+				*unmodeled_try = true;
+			break;
 
 		default:
 			break;
+		}
+	}
+
+	if (*unmodeled_try) {
+		for (unsigned int i = 0; i < *n_specs; i++)
+			ts_rs_free(&(*specs)[i].success_set);
+		free(*specs);
+		*specs = NULL;
+		*n_specs = 0;
+
+		for (struct ts_attr *at = ts_get_decl_attrs(fn_sym);
+		     at && !*unmodeled_try_wildcard; at = at->next) {
+			if (!ts_is_trylock_attr(at))
+				continue;
+			struct expression_list *args = (struct expression_list *)at->args;
+			struct expression *arg;
+			FOR_EACH_PTR(args, arg) {
+				struct ts_cap_expr cp =
+					ts_translate_attr_expr_self(a, arg, fn_sym, NULL, NULL);
+				if (ts_cap_is_invalid(&cp) || ts_cap_is_universal(&cp) ||
+				    ts_cap_should_ignore(&cp)) {
+					*unmodeled_try_wildcard = true;
+					break;
+				}
+				cap_vec_push_nodup(unmodeled_try_caps, nr_unmodeled_try_caps, cp);
+			} END_FOR_EACH_PTR(arg);
 		}
 	}
 
@@ -6252,11 +6298,21 @@ static void run_analysis(struct symbol *fn_sym)
 	/* Entry & expected exit locksets */
 	struct ts_cap_expr *excl_acq = NULL, *sh_acq = NULL, *locks_rel = NULL;
 	unsigned int n_ea = 0, n_sa = 0, n_rel = 0;
+	struct ts_trylock_exit_spec *exit_specs = NULL;
+	unsigned int n_specs = 0;
+	struct ts_domain ret_dom = { 0 };
+	bool unmodeled_try = false;
+	bool unmodeled_try_wildcard = false;
+	struct ts_cap_expr *unmodeled_try_caps = NULL;
+	unsigned int nr_unmodeled_try_caps = 0;
 
 	bool should_analyze = compute_entry_lockset(&a, fn_sym,
 						    &a.binfo[a.cfg->entry->id].entry_set,
 						    &excl_acq, &n_ea, &sh_acq, &n_sa,
-						    &locks_rel, &n_rel);
+						    &locks_rel, &n_rel,
+						    &exit_specs, &n_specs, &ret_dom,
+						    &unmodeled_try, &unmodeled_try_wildcard,
+						    &unmodeled_try_caps, &nr_unmodeled_try_caps);
 	if (!should_analyze)
 		goto cleanup;
 
@@ -6264,13 +6320,21 @@ static void run_analysis(struct symbol *fn_sym)
 		&a, fn_sym, &a.binfo[a.cfg->entry->id].entry_set,
 		excl_acq, n_ea, sh_acq, n_sa, locks_rel, n_rel);
 
+	bool checking_trylock = (n_specs > 0);
+	if (checking_trylock) {
+		a.verifier = ts_verifier_create(&a, exit_specs, n_specs, ret_dom,
+						a.vmap.escaped_vars, a.vmap.nr_escaped);
+		exit_specs = NULL;
+		n_specs = 0;
+	}
+
 	/* Precompute LastTrylockCondBlock for caller-side pending trylock ranges */
 	struct expression **all_cond_calls = NULL;
 	struct ts_cfg_block **all_cond_blocks = NULL;
 	unsigned int nr_all_conds = 0, cap_all_conds = 0;
 	bool cfg_has_back_edge = false;
 
-	if (a.cfg->has_trylock_call) {
+	if (a.cfg->has_trylock_call && !checking_trylock) {
 		for (unsigned int ri = 0; ri < a.cfg->nr_rpo && !cfg_has_back_edge; ri++) {
 			struct ts_cfg_block *bb = a.cfg->rpo[ri];
 			for (unsigned int si = 0; si < bb->nr_succs; si++) {
@@ -6314,7 +6378,7 @@ static void run_analysis(struct symbol *fn_sym)
 
 	struct ts_fact_set initial_entry_set = ts_fset_clone(&a.binfo[a.cfg->entry->id].entry_set);
 	struct ts_pending_list *block_exit_pending =
-		ts_xcalloc(nblocks, sizeof(*block_exit_pending));
+		checking_trylock ? NULL : ts_xcalloc(nblocks, sizeof(*block_exit_pending));
 	struct ts_pending_list *seed_consumed =
 		(nr_all_conds > 0) ? ts_xcalloc(nblocks, sizeof(*seed_consumed)) : NULL;
 	bool *visited = ts_xcalloc(nblocks, sizeof(bool));
@@ -6348,6 +6412,18 @@ static void run_analysis(struct symbol *fn_sym)
 		a.inline_expansion_count = 0;
 		visited[bid] = true;
 
+		if (checking_trylock && bb == a.cfg->exit) {
+			ts_verifier_visit_exit_block(a.verifier, bi, visited);
+			continue;
+		}
+		if (unmodeled_try && unmodeled_try_wildcard && bb == a.cfg->exit)
+			continue;
+
+		if (checking_trylock)
+			ts_verifier_begin_block(a.verifier, bb);
+
+		bool is_pure_block = checking_trylock && ts_verifier_is_pure_block(a.verifier);
+
 		/* Join predecessors */
 		bool has_unvisited_pred = false;
 		for (unsigned int pi = 0; pi < bb->nr_preds; pi++) {
@@ -6362,43 +6438,70 @@ static void run_analysis(struct symbol *fn_sym)
 		struct ts_cfg_block **pred_blocks = NULL;
 		struct ts_fact_set *pred_lsets = NULL;
 		struct ts_pending_list *pred_pendings = NULL;
+		bool *pred_is_pure = NULL;
 		unsigned int nr_active_preds = 0;
 
 		if (bb->nr_preds > 0) {
 			pred_blocks = ts_xmalloc(bb->nr_preds * sizeof(*pred_blocks));
 			pred_lsets = ts_xmalloc(bb->nr_preds * sizeof(*pred_lsets));
-			pred_pendings = ts_xcalloc(bb->nr_preds + 1, sizeof(*pred_pendings));
+			pred_is_pure = ts_xmalloc(bb->nr_preds * sizeof(*pred_is_pure));
+			if (!checking_trylock)
+				pred_pendings = ts_xcalloc(bb->nr_preds + 1, sizeof(*pred_pendings));
 		}
 
 		for (unsigned int pi = 0; pi < bb->nr_preds; pi++) {
 			struct ts_cfg_block *pred = bb->preds[pi];
 			if (!pred || a.cfg->rpo_idx[pred->id] == UINT_MAX)
 				continue;
-			if (pred == bb || !visited[pred->id])
+			if (pred == bb || !visited[pred->id]) {
+				if (checking_trylock)
+					ts_verifier_add_back_pred(a.verifier, pred);
 				continue;
+			}
 			unsigned int pbid = pred->id;
 			struct ts_block_info *pbi = &a.binfo[pbid];
 			if (pred->never_returns || !pbi->reachable)
 				continue;
 
 			struct ts_fact_set prev_ls = { 0 };
-			struct ts_pending_list ep = ts_pending_list_clone(&block_exit_pending[pbid]);
-			if (!ts_get_edge_lockset(&a, &prev_ls, &pbi->exit_set, pred, bb,
-						 NULL, NULL, NULL, &ep)) {
-				ts_pending_list_free(&ep);
-				ts_fset_free(&prev_ls);
-				continue;
+			bool p_is_pure = false;
+			if (checking_trylock) {
+				if (!ts_verifier_join_pred(a.verifier, pred, &prev_ls, &p_is_pure)) {
+					ts_fset_free(&prev_ls);
+					continue;
+				}
+			} else {
+				struct ts_pending_list ep = ts_pending_list_clone(&block_exit_pending[pbid]);
+				if (!ts_get_edge_lockset(&a, &prev_ls, &pbi->exit_set, pred, bb,
+							 NULL, NULL, NULL, &ep)) {
+					ts_pending_list_free(&ep);
+					ts_fset_free(&prev_ls);
+					continue;
+				}
+				if (unmodeled_try && !unmodeled_try_wildcard &&
+				    bb == a.cfg->exit && nr_unmodeled_try_caps > 0) {
+					for (unsigned int fi = 0; fi < prev_ls.nr; ) {
+						const struct ts_fact *f = &a.facts[prev_ls.ids[fi]];
+						if (!f->cap.neg &&
+						    cap_in_ignored(&f->cap, unmodeled_try_caps,
+								   nr_unmodeled_try_caps))
+							prev_ls.ids[fi] = prev_ls.ids[--prev_ls.nr];
+						else
+							fi++;
+					}
+				}
+				pred_pendings[nr_active_preds] = ep;
 			}
-			pred_pendings[nr_active_preds] = ep;
 
 			bi->reachable = true;
 
 			pred_blocks[nr_active_preds] = pred;
 			pred_lsets[nr_active_preds] = prev_ls;
+			pred_is_pure[nr_active_preds] = p_is_pure;
 			nr_active_preds++;
 		}
 
-		if (nr_active_preds > 0) {
+		if (!checking_trylock && nr_active_preds > 0) {
 			unsigned int nr_join_pend = nr_active_preds;
 			bool extra_seed = (pass > 0 && seed_consumed && seed_consumed[bid].nr > 0);
 			if (extra_seed) {
@@ -6442,18 +6545,23 @@ static void run_analysis(struct symbol *fn_sym)
 				struct ts_diag_list step_dl;
 				ts_diag_list_init(&step_dl, false);
 				if (!term_caps_computed) {
-					ts_get_terminator_trylock_caps(&a, bb, &entry_pending,
-								       pred_lsets, pred_pendings,
-								       nr_active_preds,
-								       &term_caps, &nr_term_caps);
+					if (is_pure_block)
+						ts_verifier_get_exit_caps(a.verifier, &term_caps, &nr_term_caps);
+					else
+						ts_get_terminator_trylock_caps(&a, bb, &entry_pending,
+									       pred_lsets, pred_pendings,
+									       nr_active_preds,
+									       &term_caps, &nr_term_caps);
 					term_caps_computed = true;
 				}
 				ts_intersect_and_warn(&a, &bi->entry_set, &pred_lsets[k],
 						      bi->entry_pos, lek, lek,
 						      term_caps, nr_term_caps,
-						      false, false, &step_dl);
+						      is_pure_block, false, &step_dl);
 				ts_diag_merge_into(&join_dl, &step_dl);
 			}
+			if (is_pure_block && !pred_is_pure[k])
+				ts_verifier_add_pure_pred_lockset(a.verifier, &pred_lsets[k]);
 		}
 		ts_diag_merge_into(&a.diags, &join_dl);
 		ts_diag_list_free(&join_dl);
@@ -6467,14 +6575,21 @@ static void run_analysis(struct symbol *fn_sym)
 		free(pred_blocks);
 		free(pred_lsets);
 		free(pred_pendings);
+		free(pred_is_pure);
 
-		if (entry_pending.nr > 0 && nr_active_preds > 1)
+		if (!checking_trylock && entry_pending.nr > 0 && nr_active_preds > 1)
 			ts_drop_unheld_pending_acquires(&a, &entry_pending, bi);
+
+		if (checking_trylock)
+			ts_verifier_report_overflowed_join(a.verifier, bi);
 
 		if (!bi->reachable) {
 			ts_pending_list_free(&entry_pending);
 			continue;
 		}
+
+		if (checking_trylock)
+			ts_verifier_enter_block(a.verifier, bi, visited);
 
 		/* Build lockset across block elements */
 		struct ts_lockset_builder lb = {
@@ -6496,12 +6611,15 @@ static void run_analysis(struct symbol *fn_sym)
 		ts_fset_free(&bi->exit_set);
 		bi->exit_set = lb.fset;
 
-		if (entry_pending.nr > 0 || a.nr_last_conds > 0) {
+		if (!checking_trylock && (entry_pending.nr > 0 || a.nr_last_conds > 0)) {
 			ts_update_pending_trylocks(&a, &entry_pending, bb, bi);
 			block_exit_pending[bid] = entry_pending;
 		} else {
 			ts_pending_list_free(&entry_pending);
 		}
+
+		if (checking_trylock)
+			ts_verifier_exit_block(a.verifier, bi, visited);
 
 		/* Check back edges */
 		for (unsigned int si = 0; si < bb->nr_succs; si++) {
@@ -6510,31 +6628,38 @@ static void run_analysis(struct symbol *fn_sym)
 				continue;
 			struct ts_block_info *pre_loop = &a.binfo[succ->id];
 			struct ts_fact_set back_ls = { 0 };
-			struct ts_pending_list ep = ts_pending_list_clone(&block_exit_pending[bid]);
-			bool feasible = ts_get_edge_lockset(&a, &back_ls, &bi->exit_set, bb, succ,
-							    NULL, NULL, NULL, &ep);
-			if (feasible && pass + 1 < 8 && seed_consumed) {
-				for (unsigned int pi = 0; pi < ep.nr; pi++) {
-					const struct ts_pending_trylock *p = &ep.items[pi];
-					if (p->nr_may_consumed > 0 &&
-					    is_loop_cond_call_main(&a, p->call) &&
-					    cfg_reaches_cond_without_call(a.cfg, succ, p->call,
-									  all_cond_calls,
-									  all_cond_blocks,
-									  nr_all_conds)) {
-						if (seed_pending_consumed(&seed_consumed[succ->id], p))
-							need_retry = true;
+			if (checking_trylock) {
+				if (!ts_verifier_get_edge_lockset(a.verifier, bb, succ, &back_ls)) {
+					ts_fset_free(&back_ls);
+					continue;
+				}
+			} else {
+				struct ts_pending_list ep = ts_pending_list_clone(&block_exit_pending[bid]);
+				bool feasible = ts_get_edge_lockset(&a, &back_ls, &bi->exit_set, bb, succ,
+								    NULL, NULL, NULL, &ep);
+				if (feasible && pass + 1 < 8 && seed_consumed) {
+					for (unsigned int pi = 0; pi < ep.nr; pi++) {
+						const struct ts_pending_trylock *p = &ep.items[pi];
+						if (p->nr_may_consumed > 0 &&
+						    is_loop_cond_call_main(&a, p->call) &&
+						    cfg_reaches_cond_without_call(a.cfg, succ, p->call,
+										  all_cond_calls,
+										  all_cond_blocks,
+										  nr_all_conds)) {
+							if (seed_pending_consumed(&seed_consumed[succ->id], p))
+								need_retry = true;
+						}
 					}
 				}
-			}
-			if (feasible)
-				ts_warn_unreleased_pending(&a, &ep, &pre_loop->entry_set,
-							   &back_ls, pre_loop->entry_pos,
-							   TS_LEK_LOCKED_SOME_LOOP_ITERATIONS);
-			ts_pending_list_free(&ep);
-			if (!feasible) {
-				ts_fset_free(&back_ls);
-				continue;
+				if (feasible)
+					ts_warn_unreleased_pending(&a, &ep, &pre_loop->entry_set,
+								   &back_ls, pre_loop->entry_pos,
+								   TS_LEK_LOCKED_SOME_LOOP_ITERATIONS);
+				ts_pending_list_free(&ep);
+				if (!feasible) {
+					ts_fset_free(&back_ls);
+					continue;
+				}
 			}
 			ts_intersect_and_warn(&a, &pre_loop->entry_set, &back_ls,
 					      pre_loop->entry_pos,
@@ -6561,15 +6686,21 @@ static void run_analysis(struct symbol *fn_sym)
 	/* Exit verification */
 	struct ts_block_info *final_bi = &a.binfo[a.cfg->exit->id];
 	if (final_bi->reachable) {
-		ts_intersect_and_warn(&a, &expected_exit, &final_bi->exit_set,
-				      final_bi->exit_pos,
-				      TS_LEK_LOCKED_AT_END_OF_FUNCTION,
-				      TS_LEK_NOT_LOCKED_AT_END_OF_FUNCTION,
-				      NULL, 0, false, true, NULL);
+		if (checking_trylock) {
+			ts_verifier_verify_exits(a.verifier, &expected_exit, final_bi, visited);
+		} else if (!unmodeled_try || !unmodeled_try_wildcard) {
+			ts_intersect_and_warn(&a, &expected_exit, &final_bi->exit_set,
+					      final_bi->exit_pos,
+					      TS_LEK_LOCKED_AT_END_OF_FUNCTION,
+					      TS_LEK_NOT_LOCKED_AT_END_OF_FUNCTION,
+					      unmodeled_try ? unmodeled_try_caps : NULL,
+					      unmodeled_try ? nr_unmodeled_try_caps : 0,
+					      false, true, NULL);
+		}
 	}
 
 	if (block_exit_pending) {
-		if (final_bi->reachable)
+		if (!checking_trylock && final_bi->reachable)
 			ts_warn_unreleased_pending(&a, &block_exit_pending[a.cfg->exit->id],
 						   &expected_exit, &final_bi->exit_set,
 						   final_bi->exit_pos,
@@ -6583,6 +6714,12 @@ static void run_analysis(struct symbol *fn_sym)
 	emit_diagnostics(&a.diags);
 
 cleanup:
+	if (a.verifier)
+		ts_verifier_free(a.verifier);
+	for (unsigned int i = 0; i < n_specs; i++)
+		ts_rs_free(&exit_specs[i].success_set);
+	free(exit_specs);
+	free(unmodeled_try_caps);
 	free(excl_acq);
 	free(sh_acq);
 	free(locks_rel);

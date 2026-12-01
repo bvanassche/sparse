@@ -91,6 +91,7 @@ LIB_OBJS += thread-safety-attr.o
 LIB_OBJS += thread-safety-cfg.o
 LIB_OBJS += thread-safety-ranges.o
 LIB_OBJS += thread-safety-value.o
+LIB_OBJS += thread-safety-verify.o
 LIB_OBJS += tokenize.o
 LIB_OBJS += unssa.o
 LIB_OBJS += utils.o
