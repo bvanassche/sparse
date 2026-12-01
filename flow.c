@@ -14,6 +14,7 @@
 #include <assert.h>
 
 #include "parse.h"
+#include "diag.h"
 #include "expression.h"
 #include "linearize.h"
 #include "simplify.h"
@@ -164,6 +165,65 @@ static int bb_depends_on_phi(struct basic_block *target, struct basic_block *src
 	return 0;
 }
 
+static struct instruction *bb_reaches_pure_ret(struct basic_block *bb)
+{
+	int hops = 0;
+
+	while (bb && hops++ < 8) {
+		struct instruction *insn;
+		struct basic_block *next = NULL;
+
+		FOR_EACH_PTR(bb->insns, insn) {
+			if (!insn->bb)
+				continue;
+			switch (insn->opcode) {
+			case OP_NOP:
+			case OP_PHI:
+			case OP_INLINED_CALL:
+				continue;
+			case OP_RET:
+				return insn;
+			case OP_BR:
+				next = insn->bb_true;
+				break;
+			default:
+				return NULL;
+			}
+		} END_FOR_EACH_PTR(insn);
+		if (!next || next == bb)
+			return NULL;
+		bb = next;
+	}
+	return NULL;
+}
+
+static bool preserves_context_diag(struct basic_block *bb, struct instruction *br)
+{
+	struct basic_block *parent;
+	struct instruction *ret_insn;
+	enum diag_action bb_act;
+
+	if (!diag_has_pragmas() || !br || br->opcode != OP_BR)
+		return false;
+	ret_insn = bb_reaches_pure_ret(br->bb_true);
+	if (!ret_insn)
+		return false;
+	bb_act = diag_resolve(br->pos, DIAG_CONTEXT, Wcontext);
+	if (br->ret_edge &&
+	    diag_resolve(ret_insn->pos, DIAG_CONTEXT, Wcontext) != bb_act)
+		return true;
+	FOR_EACH_PTR(bb->parents, parent) {
+		struct instruction *plast = last_instruction(parent->insns);
+		struct position ppos = (plast && plast->pos.type) ? plast->pos : parent->pos;
+		if ((!plast || !plast->pos.type) && parent->context_diag_state &&
+		    diag_state_action(ppos.diag_state, DIAG_CONTEXT) == DIAG_DEFAULT)
+			ppos.diag_state = parent->context_diag_state;
+		if (diag_resolve(ppos, DIAG_CONTEXT, Wcontext) != bb_act)
+			return true;
+	} END_FOR_EACH_PTR(parent);
+	return false;
+}
+
 ///
 // does the BB contains ignorable instructions but a final branch?
 // :note: something could be done for phi-sources but ... we'll see.
@@ -180,7 +240,7 @@ static bool bb_is_forwarder(struct basic_block *bb)
 			continue;
 		case OP_CBR:
 		case OP_BR:
-			return true;
+			return !preserves_context_diag(bb, insn);
 		default:
 			goto out;
 		}
@@ -707,6 +767,8 @@ static struct basic_block * rewrite_branch_bb(struct basic_block *bb, struct ins
 		if (cond->type != PSEUDO_VAL)
 			return NULL;
 		target = cond->value ? target : br->bb_false;
+	} else if (preserves_context_diag(bb, br)) {
+		return NULL;
 	}
 
 	/*
@@ -917,19 +979,38 @@ static int merge_bb(struct basic_block *top, struct basic_block *bot)
 		remove_merging_phisrc(insn, bot);
 	} END_FOR_EACH_PTR(insn);
 
-	kill_instruction(delete_last_instruction(&top->insns));
-	FOR_EACH_PTR(bot->insns, insn) {
-		if (!insn->bb)
-			continue;
-		assert(insn->bb == bot);
-		switch (insn->opcode) {
-		case OP_PHI:
-			remove_merging_phi(top, insn);
-			continue;
-		}
-		insn->bb = top;
-		add_instruction(&top->insns, insn);
-	} END_FOR_EACH_PTR(insn);
+	{
+		struct instruction *top_br = delete_last_instruction(&top->insns);
+		struct position br_pos = (top_br && top_br->opcode == OP_BR && top_br->ret_edge)
+					 ? top_br->pos : (struct position){ 0 };
+		bool bot_pure_ret = true;
+
+		kill_instruction(top_br);
+		FOR_EACH_PTR(bot->insns, insn) {
+			if (!insn->bb)
+				continue;
+			assert(insn->bb == bot);
+			switch (insn->opcode) {
+			case OP_PHI:
+				remove_merging_phi(top, insn);
+				continue;
+			case OP_NOP:
+			case OP_INLINED_CALL:
+				break;
+			case OP_RET:
+				if (bot_pure_ret && diag_has_pragmas() && br_pos.type &&
+				    diag_resolve(br_pos, DIAG_CONTEXT, Wcontext) !=
+				    diag_resolve(insn->pos, DIAG_CONTEXT, Wcontext))
+					insn->pos = br_pos;
+				break;
+			default:
+				bot_pure_ret = false;
+				break;
+			}
+			insn->bb = top;
+			add_instruction(&top->insns, insn);
+		} END_FOR_EACH_PTR(insn);
+	}
 	bot->insns = NULL;
 	bot->ep = NULL;
 	return REPEAT_CFG_CLEANUP;

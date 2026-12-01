@@ -37,6 +37,7 @@
 #include "evaluate.h"
 
 #include "target.h"
+#include "diag.h"
 #include "thread-safety.h"
 
 /*
@@ -1083,13 +1084,18 @@ void check_declaration(struct symbol *sym)
 		    !in_earlier_translation_unit(next))
 			file_scope_decl = true;
 
-		if (!Wshadow || warned)
+		if (warned)
 			continue;
 		if (get_sym_type(next) == SYM_FN)
 			continue;
-		warned = 1;
-		warning(sym->pos, "symbol '%s' shadows an earlier one", show_ident(sym->ident));
-		info(next->pos, "originally declared here");
+		{
+			enum diag_action act = diag_resolve(sym->pos, DIAG_SHADOW, Wshadow);
+			if (act == DIAG_IGNORED)
+				continue;
+			warned = 1;
+			diag_emit(sym->pos, act, "symbol '%s' shadows an earlier one", show_ident(sym->ident));
+			info(next->pos, "originally declared here");
+		}
 	}
 	if (!file_scope_decl)
 		check_block_extern(sym);

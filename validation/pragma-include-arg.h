@@ -1,0 +1,1 @@
+"GCC diagnostic ignored \"-Wshadow\""

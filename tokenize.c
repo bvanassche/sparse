@@ -54,6 +54,7 @@ typedef struct {
 	int pos, line, nr;
 	int newline, whitespace;
 	int pushed_char;
+	int line_overflow_warned;
 	struct token **tokenlist;
 	struct token *token;
 	unsigned char *buffer;
@@ -84,8 +85,18 @@ static struct position stream_pos(stream_t *stream)
 	pos.newline = stream->newline;
 	pos.whitespace = stream->whitespace;
 	pos.pos = stream->pos;
-	pos.line = stream->line;
 	pos.noexpand = 0;
+	pos.diag_state = 0;
+	if ((unsigned int)stream->line > POS_LINE_MAX) {
+		pos.line = POS_LINE_MAX;
+		if (!stream->line_overflow_warned) {
+			stream->line_overflow_warned = 1;
+			warning(pos, "line number exceeds maximum (%u); clamping",
+				POS_LINE_MAX);
+		}
+	} else {
+		pos.line = stream->line;
+	}
 	return pos;
 }
 
@@ -1193,6 +1204,7 @@ static struct token *setup_stream(stream_t *stream, int idx, int fd,
 	stream->size = buf_size;
 	stream->buffer = buf;
 	stream->pushed_char = -2;
+	stream->line_overflow_warned = 0;
 
 	begin = alloc_token(stream);
 	token_type(begin) = TOKEN_STREAMBEGIN;

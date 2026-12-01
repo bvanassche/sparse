@@ -22,6 +22,7 @@
 #include "optimize.h"
 #include "flow.h"
 #include "target.h"
+#include "diag.h"
 
 static pseudo_t linearize_statement(struct entrypoint *ep, struct statement *stmt);
 static pseudo_t linearize_expression(struct entrypoint *ep, struct expression *expr);
@@ -35,6 +36,7 @@ static pseudo_t cast_pseudo(struct entrypoint *ep, pseudo_t src, struct symbol *
 struct pseudo void_pseudo = {};
 
 static struct position current_pos;
+static unsigned int inline_context_diag_state;
 
 ALLOCATOR(pseudo_user, "pseudo_user");
 
@@ -44,6 +46,9 @@ static struct instruction *alloc_instruction(int opcode, int size)
 	insn->opcode = opcode;
 	insn->size = size;
 	insn->pos = current_pos;
+	if (opcode == OP_CONTEXT && inline_context_diag_state &&
+	    diag_state_action(insn->pos.diag_state, DIAG_CONTEXT) == DIAG_DEFAULT)
+		insn->pos.diag_state = inline_context_diag_state;
 	return insn;
 }
 
@@ -69,6 +74,9 @@ static struct basic_block *alloc_basic_block(struct entrypoint *ep, struct posit
 	static int nr;
 	struct basic_block *bb = __alloc_basic_block(0);
 	bb->pos = pos;
+	if (inline_context_diag_state &&
+	    diag_state_action(pos.diag_state, DIAG_CONTEXT) == DIAG_DEFAULT)
+		bb->context_diag_state = inline_context_diag_state;
 	bb->ep = ep;
 	bb->nr = nr++;
 	return bb;
@@ -1540,6 +1548,7 @@ static pseudo_t linearize_call_expression(struct entrypoint *ep, struct expressi
 	insn->target = retval;
 	add_one_insn(ep, insn);
 
+	current_pos = expr->pos;
 	if (ctype) {
 		struct basic_block *post_call = NULL;
 
@@ -2453,16 +2462,20 @@ static void add_return(struct entrypoint *ep, struct basic_block *bb, struct sym
 	link_phi(phi_node, phi);
 }
 
-static pseudo_t linearize_fn_statement(struct entrypoint *ep, struct statement *stmt)
+static pseudo_t linearize_fn_statement(struct entrypoint *ep, struct statement *stmt,
+				       struct position fallthrough_pos)
 {
 	struct instruction *phi_node;
 	struct basic_block *bb;
+	struct basic_block *active;
 	pseudo_t pseudo;
 
 	pseudo = linearize_compound_statement(ep, stmt);
-	if (!is_void_type(stmt->ret)) {			// non-void function
-		struct basic_block *active = ep->active;
-		if (active && !bb_terminated(active)) {	// missing return
+	active = ep->active;
+	if (active && !bb_terminated(active)) {
+		if (fallthrough_pos.type)
+			current_pos = fallthrough_pos;
+		if (!is_void_type(stmt->ret)) {		// non-void function
 			struct basic_block *bb_ret;
 			bb_ret = get_bound_block(ep, stmt->ret);
 			add_return(ep, bb_ret, stmt->ret, undef_pseudo());
@@ -2492,13 +2505,22 @@ static pseudo_t linearize_inlined_call(struct entrypoint *ep, struct statement *
 		} END_FOR_EACH_PTR(sym);
 	}
 
-	pseudo = linearize_fn_statement(ep, stmt);
+	unsigned int saved_context_diag = inline_context_diag_state;
+
+	if (diag_state_action(stmt->pos.diag_state, DIAG_CONTEXT) != DIAG_DEFAULT)
+		inline_context_diag_state = stmt->pos.diag_state;
+	pseudo = linearize_fn_statement(ep, stmt, (struct position){ 0 });
+	inline_context_diag_state = saved_context_diag;
 	insn->target = pseudo;
 
 	insn->func = symbol_pseudo(ep, stmt->inline_fn);
 	bb = ep->active;
-	if (!bb->insns)
+	if (!bb->insns) {
 		bb->pos = stmt->pos;
+		bb->context_diag_state = (inline_context_diag_state &&
+			diag_state_action(stmt->pos.diag_state, DIAG_CONTEXT) == DIAG_DEFAULT)
+			? inline_context_diag_state : 0;
+	}
 	add_one_insn(ep, insn);
 	return pseudo;
 }
@@ -2668,14 +2690,25 @@ static pseudo_t linearize_return(struct entrypoint *ep, struct statement *stmt)
 {
 	struct expression *expr = stmt->expression;
 	struct symbol *ret = stmt->ret_target;
+	struct symbol *fn_ret = (ep->name && ep->name->ctype.base_type &&
+				 ep->name->ctype.base_type->stmt)
+				? ep->name->ctype.base_type->stmt->ret : NULL;
 	struct basic_block *bb_return = get_bound_block(ep, ret);
+	struct basic_block *active;
 	pseudo_t src = linearize_expression(ep, expr);
 
 	emit_cleanups_to(ep, ret ? ret->cleanup_scope : NULL);
+	current_pos = stmt->pos;
 	if (ep->active && !is_void_type(ret)) {
 		add_return(ep, bb_return, ret, src);
 	}
+	active = ep->active;
 	add_goto(ep, bb_return);
+	if (active && ret && ret == fn_ret) {
+		struct instruction *term = last_instruction(active->insns);
+		if (term && term->opcode == OP_BR && term->bb_true == bb_return)
+			term->ret_edge = 1;
+	}
 	return VOID;
 }
 
@@ -2844,8 +2877,12 @@ static pseudo_t linearize_statement(struct entrypoint *ep, struct statement *stm
 		return VOID;
 
 	bb = ep->active;
-	if (bb && !bb->insns)
+	if (bb && !bb->insns) {
 		bb->pos = stmt->pos;
+		bb->context_diag_state = (inline_context_diag_state &&
+			diag_state_action(stmt->pos.diag_state, DIAG_CONTEXT) == DIAG_DEFAULT)
+			? inline_context_diag_state : 0;
+	}
 	current_pos = stmt->pos;
 
 	switch (stmt->type) {
@@ -3084,6 +3121,7 @@ static struct entrypoint *linearize_fn(struct symbol *sym, struct symbol *base_t
 	if (!stmt || sym->bogus_linear)
 		return NULL;
 
+	inline_context_diag_state = 0;
 	prepare_cleanup_scopes(stmt, NULL);
 
 	ep = alloc_entrypoint();
@@ -3111,7 +3149,20 @@ static struct entrypoint *linearize_fn(struct symbol *sym, struct symbol *base_t
 		linearize_argument(ep, arg, i);
 	} END_FOR_EACH_PTR(arg);
 
-	result = linearize_fn_statement(ep, stmt);
+	{
+		struct position endpos = sym->endpos.type ? sym->endpos : sym->pos;
+		struct basic_block *ret_bb;
+
+		result = linearize_fn_statement(ep, stmt, endpos);
+		ret_bb = ep->active;
+		current_pos = endpos;
+		if (ret_bb && ptr_list_size((struct ptr_list *)ret_bb->parents) == 1) {
+			struct basic_block *p0 = first_basic_block(ret_bb->parents);
+			struct instruction *term = p0 ? last_instruction(p0->insns) : NULL;
+			if (term && term->opcode == OP_BR && term->ret_edge && term->pos.type)
+				current_pos = term->pos;
+		}
+	}
 	ret_type = base_type->ctype.base_type;
 	ret = alloc_typed_instruction(OP_RET, ret_type);
 	if (type_size(ret_type) > 0)

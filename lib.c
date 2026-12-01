@@ -45,9 +45,10 @@
 #include "scope.h"
 #include "linearize.h"
 #include "target.h"
-#include "thread-safety.h"
 #include "machine.h"
 #include "bits.h"
+#include "diag.h"
+#include "thread-safety.h"
 
 static int prettify(const char **fnamep)
 {
@@ -159,6 +160,15 @@ void mute_diagnostics(bool mute)
 		diag_muted--;
 }
 
+/*
+ * A suppressed warning also suppresses the info() lines that follow it.
+ * Callers that emit info() on its own call this first.
+ */
+void info_unsuppress(void)
+{
+	show_info = 1;
+}
+
 void info(struct position pos, const char * fmt, ...)
 {
 	va_list args;
@@ -170,22 +180,24 @@ void info(struct position pos, const char * fmt, ...)
 	va_end(args);
 }
 
-static void do_error(struct position pos, const char * fmt, va_list args)
+static void do_error_msg(struct position pos, bool set_has_error,
+			 const char * fmt, va_list args)
 {
 	static int errors = 0;
 
 	if (diag_muted) {
-		if (pos.type != TOKEN_BAD)
+		if (set_has_error && pos.type != TOKEN_BAD)
 			has_error |= ERROR_CURR_PHASE;
 		return;
 	}
-        die_if_error = 1;
+	die_if_error = 1;
 	show_info = 1;
 	/* Shut up warnings if position is bad_token.pos */
 	if (pos.type == TOKEN_BAD)
 		return;
 	/* Shut up warnings after an error */
-	has_error |= ERROR_CURR_PHASE;
+	if (set_has_error)
+		has_error |= ERROR_CURR_PHASE;
 	if (errors > fmax_errors) {
 		static int once = 0;
 		show_info = 0;
@@ -197,20 +209,22 @@ static void do_error(struct position pos, const char * fmt, va_list args)
 
 	do_warn("error: ", pos, fmt, args);
 	errors++;
-}	
+}
 
-void warning(struct position pos, const char * fmt, ...)
+static void do_error(struct position pos, const char * fmt, va_list args)
 {
-	va_list args;
+	do_error_msg(pos, true, fmt, args);
+}
+
+static void do_warning_msg(struct position pos, bool allow_error, const char *fmt, va_list args)
+{
 	static unsigned int warnings = 0;
 	const char *warn_fmt = fmt;
 
 	if (diag_muted)
 		return;
-	if (Wsparse_error) {
-		va_start(args, fmt);
-		do_error(pos, fmt, args);
-		va_end(args);
+	if (allow_error && Wsparse_error) {
+		do_error_msg(pos, false, fmt, args);
 		return;
 	}
 
@@ -226,10 +240,50 @@ void warning(struct position pos, const char * fmt, ...)
 			return;
 		warn_fmt = "too many warnings";
 		once = 1;
+	} else {
+		show_info = 1;
 	}
 
-	va_start(args, fmt);
 	do_warn("warning: ", pos, warn_fmt, args);
+}
+
+void warning(struct position pos, const char * fmt, ...)
+{
+	va_list args;
+	enum diag_action act = DIAG_DEFAULT;
+
+	if (diag_muted)
+		return;
+	if (diag_has_pragmas()) {
+		act = diag_resolve(pos, DIAG_GENERAL, 1);
+		if (act == DIAG_IGNORED) {
+			show_info = 0;
+			return;
+		}
+	}
+	va_start(args, fmt);
+	if (act == DIAG_ERROR)
+		do_error_msg(pos, false, fmt, args);
+	else
+		do_warning_msg(pos, act != DIAG_WARNING, fmt, args);
+	va_end(args);
+}
+
+void diag_emit(struct position pos, enum diag_action action, const char *fmt, ...)
+{
+	va_list args;
+
+	if (diag_muted)
+		return;
+	if (action == DIAG_IGNORED) {
+		show_info = 0;
+		return;
+	}
+	va_start(args, fmt);
+	if (action == DIAG_ERROR)
+		do_error_msg(pos, false, fmt, args);
+	else
+		do_warning_msg(pos, action != DIAG_WARNING, fmt, args);
 	va_end(args);
 }
 
@@ -307,9 +361,6 @@ void add_pre_buffer(const char *fmt, ...)
 
 static void create_builtin_stream(void)
 {
-	// Temporary hack
-	add_pre_buffer("#define _Pragma(x)\n");
-
 	/* add the multiarch include directories, if any */
 	if (multiarch_dir && *multiarch_dir) {
 		add_pre_buffer("#add_system \"/usr/include/%s\"\n", multiarch_dir);
@@ -474,6 +525,7 @@ struct symbol_list *sparse_initialize(int argc, char **argv, struct string_list 
 		 * they need to survive all the others
 		 */
 		protect_token_alloc();
+		diag_save_base_state();
 	}
 	/*
 	 * Evaluate the complete symbol list
@@ -506,7 +558,9 @@ struct symbol_list * sparse_keep_tokens(char *filename)
 	if (!++input_stream_tu_gen)
 		input_stream_tu_gen = 1;
 	reset_tu_stream_hashes();
+	diag_reset_tu();
 	ts_clear_tu_state();
+	info_unsuppress();
 
 	new_file_scope();
 	res = sparse_file(filename);
