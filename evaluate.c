@@ -1241,8 +1241,7 @@ static struct symbol *evaluate_compare(struct expression *expr)
 		is_null2 = is_null_pointer_constant(right);
 		if (ltype == &nullptr_ctype && rtype == &nullptr_ctype) {
 			if (is_null1 && is_null2) {
-				expr->type = EXPR_VALUE;
-				expr->value = (expr->op == SPECIAL_EQUAL);
+				expr_set_value(expr, expr->op == SPECIAL_EQUAL);
 				expr->flags |= CEF_ACE;
 			}
 			goto OK;
@@ -1252,8 +1251,7 @@ static struct symbol *evaluate_compare(struct expression *expr)
 				if (is_null1 && is_null2) {
 					if (is_null2 == NULL_ZERO)
 						bad_null(right);
-					expr->type = EXPR_VALUE;
-					expr->value = (expr->op == SPECIAL_EQUAL);
+					expr_set_value(expr, expr->op == SPECIAL_EQUAL);
 					expr->flags |= CEF_ACE;
 					goto OK;
 				}
@@ -1269,8 +1267,7 @@ static struct symbol *evaluate_compare(struct expression *expr)
 				if (is_null2 == NULL_ZERO)
 					bad_null(right);
 				if (is_null1) {
-					expr->type = EXPR_VALUE;
-					expr->value = (expr->op == SPECIAL_EQUAL);
+					expr_set_value(expr, expr->op == SPECIAL_EQUAL);
 					expr->flags |= CEF_ACE;
 				} else {
 					expr->right = cast_to(right, &nullptr_ctype);
@@ -1283,8 +1280,7 @@ static struct symbol *evaluate_compare(struct expression *expr)
 			if (is_null1 && is_null2) {
 				if (is_null1 == NULL_ZERO)
 					bad_null(left);
-				expr->type = EXPR_VALUE;
-				expr->value = (expr->op == SPECIAL_EQUAL);
+				expr_set_value(expr, expr->op == SPECIAL_EQUAL);
 				expr->flags |= CEF_ACE;
 				goto OK;
 			}
@@ -1300,8 +1296,7 @@ static struct symbol *evaluate_compare(struct expression *expr)
 			if (is_null1 == NULL_ZERO)
 				bad_null(left);
 			if (is_null2) {
-				expr->type = EXPR_VALUE;
-				expr->value = (expr->op == SPECIAL_EQUAL);
+				expr_set_value(expr, expr->op == SPECIAL_EQUAL);
 				expr->flags |= CEF_ACE;
 			} else {
 				expr->left = cast_to(left, &nullptr_ctype);
@@ -1325,8 +1320,7 @@ static struct symbol *evaluate_compare(struct expression *expr)
 			bad_null(right);
 		if (is_null1 && is_null2) {
 			int positive = expr->op == SPECIAL_EQUAL;
-			expr->type = EXPR_VALUE;
-			expr->value = positive;
+			expr_set_value(expr, positive);
 			goto OK;
 		}
 		if (is_null1 && (rclass & TYPE_PTR)) {
@@ -2636,9 +2630,7 @@ error:
 	if ((size < 0) || (size & (bits_in_char - 1)))
 		expression_error(expr, "cannot size expression");
 
-	expr->type = EXPR_VALUE;
-	expr->value = bits_to_bytes(size);
-	expr->taint = 0;
+	expr_set_value(expr, bits_to_bytes(size));
 	expr->ctype = size_t_ctype;
 	return size_t_ctype;
 }
@@ -2670,9 +2662,7 @@ static struct symbol *evaluate_ptrsizeof(struct expression *expr)
 	size = type->bit_size;
 	if (size & (bits_in_char-1))
 		size = 0;
-	expr->type = EXPR_VALUE;
-	expr->value = bits_to_bytes(size);
-	expr->taint = 0;
+	expr_set_value(expr, bits_to_bytes(size));
 	expr->ctype = size_t_ctype;
 	return size_t_ctype;
 }
@@ -2703,9 +2693,7 @@ static struct symbol *evaluate_alignof(struct expression *expr)
 	if (is_incomplete_alignof_type(type, is_type))
 		expression_error(expr, "cannot size alignment of incomplete type");
 
-	expr->type = EXPR_VALUE;
-	expr->value = type->ctype.alignment;
-	expr->taint = 0;
+	expr_set_value(expr, type->ctype.alignment);
 	expr->ctype = size_t_ctype;
 	return size_t_ctype;
 }
@@ -3743,9 +3731,8 @@ static struct symbol *evaluate_cast(struct expression *expr)
 		if (ttype->ctype.base_type == &void_ctype) {
 			if (is_zero_constant(source)) {
 				/* NULL */
-				expr->type = EXPR_VALUE;
+				expr_set_value(expr, 0);
 				expr->ctype = &null_ctype;
-				expr->value = 0;
 				return expr->ctype;
 			}
 		}
@@ -3881,10 +3868,8 @@ static struct symbol *evaluate_offsetof(struct expression *expr)
 			return NULL;
 		}
 		ctype = field;
-		expr->type = EXPR_VALUE;
+		expr_set_value(expr, offset);
 		expr->flags = CEF_SET_ICE;
-		expr->value = offset;
-		expr->taint = 0;
 		expr->ctype = size_t_ctype;
 	} else {
 		if (!ctype) {
@@ -3899,10 +3884,8 @@ static struct symbol *evaluate_offsetof(struct expression *expr)
 		}
 		ctype = ctype->ctype.base_type;
 		if (!expr->index) {
-			expr->type = EXPR_VALUE;
+			expr_set_value(expr, 0);
 			expr->flags = CEF_SET_ICE;
-			expr->value = 0;
-			expr->taint = 0;
 			expr->ctype = size_t_ctype;
 		} else {
 			struct expression *idx = expr->index, *m;

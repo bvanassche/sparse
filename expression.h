@@ -316,6 +316,15 @@ static inline struct expression *alloc_expression(struct position pos, int type)
 	return expr;
 }
 
+static inline void expr_set_value(struct expression *expr, unsigned long long val)
+{
+	expr->type = EXPR_VALUE;
+	expr->value = val;
+	expr->value_hi = 0;
+	expr->value_neg = 0;
+	expr->taint = 0;
+}
+
 static inline struct expression *alloc_const_expression(struct position pos, int value)
 {
 	struct expression *expr = __alloc_expression(0);
