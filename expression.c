@@ -728,9 +728,8 @@ Float:
 
 Enoint:
 	sparse_error(expr->pos, "constant %s is not a valid number", show_token(token));
-	expr->type = EXPR_VALUE;
+	expr_set_value(expr, 0);
 	expr->flags = CEF_SET_ICE;
-	expr->value = 0;
 	expr->ctype = &int_ctype;
 }
 

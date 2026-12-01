@@ -63,9 +63,7 @@ static int expand_symbol_expression(struct expression *expr)
 	if (sym == &zero_int) {
 		if (Wundef)
 			warning(expr->pos, "undefined preprocessor identifier '%s'", show_ident(expr->symbol_name));
-		expr->type = EXPR_VALUE;
-		expr->value = 0;
-		expr->taint = 0;
+		expr_set_value(expr, 0);
 		return 0;
 	}
 
@@ -863,8 +861,7 @@ static int expand_conditional(struct expression *expr)
 			expr->taint |= cond->taint;
 		if (ctype == &void_ctype && expr->ctype != &void_ctype) {
 			if (expr->type == EXPR_VALUE || expr->type == EXPR_FVALUE) {
-				expr->type = EXPR_VALUE;
-				expr->value = 0;
+				expr_set_value(expr, 0);
 				expr->ctype = &void_ctype;
 			} else {
 				struct expression *sub = alloc_expression(expr->pos, expr->type);
@@ -1625,9 +1622,7 @@ static int expand_has_attribute(struct expression *expr)
 		}
 	}
 
-	expr->type = EXPR_VALUE;
-	expr->value = has_attr ? 1 : 0;
-	expr->taint = 0;
+	expr_set_value(expr, has_attr ? 1 : 0);
 	return 0;
 }
 
@@ -1733,8 +1728,7 @@ static void expand_const_expression(struct expression *expr, const char *where)
 		if (expr->type != EXPR_VALUE) {
 			expression_error(expr, "Expected constant expression in %s", where);
 			expr->ctype = &int_ctype;
-			expr->type = EXPR_VALUE;
-			expr->value = 0;
+			expr_set_value(expr, 0);
 		}
 	}
 }
