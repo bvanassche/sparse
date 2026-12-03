@@ -1398,6 +1398,15 @@ static int expand_pos_expression(struct expression *expr)
 
 		case EXPR_INITIALIZER: {
 			struct expression *reuse = nested, *entry;
+
+			/*
+			 * Keep the EXPR_POS of an empty nested initializer
+			 * since there is no entry left to store its offset
+			 * in, and since bit_offset() needs that offset if
+			 * the enclosing initializer is expanded again.
+			 */
+			if (!nested->expr_list)
+				break;
 			*expr = *nested;
 			FOR_EACH_PTR(expr->expr_list, entry) {
 				if (entry->type == EXPR_POS) {

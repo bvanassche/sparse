@@ -80,6 +80,36 @@ static void nested_compound_literal(struct outer *o)
 }
 
 /*
+ * An empty nested initializer or a universal zero initializer of a member
+ * that is not the first member must not be reported if the enclosing
+ * initializer is expanded more than once.
+ */
+struct ref {
+	const void *ptr;
+	unsigned int nargs;
+	unsigned long long args[4];
+};
+
+static void empty_nested(struct ref *r, const void *p)
+{
+	*r = (struct ref){ .ptr = p, .nargs = 0, .args = { } };
+}
+
+static void zero_nested(struct ref *r, const void *p)
+{
+	*r = (struct ref){ .ptr = p, .nargs = 0, .args = { 0 } };
+}
+
+static const struct ref const_zero_nested = {
+	.ptr = (void *)0, .nargs = 1, .args = { 0 },
+};
+
+static unsigned int read_const_zero_nested(void)
+{
+	return const_zero_nested.nargs;
+}
+
+/*
  * check-name: Initializer entry defined twice
  *
  * check-error-start
