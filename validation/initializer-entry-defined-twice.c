@@ -52,6 +52,34 @@ static _Bool boolarray[3] = {
 };
 
 /*
+ * A nested initializer that does not initialize the first member of the
+ * nested aggregate must not be reported as overlapping with the member
+ * that follows that aggregate.
+ */
+struct inner {
+	void *first;
+	unsigned int second;
+};
+
+struct outer {
+	struct inner inner;
+	void *next;
+};
+
+static struct outer nested_not_an_error = {
+	.inner = { .second = 0, },
+	.next = (void *)0,
+};
+
+static void nested_compound_literal(struct outer *o)
+{
+	*o = (struct outer){
+		.inner = { .second = 0, },
+		.next = (void *)0,
+	};
+}
+
+/*
  * check-name: Initializer entry defined twice
  *
  * check-error-start
