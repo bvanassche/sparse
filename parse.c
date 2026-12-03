@@ -3515,10 +3515,18 @@ static struct token *identifier_list(struct token *token, struct symbol *fn)
 static struct token *parameter_type_list(struct token *token, struct symbol *fn)
 {
 	struct symbol_list **list = &fn->arguments;
+	struct symbol *arg;
 
 	if (match_op(token, ')'))
 		return token;
 
+	/*
+	 * The scope of a parameter starts after its declarator and ends at
+	 * the end of the function declarator (C11 6.2.1p4 and p7). Hence, a
+	 * parameter can be referred to in the declaration of the parameters
+	 * that follow it, e.g. 'void f(int n, char buf[n]);'.
+	 */
+	start_prototype_scope();
 	for (;;) {
 		struct symbol *sym;
 
@@ -3539,10 +3547,18 @@ static struct token *parameter_type_list(struct token *token, struct symbol *fn)
 			sym->ctype.base_type = &bad_ctype;
 		}
 		add_symbol(list, sym);
+		if (sym->ident && !sym->ident->reserved)
+			bind_symbol_with_scope(sym, sym->ident, NS_SYMBOL,
+					       prototype_scope);
 		if (!match_op(token, ','))
 			break;
 		token = token->next;
 	}
+	end_prototype_scope();
+	/* The parameters of a function definition are bound again. */
+	FOR_EACH_PTR(*list, arg) {
+		arg->bound = 0;
+	} END_FOR_EACH_PTR(arg);
 	return token;
 }
 
