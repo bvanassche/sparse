@@ -51,6 +51,7 @@ enum namespace {
 	NS_PREPROCESSOR = 64,
 	NS_UNDEF = 128,
 	NS_KEYWORD = 256,
+	NS_BLOCK_EXTERN = 512,	// See also check_declaration().
 };
 
 enum type {
@@ -165,7 +166,7 @@ struct symbol_op {
 
 struct symbol {
 	enum type type:8;
-	enum namespace namespace:9;
+	enum namespace namespace:10;
 	unsigned char used:1, attr:2, enum_member:1, bound:1, defined:1;
 	struct position pos;		/* Where this symbol was declared */
 	struct position endpos;		/* Where this symbol ends*/

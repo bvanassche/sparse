@@ -4433,7 +4433,9 @@ static void __check_duplicates(struct symbol *sym, bool same_tu_only)
 			/* Only warn once */
 			initialized = 0;
 		}
-		declared++;
+		/* A declaration at block scope is not a prior declaration. */
+		if (next->namespace != NS_BLOCK_EXTERN)
+			declared++;
 		/*
 		 * Function attributes like pure, const and noreturn may be
 		 * added by any declaration of a function. Since a declaration

@@ -982,9 +982,48 @@ static void inherit_declaration(struct symbol *sym, struct symbol *prev)
 		sym->explicit_alignment = prev->explicit_alignment;
 }
 
+/*
+ * A declaration with 'extern' at block scope declares an object or a
+ * function with external linkage if no declaration at file scope is
+ * visible. All such declarations and also later declarations at file scope
+ * refer to the same object or function, although a declaration at block
+ * scope is no longer visible after the end of its block. Hence, remember
+ * the first such declaration in the NS_BLOCK_EXTERN namespace of the file
+ * scope and let the later declarations refer to it, such that these are
+ * checked against it without leaking across translation units.
+ */
+static void check_block_extern(struct symbol *sym)
+{
+	unsigned long mods = sym->ctype.modifiers;
+	struct symbol *ext;
+
+	if (sym->namespace != NS_SYMBOL)
+		return;
+	if (mods & MOD_TOPLEVEL) {
+		if (mods & MOD_STATIC)
+			return;
+	} else if (!(mods & MOD_EXTERN)) {
+		return;
+	}
+	ext = lookup_symbol(sym->ident, NS_BLOCK_EXTERN);
+	if (ext) {
+		sym->same_symbol = ext;
+		inherit_declaration(sym, ext);
+		return;
+	}
+	if (mods & MOD_TOPLEVEL)
+		return;
+	ext = alloc_symbol(sym->pos, SYM_NODE);
+	ext->endpos = sym->endpos;
+	ext->ctype = sym->ctype;
+	ext->context_dependent = sym->context_dependent;
+	bind_symbol_with_scope(ext, sym->ident, NS_BLOCK_EXTERN, file_scope);
+}
+
 void check_declaration(struct symbol *sym)
 {
 	int warned = 0;
+	bool file_scope_decl = false;
 	struct symbol *next = sym;
 
 	while ((next = next->next_id) != NULL) {
@@ -997,12 +1036,16 @@ void check_declaration(struct symbol *sym)
 		}
 		/* Extern in block level matches a TOPLEVEL non-static symbol */
 		if (sym->ctype.modifiers & MOD_EXTERN) {
-			if ((next->ctype.modifiers & (MOD_TOPLEVEL|MOD_STATIC)) == MOD_TOPLEVEL) {
+			if ((next->ctype.modifiers & (MOD_TOPLEVEL|MOD_STATIC)) == MOD_TOPLEVEL &&
+			    !in_earlier_translation_unit(next)) {
 				sym->same_symbol = next;
 				inherit_declaration(sym, next);
 				return;
 			}
 		}
+		if ((next->ctype.modifiers & MOD_TOPLEVEL) &&
+		    !in_earlier_translation_unit(next))
+			file_scope_decl = true;
 
 		if (!Wshadow || warned)
 			continue;
@@ -1012,6 +1055,8 @@ void check_declaration(struct symbol *sym)
 		warning(sym->pos, "symbol '%s' shadows an earlier one", show_ident(sym->ident));
 		info(next->pos, "originally declared here");
 	}
+	if (!file_scope_decl)
+		check_block_extern(sym);
 }
 
 static void inherit_static(struct symbol *sym)
