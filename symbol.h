@@ -643,6 +643,13 @@ static inline int get_sym_type(struct symbol *type)
 	return type->type;
 }
 
+static inline bool is_fn_sym(struct symbol *sym)
+{
+	while (sym && sym->type == SYM_NODE)
+		sym = sym->ctype.base_type;
+	return sym && sym->type == SYM_FN;
+}
+
 static inline long long extend_value(long long val, struct symbol *ctype)
 {
 	int is_signed = !(ctype->ctype.modifiers & MOD_UNSIGNED);

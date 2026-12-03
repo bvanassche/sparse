@@ -566,17 +566,68 @@ static unsigned int implicit_array_size(struct symbol *node, unsigned int count)
 	return bit_size;
 }
 
+/*
+ * If @sym is a redeclaration of a symbol with typeof() of that same symbol,
+ * e.g. 'extern typeof(x) x;', return its previous declaration in the current
+ * translation unit or preamble; otherwise return NULL.
+ */
+static struct symbol *typeof_self_redecl_prev(struct symbol *sym)
+{
+	struct symbol *type = sym->ctype.base_type;
+	struct symbol *prev = sym->same_symbol;
+	struct symbol *first = NULL;
+	struct expression *expr;
+
+	if (sym->namespace != NS_SYMBOL || !type || type->type != SYM_TYPEOF)
+		return NULL;
+	expr = type->initializer;
+	while (expr && expr->type == EXPR_PREOP && expr->op == '(')
+		expr = expr->unop;
+	if (!expr || expr->type != EXPR_SYMBOL)
+		return NULL;
+	for (; prev; prev = prev->same_symbol) {
+		if (in_earlier_translation_unit(prev))
+			continue;
+		if (!first)
+			first = prev;
+		if (prev == expr->symbol)
+			return first;
+	}
+	return NULL;
+}
+
 static struct symbol * examine_node_type(struct symbol *sym)
 {
-	struct symbol *base_type = examine_base_type(sym);
+	struct symbol *typeof_prev =
+		sym->type == SYM_NODE ? typeof_self_redecl_prev(sym) : NULL;
+	struct symbol *base_type;
 	int bit_size;
 	unsigned long alignment;
+
+	if (typeof_prev)
+		examine_symbol_type(typeof_prev);
+	base_type = examine_base_type(sym);
 
 	/* SYM_NODE - figure out what the type of the node was.. */
 	bit_size = 0;
 	alignment = 0;
 	if (!base_type)
 		return sym;
+
+	/*
+	 * The address space of an object is a property of the object.
+	 * typeof() drops the address space. Hence, let a redeclaration of
+	 * an object with typeof() of that same object, e.g.
+	 * 'extern typeof(x) x;', inherit the address space once the type
+	 * has been examined and is known not to be a function. Do not do
+	 * this for other redeclarations, such that a redeclaration that
+	 * omits the address space is reported.
+	 */
+	if (typeof_prev && !sym->ctype.as && !is_fn_sym(sym) &&
+	    typeof_prev->ctype.as) {
+		sym->ctype.as = typeof_prev->ctype.as;
+		sym->ctype.modifiers |= typeof_prev->ctype.modifiers & MOD_NODEREF;
+	}
 
 	bit_size = base_type->bit_size;
 	alignment = base_type->ctype.alignment;
