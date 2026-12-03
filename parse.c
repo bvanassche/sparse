@@ -2446,10 +2446,14 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 			}
 		}
 		token = token->next;
-		if (kind == K_R)
+		if (kind == K_R) {
+			fn->no_proto = 1;
 			token = identifier_list(token, fn);
-		else if (kind == Proto)
+		} else if (kind == Proto) {
 			token = parameter_type_list(token, fn);
+		} else if (kind == Empty) {
+			fn->no_proto = 1;
+		}
 		token = expect(token, ')', "in function declarator");
 		fn->endpos = token->pos;
 		if (match_c23_attribute(token)) {
