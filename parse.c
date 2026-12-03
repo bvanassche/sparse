@@ -2398,6 +2398,7 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 	struct ctype *ctype = &ctx->ctype;
 	struct token *next;
 	struct ident **p = ctx->ident;
+	bool nested_fn = false;
 
 	if (ctx->ident && token_type(token) == TOKEN_IDENT) {
 		*ctx->ident = token->ident;
@@ -2428,8 +2429,11 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 			next = handle_attributes(token->next, ctx);
 		token = declarator(next, ctx);
 		token = expect(token, ')', "in nested declarator");
-		while (ctype->base_type != base_type)
+		while (ctype->base_type != base_type) {
+			if (ctype->base_type->type == SYM_FN)
+				nested_fn = true;
 			ctype = &ctype->base_type->ctype;
+		}
 		ctx->typedef_alignment = saved_td_align;
 		p = NULL;
 	}
@@ -2438,7 +2442,14 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 		enum kind kind = which_func(token, p, ctx->prefer_abstract);
 		struct symbol *fn, *walk;
 		fn = alloc_indirect_symbol(token->pos, ctype, SYM_FN);
-		ctype->modifiers |= ctx->f_modifiers;
+		/*
+		 * Function attributes apply to the declared function. If the
+		 * nested declarator declares a function, e.g. 'f' in
+		 * 'void (*f(void))(void)', do not also apply these to the
+		 * pointer to function that is returned by that function.
+		 */
+		if (!nested_fn)
+			ctype->modifiers |= ctx->f_modifiers;
 		for (walk = fn->ctype.base_type; walk && walk->type == SYM_PTR; walk = walk->ctype.base_type) {
 			if (walk->ctype.contexts) {
 				concat_ptr_list((struct ptr_list *)walk->ctype.contexts,

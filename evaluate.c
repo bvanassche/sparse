@@ -4373,7 +4373,14 @@ void check_duplicates(struct symbol *sym)
 			initialized = 0;
 		}
 		declared++;
-		typediff = type_difference(&sym->ctype, &next->ctype, 0, 0);
+		/*
+		 * Function attributes like pure, const and noreturn may be
+		 * added by any declaration of a function. Since a declaration
+		 * inherits these attributes from earlier declarations, only a
+		 * later declaration can have more of them. Do not report that.
+		 */
+		typediff = type_difference(&sym->ctype, &next->ctype,
+					   MOD_FUN_ATTR, MOD_FUN_ATTR);
 		if (typediff) {
 			sparse_error(sym->pos, "symbol '%s' redeclared with different type (%s):",
 				show_ident(sym->ident), typediff);
