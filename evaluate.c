@@ -4410,7 +4410,11 @@ struct symbol *evaluate_expression(struct expression *expr)
 	return NULL;
 }
 
-void check_duplicates(struct symbol *sym)
+/*
+ * Check @sym against earlier declarations of the same symbol. Skip the
+ * declarations from earlier translation units if @same_tu_only is set.
+ */
+static void __check_duplicates(struct symbol *sym, bool same_tu_only)
 {
 	int declared = 0;
 	struct symbol *next = sym;
@@ -4418,6 +4422,9 @@ void check_duplicates(struct symbol *sym)
 
 	while ((next = next->same_symbol) != NULL) {
 		const char *typediff;
+
+		if (same_tu_only && in_earlier_translation_unit(next))
+			continue;
 		evaluate_symbol(next);
 		if (initialized && next->initializer) {
 			sparse_error(sym->pos, "symbol '%s' has multiple initializers (originally initialized at %s:%d)",
@@ -4444,7 +4451,8 @@ void check_duplicates(struct symbol *sym)
 			return;
 		}
 	}
-	if (!declared) {
+	/* Only definitions must have been declared before. */
+	if (!declared && !same_tu_only) {
 		unsigned long mod = sym->ctype.modifiers;
 		if (mod & (MOD_STATIC | MOD_REGISTER | MOD_EXT_VISIBLE))
 			return;
@@ -4456,6 +4464,11 @@ void check_duplicates(struct symbol *sym)
 			return;
 		warning(sym->pos, "symbol '%s' was not declared. Should it be static?", show_ident(sym->ident));
 	}
+}
+
+void check_duplicates(struct symbol *sym)
+{
+	__check_duplicates(sym, false);
 }
 
 static void evaluate_cleanup(struct symbol *sym)
@@ -4589,8 +4602,11 @@ static struct symbol *evaluate_symbol(struct symbol *sym)
 	if (base_type->type == SYM_FN) {
 		struct symbol *curr = current_fn;
 
-		if (sym->definition && sym->definition != sym)
+		if (sym->definition && sym->definition != sym) {
+			if (in_earlier_translation_unit(sym->definition))
+				return base_type;
 			return evaluate_symbol(sym->definition);
+		}
 
 		current_fn = sym;
 
@@ -4604,6 +4620,54 @@ static struct symbol *evaluate_symbol(struct symbol *sym)
 	}
 
 	return base_type;
+}
+
+static struct symbol_list *deferred_duplicate_checks;
+
+/*
+ * Check @sym against earlier declarations of the same symbol once parsing
+ * has finished. Used for declarations that are not added to the symbol
+ * list of the translation unit, e.g. 'extern int x;'.
+ */
+void defer_check_duplicates(struct symbol *sym)
+{
+	add_symbol(&deferred_duplicate_checks, sym);
+}
+
+void clear_deferred_duplicate_checks(void)
+{
+	free_ptr_list(&deferred_duplicate_checks);
+}
+
+/*
+ * Called after the symbol list of a translation unit has been evaluated
+ * such that the evaluation order of definitions does not change.
+ */
+void run_deferred_duplicate_checks(void)
+{
+	struct symbol_list *list = deferred_duplicate_checks;
+	int saved_has_error = has_error;
+	struct symbol *sym;
+
+	deferred_duplicate_checks = NULL;
+	FOR_EACH_PTR(list, sym) {
+		has_error &= ~ERROR_CURR_PHASE;
+		evaluate_symbol(sym);
+		/*
+		 * Symbols with external linkage are shared between the
+		 * translation units that are processed by a single sparse
+		 * invocation while types like bitwise types are not. Hence,
+		 * only compare with the declarations from the current
+		 * translation unit and from the preamble.
+		 */
+		__check_duplicates(sym, true);
+	} END_FOR_EACH_PTR(sym);
+	free_ptr_list(&list);
+	/*
+	 * Whether or not warnings are reported while expanding and
+	 * linearizing must not depend on the deferred checks.
+	 */
+	has_error = saved_has_error;
 }
 
 void evaluate_symbol_list(struct symbol_list *list)

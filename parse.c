@@ -1456,10 +1456,14 @@ static struct token *ignore_attribute(struct token *token, struct symbol *attr, 
 	struct expression *expr = NULL;
 	if (match_op(token, '(')) {
 		/* Accept an empty argument list, e.g. __attribute__((nonnull())) */
-		if (match_op(token->next, ')'))
+		if (match_op(token->next, ')')) {
 			token = token->next->next;
-		else
+		} else {
+			unsigned int saved = context_dependent_exprs;
+
 			token = parens_expression(token, &expr, "in attribute");
+			context_dependent_exprs = saved;
+		}
 	}
 	return token;
 }
@@ -1701,6 +1705,7 @@ static struct token *attribute_context(struct token *token, struct symbol *attr,
 {
 	struct context *context = alloc_context();
 	struct expression *args[3];
+	unsigned int saved = context_dependent_exprs;
 	int idx = 0;
 
 	token = expect(token, '(', "after context attribute");
@@ -1719,6 +1724,11 @@ static struct token *attribute_context(struct token *token, struct symbol *attr,
 	context->in =  get_expression_value(args[idx++]);
 	context->out = get_expression_value(args[idx++]);
 	add_ptr_list(&ctx->ctype.contexts, context);
+	/*
+	 * The context expression is not evaluated when the type of the
+	 * declared symbol is examined.
+	 */
+	context_dependent_exprs = saved;
 	return token;
 }
 
@@ -3873,6 +3883,25 @@ static struct token *toplevel_asm_declaration(struct token *token, struct symbol
 	return token;
 }
 
+/*
+ * Whether the type of @sym or of an earlier declaration of the same symbol
+ * cannot be examined outside the context in which it has been declared
+ * because it refers to an identifier that could not be resolved while
+ * parsing or because it includes a statement expression. Examining the
+ * former triggers an "undefined identifier" error. A statement expression
+ * can refer to the enclosing function, e.g. with 'return'.
+ */
+static bool has_context_dependent_type(struct symbol *sym)
+{
+	for (; sym; sym = sym->same_symbol) {
+		if (in_earlier_translation_unit(sym))
+			continue;
+		if (sym->context_dependent)
+			return true;
+	}
+	return false;
+}
+
 struct token *external_declaration(struct token *token, struct symbol_list **list,
 		validate_decl_t validate_decl)
 {
@@ -3887,6 +3916,8 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 	unsigned char saved_packed;
 	int is_typedef;
 	bool delay_bind = false;
+	unsigned int ctx_exprs = context_dependent_exprs;
+	bool spec_ctx_dep;
 
 	/* Top-level inline asm or static assertion? */
 	if (token_type(token) == TOKEN_IDENT) {
@@ -3897,6 +3928,7 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 
 	/* Parse declaration-specifiers, if any */
 	token = declaration_specifiers(token, &ctx);
+	spec_ctx_dep = ctx_exprs != context_dependent_exprs;
 	mod = decl_modifiers(&ctx);
 	decl = alloc_symbol(token->pos, SYM_NODE);
 	/* Just a type declaration? */
@@ -3926,7 +3958,15 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 	saved_f_modifiers = ctx.f_modifiers;
 	saved = ctx.ctype;
 	saved_cleanup = ctx.cleanup;
+	ctx_exprs = context_dependent_exprs;
 	token = declarator(token, &ctx);
+	/*
+	 * Only consider the declaration specifiers and the declarator of
+	 * this symbol. Other declarators and initializers of the same
+	 * declaration do not affect the type of this symbol.
+	 */
+	decl->context_dependent = spec_ctx_dep ||
+				  ctx_exprs != context_dependent_exprs;
 	token = handle_asm_name(token, &ctx);
 	token = handle_attributes(token, &ctx);
 	ctx.ctype.modifiers |= ctx.ident_modifiers;
@@ -4090,9 +4130,20 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 		if (decl->same_symbol) {
 			decl->definition = decl->same_symbol->definition;
 			decl->op = decl->same_symbol->op;
+			/*
+			 * Typedefs and declarations that are not definitions
+			 * are not added to the symbol list. Hence,
+			 * evaluate_symbol_list() does not check these against
+			 * earlier declarations. Check typedefs here and other
+			 * declarations after parsing has finished, such that
+			 * no types are examined before these are complete.
+			 */
 			if (is_typedef) {
 				// TODO: handle -std=c89 --pedantic
 				check_duplicates(decl);
+			} else if ((decl->ctype.modifiers & (MOD_EXTERN | MOD_INLINE)) &&
+				   !has_context_dependent_type(decl)) {
+				defer_check_duplicates(decl);
 			}
 		}
 
@@ -4216,7 +4267,10 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 		ctx.cleanup = saved_cleanup;
 		ctx.ident_modifiers = 0;
 		token = handle_attributes(token, &ctx);
+		ctx_exprs = context_dependent_exprs;
 		token = declarator(token, &ctx);
+		decl->context_dependent = spec_ctx_dep ||
+					  ctx_exprs != context_dependent_exprs;
 		token = handle_asm_name(token, &ctx);
 		token = handle_attributes(token, &ctx);
 		ctx.ctype.modifiers |= ctx.ident_modifiers;

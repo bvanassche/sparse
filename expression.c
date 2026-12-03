@@ -73,6 +73,7 @@ struct token *parens_expression(struct token *token, struct expression **expr, c
 		struct statement *stmt = alloc_statement(token->pos, STMT_COMPOUND);
 		*expr = e;
 		e->statement = stmt;
+		context_dependent_exprs++;
 		start_label_scope();
 		token = compound_statement(token->next, stmt);
 		end_label_scope();
@@ -100,6 +101,13 @@ struct token *string_expression(struct token *token, struct expression **expr, c
  * Handle __func__, __FUNCTION__ and __PRETTY_FUNCTION__ token
  * conversion
  */
+/*
+ * Number of expressions parsed so far that cannot be evaluated outside the
+ * context in which these occur: identifiers that could not be resolved and
+ * statement expressions.
+ */
+unsigned int context_dependent_exprs;
+
 static struct symbol *handle_func(struct token *token)
 {
 	struct ident *ident = token->ident;
@@ -886,6 +894,8 @@ struct token *primary_expression(struct token *token, struct expression **tree)
 		}
 		expr->symbol_name = token->ident;
 		expr->symbol = sym;
+		if (!sym)
+			context_dependent_exprs++;
 
 		/*
 		 * A pointer to an lvalue designating a static storage

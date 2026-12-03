@@ -223,6 +223,7 @@ struct symbol {
 			unsigned int has_alignas : 1;
 			unsigned int kr_args : 1;
 			unsigned int no_proto : 1;
+			unsigned int context_dependent : 1;
 			unsigned int underspecified : 1;
 			unsigned int c23_auto : 1;
 			unsigned int has_mode : 1;
@@ -417,6 +418,9 @@ extern void debug_symbol(struct symbol *);
 extern void merge_type(struct symbol *sym, struct symbol *base_type);
 extern void check_declaration(struct symbol *sym);
 extern void check_duplicates(struct symbol *sym);
+extern void defer_check_duplicates(struct symbol *sym);
+extern void clear_deferred_duplicate_checks(void);
+extern void run_deferred_duplicate_checks(void);
 
 static inline int valid_type(const struct symbol *ctype)
 {
