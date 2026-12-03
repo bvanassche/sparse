@@ -910,6 +910,16 @@ static void inherit_declaration(struct symbol *sym, struct symbol *prev)
 		sym->ctype.alignment = prev->ctype.alignment;
 	if (prev->explicit_alignment > sym->explicit_alignment)
 		sym->explicit_alignment = prev->explicit_alignment;
+	/*
+	 * The address space of an object is a property of the object. A
+	 * redeclaration without address space, e.g. 'extern typeof(x) x;'
+	 * where typeof() drops the address space, refers to the same
+	 * object and hence inherits the address space.
+	 */
+	if (!is_fn_sym(sym) && !sym->ctype.as && prev->ctype.as) {
+		sym->ctype.as = prev->ctype.as;
+		sym->ctype.modifiers |= mods & MOD_NODEREF;
+	}
 }
 
 void check_declaration(struct symbol *sym)
