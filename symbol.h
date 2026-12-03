@@ -363,6 +363,21 @@ extern struct symbol	zero_int;
 
 extern struct symbol_list *translation_unit_used_list;
 
+/*
+ * Stream numbers are assigned in increasing order. Hence, a stream number
+ * tells whether a symbol has been declared in the preamble (builtins and
+ * files included with -include), in an earlier translation unit or in the
+ * current translation unit.
+ */
+extern int first_file_stream;	/* first stream that follows the preamble */
+extern int tu_first_stream;	/* first stream of the current translation unit */
+
+static inline bool in_earlier_translation_unit(const struct symbol *sym)
+{
+	return sym->pos.stream >= first_file_stream &&
+	       sym->pos.stream < tu_first_stream;
+}
+
 extern void access_symbol(struct symbol *);
 
 extern const char * type_difference(struct ctype *c1, struct ctype *c2,

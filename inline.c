@@ -822,7 +822,17 @@ int inline_function(struct expression *expr, struct symbol *sym)
 	struct expression *arg;
 
 	if (!fn->inline_stmt) {
-		sparse_error(fn->pos, "marked inline, but without a definition");
+		/*
+		 * A function that has been declared inline may have been
+		 * defined without 'inline'. Call such a function instead of
+		 * inlining it. A definition in an earlier translation unit
+		 * does not count since an inline function must be defined in
+		 * the translation unit in which it is declared.
+		 */
+		if (in_earlier_translation_unit(sym))
+			sparse_error(expr->pos, "marked inline, but without a definition");
+		else if (!fn->stmt)
+			sparse_error(fn->pos, "marked inline, but without a definition");
 		return 0;
 	}
 	if (fn->expanding)
