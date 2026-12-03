@@ -964,6 +964,52 @@ static struct symbol *evaluate_ptr_add(struct expression *expr, struct symbol *i
 
 static void examine_fn_arguments(struct symbol *fn);
 
+/*
+ * Whether the default argument promotions change @type. Arguments of
+ * such a type are not compatible with an unprototyped function type.
+ */
+static bool changed_by_default_promotions(struct symbol *type)
+{
+	while (type && (type->type == SYM_NODE || type->type == SYM_ENUM ||
+			type->type == SYM_RESTRICT || type->type == SYM_FOULED))
+		type = type->ctype.base_type;
+	if (!type)
+		return false;
+	if (type == &float_ctype || type == &bool_ctype)
+		return true;
+	return type->ctype.base_type == &int_type &&
+		!(type->ctype.modifiers & MOD_BITINT) &&
+		type->bit_size > 0 && type->bit_size < bits_in_int;
+}
+
+/*
+ * Compare the parameters of two function types of which at least one has
+ * been declared with an empty parameter list in a C version before C23,
+ * e.g. 'int f();'. See also C11 6.7.6.3p15.
+ */
+static const char *unprototyped_difference(struct symbol *t1, struct symbol *t2)
+{
+	static char argdiff[80];
+	struct symbol *proto, *arg;
+	int i = 1;
+
+	proto = t1->no_proto && !t1->kr_args ? t2 : t1;
+	/* Neither function type has a parameter type list. */
+	if (proto->no_proto)
+		return NULL;
+	if (proto->variadic)
+		return "incompatible variadic arguments";
+	examine_fn_arguments(proto);
+	FOR_EACH_PTR(proto->arguments, arg) {
+		if (changed_by_default_promotions(arg)) {
+			sprintf(argdiff, "incompatible argument %d (default argument promotion)", i);
+			return argdiff;
+		}
+		i++;
+	} END_FOR_EACH_PTR(arg);
+	return NULL;
+}
+
 const char *type_difference(struct ctype *c1, struct ctype *c2,
 	unsigned long mod1, unsigned long mod2)
 {
@@ -1068,6 +1114,14 @@ const char *type_difference(struct ctype *c1, struct ctype *c2,
 			mod2 = t2->ctype.modifiers;
 			as2 = t2->ctype.as;
 
+			if ((t1->no_proto && !t1->kr_args) ||
+			    (t2->no_proto && !t2->kr_args)) {
+				const char *diffstr = unprototyped_difference(t1, t2);
+
+				if (diffstr)
+					return diffstr;
+				break;
+			}
 			if (t1->variadic != t2->variadic)
 				return "incompatible variadic arguments";
 			examine_fn_arguments(t1);
