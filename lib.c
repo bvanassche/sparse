@@ -463,6 +463,7 @@ struct symbol_list *sparse_initialize(int argc, char **argv, struct string_list 
 	 *	 Hence the evaluate_symbol_list() here under.
 	 */
 	evaluate_symbol_list(list);
+	run_deferred_duplicate_checks();
 	return list;
 }
 
@@ -472,6 +473,7 @@ struct symbol_list * sparse_keep_tokens(char *filename)
 
 	/* Clear previous symbol list */
 	translation_unit_used_list = NULL;
+	clear_deferred_duplicate_checks();
 
 	new_file_scope();
 	res = sparse_file(filename);
@@ -502,6 +504,7 @@ struct symbol_list * sparse(char *filename)
 		has_error = ERROR_PREV_PHASE;
 	/* Evaluate the complete symbol list */
 	evaluate_symbol_list(res);
+	run_deferred_duplicate_checks();
 
 	return res;
 }

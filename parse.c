@@ -4054,9 +4054,19 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 		if (decl->same_symbol) {
 			decl->definition = decl->same_symbol->definition;
 			decl->op = decl->same_symbol->op;
+			/*
+			 * Typedefs and declarations that are not definitions
+			 * are not added to the symbol list. Hence,
+			 * evaluate_symbol_list() does not check these against
+			 * earlier declarations. Check typedefs here and other
+			 * declarations after parsing has finished, such that
+			 * no types are examined before these are complete.
+			 */
 			if (is_typedef) {
 				// TODO: handle -std=c89 --pedantic
 				check_duplicates(decl);
+			} else if (decl->ctype.modifiers & (MOD_EXTERN | MOD_INLINE)) {
+				defer_check_duplicates(decl);
 			}
 		}
 

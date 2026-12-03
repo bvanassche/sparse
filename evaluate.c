@@ -4410,6 +4410,41 @@ static struct symbol *evaluate_symbol(struct symbol *sym)
 	return base_type;
 }
 
+static struct symbol_list *deferred_duplicate_checks;
+
+/*
+ * Check @sym against earlier declarations of the same symbol once parsing
+ * has finished. Used for declarations that are not added to the symbol
+ * list of the translation unit, e.g. 'extern int x;'.
+ */
+void defer_check_duplicates(struct symbol *sym)
+{
+	add_symbol(&deferred_duplicate_checks, sym);
+}
+
+void clear_deferred_duplicate_checks(void)
+{
+	free_ptr_list(&deferred_duplicate_checks);
+}
+
+/*
+ * Called after the symbol list of a translation unit has been evaluated
+ * such that the evaluation order of definitions does not change.
+ */
+void run_deferred_duplicate_checks(void)
+{
+	struct symbol_list *list = deferred_duplicate_checks;
+	struct symbol *sym;
+
+	deferred_duplicate_checks = NULL;
+	FOR_EACH_PTR(list, sym) {
+		has_error &= ~ERROR_CURR_PHASE;
+		evaluate_symbol(sym);
+		check_duplicates(sym);
+	} END_FOR_EACH_PTR(sym);
+	free_ptr_list(&list);
+}
+
 void evaluate_symbol_list(struct symbol_list *list)
 {
 	struct symbol *sym;
