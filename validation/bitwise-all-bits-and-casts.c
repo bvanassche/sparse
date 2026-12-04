@@ -266,6 +266,57 @@ static void test_signed_unrestricted_compare(void)
 	(void)((sbe128)0 < (unsigned __int128)-1);
 }
 
+typedef unsigned char __attribute__((bitwise)) be8;
+typedef _Bool __attribute__((bitwise)) bw_bool;
+typedef unsigned _BitInt(8) __attribute__((bitwise)) bw_ubi8;
+
+static void test_compare_usual_conversions(void)
+{
+	/*
+	 * Bitwise comparisons must convert operands according to C's usual
+	 * arithmetic conversions on the underlying integer types rather than
+	 * casting wider operands down to the restricted type.
+	 */
+	_Static_assert(((be8)0 < -1) == 0, "be8 0 < -1");
+	_Static_assert(((be8)~0 == -1) == 0, "be8 ~0 == -1");
+	_Static_assert(((be16)0 < -1) == 0, "be16 0 < -1");
+	_Static_assert(((be16)0 < ~0) == 0, "be16 0 < ~0");
+	_Static_assert(((be16)0 > -1) == 1, "be16 0 > -1");
+	_Static_assert(((be16)0xffff == -1) == 0, "be16 0xffff == -1");
+	_Static_assert(((be16)~0 == -1) == 0, "be16 ~0 == -1");
+	_Static_assert(((be16)~0 == ~0) == 0, "be16 ~0 == ~0");
+	_Static_assert(((be16)~0 != ~0) == 1, "be16 ~0 != ~0");
+	_Static_assert(((be16)0 < ~0U) == 1, "be16 0 < ~0U");
+	_Static_assert(((be16)~0 < ~0U) == 1, "be16 ~0 < ~0U");
+	_Static_assert(((be16)~0 == ~0U) == 0, "be16 ~0 == ~0U");
+	_Static_assert(((be16)~0 == 0xffff) == 1, "be16 ~0 == 0xffff");
+	_Static_assert(((be16)0 < 0xffff) == 1, "be16 0 < 0xffff");
+	_Static_assert(((be16)~0 <= 0xffff) == 1, "be16 ~0 <= 0xffff");
+	_Static_assert(((be32)0 < -1) == 1, "be32 0 < -1");
+	_Static_assert(((be32)~0 == -1) == 1, "be32 ~0 == -1");
+	_Static_assert(((be32)~0 == ~0U) == 1, "be32 ~0 == ~0U");
+	_Static_assert(((be32)0 < -1LL) == 0, "be32 0 < -1LL");
+	_Static_assert(((be32)~0 == -1LL) == 0, "be32 ~0 == -1LL");
+	_Static_assert(((be32)~0 < ~0ULL) == 1, "be32 ~0 < ~0ULL");
+	_Static_assert(((be32)~0 == ~0ULL) == 0, "be32 ~0 == ~0ULL");
+	_Static_assert(((be64)0 < -1) == 1, "be64 0 < -1");
+	_Static_assert(((be64)~0 == -1) == 1, "be64 ~0 == -1");
+	_Static_assert(((be64)~0 == ~0ULL) == 1, "be64 ~0 == ~0ULL");
+	_Static_assert(((sbe8)-1 == 0xff) == 0, "sbe8 -1 == 0xff");
+	_Static_assert(((sbe16)-1 == 0xffff) == 0, "sbe16 -1 == 0xffff");
+	_Static_assert(((bw_bool)0 < -1) == 0, "bw_bool 0 < -1");
+	_Static_assert(((bw_ubi8)0 < -1) == 0, "bw_ubi8 0 < -1");
+	_Static_assert(((bw_ubi8)~0 == -1) == 0, "bw_ubi8 ~0 == -1");
+	_Static_assert(((~((be16)0)) < 0) == 1, "~be16(0) < 0");
+	_Static_assert(((~((be16)0)) < 0LL) == 1, "~be16(0) < 0LL");
+	_Static_assert(((~((be16)0)) == -1) == 1, "~be16(0) == -1");
+	_Static_assert(((~((be16)0)) == -1LL) == 1, "~be16(0) == -1LL");
+	_Static_assert(((~((bw_bool)0)) < 0) == 1, "~bw_bool(0) < 0");
+	_Static_assert(((~((bw_bool)0)) < 0LL) == 1, "~bw_bool(0) < 0LL");
+	_Static_assert(((~((bw_ubi8)0)) < 0) == 0, "~bw_ubi8(0) < 0");
+	_Static_assert(((~((bw_ubi8)0)) == 255) == 1, "~bw_ubi8(0) == 255");
+}
+
 /*
  * check-name: bitwise-all-bits-and-casts
  * check-command: sparse -Wbitwise $file

@@ -944,6 +944,11 @@ struct symbol *examine_symbol_type(struct symbol * sym)
 			if (sym->type == SYM_RESTRICT) {
 				sym->ctype.modifiers |= base->ctype.modifiers & MOD_SIGNEDNESS;
 				sym->rank = base->rank;
+			} else if (sym->ctype.modifiers & MOD_BITINT) {
+				sym->ctype.modifiers |= base->ctype.modifiers & MOD_SIGNEDNESS;
+			} else {
+				sym->ctype.modifiers &= ~MOD_SIGNEDNESS;
+				sym->ctype.modifiers |= MOD_SIGNED;
 			}
 		}
 		return sym;
@@ -1014,7 +1019,7 @@ struct symbol *befoul(struct symbol *type)
 	PREPARE_PTR_LIST(fouled, t2);
 	for (;;) {
 		if (t1 == type)
-			return t2;
+			return examine_symbol_type(t2);
 		if (!t1)
 			break;
 		NEXT_PTR_LIST(t1);
