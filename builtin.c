@@ -865,10 +865,16 @@ static int eval_atomic_common(struct expression *expr)
 			valtype = ctype;
 			if (aptr->ctype.modifiers & MOD_NOCAST) {
 				struct symbol *node = alloc_symbol(arg->pos, SYM_NODE);
-				*node = *ctype;
-				node->type = SYM_NODE;
+				node->bit_size = ctype->bit_size;
+				node->bitint_width = ctype->bitint_width;
+				node->rank = ctype->rank;
+				node->ctype.alignment = ctype->ctype.alignment;
 				node->ctype.base_type = ctype;
-				node->ctype.modifiers |= MOD_NOCAST;
+				node->ctype.modifiers = MOD_NOCAST;
+				if (ctype->type != SYM_PTR)
+					node->ctype.modifiers |=
+						ctype->ctype.modifiers &
+						(MOD_SPECIFIER | MOD_UNSIGNED | MOD_SIGNED);
 				valtype = node;
 			}
 			t = make_atomic_ptr_type(
