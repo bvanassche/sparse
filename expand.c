@@ -1932,7 +1932,8 @@ static struct expression *constant_symbol_value(struct symbol *sym, int offset,
 static int expand_dereference(struct expression *expr)
 {
 	struct expression *unop = expr->unop;
-	unsigned int offset;
+	long long offset;
+	bool bad_offset = false;
 
 	expand_expression(unop);
 
@@ -1955,17 +1956,57 @@ static int expand_dereference(struct expression *expr)
 	offset = 0;
 	while (unop->type == EXPR_BINOP && unop->op == '+') {
 		struct expression *right = unop->right;
+		long long step = 0;
+
 		if (right->type != EXPR_VALUE)
 			break;
-		offset += right->value;
+		if (right->ctype && is_signed_type(right->ctype)) {
+			int width = effective_int_width(right->ctype);
+
+			if (width > 64) {
+				unsigned long long hi =
+					(right->value_neg && !right->value_hi) ?
+					~0ULL : right->value_hi;
+				bool fits;
+
+				if (width < 128)
+					hi = (unsigned long long)bits_extend(
+						(long long)hi, width - 64, true);
+				fits = (!hi &&
+					right->value <= (unsigned long long)LLONG_MAX) ||
+				       (hi == ~0ULL &&
+					right->value >= (unsigned long long)LLONG_MIN);
+				if (!fits)
+					bad_offset = true;
+				else
+					step = (long long)right->value;
+			} else if (width > 0) {
+				step = bits_extend(right->value, width, true);
+			}
+		} else {
+			if (right->value_hi != 0 ||
+			    right->value > (unsigned long long)LLONG_MAX)
+				bad_offset = true;
+			else
+				step = (long long)right->value;
+		}
+		if (!bad_offset &&
+		    ((step > 0 && offset > LLONG_MAX - step) ||
+		     (step < 0 && offset < LLONG_MIN - step)))
+			bad_offset = true;
+		else if (!bad_offset)
+			offset += step;
 		unop = unop->left;
 	}
 
 	if (unop->type == EXPR_SYMBOL) {
 		struct symbol *sym = unop->symbol;
 		struct symbol *ctype = expr->ctype;
-		struct expression *value = ctype && ctype->bit_size > 0 ?
-			constant_symbol_value(sym, offset, ctype) : NULL;
+		struct expression *value =
+			(!bad_offset && offset >= 0 &&
+			 offset <= INT_MAX / bits_in_char &&
+			 ctype && ctype->bit_size > 0) ?
+			constant_symbol_value(sym, (int)offset, ctype) : NULL;
 
 		/* Const symbol with a constant initializer? */
 		if (value && value->ctype) {
