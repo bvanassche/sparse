@@ -6891,6 +6891,34 @@ static bool has_non_preamble_callee(struct symbol *sym,
 	return false;
 }
 
+/*
+ * Whether @sym is a non-static external definition from the -include preamble
+ * that has already been evaluated and emitted for an earlier translation unit.
+ * Since all translation units of a single invocation share the preamble, such
+ * a definition must be emitted only once per invocation.
+ */
+static bool is_emitted_preamble_extern_def(const struct symbol *sym)
+{
+	const struct symbol *base_type = sym->ctype.base_type;
+	const struct symbol *s;
+
+	if (input_stream_tu_gen <= 1 || !in_preamble(sym) ||
+	    (sym->ctype.modifiers & MOD_STATIC) || !sym->evaluated ||
+	    !base_type || base_type->type != SYM_FN || !base_type->stmt)
+		return false;
+	if (sym->extern_def)
+		return true;
+	if (!sym->ident)
+		return false;
+	for (s = sym->ident->symbols; s; s = s->next_id) {
+		if (s->namespace == NS_SYMBOL &&
+		    in_earlier_translation_unit(s) && s->extern_def &&
+		    in_decl_chain(s, sym))
+			return true;
+	}
+	return false;
+}
+
 static struct symbol *preamble_inline_reuninline_target(struct symbol *sym)
 {
 	struct symbol *def, *target, *base_type;
@@ -6904,6 +6932,10 @@ static struct symbol *preamble_inline_reuninline_target(struct symbol *sym)
 	base_type = target->ctype.base_type;
 	if (!base_type || base_type->type != SYM_FN || !base_type->inline_stmt)
 		return NULL;
+	if (is_emitted_preamble_extern_def(target))
+		return NULL;
+	if (!target->extern_def && is_current_tu_promoted_extern_def(target))
+		return target;
 	add_symbol(&visited, target);
 	needs = has_non_preamble_callee(sym, &visited, 0) ||
 		(target != sym &&
@@ -7136,6 +7168,25 @@ static struct symbol *evaluate_symbol(struct symbol *sym)
 static struct symbol_list *deferred_duplicate_checks;
 static bool deferred_duplicate_checks_done;
 static struct symbol *resolving_pending_for;
+static struct symbol_list *promoted_inline_defs;
+
+void queue_promoted_inline_def(struct symbol *sym)
+{
+	if (!sym || sym_in_list(promoted_inline_defs, sym))
+		return;
+	add_symbol(&promoted_inline_defs, sym);
+}
+
+/*
+ * Called before parsing a translation unit. Keep the inline definitions
+ * promoted while parsing the -include preamble such that these are evaluated
+ * and emitted once, together with the first translation unit.
+ */
+void clear_promoted_inline_defs(void)
+{
+	if (input_stream_tu_gen)
+		free_ptr_list(&promoted_inline_defs);
+}
 
 static bool has_same_tu_prev(const struct symbol *sym);
 static void check_one_deferred_duplicate(struct symbol *sym);
@@ -7418,6 +7469,8 @@ void evaluate_late_replayed_symbols(void)
 				continue;
 			if (sym_in_list(translation_unit_used_list, target))
 				continue;
+			if (is_emitted_preamble_extern_def(target))
+				continue;
 			if (input_stream_tu_gen == 1 && target->evaluated &&
 			    base_type->stmt &&
 			    !preamble_inline_reuninline_target(target))
@@ -7439,7 +7492,6 @@ void evaluate_late_replayed_symbols(void)
 void evaluate_replayed_symbols(void)
 {
 	struct eval_pass_state state;
-	struct symbol_list *saved_used;
 	struct symbol_list *pending = NULL;
 	struct symbol_list *reuninlined = NULL;
 
@@ -7447,7 +7499,6 @@ void evaluate_replayed_symbols(void)
 		return;
 
 	begin_eval_pass(&state);
-	saved_used = translation_unit_used_list;
 	while (translation_unit_replayed_list || pending) {
 		struct symbol_list *replayed = translation_unit_replayed_list;
 		struct symbol_list *cur = pending;
@@ -7467,11 +7518,17 @@ void evaluate_replayed_symbols(void)
 				if (!sym_in_list(reuninlined, reuninline)) {
 					add_symbol(&reuninlined, reuninline);
 					reuninline_preamble_symbol(reuninline);
-					if (!sym_in_list(saved_used, reuninline))
-						add_symbol(&saved_used, reuninline);
+					if (!sym_in_list(state.saved_used, reuninline))
+						add_symbol(&state.saved_used, reuninline);
 				}
 			} else {
+				bool was_evaluated = sym->evaluated;
+
 				evaluate_symbol(sym);
+				if (!was_evaluated && !sym->extern_def &&
+				    is_current_tu_promoted_extern_def(sym) &&
+				    !sym_in_list(state.saved_used, sym))
+					add_symbol(&state.saved_used, sym);
 			}
 			if (in_preamble(sym) && sym->explicit_extern &&
 			    !sym->extern_def &&
@@ -7493,16 +7550,54 @@ void evaluate_replayed_symbols(void)
 
 		added = translation_unit_used_list;
 		FOR_EACH_PTR(added, sym) {
-			if (!sym_in_list(saved_used, sym))
-				add_symbol(&saved_used, sym);
+			if (!sym_in_list(state.saved_used, sym))
+				add_symbol(&state.saved_used, sym);
 			add_symbol(&pending, sym);
 		} END_FOR_EACH_PTR(sym);
 		free_ptr_list(&added);
 	}
 	free_ptr_list(&reuninlined);
-	translation_unit_used_list = saved_used;
-	state.saved_used = saved_used;
 	end_eval_pass(&state);
+}
+
+/*
+ * Ensure every inline function definition promoted to an external definition
+ * in the current translation unit (C99/C11 6.7.4p7 or GNU gnu_inline) is
+ * evaluated and emitted even if its address was not taken and no caller in
+ * this translation unit needed an out-of-line copy.
+ */
+void evaluate_promoted_inline_defs(void)
+{
+	struct symbol_list *list = promoted_inline_defs;
+	struct eval_pass_state state;
+	struct symbol *sym;
+
+	promoted_inline_defs = NULL;
+	if (!list)
+		return;
+
+	begin_eval_pass(&state);
+	translation_unit_used_list = NULL;
+	FOR_EACH_PTR(list, sym) {
+		if (sym_in_list(state.saved_used, sym))
+			continue;
+		access_symbol(sym);
+	} END_FOR_EACH_PTR(sym);
+	free_ptr_list(&list);
+
+	if (translation_unit_used_list) {
+		struct symbol_list *pending = translation_unit_used_list;
+
+		evaluate_symbol_list(pending);
+		pending = translation_unit_used_list;
+		FOR_EACH_PTR(pending, sym) {
+			if (!sym_in_list(state.saved_used, sym))
+				add_symbol(&state.saved_used, sym);
+		} END_FOR_EACH_PTR(sym);
+		free_ptr_list(&pending);
+	}
+	end_eval_pass(&state);
+	evaluate_replayed_symbols();
 }
 
 static struct symbol *evaluate_return_expression(struct statement *stmt)

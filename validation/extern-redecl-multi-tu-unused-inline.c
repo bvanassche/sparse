@@ -5,7 +5,7 @@
  * chained behind an earlier translation unit's declaration.
  */
 extern int unused_ext_inline(void);
-inline int unused_ext_inline(void)
+extern inline __attribute__((gnu_inline)) int unused_ext_inline(void)
 {
 	int *p = 1;
 	return 2;

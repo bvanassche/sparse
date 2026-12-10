@@ -4004,6 +4004,7 @@ void check_inline_extern_def_promotion(struct symbol *decl)
 		if (!in_preamble(decl) && decl->scope == file_scope)
 			rebind_scope(decl, global_scope);
 		check_earlier_tu_extern_def_conflict(def, def, def);
+		queue_promoted_inline_def(def);
 		if (def->evaluated && def->explicit_extern &&
 		    (def->ctype.modifiers & (MOD_GNU_INLINE | MOD_INLINE)) ==
 		    (MOD_GNU_INLINE | MOD_INLINE))
@@ -4023,6 +4024,7 @@ void check_inline_extern_def_promotion(struct symbol *decl)
 			if (decl->scope == file_scope)
 				rebind_scope(decl, global_scope);
 			check_earlier_tu_extern_def_conflict(decl, decl, def);
+			queue_promoted_inline_def(def);
 		}
 	}
 }
@@ -4124,8 +4126,10 @@ static struct token *parse_function_body(struct token *token, struct symbol *dec
 			show_ident(decl->ident));
 		info(prev->definition->pos, " the previous one is here");
 	} else {
-		if (decl->extern_def)
+		if (decl->extern_def) {
 			check_earlier_tu_extern_def_conflict(decl, decl, decl);
+			queue_promoted_inline_def(decl);
+		}
 		while (prev) {
 			if ((prev->ctype.modifiers & MOD_TOPLEVEL) &&
 			    !in_preamble(prev) &&

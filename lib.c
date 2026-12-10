@@ -486,6 +486,12 @@ struct symbol_list *sparse_initialize(int argc, char **argv, struct string_list 
 	 */
 	first_file_stream = tu_first_stream = input_stream_nr;
 	evaluate_symbol_list(list);
+	/*
+	 * Inline definitions in the preamble that have been promoted to
+	 * external definitions are evaluated by the first sparse() call
+	 * such that the definitions in that translation unit are visible.
+	 */
+	list = translation_unit_used_list;
 	run_deferred_duplicate_checks();
 	return list;
 }
@@ -500,6 +506,7 @@ struct symbol_list * sparse_keep_tokens(char *filename)
 	late_replay_active = false;
 	tu_first_stream = input_stream_nr;
 	clear_deferred_duplicate_checks();
+	clear_promoted_inline_defs();
 	if (!++input_stream_tu_gen)
 		input_stream_tu_gen = 1;
 	unfreeze_tu_layouts();
@@ -535,8 +542,10 @@ struct symbol_list * sparse(char *filename)
 	/* Evaluate the complete symbol list */
 	evaluate_symbol_list(res);
 	evaluate_replayed_symbols();
-	res = translation_unit_used_list;
+	evaluate_promoted_inline_defs();
 	run_deferred_duplicate_checks();
+	evaluate_promoted_inline_defs();
+	res = translation_unit_used_list;
 	late_replay_active = true;
 
 	return res;

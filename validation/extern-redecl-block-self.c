@@ -52,6 +52,10 @@ extern-redecl-block-self.c:34:5: error: symbol 'f9' redeclared with different ty
 extern-redecl-block-self.c:34:5:    int extern [addressable] [signed] [toplevel] f9( ... )
 extern-redecl-block-self.c:33:28: note: previously declared as:
 extern-redecl-block-self.c:33:28:    int extern [signed] f9( ... )
+extern-redecl-block-self.c:38:12: error: symbol 'f10' redeclared with different type (incompatible argument 1 (different base types)):
+extern-redecl-block-self.c:38:12:    int extern inline [addressable] [signed] [toplevel] f10( ... )
+extern-redecl-block-self.c:37:29: note: previously declared as:
+extern-redecl-block-self.c:37:29:    int extern [signed] f10( ... )
 extern-redecl-block-self.c:28:22: error: symbol 'f7' redeclared with different type (different argument counts):
 extern-redecl-block-self.c:28:22:    void extern f7( ... )
 extern-redecl-block-self.c:27:22: note: previously declared as:

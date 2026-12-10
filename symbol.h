@@ -562,6 +562,8 @@ extern bool should_bind_in_file_scope(struct symbol *decl);
 extern void check_duplicates(struct symbol *sym);
 extern void defer_check_duplicates(struct symbol *sym);
 extern void clear_deferred_duplicate_checks(void);
+extern void queue_promoted_inline_def(struct symbol *sym);
+extern void clear_promoted_inline_defs(void);
 extern void run_deferred_duplicate_checks(void);
 
 static inline int valid_type(const struct symbol *ctype)

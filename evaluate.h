@@ -28,6 +28,7 @@ struct symbol *evaluate_statement(struct statement *stmt);
 // @list: the list of the symbol to be evaluated
 void evaluate_symbol_list(struct symbol_list *list);
 void evaluate_replayed_symbols(void);
+void evaluate_promoted_inline_defs(void);
 void evaluate_late_inline_symbol(struct symbol *sym);
 
 extern unsigned int parse_uneval_depth;
