@@ -390,8 +390,47 @@ static bool reg_in_class(int regno, struct regclass *class)
 	return false;
 }
 
-static struct storage *get_reg_value(struct storage *value, struct regclass *class)
+static void clear_reg_cache(struct reg_info *info)
 {
+	const unsigned char *aliases;
+	int regno;
+
+	if (!info)
+		return;
+	aliases = info->aliases;
+	while ((regno = *aliases++) != NOREG) {
+		struct reg_info *a = &reg_info_table[regno];
+
+		if (a->contains) {
+			if (a->contains->reg == a)
+				a->contains->reg = NULL;
+			a->contains = NULL;
+		}
+	}
+}
+
+static struct storage *parent_reg32(const struct reg_info *info)
+{
+	switch (info->own_regno) {
+	case AL: case AX: return hardreg_storage_table + EAX;
+	case DL: case DX: return hardreg_storage_table + EDX;
+	case CL: case CX: return hardreg_storage_table + ECX;
+	case BL: case BX: return hardreg_storage_table + EBX;
+	case SI: return hardreg_storage_table + ESI;
+	case DI: return hardreg_storage_table + EDI;
+	case BP: return hardreg_storage_table + EBP;
+	default: return NULL;
+	}
+}
+
+static struct storage *get_reg_value_typed(struct storage *value,
+					   struct regclass *class,
+					   struct symbol *ctype)
+{
+	struct symbol *move_ctype = ctype ? ctype : (value ? value->ctype : NULL);
+	int narrow_32 = move_ctype && move_ctype->bit_size > 0 &&
+			move_ctype->bit_size <= 16 &&
+			(class == &regclass_32 || class == &regclass_32_8);
 	struct reg_info *info;
 	struct storage *reg;
 
@@ -400,18 +439,26 @@ static struct storage *get_reg_value(struct storage *value, struct regclass *cla
 
 	/* Do we already have it somewhere */
 	info = value->reg;
-	if (info && info->contains == value && !register_busy(info->own_regno) &&
+	if (!narrow_32 && info && info->contains == value &&
+	    !register_busy(info->own_regno) &&
 	    reg_in_class(info->own_regno, class)) {
 		emit_comment("already have register %s", info->name);
 		return get_hardreg(hardreg_storage_table + info->own_regno, 0);
 	}
 
 	reg = get_reg(class);
-	emit_move(value, reg, value->ctype, "reload register");
+	emit_move(value, reg, move_ctype, "reload register");
 	info = reg->reg;
-	info->contains = value;
-	value->reg = info;
+	if (!narrow_32) {
+		info->contains = value;
+		value->reg = info;
+	}
 	return reg;
+}
+
+static struct storage *get_reg_value(struct storage *value, struct regclass *class)
+{
+	return get_reg_value_typed(value, class, NULL);
 }
 
 static struct storage *temp_from_bits(unsigned int bit_size)
@@ -2320,12 +2367,10 @@ static void emit_move(struct storage *src, struct storage *dest,
 {
 	unsigned int bits;
 	unsigned int is_signed;
-	unsigned int is_dest;
 	const char *opname;
 
 	if (!src || !dest)
 		return;
-	is_dest = (src->type == STOR_REG);
 
 	if (ctype && ctype->bit_size > 0) {
 		bits = ctype->bit_size;
@@ -2346,6 +2391,7 @@ reg_reg_move:
 		if (dest == src)
 			return;
 
+		clear_reg_cache(dest->reg);
 		backing = src->reg->contains;
 		if (backing) {
 			/* Is it still valid? */
@@ -2366,30 +2412,145 @@ reg_reg_move:
 	 * in a register..
 	 */
 	if (dest->type == STOR_REG) {
-		if (src->reg && reg_bits(src->reg) == reg_bits(dest->reg)) {
+		int narrow_load = (bits > 0 && bits <= 16 &&
+				   dest->reg->name[1] == 'e');
+		if (src->reg && !narrow_load &&
+		    reg_bits(src->reg) == reg_bits(dest->reg)) {
 			struct reg_info *info = src->reg;
 			if (info->contains == src) {
 				src = reginfo_reg(info);
 				goto reg_reg_move;
 			}
 		}
-		dest->reg->contains = src;
-		src->reg = dest->reg;
+		clear_reg_cache(dest->reg);
+		if (src->reg && src->reg->contains == src)
+			src->reg->contains = NULL;
+		if (narrow_load) {
+			src->reg = NULL;
+		} else {
+			dest->reg->contains = src;
+			src->reg = dest->reg;
+		}
 	}
 
 	if (src->type == STOR_REG) {
+		if (dest->reg && dest->reg != src->reg &&
+		    dest->reg->contains == dest)
+			dest->reg->contains = NULL;
 		/* We could just mark the register dirty here and do lazy store.. */
 		src->reg->contains = dest;
 		dest->reg = src->reg;
+	} else if (dest->type != STOR_REG) {
+		if (dest->reg && dest->reg->contains == dest)
+			dest->reg->contains = NULL;
+		dest->reg = NULL;
 	}
 
-	if ((bits == 8) || (bits == 16)) {
-		if (is_dest)
-			opname = "mov";
-		else
-			opname = is_signed ? "movsx" : "movzx";
-	} else
+	if (bits > 0 && bits <= 16 && src->type == STOR_LABEL) {
+		if (dest->type == STOR_REG && dest->reg->name[1] == 'e') {
+			insn("movl", src, dest, comment);
+			if (is_signed) {
+				insn("shll", new_val(32 - bits), dest, NULL);
+				insn("sarl", new_val(32 - bits), dest, NULL);
+			} else {
+				insn("andl", new_val((1ULL << bits) - 1), dest, NULL);
+			}
+			return;
+		}
+		if (dest->type == STOR_REG) {
+			struct storage *p32 = parent_reg32(dest->reg);
+
+			if (p32) {
+				clear_reg_cache(p32->reg);
+				insn("movl", src, p32, comment);
+			} else {
+				struct storage *tmp = get_reg(&regclass_32_8);
+
+				insn("movl", src, tmp, comment);
+				insn("movb", byte_reg(tmp), dest, NULL);
+				put_reg(tmp);
+			}
+			return;
+		}
+		if (dest->type != STOR_REG) {
+			struct storage *tmp = get_reg(&regclass_32_8);
+
+			insn("movl", src, tmp, comment);
+			insn(opbits("mov", bits),
+			     bits <= 8 ? byte_reg(tmp) : word_reg(tmp), dest, NULL);
+			put_reg(tmp);
+			return;
+		}
+	}
+
+	if (bits > 0 && bits <= 16 && dest->type == STOR_REG &&
+	    dest->reg->name[1] == 'e' &&
+	    src->type != STOR_VALUE && src->type != STOR_LABEL) {
+		opname = is_signed ? "movsx" : "movzx";
+	} else {
 		opname = "mov";
+		if (src->type == STOR_VALUE) {
+			int max_w = (dest->type == STOR_REG &&
+				     dest->reg->name[1] == 'e') ? 32 : bits;
+			if (ctype) {
+				int width = effective_int_width(ctype);
+				if (width > 0 && width <= 32 && width <= max_w) {
+					long long val = bits_extend(src->value,
+								    width,
+								    is_signed);
+					if (val != src->value)
+						src = new_val(val);
+				} else if (max_w > 0 && max_w < 32) {
+					long long val = bits_extend(src->value,
+								    max_w,
+								    is_signed);
+					if (val != src->value)
+						src = new_val(val);
+				} else if (src->value < -2147483648LL ||
+					   src->value > 4294967295LL) {
+					src = new_val(bits_extend(src->value,
+								  32,
+								  is_signed));
+				}
+			} else if (max_w > 0 && max_w < 32) {
+				long long val = bits_extend(src->value, max_w, 1);
+				if (val != src->value)
+					src = new_val(val);
+			} else if (src->value < -2147483648LL ||
+				   src->value > 4294967295LL) {
+				src = new_val((int)(unsigned int)src->value);
+			}
+		}
+		if (dest->type == STOR_REG && dest->reg->name[1] == 'e') {
+			if (bits > 0 && bits <= 16)
+				bits = 32;
+		} else if (bits > 0 && bits <= 16 && src->type == STOR_REG &&
+			   dest->type != STOR_REG && src->reg->name[1] == 'e') {
+			int regno = src->reg->own_regno;
+
+			if (bits <= 8 && regno >= EAX && regno <= EBX) {
+				src->reg->contains = NULL;
+				dest->reg = NULL;
+				src = byte_reg(src);
+			} else if (bits > 8 && regno >= EAX && regno <= ESP) {
+				src->reg->contains = NULL;
+				dest->reg = NULL;
+				src = word_reg(src);
+			} else {
+				struct storage *tmp = get_reg(&regclass_32_8);
+
+				src->reg->contains = NULL;
+				dest->reg = NULL;
+				insn("movl", src, tmp, comment);
+				insn(opbits(opname, bits),
+				     bits <= 8 ? byte_reg(tmp) : word_reg(tmp),
+				     dest, NULL);
+				clear_reg_cache(tmp->reg);
+				put_reg(tmp);
+				return;
+			}
+		}
+	}
 
 	insn(opbits(opname, bits), src, dest, comment);
 }
@@ -2889,12 +3050,33 @@ static struct storage *emit_cast_expr(struct expression *expr)
 
 	oldbits = old_type->bit_size;
 	newbits = new_type->bit_size;
-	if (oldbits <= 0 || oldbits >= newbits)
+	if (oldbits <= 0 || oldbits >= newbits) {
+		if (op->type == STOR_VALUE && newbits > 0 &&
+		    !is_float_type(new_type)) {
+			if (newbits <= 32) {
+				int width = effective_int_width(new_type);
+				long long val = bits_extend(op->value,
+					(width > 0 && width <= 32) ? width : newbits,
+					is_signed_type(new_type));
+				struct storage *nv = new_val(val);
+
+				nv->ctype = new_type;
+				return nv;
+			}
+			if (newbits == 64 && oldbits > 64) {
+				struct storage *nv = new_val(op->value);
+
+				nv->ctype = new_type;
+				return nv;
+			}
+		}
 		return op;
+	}
 
 	emit_move(op, REG_EAX, old_type, "begin cast ..");
 
 	new = stack_alloc(store_alloc_bytes(newbits));
+	new->ctype = new_type;
 	emit_move(REG_EAX, new, new_type, ".... end cast");
 
 	return new;
