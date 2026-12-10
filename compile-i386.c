@@ -4597,15 +4597,24 @@ static struct storage *x86_call_expression(struct expression *expr)
 
 	fn = expr->fn;
 
-	/* Remove dereference, if any */
+	/*
+	 * Remove dereferences, if any. Dereferencing a pointer to a function
+	 * yields a function designator whose address is the pointer value, so
+	 * call through the operand instead of loading from the function.
+	 */
 	direct = NULL;
-	if (fn->type == EXPR_PREOP) {
+	while (fn->type == EXPR_PREOP && fn->unop) {
 		if (fn->unop->type == EXPR_SYMBOL) {
 			struct symbol *sym = fn->unop->symbol;
 			if (sym && sym->ctype.base_type &&
-			    sym->ctype.base_type->type == SYM_FN)
+			    sym->ctype.base_type->type == SYM_FN) {
 				direct = sym;
+				break;
+			}
 		}
+		if (fn->op != '*' || !fn->ctype || !is_func_type(fn->ctype))
+			break;
+		fn = fn->unop;
 	}
 	if (!direct)
 		fncall = x86_expression(fn);
