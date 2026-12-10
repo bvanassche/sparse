@@ -532,7 +532,7 @@ void show_symbol(struct symbol *sym)
 		if (stmt) {
 			int val;
 			val = show_statement(stmt);
-			if (val)
+			if (val && stmt->ret)
 				printf("\tmov.%d\t\tretval,%d\n", stmt->ret->bit_size, val);
 			printf("\tret\n");
 		}
@@ -790,7 +790,7 @@ static int show_call_expression(struct expression *expr)
 	framesize = 0;
 	FOR_EACH_PTR_REVERSE(expr->args, arg) {
 		int new = show_expression(arg);
-		int size = arg->ctype->bit_size;
+		int size = arg->ctype ? arg->ctype->bit_size : 0;
 		printf("\tpush.%d\t\tv%d\n", size, new);
 		framesize += bits_to_bytes(size);
 	} END_FOR_EACH_PTR_REVERSE(arg);
@@ -802,7 +802,8 @@ static int show_call_expression(struct expression *expr)
 	if (fn->type == EXPR_PREOP) {
 		if (fn->unop->type == EXPR_SYMBOL) {
 			struct symbol *sym = fn->unop->symbol;
-			if (sym->ctype.base_type->type == SYM_FN)
+			if (sym && sym->ctype.base_type &&
+			    sym->ctype.base_type->type == SYM_FN)
 				direct = sym;
 		}
 	}
@@ -859,8 +860,8 @@ static int show_slice(struct expression *expr)
 
 static int show_regular_preop(struct expression *expr)
 {
-	int target = show_expression(expr->unop);
-	int new = new_pseudo();
+	int target;
+	int new;
 	static const char *name[] = {
 		['!'] = "nonzero", ['-'] = "neg",
 		['~'] = "not",
@@ -868,6 +869,10 @@ static int show_regular_preop(struct expression *expr)
 	unsigned int op = expr->op;
 	const char *opname;
 
+	if (!expr->ctype || expr->ctype == &bad_ctype)
+		return 0;
+	target = show_expression(expr->unop);
+	new = new_pseudo();
 	opname = show_special(op);
 	if (op < ARRAY_SIZE(name))
 		opname = name[op];
@@ -881,6 +886,8 @@ static int show_regular_preop(struct expression *expr)
  */
 static int show_address_gen(struct expression *expr)
 {
+	if (!expr || expr->type != EXPR_PREOP || expr->op != '*' || !expr->unop)
+		return 0;
 	return show_expression(expr->unop);
 }
 
@@ -903,7 +910,9 @@ static int show_assignment(struct expression *expr)
 	struct expression *target = expr->left;
 	int val, addr, bits;
 
-	if (!expr->ctype)
+	if (!expr->ctype || expr->ctype == &bad_ctype)
+		return 0;
+	if (!target || target->type != EXPR_PREOP || target->op != '*')
 		return 0;
 
 	bits = expr->ctype->bit_size;
@@ -946,16 +955,25 @@ static int show_initialization(struct symbol *sym, struct expression *expr)
 
 static int show_access(struct expression *expr)
 {
-	int addr = show_address_gen(expr);
+	int addr;
+
+	if (!expr->ctype || expr->ctype == &bad_ctype)
+		return 0;
+	addr = show_address_gen(expr);
 	return show_load_gen(expr->ctype->bit_size, expr, addr);
 }
 
 static int show_inc_dec(struct expression *expr, int postop)
 {
-	int addr = show_address_gen(expr->unop);
-	int retval, new;
-	const char *opname = expr->op == SPECIAL_INCREMENT ? "add" : "sub";
-	int bits = expr->ctype->bit_size;
+	int addr, retval, new, bits;
+	const char *opname;
+
+	if (!expr->ctype || expr->ctype == &bad_ctype || !expr->unop ||
+	    expr->unop->type != EXPR_PREOP || expr->unop->op != '*')
+		return 0;
+	addr = show_address_gen(expr->unop);
+	opname = expr->op == SPECIAL_INCREMENT ? "add" : "sub";
+	bits = expr->ctype->bit_size;
 
 	retval = show_load_gen(bits, expr->unop, addr);
 	new = retval;
@@ -964,7 +982,7 @@ static int show_inc_dec(struct expression *expr, int postop)
 	printf("\t%s.%d\t\tv%d,v%d,$1\n", opname, bits, new, retval);
 	show_store_gen(bits, new, expr->unop, addr);
 	return retval;
-}	
+}
 
 static int show_preop(struct expression *expr)
 {
@@ -987,7 +1005,12 @@ static int show_postop(struct expression *expr)
 
 static int show_symbol_expr(struct symbol *sym)
 {
-	int new = new_pseudo();
+	int new;
+
+	if (!sym)
+		return 0;
+
+	new = new_pseudo();
 
 	if (sym->initializer && sym->initializer->type == EXPR_STRING)
 		return show_string_expr(sym->initializer);
@@ -1008,7 +1031,7 @@ static int show_symbol_init(struct symbol *sym)
 {
 	struct expression *expr = sym->initializer;
 
-	if (expr) {
+	if (expr && expr->ctype) {
 		int val, addr, bits;
 
 		bits = expr->ctype->bit_size;
@@ -1026,19 +1049,25 @@ static int show_cast_expr(struct expression *expr)
 	int oldbits, newbits;
 	int new, is_signed;
 
+	if (!expr->cast_expression)
+		return op;
 	old_type = expr->cast_expression->ctype;
 	new_type = expr->cast_type;
-	
+	if (!old_type || !new_type)
+		return op;
+
 	oldbits = old_type->bit_size;
 	newbits = new_type->bit_size;
-	if (oldbits >= newbits)
+	if (oldbits <= 0 || oldbits >= newbits)
 		return op;
 	new = new_pseudo();
 	is_signed = is_signed_type(old_type);
 	if (is_signed) {
 		printf("\tsext%d.%d\tv%d,v%d\n", oldbits, newbits, new, op);
 	} else {
-		printf("\tandl.%d\t\tv%d,v%d,$%lu\n", newbits, new, op, (1UL << oldbits)-1);
+		unsigned long mask = oldbits < (int)(sizeof(unsigned long) * 8)
+			? (1UL << oldbits) - 1 : ~0UL;
+		printf("\tandl.%d\t\tv%d,v%d,$%lu\n", newbits, new, op, mask);
 	}
 	return new;
 }
@@ -1144,8 +1173,11 @@ again:
 
 int show_symbol_expr_init(struct symbol *sym)
 {
-	struct expression *expr = sym->initializer;
+	struct expression *expr;
 
+	if (!sym)
+		return 0;
+	expr = sym->initializer;
 	if (expr)
 		show_expression(expr);
 	return show_symbol_expr(sym);
@@ -1186,6 +1218,10 @@ int show_expression(struct expression *expr)
 	case EXPR_POSTOP:
 		return show_postop(expr);
 	case EXPR_SYMBOL:
+		if (!expr->symbol) {
+			printf("\tno symbol '%s'\n", show_ident(expr->symbol_name));
+			return 0;
+		}
 		return show_symbol_expr(expr->symbol);
 	case EXPR_DEREF:
 	case EXPR_SIZEOF:
