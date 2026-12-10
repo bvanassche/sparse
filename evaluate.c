@@ -6056,6 +6056,7 @@ void check_duplicates(struct symbol *sym)
 	int initialized = sym->initializer != NULL;
 
 	while ((next = next->same_symbol) != NULL) {
+		unsigned long ignore = 0;
 		const char *typediff;
 		if (next->ctype.modifiers & (MOD_TOPLEVEL | MOD_EXTERN))
 			evaluate_symbol(next);
@@ -6069,7 +6070,18 @@ void check_duplicates(struct symbol *sym)
 			initialized = 0;
 		}
 		declared++;
-		typediff = type_difference(&sym->ctype, &next->ctype, 0, 0);
+		/*
+		 * Function attributes like pure, const and noreturn may be
+		 * added by any declaration of a function. Since a declaration
+		 * inherits these attributes from earlier declarations, only a
+		 * later declaration can have more of them. Do not report that,
+		 * while keeping checks strict for typedefs and non-functions.
+		 */
+		if (sym->namespace != NS_TYPEDEF &&
+		    sym->ctype.base_type && sym->ctype.base_type->type == SYM_FN)
+			ignore = MOD_FUN_ATTR;
+		typediff = type_difference(&sym->ctype, &next->ctype,
+					   ignore, ignore);
 		if (typediff) {
 			sparse_error(sym->pos, "symbol '%s' redeclared with different type (%s):",
 				show_ident(sym->ident), typediff);
