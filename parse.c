@@ -3722,12 +3722,20 @@ static struct token *parse_function_body(struct token *token, struct symbol *dec
 	struct symbol_list **list)
 {
 	struct symbol_list **old_symbol_list;
+	struct symbol_list *old_computed_target_list;
+	struct statement_list *old_computed_goto_list;
+	struct symbol *old_fn;
+	struct scope *old_fn_scope;
 	struct symbol *base_type = decl->ctype.base_type;
 	struct statement *stmt, **p;
 	struct symbol *prev;
 	struct symbol *arg;
 
 	old_symbol_list = function_symbol_list;
+	old_computed_target_list = function_computed_target_list;
+	old_computed_goto_list = function_computed_goto_list;
+	old_fn = current_fn;
+	old_fn_scope = function_scope;
 	if (decl->ctype.modifiers & MOD_INLINE) {
 		function_symbol_list = &decl->inline_symbol_list;
 		p = &base_type->inline_stmt;
@@ -3758,6 +3766,8 @@ static struct token *parse_function_body(struct token *token, struct symbol *dec
 
 	token = statement_list(token->next, &stmt->stmts);
 	end_function(decl);
+	current_fn = old_fn;
+	function_scope = old_fn_scope;
 
 	if (!(decl->ctype.modifiers & MOD_INLINE))
 		add_symbol(list, decl);
@@ -3785,6 +3795,8 @@ static struct token *parse_function_body(struct token *token, struct symbol *dec
 			} END_FOR_EACH_PTR(stmt);
 		}
 	}
+	function_computed_target_list = old_computed_target_list;
+	function_computed_goto_list = old_computed_goto_list;
 	return expect(token, '}', "at end of function");
 }
 

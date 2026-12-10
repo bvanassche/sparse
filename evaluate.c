@@ -4383,8 +4383,15 @@ static struct symbol *evaluate_return_expression(struct statement *stmt)
 	struct symbol *fntype, *rettype;
 
 	evaluate_expression(expr);
-	fntype = current_fn->ctype.base_type;
-	rettype = fntype->ctype.base_type;
+	if (current_fn) {
+		fntype = current_fn->ctype.base_type;
+		rettype = fntype->ctype.base_type;
+	} else if (stmt->ret_target) {
+		examine_symbol_type(stmt->ret_target);
+		rettype = stmt->ret_target->ctype.base_type;
+	} else {
+		rettype = NULL;
+	}
 	if (!rettype || rettype == &void_ctype) {
 		if (expr && expr->ctype && !is_void_type(expr->ctype))
 			expression_error(expr, "return expression in %s function", rettype?"void":"typeless");
