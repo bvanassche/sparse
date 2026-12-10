@@ -58,6 +58,7 @@ static bool copy_allow_unreplaced;
 static struct scope *current_copy_fn_scope;
 static struct symbol_list *current_copied_types;
 static void set_replace(struct symbol *old, struct symbol *new);
+static struct symbol *create_copy_symbol(struct symbol *orig);
 static void unset_replace_list(struct symbol_list *list);
 static void collect_stmt_local_symbols(struct statement *stmt, struct symbol_list **list);
 
@@ -1151,7 +1152,19 @@ static struct expression * copy_expression(struct expression *expr)
 	 * symbol to the new copy.
 	 */
 	case EXPR_SYMBOL: {
-		struct symbol *sym = copy_symbol(expr->pos, expr->symbol);
+		struct symbol *orig = expr->symbol;
+		struct symbol *sym;
+
+		if (orig && !orig->ident &&
+		    orig->initializer && !orig->replace &&
+		    !(orig->ctype.modifiers & (MOD_STATIC | MOD_EXTERN | MOD_TOPLEVEL))) {
+			sym = create_copy_symbol(orig);
+			add_symbol(&current_copied_types, sym);
+			sym->ctype.base_type = copy_type(orig->ctype.base_type);
+			sym->initializer = copy_expression(orig->initializer);
+		} else {
+			sym = copy_symbol(expr->pos, orig);
+		}
 		if (!sym)
 			break;
 		expr = dup_expression(expr);
@@ -1176,6 +1189,9 @@ static struct expression * copy_expression(struct expression *expr)
 		struct expression *unop = copy_expression(expr->unop);
 		expr = dup_expression(expr);
 		expr->unop = unop;
+		if (expr->type == EXPR_PREOP && expr->op == '*' &&
+		    expr->ctype && expr->ctype->replace)
+			expr->ctype = expr->ctype->replace;
 		break;
 	}
 
@@ -1694,11 +1710,14 @@ static void collect_expr_local_symbols(struct expression *expr, struct symbol_li
 		return;
 	switch (expr->type) {
 	case EXPR_SYMBOL:
+		/*
+		 * Do not register anonymous compound literals: the
+		 * EXPR_SYMBOL case of copy_expression() deep-copies them,
+		 * including their type and initializer.
+		 */
 		if (expr->symbol && !expr->symbol->ident &&
-		    expr->symbol->initializer) {
-			register_local_sym(expr->symbol, list);
+		    expr->symbol->initializer)
 			collect_expr_local_symbols(expr->symbol->initializer, list);
-		}
 		break;
 	case EXPR_STATEMENT:
 		collect_stmt_local_symbols(expr->statement, list);
