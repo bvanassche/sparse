@@ -28,6 +28,8 @@ void evaluate_symbol_list(struct symbol_list *list);
 
 extern unsigned int parse_uneval_depth;
 extern unsigned int unevaluated_expr_depth;
+struct expression *clone_probe_expr(struct expression *expr);
+struct symbol *clone_probe_symbol(struct symbol *sym);
 
 ///
 // evaluate the arguments of a function

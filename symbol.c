@@ -671,13 +671,15 @@ static struct symbol *examine_base_type(struct symbol *sym)
 			unsigned int saved_uneval = unevaluated_expr_depth;
 			bool probe_only = sym->uneval_decl &&
 					  (parse_uneval_depth || unevaluated_expr_depth);
+			struct expression *init = probe_only ?
+				clone_probe_expr(sym->initializer) : sym->initializer;
 			if (sym->c23_auto)
 				sym->underspecified = 1;
 			if (probe_only)
 				unevaluated_expr_depth++;
 			else if (!sym->uneval_decl)
 				unevaluated_expr_depth = 0;
-			type = evaluate_expression(sym->initializer);
+			type = evaluate_expression(init);
 			unevaluated_expr_depth = saved_uneval;
 			if (sym->c23_auto)
 				sym->underspecified = 0;
