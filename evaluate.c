@@ -6643,6 +6643,35 @@ struct symbol_list **vla_freeze_capture_list;
 
 static struct symbol *evaluate_symbol(struct symbol *sym);
 
+/*
+ * State saved by begin_eval_pass() and restored by end_eval_pass() around an
+ * evaluation pass that runs after evaluate_symbol_list() has finished.
+ */
+struct eval_pass_state {
+	struct symbol_list *saved_used;
+	int saved_has_error;
+};
+
+/*
+ * Save translation_unit_used_list and has_error. A pass that evaluates symbols
+ * that must be expanded and linearized adds these to state->saved_used.
+ */
+static void begin_eval_pass(struct eval_pass_state *state)
+{
+	state->saved_used = translation_unit_used_list;
+	state->saved_has_error = has_error;
+}
+
+static void end_eval_pass(struct eval_pass_state *state)
+{
+	translation_unit_used_list = state->saved_used;
+	/*
+	 * Whether or not warnings are reported while expanding and
+	 * linearizing must not depend on errors reported by this pass.
+	 */
+	has_error = state->saved_has_error;
+}
+
 static struct symbol *evaluate_symbol_isolated(struct symbol *def)
 {
 	struct access_frame_state saved;
@@ -7168,6 +7197,7 @@ void evaluate_late_replayed_symbols(void)
 
 void evaluate_replayed_symbols(void)
 {
+	struct eval_pass_state state;
 	struct symbol_list *saved_used;
 	struct symbol_list *pending = NULL;
 	struct symbol_list *reuninlined = NULL;
@@ -7175,6 +7205,7 @@ void evaluate_replayed_symbols(void)
 	if (!translation_unit_replayed_list)
 		return;
 
+	begin_eval_pass(&state);
 	saved_used = translation_unit_used_list;
 	while (translation_unit_replayed_list || pending) {
 		struct symbol_list *replayed = translation_unit_replayed_list;
@@ -7221,6 +7252,8 @@ void evaluate_replayed_symbols(void)
 	}
 	free_ptr_list(&reuninlined);
 	translation_unit_used_list = saved_used;
+	state.saved_used = saved_used;
+	end_eval_pass(&state);
 }
 
 static struct symbol *evaluate_return_expression(struct statement *stmt)
