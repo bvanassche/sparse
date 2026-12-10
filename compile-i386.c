@@ -89,6 +89,8 @@ struct function {
 	struct symbol **argv;
 	unsigned int argc;
 	int ret_target;
+	bool has_sret;
+	struct storage *sret_storage;
 };
 
 enum storage_type {
@@ -209,6 +211,11 @@ static struct storage *x86_expression(struct expression *expr);
 static bool is_agg_ctype(struct symbol *ctype);
 static void emit_indir_store(struct storage *ptr, struct storage *val,
 			     struct symbol *ctype);
+
+static bool uses_sret_return(struct symbol *ctype)
+{
+	return ctype && (is_agg_ctype(ctype) || ctype->bit_size > 64);
+}
 
 enum registers {
 	NOREG,
@@ -1599,6 +1606,8 @@ static void emit_func_pre(struct symbol *sym)
 	struct storage *storage_base;
 	struct symbol *base_type = sym->ctype.base_type;
 
+	bool has_sret = uses_sret_return(base_type->ctype.base_type);
+
 	FOR_EACH_PTR(base_type->arguments, arg) {
 		argc++;
 	} END_FOR_EACH_PTR(arg);
@@ -1607,7 +1616,7 @@ static void emit_func_pre(struct symbol *sym)
 		sizeof(*f) +
 		(argc * sizeof(struct symbol *)) +
 		(argc * sizeof(struct symbol_private)) +
-		(argc * sizeof(struct storage));
+		((argc + (has_sret ? 1 : 0)) * sizeof(struct storage));
 	mem = calloc(1, alloc_len);
 	if (!mem)
 		die("OOM on func info");
@@ -1622,10 +1631,20 @@ static void emit_func_pre(struct symbol *sym)
 
 	f->argc = argc;
 	f->ret_target = new_label();
+	f->has_sret = has_sret;
 
 	i = 0;
 	{
 		unsigned int arg_ofs = 0;
+
+		if (f->has_sret) {
+			f->sret_storage = &storage_base[argc];
+			f->sret_storage->type = STOR_ARG;
+			f->sret_storage->idx = -1;
+			f->sret_storage->arg_ofs = 0;
+			f->sret_storage->ctype = &ptr_ctype;
+			arg_ofs = 4;
+		}
 
 		FOR_EACH_PTR(base_type->arguments, arg) {
 			unsigned int abytes;
@@ -1681,6 +1700,9 @@ static void emit_func_post(struct symbol *sym)
 	/* jump target for 'return' statements */
 	emit_label(f->ret_target, NULL);
 
+	if (f->has_sret)
+		emit_move(f->sret_storage, REG_EAX, &ptr_ctype, "sret pointer");
+
 	if (stack_size) {
 		struct storage *val;
 
@@ -1690,7 +1712,10 @@ static void emit_func_post(struct symbol *sym)
 		insn("addl", val, REG_ESP, NULL);
 	}
 
-	insn("ret", NULL, NULL, NULL);
+	if (f->has_sret)
+		insn("ret", new_val(4), NULL, NULL);
+	else
+		insn("ret", NULL, NULL, NULL);
 
 	/* output everything to stdout */
 	fflush(stdout);		/* paranoia; needed? */
@@ -3109,7 +3134,11 @@ static struct storage *emit_return_stmt(struct statement *stmt)
 	if (expr && expr->ctype) {
 		val = x86_expression(expr);
 		if (val) {
-			if (expr->ctype->bit_size == 64) {
+			if (f->has_sret) {
+				if (expr->ctype->bit_size > 0)
+					emit_indir_store(f->sret_storage, val,
+							 expr->ctype);
+			} else if (expr->ctype->bit_size == 64) {
 				if (is_mem_storage(val) &&
 				    (val->type != STOR_PSEUDO || val->size >= 8)) {
 					emit_move(offset_storage(val, 0), REG_EAX,
@@ -4449,16 +4478,24 @@ static struct storage *x86_call_expression(struct expression *expr)
 	struct function *f = current_func;
 	struct symbol *direct;
 	struct expression *arg, *fn;
-	struct storage *retval, *fncall = NULL;
+	struct storage *retval, *fncall = NULL, *sret_slot = NULL;
 	struct expression **arg_exprs = NULL;
 	struct storage **arg_stors = NULL;
+	bool sret;
 	int nargs = 0, i;
-	int framesize;
+	int framesize, adj;
 	char s[64];
 
 	if (!expr->ctype) {
 		warning(expr->pos, "\tcall with no type!");
 		return NULL;
+	}
+	sret = uses_sret_return(expr->ctype);
+	if (sret) {
+		unsigned int ret_bytes = expr->ctype->bit_size > 0 ?
+					 store_alloc_bytes(expr->ctype->bit_size) : 4;
+		sret_slot = stack_alloc(ret_bytes < 4 ? 4 : ret_bytes);
+		sret_slot->ctype = expr->ctype;
 	}
 
 	FOR_EACH_PTR(expr->args, arg) {
@@ -4572,6 +4609,14 @@ static struct storage *x86_call_expression(struct expression *expr)
 	free(arg_exprs);
 	free(arg_stors);
 
+	if (sret) {
+		clear_reg_cache(REG_EAX->reg);
+		insn("leal", call_adjust_esp(sret_slot, framesize), REG_EAX,
+		     !framesize ? "begin function call" : NULL);
+		insn("pushl", REG_EAX, NULL, NULL);
+		framesize += 4;
+	}
+
 	if (direct) {
 		struct storage *direct_stor = new_storage(STOR_SYM);
 		direct_stor->sym = direct;
@@ -4586,11 +4631,15 @@ static struct storage *x86_call_expression(struct expression *expr)
 	}
 
 	/* FIXME: pay attention to BITS_IN_POINTER */
-	if (framesize) {
+	adj = sret ? framesize - 4 : framesize;
+	if (adj > 0) {
 		struct storage *val = new_storage(STOR_VALUE);
-		val->value = (long long) framesize;
+		val->value = (long long)adj;
 		insn("addl", val, REG_ESP, NULL);
 	}
+
+	if (sret)
+		return sret_slot;
 
 	if (expr->ctype && expr->ctype->bit_size == 64) {
 		retval = stack_alloc(8);
