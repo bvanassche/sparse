@@ -1645,8 +1645,10 @@ static int evaluate_assign_op(struct expression *expr)
 			/* allowed assignments unfoul */
 			if (sclass & TYPE_FOULED && unfoul(s) == t)
 				goto Cast;
-			if (!restricted_value(expr->right, t))
-				return 1;
+			if (!restricted_value(expr->right, t)) {
+				target = t;
+				goto Cast;
+			}
 		} else if (op == SPECIAL_SHR_ASSIGN || op == SPECIAL_SHL_ASSIGN) {
 			// shifts do integer promotions, but that's it.
 			unrestrict(expr->left, tclass, &t);
