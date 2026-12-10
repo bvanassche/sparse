@@ -627,8 +627,16 @@ static LLVMValueRef get_sym_value(LLVMModuleRef module, struct symbol *sym)
 
 	if (!sym->ident && (sym->ctype.modifiers & (MOD_STATIC | MOD_TOPLEVEL | MOD_TLS))) {
 		if (!sym->aux) {
+			LLVMValueRef g;
+
 			expand_symbol(sym);
-			sym->aux = output_data(module, sym);
+			g = output_data(module, sym);
+			if (!g) {
+				g = LLVMAddGlobal(module, type, "");
+				LLVMSetLinkage(g, data_linkage(sym));
+				LLVMSetInitializer(g, LLVMConstNull(type));
+			}
+			set_global_aux(sym, g);
 		}
 		return sym->aux;
 	}
@@ -636,15 +644,45 @@ static LLVMValueRef get_sym_value(LLVMModuleRef module, struct symbol *sym)
 	if (LLVMGetTypeKind(type) == LLVMFunctionTypeKind) {
 		result = get_fn_value(module, sym, type);
 	} else {
+		bool is_static = !!(sym->ctype.modifiers & MOD_STATIC);
+		bool is_global = !!(sym->ctype.modifiers &
+				    (MOD_TOPLEVEL | MOD_EXTERN | MOD_STATIC));
+
 		if (sym->aux)
 			return sym->aux;
-		result = find_prior_global(sym);
-		if (!result)
-			result = LLVMGetNamedGlobal(module, name);
-		if (result)
-			result = upgrade_prior_global(module, sym, result);
-		else
+		if (is_static && !(sym->ctype.modifiers & (MOD_TOPLEVEL | MOD_EXTERN))) {
+			LLVMValueRef res;
+
 			result = LLVMAddGlobal(module, type, name);
+			apply_global_attrs(result, sym);
+			set_global_aux(sym, result);
+			expand_symbol(sym);
+			res = output_data(module, sym);
+			if (!res)
+				res = sym->aux;
+			if (!LLVMGetInitializer(res))
+				LLVMSetInitializer(res,
+					LLVMConstNull(LLVMGlobalGetValueType(res)));
+			set_global_aux(sym, res);
+			return res;
+		}
+		result = find_prior_global(sym);
+		if (!result && is_global && !is_static) {
+			evict_static_llvm_name(module, name);
+			result = LLVMGetNamedGlobal(module, name);
+		}
+		if (result) {
+			result = upgrade_prior_global(module, sym, result);
+		} else {
+			result = LLVMAddGlobal(module, type, name);
+			if (is_static) {
+				apply_global_attrs(result, sym);
+				LLVMSetInitializer(result, LLVMConstNull(type));
+			} else if (!is_global) {
+				LLVMSetLinkage(result, LLVMPrivateLinkage);
+				LLVMSetInitializer(result, LLVMConstNull(type));
+			}
+		}
 		set_global_aux(sym, result);
 	}
 
@@ -1580,8 +1618,7 @@ static void update_prior_globals(struct symbol *sym, LLVMValueRef old_gv,
 static void apply_global_attrs(LLVMValueRef data, struct symbol *sym)
 {
 	LLVMSetLinkage(data, data_linkage(sym));
-	if (sym->ctype.modifiers & MOD_CONST)
-		LLVMSetGlobalConstant(data, 1);
+	LLVMSetGlobalConstant(data, !!(sym->ctype.modifiers & MOD_CONST));
 	if (sym->ctype.modifiers & MOD_TLS)
 		LLVMSetThreadLocal(data, 1);
 	if (sym->ctype.alignment)
@@ -1611,6 +1648,7 @@ static LLVMValueRef expr_to_const_val(LLVMModuleRef module, struct symbol *sym,
 		return LLVMConstReal(dtype, initializer->fvalue);
 	case EXPR_SYMBOL: {
 		struct symbol *isym = initializer->symbol;
+		LLVMTypeRef itype = symbol_type(isym);
 
 		if (!isym->ident) {
 			if (!isym->aux) {
@@ -1619,9 +1657,14 @@ static LLVMValueRef expr_to_const_val(LLVMModuleRef module, struct symbol *sym,
 			}
 			return isym->aux;
 		}
+		if (LLVMGetTypeKind(itype) == LLVMFunctionTypeKind)
+			return get_fn_value(module, isym, itype);
+		if (isym->aux)
+			return isym->aux;
+		if ((isym->ctype.modifiers & MOD_STATIC) &&
+		    !(isym->ctype.modifiers & (MOD_TOPLEVEL | MOD_EXTERN)))
+			return get_sym_value(module, isym);
 		LLVMValueRef gv = find_prior_global(isym);
-		if (!gv)
-			gv = LLVMGetNamedGlobal(module, show_ident(isym->ident));
 		if (!gv)
 			gv = output_data(module, isym);
 		return gv;
@@ -1751,8 +1794,10 @@ static LLVMValueRef output_data(LLVMModuleRef module, struct symbol *sym)
 	bool precreated = false;
 	bool reused = false;
 
-	if (!existing && !(sym->ctype.modifiers & MOD_STATIC) && *name)
+	if (!existing && !(sym->ctype.modifiers & MOD_STATIC) && *name) {
+		evict_static_llvm_name(module, name);
 		existing = LLVMGetNamedGlobal(module, name);
+	}
 	if (existing) {
 		prev_align = LLVMGetAlignment(existing);
 		if (prev_align > max_align)
