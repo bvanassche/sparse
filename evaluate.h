@@ -26,6 +26,9 @@ struct symbol *evaluate_statement(struct statement *stmt);
 // @list: the list of the symbol to be evaluated
 void evaluate_symbol_list(struct symbol_list *list);
 
+extern unsigned int parse_uneval_depth;
+extern unsigned int unevaluated_expr_depth;
+
 ///
 // evaluate the arguments of a function
 // @argtypes: the list of the types in the prototype

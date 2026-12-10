@@ -42,11 +42,13 @@
 #include "symbol.h"
 #include "scope.h"
 #include "expression.h"
+#include "evaluate.h"
 #include "target.h"
 
 static struct symbol_list **function_symbol_list;
 struct symbol_list *function_computed_target_list;
 struct statement_list *function_computed_goto_list;
+unsigned int parse_uneval_depth;
 
 static struct token *statement(struct token *token, struct statement **tree);
 static struct token *handle_attributes(struct token *token, struct decl_state *ctx);
@@ -1358,14 +1360,18 @@ static struct token *typeof_specifier_helper(struct token *token, struct symbol 
 	}
 	if (lookup_type(token->next)) {
 		struct symbol *sym;
+		parse_uneval_depth++;
 		token = typename(token->next, &sym, NULL);
+		parse_uneval_depth--;
 		check_typename_storage(sym);
 		{
 			struct symbol *typeof_target = qual ? typeof_unwrap_target(sym) : NULL;
 			bool has_explicit_qual = sym->ctype.as ||
 				(sym->ctype.modifiers & (MOD_NODEREF | MOD_SAFE));
 
+			unevaluated_expr_depth++;
 			sym = examine_symbol_type(sym);
+			unevaluated_expr_depth--;
 			if (!qual) {
 				sym->ctype.modifiers &= ~MOD_QUALIFIER;
 				if (!sym->ctype.base_type || sym->ctype.base_type->type != SYM_ARRAY)
@@ -1392,7 +1398,9 @@ static struct token *typeof_specifier_helper(struct token *token, struct symbol 
 		}
 	} else {
 		struct symbol *typeof_sym = alloc_symbol(token->pos, qual? SYM_TYPEOF : SYM_TYPEOF_UNQUAL);
+		parse_uneval_depth++;
 		token = parse_expression(token->next, &typeof_sym->initializer);
+		parse_uneval_depth--;
 
 		typeof_sym->endpos = token->pos;
 		if (!typeof_sym->initializer) {
@@ -4117,6 +4125,8 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 	}
 
 	for (;;) {
+		if (!is_typedef && parse_uneval_depth && !toplevel(block_scope))
+			decl->uneval_decl = 1;
 		if (!is_typedef && match_op(token, '=')) {
 			struct token *next = token->next;
 			bool mark_underspec = decl->c23_auto || ctx.is_constexpr;

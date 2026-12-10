@@ -214,10 +214,12 @@ struct symbol {
 			unsigned int examined : 1;
 			unsigned int needs_reexam : 1;
 			unsigned int layout_frozen : 1;
+			unsigned int uneval_decl : 1;
 			unsigned int inline_clone : 1;
 			unsigned int examined_once : 1;
 			unsigned int flex_array_warned : 1;
 			unsigned int array_size_vla : 1;
+			unsigned int reexam_visited : 1;
 			unsigned int expanding : 1;
 			unsigned int init_expanded : 2;
 			unsigned int evaluated : 1;
@@ -445,6 +447,8 @@ extern struct symbol *typeof_unwrap_target(struct symbol *type);
 extern void bump_tag_def_gen(void);
 extern void unfreeze_tu_layouts(void);
 extern void freeze_aggregate_layout(struct symbol *sym, unsigned int tu_gen);
+extern bool sym_needs_reexam(struct symbol *sym);
+extern bool expr_has_reexam_type(struct expression *expr);
 
 static inline bool cast_may_be_union(struct symbol *sym)
 {

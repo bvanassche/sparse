@@ -320,6 +320,262 @@ static bool needs_reexamination(struct symbol *sym)
 	       sym->type == SYM_ENUM;
 }
 
+static bool expr_has_reexam_type_rec(struct expression *expr,
+				     struct symbol_list **visited, int depth);
+
+static bool sym_needs_reexam_rec(struct symbol *sym,
+				 struct symbol_list **visited, int depth)
+{
+	if (!sym || depth > 32)
+		return false;
+	if (sym->reexam_visited)
+		return false;
+	sym->reexam_visited = 1;
+	add_symbol(visited, sym);
+	if (sym->needs_reexam)
+		return true;
+
+	switch (sym->type) {
+	case SYM_ENUM:
+		return !sym->defined;
+	case SYM_NODE:
+	case SYM_PTR:
+	case SYM_BITFIELD:
+	case SYM_RESTRICT:
+	case SYM_FOULED:
+		return sym_needs_reexam_rec(sym->ctype.base_type, visited, depth + 1);
+	case SYM_ARRAY:
+		if (sym->array_size &&
+		    expr_has_reexam_type_rec(sym->array_size, visited, depth + 1))
+			return true;
+		return sym_needs_reexam_rec(sym->ctype.base_type, visited, depth + 1);
+	case SYM_STRUCT:
+	case SYM_UNION: {
+		struct symbol *member;
+		if (!sym->defined)
+			return true;
+		if (!sym->examined) {
+			FOR_EACH_PTR(sym->symbol_list, member) {
+				if (sym_needs_reexam_rec(member, visited, depth + 1))
+					return true;
+			} END_FOR_EACH_PTR(member);
+		}
+		return false;
+	}
+	case SYM_FN: {
+		struct symbol *arg;
+		if (sym_needs_reexam_rec(sym->ctype.base_type, visited, depth + 1))
+			return true;
+		FOR_EACH_PTR(sym->arguments, arg) {
+			if (sym_needs_reexam_rec(arg, visited, depth + 1))
+				return true;
+		} END_FOR_EACH_PTR(arg);
+		return false;
+	}
+	case SYM_TYPEOF:
+	case SYM_TYPEOF_UNQUAL:
+		return expr_has_reexam_type_rec(sym->initializer, visited, depth + 1);
+	default:
+		return false;
+	}
+}
+
+static bool stmt_has_reexam_type_rec(struct statement *stmt,
+				     struct symbol_list **visited, int depth)
+{
+	if (!stmt || depth > 64)
+		return false;
+	switch (stmt->type) {
+	case STMT_COMPOUND: {
+		struct statement *s;
+		if (stmt_has_reexam_type_rec(stmt->args, visited, depth + 1))
+			return true;
+		FOR_EACH_PTR(stmt->stmts, s) {
+			if (stmt_has_reexam_type_rec(s, visited, depth + 1))
+				return true;
+		} END_FOR_EACH_PTR(s);
+		return false;
+	}
+	case STMT_DECLARATION: {
+		struct symbol *s;
+		FOR_EACH_PTR(stmt->declaration, s) {
+			if (sym_needs_reexam_rec(s, visited, 0) ||
+			    expr_has_reexam_type_rec(s->initializer, visited, depth + 1))
+				return true;
+		} END_FOR_EACH_PTR(s);
+		return false;
+	}
+	case STMT_EXPRESSION:
+		return expr_has_reexam_type_rec(stmt->expression, visited, depth + 1);
+	case STMT_RETURN:
+		return expr_has_reexam_type_rec(stmt->ret_value, visited, depth + 1);
+	case STMT_IF:
+		return expr_has_reexam_type_rec(stmt->if_conditional, visited, depth + 1) ||
+		       stmt_has_reexam_type_rec(stmt->if_true, visited, depth + 1) ||
+		       stmt_has_reexam_type_rec(stmt->if_false, visited, depth + 1);
+	case STMT_ITERATOR: {
+		struct symbol *s;
+		FOR_EACH_PTR(stmt->iterator_syms, s) {
+			if (sym_needs_reexam_rec(s, visited, 0) ||
+			    expr_has_reexam_type_rec(s->initializer, visited, depth + 1))
+				return true;
+		} END_FOR_EACH_PTR(s);
+		return stmt_has_reexam_type_rec(stmt->iterator_pre_statement, visited, depth + 1) ||
+		       expr_has_reexam_type_rec(stmt->iterator_pre_condition, visited, depth + 1) ||
+		       stmt_has_reexam_type_rec(stmt->iterator_statement, visited, depth + 1) ||
+		       stmt_has_reexam_type_rec(stmt->iterator_post_statement, visited, depth + 1) ||
+		       expr_has_reexam_type_rec(stmt->iterator_post_condition, visited, depth + 1);
+	}
+	case STMT_SWITCH:
+		return expr_has_reexam_type_rec(stmt->switch_expression, visited, depth + 1) ||
+		       stmt_has_reexam_type_rec(stmt->switch_statement, visited, depth + 1);
+	case STMT_CASE:
+		return expr_has_reexam_type_rec(stmt->case_expression, visited, depth + 1) ||
+		       expr_has_reexam_type_rec(stmt->case_to, visited, depth + 1) ||
+		       stmt_has_reexam_type_rec(stmt->case_statement, visited, depth + 1);
+	case STMT_LABEL:
+		return stmt_has_reexam_type_rec(stmt->label_statement, visited, depth + 1);
+	case STMT_GOTO:
+		return expr_has_reexam_type_rec(stmt->goto_expression, visited, depth + 1);
+	case STMT_CONTEXT:
+		return expr_has_reexam_type_rec(stmt->expression, visited, depth + 1) ||
+		       expr_has_reexam_type_rec(stmt->context, visited, depth + 1);
+	case STMT_RANGE:
+		return expr_has_reexam_type_rec(stmt->range_expression, visited, depth + 1) ||
+		       expr_has_reexam_type_rec(stmt->range_low, visited, depth + 1) ||
+		       expr_has_reexam_type_rec(stmt->range_high, visited, depth + 1);
+	default:
+		return false;
+	}
+}
+
+static bool expr_has_reexam_type_rec(struct expression *expr,
+				     struct symbol_list **visited, int depth)
+{
+	if (!expr || depth > 64)
+		return false;
+	if (sym_needs_reexam_rec(expr->ctype, visited, 0))
+		return true;
+
+	switch (expr->type) {
+	case EXPR_SYMBOL: {
+		struct symbol *sym = expr->symbol;
+		if (!sym)
+			return false;
+		if (sym_needs_reexam_rec(sym, visited, 0))
+			return true;
+		if (!sym->ident && sym->initializer)
+			return expr_has_reexam_type_rec(sym->initializer, visited, depth + 1);
+		return false;
+	}
+	case EXPR_INITIALIZER: {
+		struct expression *e;
+		FOR_EACH_PTR(expr->expr_list, e) {
+			if (expr_has_reexam_type_rec(e, visited, depth + 1))
+				return true;
+		} END_FOR_EACH_PTR(e);
+		return false;
+	}
+	case EXPR_POS:
+		return expr_has_reexam_type_rec(expr->init_expr, visited, depth + 1);
+	case EXPR_IDENTIFIER:
+		return expr_has_reexam_type_rec(expr->ident_expression, visited, depth + 1);
+	case EXPR_INDEX:
+		return expr_has_reexam_type_rec(expr->idx_expression, visited, depth + 1);
+	case EXPR_PREOP:
+	case EXPR_POSTOP:
+		return expr_has_reexam_type_rec(expr->unop, visited, depth + 1);
+	case EXPR_DEREF:
+		return expr_has_reexam_type_rec(expr->deref, visited, depth + 1);
+	case EXPR_SLICE:
+		return expr_has_reexam_type_rec(expr->base, visited, depth + 1);
+	case EXPR_BINOP:
+	case EXPR_LOGICAL:
+	case EXPR_COMPARE:
+	case EXPR_COMMA:
+	case EXPR_ASSIGNMENT:
+		return expr_has_reexam_type_rec(expr->left, visited, depth + 1) ||
+		       expr_has_reexam_type_rec(expr->right, visited, depth + 1);
+	case EXPR_CAST:
+	case EXPR_FORCE_CAST:
+	case EXPR_IMPLIED_CAST:
+	case EXPR_SIZEOF:
+	case EXPR_PTRSIZEOF:
+	case EXPR_ALIGNOF:
+		return sym_needs_reexam_rec(expr->cast_type, visited, 0) ||
+		       expr_has_reexam_type_rec(expr->cast_expression, visited, depth + 1);
+	case EXPR_CONDITIONAL:
+	case EXPR_SELECT:
+		return expr_has_reexam_type_rec(expr->conditional, visited, depth + 1) ||
+		       expr_has_reexam_type_rec(expr->cond_true, visited, depth + 1) ||
+		       expr_has_reexam_type_rec(expr->cond_false, visited, depth + 1);
+	case EXPR_OFFSETOF:
+		return sym_needs_reexam_rec(expr->in, visited, 0) ||
+		       expr_has_reexam_type_rec(expr->down, visited, depth + 1) ||
+		       (expr->op == '[' &&
+			expr_has_reexam_type_rec(expr->index, visited, depth + 1));
+	case EXPR_CALL: {
+		struct expression *arg;
+		if (expr_has_reexam_type_rec(expr->fn, visited, depth + 1))
+			return true;
+		FOR_EACH_PTR(expr->args, arg) {
+			if (expr_has_reexam_type_rec(arg, visited, depth + 1))
+				return true;
+		} END_FOR_EACH_PTR(arg);
+		return false;
+	}
+	case EXPR_STATEMENT:
+		return stmt_has_reexam_type_rec(expr->statement, visited, depth + 1);
+	case EXPR_GENERIC: {
+		struct type_expression *m;
+		if (expr_has_reexam_type_rec(expr->control, visited, depth + 1) ||
+		    expr_has_reexam_type_rec(expr->def, visited, depth + 1))
+			return true;
+		for (m = expr->map; m; m = m->next) {
+			if (sym_needs_reexam_rec(m->type, visited, 0) ||
+			    expr_has_reexam_type_rec(m->expr, visited, depth + 1))
+				return true;
+		}
+		return false;
+	}
+	case EXPR_TYPE:
+		return sym_needs_reexam_rec(expr->symbol, visited, 0);
+	case EXPR_HAS_ATTRIBUTE:
+		return sym_needs_reexam_rec(expr->has_attr_sym, visited, 0) ||
+		       expr_has_reexam_type_rec(expr->has_attr_expr, visited, depth + 1);
+	default:
+		return false;
+	}
+}
+
+static void clear_reexam_visited(struct symbol_list **visited)
+{
+	struct symbol *s;
+
+	FOR_EACH_PTR(*visited, s) {
+		s->reexam_visited = 0;
+	} END_FOR_EACH_PTR(s);
+	free_ptr_list(visited);
+}
+
+bool sym_needs_reexam(struct symbol *sym)
+{
+	struct symbol_list *visited = NULL;
+	bool ret = sym_needs_reexam_rec(sym, &visited, 0);
+
+	clear_reexam_visited(&visited);
+	return ret;
+}
+
+bool expr_has_reexam_type(struct expression *expr)
+{
+	struct symbol_list *visited = NULL;
+	bool ret = expr_has_reexam_type_rec(expr, &visited, 0);
+
+	clear_reexam_visited(&visited);
+	return ret;
+}
+
 static struct symbol * examine_struct_union_type(struct symbol *sym, int advance)
 {
 	struct struct_union_info info = {
@@ -412,9 +668,17 @@ static struct symbol *examine_base_type(struct symbol *sym)
 		if (!sym->initializer || sym->initializer->type == EXPR_INITIALIZER) {
 			type = &bad_ctype;
 		} else {
+			unsigned int saved_uneval = unevaluated_expr_depth;
+			bool probe_only = sym->uneval_decl &&
+					  (parse_uneval_depth || unevaluated_expr_depth);
 			if (sym->c23_auto)
 				sym->underspecified = 1;
+			if (probe_only)
+				unevaluated_expr_depth++;
+			else if (!sym->uneval_decl)
+				unevaluated_expr_depth = 0;
 			type = evaluate_expression(sym->initializer);
+			unevaluated_expr_depth = saved_uneval;
 			if (sym->c23_auto)
 				sym->underspecified = 0;
 		}
@@ -1044,8 +1308,12 @@ static struct symbol *examine_typeof_helper(struct symbol *sym, bool qual)
 {
 	struct symbol *typeof_target =
 		qual ? typeof_expr_symbol(sym->initializer) : NULL;
-	struct symbol *base = evaluate_expression(sym->initializer);
+	struct symbol *base;
 	unsigned long mod = 0;
+
+	unevaluated_expr_depth++;
+	base = evaluate_expression(sym->initializer);
+	unevaluated_expr_depth--;
 
 	if (!base)
 		base = &bad_ctype;

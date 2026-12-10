@@ -53,7 +53,7 @@ struct ident bad_address_space = { .len = 6, .name = "bad AS", };
 
 static struct symbol *degenerate(struct expression *expr);
 static struct symbol *evaluate_symbol(struct symbol *sym);
-static void freeze_expr_layout(struct expression *expr, struct symbol *ctype);
+static void freeze_or_capture_expr_layout(struct expression *expr, struct symbol *ctype);
 
 static void examine_fn_arguments(struct symbol *fn);
 
@@ -345,6 +345,10 @@ static struct symbol *unqualify_type(struct symbol *ctype)
 	return ctype;
 }
 
+static struct symbol *evaluate_symbol(struct symbol *sym);
+static void freeze_or_capture_symbol(struct symbol *ctype);
+static void refreeze_uneval_expr(struct expression *expr, int depth);
+
 static struct symbol *evaluate_symbol_expression(struct expression *expr)
 {
 	struct expression *addr;
@@ -363,8 +367,16 @@ static struct symbol *evaluate_symbol_expression(struct expression *expr)
 	}
 
 	examine_symbol_type(sym);
-	if (sym->ctype.modifiers & MOD_CONSTEXPR)
+	if (sym->ctype.modifiers & MOD_CONSTEXPR) {
+		unsigned int saved_uneval = unevaluated_expr_depth;
+		if (!sym->uneval_decl)
+			unevaluated_expr_depth = 0;
 		evaluate_symbol(sym);
+		unevaluated_expr_depth = saved_uneval;
+	} else if (sym->uneval_decl && sym->evaluated && !sym->ident &&
+		   sym->initializer && sym->initializer->type == EXPR_INITIALIZER) {
+		freeze_or_capture_symbol(sym);
+	}
 
 	base_type = get_base_type(sym);
 	if (!base_type) {
@@ -373,7 +385,7 @@ static struct symbol *evaluate_symbol_expression(struct expression *expr)
 	}
 	base_type = inherit_composite_prototype(sym, base_type);
 	if (base_type->type == SYM_STRUCT || base_type->type == SYM_UNION)
-		freeze_expr_layout(expr, base_type);
+		freeze_or_capture_expr_layout(expr, base_type);
 
 	addr = alloc_expression(expr->pos, EXPR_SYMBOL);
 	addr->symbol = sym;
@@ -1004,7 +1016,7 @@ static struct symbol *evaluate_ptr_add(struct expression *expr, struct symbol *i
 
 	/* Get the size of whatever the pointer points to */
 	if (!is_void_type(base))
-		freeze_expr_layout(expr, base);
+		freeze_or_capture_expr_layout(expr, base);
 	multiply = is_void_type(base) ? 1 : bits_to_bytes(base->bit_size);
 
 	if (ctype == &null_ctype)
@@ -1389,7 +1401,7 @@ static struct symbol *evaluate_ptr_sub(struct expression *expr)
 	}
 
 	if (!is_void_type(lbase))
-		freeze_expr_layout(expr, lbase);
+		freeze_or_capture_expr_layout(expr, lbase);
 	expr->ctype = ssize_t_ctype;
 	if (lbase->bit_size > bits_in_char) {
 		struct expression *sub = alloc_expression(expr->pos, EXPR_BINOP);
@@ -2588,7 +2600,7 @@ static struct symbol *evaluate_dereference(struct expression *expr)
 	}
 
 	if (target && !is_void_type(target))
-		freeze_expr_layout(expr, target);
+		freeze_or_capture_expr_layout(expr, target);
 	node->bit_size = target->bit_size;
 	node->array_size = target->array_size;
 
@@ -2623,7 +2635,7 @@ static struct symbol *evaluate_postop(struct expression *expr)
 		struct symbol *target = examine_pointer_target(ctype);
 		if (!is_function(target)) {
 			if (target && !is_void_type(target))
-				freeze_expr_layout(expr, target);
+				freeze_or_capture_expr_layout(expr, target);
 			multiply = bits_to_bytes(target->bit_size);
 		}
 	}
@@ -2862,7 +2874,7 @@ static struct symbol *evaluate_member_dereference(struct expression *expr)
 		expression_error(expr, "expected structure or union");
 		return NULL;
 	}
-	freeze_expr_layout(expr, ctype);
+	freeze_or_capture_expr_layout(expr, ctype);
 	offset = 0;
 	member = ctype->defined ? find_identifier(ident, ctype->symbol_list, &offset) : NULL;
 	if (!member) {
@@ -2960,7 +2972,9 @@ static struct symbol *evaluate_type_information(struct expression *expr)
 {
 	struct symbol *sym = expr->cast_type;
 	if (!sym) {
+		unevaluated_expr_depth++;
 		sym = evaluate_expression(expr->cast_expression);
+		unevaluated_expr_depth--;
 		if (!sym)
 			return NULL;
 		/*
@@ -2974,7 +2988,9 @@ static struct symbol *evaluate_type_information(struct expression *expr)
 			sym = &int_ctype;
 		}
 	}
+	unevaluated_expr_depth++;
 	examine_symbol_type(sym);
+	unevaluated_expr_depth--;
 	if (is_bitfield_type(sym)) {
 		expression_error(expr, "trying to examine bitfield type");
 		return NULL;
@@ -3029,7 +3045,7 @@ static struct symbol *evaluate_sizeof(struct expression *expr)
 			if (!evaluate_sizeof(base))
 				goto error;
 		} else {
-			freeze_expr_layout(expr, base_type);
+			freeze_or_capture_expr_layout(expr, base_type);
 			base = alloc_expression(expr->pos, EXPR_VALUE);
 			base->value = bits_to_bytes(base_type->bit_size);
 			base->ctype = size_t_ctype;
@@ -3980,6 +3996,8 @@ static void freeze_symbol_initializer(struct symbol *ctype)
 	unsigned int tu_gen = input_stream_tu_gen;
 
 	if (tu_gen && !ctype->inline_clone &&
+	    (ctype->ctype.modifiers &
+	     (MOD_STATIC | MOD_TOPLEVEL | MOD_EXTERN | MOD_TLS)) &&
 	    ctype->pos.stream < first_file_stream)
 		tu_gen = 0;
 	freeze_aggregate_layout(ctype, tu_gen);
@@ -3995,6 +4013,180 @@ static void freeze_expr_layout(struct expression *expr, struct symbol *ctype)
 	freeze_aggregate_layout(ctype, tu_gen);
 }
 
+static void freeze_or_capture_expr_layout(struct expression *expr,
+					  struct symbol *ctype)
+{
+	if (!unevaluated_expr_depth && !parse_uneval_depth)
+		freeze_expr_layout(expr, ctype);
+}
+
+static void freeze_or_capture_symbol(struct symbol *ctype)
+{
+	if (!unevaluated_expr_depth)
+		freeze_symbol_initializer(ctype);
+}
+
+static void refreeze_uneval_stmt(struct statement *stmt, int depth);
+
+static void refreeze_uneval_expr(struct expression *expr, int depth)
+{
+	if (!expr || depth > 64)
+		return;
+	if (unevaluated_expr_depth)
+		return;
+
+	switch (expr->type) {
+	case EXPR_SYMBOL: {
+		struct symbol *s = expr->symbol;
+		if (s && s->uneval_decl && s->evaluated && !s->ident &&
+		    s->initializer) {
+			examine_symbol_type(s);
+			if (s->initializer->type == EXPR_INITIALIZER)
+				freeze_or_capture_symbol(s);
+			refreeze_uneval_expr(s->initializer, depth + 1);
+		}
+		break;
+	}
+	case EXPR_PREOP:
+		if (expr->op == '*' && expr->ctype && !is_void_type(expr->ctype))
+			freeze_or_capture_expr_layout(expr, expr->ctype);
+		refreeze_uneval_expr(expr->unop, depth + 1);
+		break;
+	case EXPR_POSTOP:
+		refreeze_uneval_expr(expr->unop, depth + 1);
+		break;
+	case EXPR_DEREF:
+		refreeze_uneval_expr(expr->deref, depth + 1);
+		break;
+	case EXPR_CAST:
+	case EXPR_IMPLIED_CAST:
+	case EXPR_FORCE_CAST:
+		refreeze_uneval_expr(expr->cast_expression, depth + 1);
+		break;
+	case EXPR_SLICE:
+		refreeze_uneval_expr(expr->base, depth + 1);
+		break;
+	case EXPR_BINOP:
+	case EXPR_COMPARE:
+	case EXPR_LOGICAL:
+	case EXPR_ASSIGNMENT:
+	case EXPR_COMMA:
+		refreeze_uneval_expr(expr->left, depth + 1);
+		refreeze_uneval_expr(expr->right, depth + 1);
+		break;
+	case EXPR_CONDITIONAL:
+	case EXPR_SELECT:
+		refreeze_uneval_expr(expr->conditional, depth + 1);
+		refreeze_uneval_expr(expr->cond_true, depth + 1);
+		refreeze_uneval_expr(expr->cond_false, depth + 1);
+		break;
+	case EXPR_INITIALIZER: {
+		struct expression *e;
+		FOR_EACH_PTR(expr->expr_list, e) {
+			refreeze_uneval_expr(e, depth + 1);
+		} END_FOR_EACH_PTR(e);
+		break;
+	}
+	case EXPR_POS:
+		refreeze_uneval_expr(expr->init_expr, depth + 1);
+		break;
+	case EXPR_IDENTIFIER:
+		refreeze_uneval_expr(expr->ident_expression, depth + 1);
+		break;
+	case EXPR_INDEX:
+		refreeze_uneval_expr(expr->idx_expression, depth + 1);
+		break;
+	case EXPR_CALL: {
+		struct expression *arg;
+		if (expr->fn && expr->fn->ctype && expr->fn->ctype->ident) {
+			const char *name = expr->fn->ctype->ident->name;
+			if (!strcmp(name, "__builtin_constant_p") ||
+			    !strcmp(name, "__builtin_safe_p"))
+				break;
+		}
+		refreeze_uneval_expr(expr->fn, depth + 1);
+		FOR_EACH_PTR(expr->args, arg) {
+			refreeze_uneval_expr(arg, depth + 1);
+		} END_FOR_EACH_PTR(arg);
+		break;
+	}
+	case EXPR_STATEMENT:
+		refreeze_uneval_stmt(expr->statement, depth + 1);
+		break;
+	default:
+		break;
+	}
+}
+
+static void refreeze_uneval_stmt(struct statement *stmt, int depth)
+{
+	if (!stmt || depth > 64)
+		return;
+	switch (stmt->type) {
+	case STMT_DECLARATION: {
+		struct symbol *s;
+		FOR_EACH_PTR(stmt->declaration, s) {
+			if (s->uneval_decl && s->initializer) {
+				if (s->evaluated &&
+				    s->initializer->type == EXPR_INITIALIZER)
+					freeze_or_capture_symbol(s);
+				refreeze_uneval_expr(s->initializer, depth + 1);
+			}
+		} END_FOR_EACH_PTR(s);
+		break;
+	}
+	case STMT_EXPRESSION:
+		refreeze_uneval_expr(stmt->expression, depth + 1);
+		break;
+	case STMT_RETURN:
+		refreeze_uneval_expr(stmt->ret_value, depth + 1);
+		break;
+	case STMT_COMPOUND: {
+		struct statement *s;
+		refreeze_uneval_stmt(stmt->args, depth + 1);
+		FOR_EACH_PTR(stmt->stmts, s) {
+			refreeze_uneval_stmt(s, depth + 1);
+		} END_FOR_EACH_PTR(s);
+		break;
+	}
+	case STMT_IF:
+		refreeze_uneval_expr(stmt->if_conditional, depth + 1);
+		refreeze_uneval_stmt(stmt->if_true, depth + 1);
+		refreeze_uneval_stmt(stmt->if_false, depth + 1);
+		break;
+	case STMT_ITERATOR: {
+		struct symbol *s;
+		FOR_EACH_PTR(stmt->iterator_syms, s) {
+			if (s->uneval_decl && s->initializer) {
+				if (s->evaluated &&
+				    s->initializer->type == EXPR_INITIALIZER)
+					freeze_or_capture_symbol(s);
+				refreeze_uneval_expr(s->initializer, depth + 1);
+			}
+		} END_FOR_EACH_PTR(s);
+		refreeze_uneval_expr(stmt->iterator_pre_condition, depth + 1);
+		refreeze_uneval_expr(stmt->iterator_post_condition, depth + 1);
+		refreeze_uneval_stmt(stmt->iterator_pre_statement, depth + 1);
+		refreeze_uneval_stmt(stmt->iterator_statement, depth + 1);
+		refreeze_uneval_stmt(stmt->iterator_post_statement, depth + 1);
+		break;
+	}
+	case STMT_SWITCH:
+		refreeze_uneval_expr(stmt->switch_expression, depth + 1);
+		refreeze_uneval_stmt(stmt->switch_statement, depth + 1);
+		break;
+	case STMT_CASE:
+		refreeze_uneval_stmt(stmt->case_statement, depth + 1);
+		break;
+	case STMT_LABEL:
+		refreeze_uneval_stmt(stmt->label_statement, depth + 1);
+		break;
+	default:
+		break;
+	}
+}
+
+
 static void evaluate_initializer(struct symbol *ctype, struct expression **ep)
 {
 	struct symbol *type;
@@ -4008,7 +4200,7 @@ static void evaluate_initializer(struct symbol *ctype, struct expression **ep)
 		expression_error(*ep, "invalid initializer");
 	else if ((class & TYPE_COMPOUND) && *ep &&
 		 (*ep)->type == EXPR_INITIALIZER) {
-		freeze_symbol_initializer(ctype);
+		freeze_or_capture_symbol(ctype);
 	}
 }
 
@@ -4122,6 +4314,8 @@ static struct symbol *evaluate_compound_literal(struct expression *expr, struct 
 	struct expression *addr = alloc_expression(expr->pos, EXPR_SYMBOL);
 	struct symbol *sym = expr->cast_type;
 
+	if (unevaluated_expr_depth)
+		sym->uneval_decl = 1;
 	sym->initializer = source;
 	evaluate_symbol(sym);
 
@@ -4418,7 +4612,9 @@ static struct symbol *evaluate_offsetof(struct expression *expr)
 			expression_error(expr, "expected structure or union");
 			return NULL;
 		}
+		unevaluated_expr_depth++;
 		examine_symbol_type(ctype);
+		unevaluated_expr_depth--;
 		class = classify_type(ctype, &ctype);
 		if (class != TYPE_COMPOUND) {
 			expression_error(expr, "expected structure or union");
@@ -4446,7 +4642,9 @@ static struct symbol *evaluate_offsetof(struct expression *expr)
 			expression_error(expr, "expected structure or union");
 			return NULL;
 		}
+		unevaluated_expr_depth++;
 		examine_symbol_type(ctype);
+		unevaluated_expr_depth--;
 		class = classify_type(ctype, &ctype);
 		if (class != (TYPE_COMPOUND | TYPE_PTR)) {
 			expression_error(expr, "expected array");
@@ -4542,7 +4740,10 @@ static struct symbol *evaluate_generic_selection(struct expression *expr)
 	struct symbol source;
 	struct symbol *ctrl;
 
-	if (!evaluate_expression(expr->control)) {
+	unevaluated_expr_depth++;
+	ctrl = evaluate_expression(expr->control);
+	unevaluated_expr_depth--;
+	if (!ctrl) {
 		expr->ctype = &bad_ctype;
 		return NULL;
 	}
@@ -4561,14 +4762,19 @@ static struct symbol *evaluate_generic_selection(struct expression *expr)
 	for (map = expr->map; map; map = map->next) {
 		struct symbol *stype = map->type;
 		struct symbol *base;
+		struct symbol *eval;
 
-		if (!evaluate_symbol(stype))
+		unevaluated_expr_depth++;
+		eval = evaluate_symbol(stype);
+		unevaluated_expr_depth--;
+		if (!eval)
 			continue;
 
 		base = stype->ctype.base_type;
 		if (base && base->type == SYM_ARRAY) {
 			bool is_vla = false;
 			struct symbol *arr = base;
+			unevaluated_expr_depth++;
 			while (arr && arr->type == SYM_ARRAY) {
 				if (arr->array_size) {
 					get_expression_value_silent(arr->array_size);
@@ -4581,6 +4787,7 @@ static struct symbol *evaluate_generic_selection(struct expression *expr)
 				while (arr && arr->type == SYM_NODE)
 					arr = arr->ctype.base_type;
 			}
+			unevaluated_expr_depth--;
 			if (is_vla) {
 				sparse_error(stype->pos, "variable length array type in generic selection");
 				continue;
@@ -4689,7 +4896,9 @@ struct symbol *evaluate_expression(struct expression *expr)
 
 	case EXPR_TYPE:
 		/* Evaluate the type of the symbol .. */
+		unevaluated_expr_depth++;
 		evaluate_symbol(expr->symbol);
+		unevaluated_expr_depth--;
 		/* .. but the type of the _expression_ is a "type" */
 		expr->ctype = &type_ctype;
 		return &type_ctype;
@@ -4701,6 +4910,7 @@ struct symbol *evaluate_expression(struct expression *expr)
 		return evaluate_generic_selection(expr);
 
 	case EXPR_HAS_ATTRIBUTE:
+		unevaluated_expr_depth++;
 		if (expr->has_attr_expr) {
 			struct expression *sub = expr->has_attr_expr;
 			while (sub && sub->type == EXPR_PREOP && sub->op == '(')
@@ -4729,6 +4939,7 @@ struct symbol *evaluate_expression(struct expression *expr)
 		}
 		if (expr->has_attr_sym)
 			examine_symbol_type(expr->has_attr_sym);
+		unevaluated_expr_depth--;
 		expr->ctype = &int_ctype;
 		expr->flags = CEF_SET_ICE;
 		return &int_ctype;
@@ -4872,6 +5083,8 @@ static bool has_invalid_constexpr_qualifiers(struct symbol *type)
 	return false;
 }
 
+unsigned int unevaluated_expr_depth;
+
 static struct symbol *evaluate_symbol(struct symbol *sym)
 {
 	struct symbol *base_type;
@@ -4879,6 +5092,11 @@ static struct symbol *evaluate_symbol(struct symbol *sym)
 	if (!sym)
 		return sym;
 	if (sym->evaluated) {
+		if (sym->uneval_decl && sym->initializer) {
+			if (sym->initializer->type == EXPR_INITIALIZER)
+				freeze_or_capture_symbol(sym);
+			refreeze_uneval_expr(sym->initializer, 0);
+		}
 		examine_symbol_type(sym);
 		return sym;
 	}
@@ -4913,6 +5131,8 @@ static struct symbol *evaluate_symbol(struct symbol *sym)
 			sym->underspecified = 1;
 		sym->expanding = 1;
 		evaluate_initializer(sym, &sym->initializer);
+		if (sym->uneval_decl)
+			refreeze_uneval_expr(sym->initializer, 0);
 		sym->expanding = saved_expanding;
 		sym->init_expanded = 0;
 		if (mark_underspec)
@@ -5003,6 +5223,12 @@ static void evaluate_if_statement(struct statement *stmt)
 
 static void evaluate_iterator(struct statement *stmt)
 {
+	if (unevaluated_expr_depth) {
+		struct symbol *s;
+		FOR_EACH_PTR(stmt->iterator_syms, s) {
+			s->uneval_decl = 1;
+		} END_FOR_EACH_PTR(s);
+	}
 	evaluate_symbol_list(stmt->iterator_syms);
 	evaluate_conditional(stmt->iterator_pre_condition, 1);
 	evaluate_conditional(stmt->iterator_post_condition,1);
@@ -5288,6 +5514,8 @@ struct symbol *evaluate_statement(struct statement *stmt)
 	case STMT_DECLARATION: {
 		struct symbol *s;
 		FOR_EACH_PTR(stmt->declaration, s) {
+			if (unevaluated_expr_depth)
+				s->uneval_decl = 1;
 			evaluate_symbol(s);
 		} END_FOR_EACH_PTR(s);
 		return NULL;

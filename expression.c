@@ -41,6 +41,7 @@
 #include "symbol.h"
 #include "scope.h"
 #include "expression.h"
+#include "evaluate.h"
 #include "target.h"
 #include "char.h"
 
@@ -170,12 +171,16 @@ static struct token *builtin_types_compatible_p_expr(struct token *token,
 		return expect(token, '(',
 			      "after __builtin_types_compatible_p");
 	token = token->next;
+	parse_uneval_depth++;
 	token = parse_type(token, &expr->left);
+	parse_uneval_depth--;
 	if (!match_op(token, ','))
 		return expect(token, ',',
 			      "in __builtin_types_compatible_p");
 	token = token->next;
+	parse_uneval_depth++;
 	token = parse_type(token, &expr->right);
+	parse_uneval_depth--;
 	if (!match_op(token, ')'))
 		return expect(token, ')',
 			      "at end of __builtin_types_compatible_p");
@@ -198,12 +203,14 @@ static struct token *builtin_has_attribute_expr(struct token *token,
 		return expect(token, '(', "after __builtin_has_attribute");
 	token = token->next;
 
+	parse_uneval_depth++;
 	if (lookup_type(token)) {
 		token = typename(token, &type_sym, NULL);
 		check_typename_storage(type_sym);
 	} else {
 		token = assignment_expression(token, &val_expr);
 	}
+	parse_uneval_depth--;
 
 	if (!match_op(token, ','))
 		return expect(token, ',', "in __builtin_has_attribute");
@@ -275,7 +282,9 @@ static struct token *builtin_offsetof_expr(struct token *token,
 		return expect(token, '(', "after __builtin_offset");
 
 	token = token->next;
+	parse_uneval_depth++;
 	token = typename(token, &sym, NULL);
+	parse_uneval_depth--;
 	check_typename_storage(sym);
 	if (sym->ident)
 		sparse_error(token->pos,
@@ -759,8 +768,10 @@ static struct token *generic_selection(struct token *token, struct expression **
 	struct type_expression **last = &expr->map;
 
 	token = expect(token, '(', "after '_Generic'");
+	parse_uneval_depth++;
 	token = assignment_expression(token, &expr->control);
 	if (!match_op(token, ',')) {
+		parse_uneval_depth--;
 		goto end;
 	}
 	while (match_op(token, ',')) {
@@ -789,6 +800,7 @@ static struct token *generic_selection(struct token *token, struct expression **
 				sparse_error(token->pos, "expected expression after ':'");
 		}
 	}
+	parse_uneval_depth--;
 end:
 	*tree = expr;
 	return expect(token, ')', "after expression");
@@ -934,7 +946,9 @@ struct token *primary_expression(struct token *token, struct expression **tree)
 		}
 		if (token->special == '[' && lookup_type(token->next)) {
 			expr = alloc_expression(token->pos, EXPR_TYPE);
+			parse_uneval_depth++;
 			token = typename(token->next, &expr->symbol, NULL);
+			parse_uneval_depth--;
 			check_typename_storage(expr->symbol);
 			token = expect(token, ']', "in type expression");
 			break;
@@ -1023,9 +1037,24 @@ static struct token *postfix_expression(struct token *token, struct expression *
 
 		case '(': {			/* Function call */
 			struct expression *call = alloc_expression(token->pos, EXPR_CALL);
+			bool uneval_args = false;
+
+			if (expr->type == EXPR_SYMBOL && expr->symbol_name) {
+				const char *name = expr->symbol_name->name;
+				if (!strcmp(name, "__builtin_constant_p") ||
+				    !strcmp(name, "__builtin_safe_p") ||
+				    !strcmp(name, "__builtin_choose_expr") ||
+				    !strcmp(name, "__builtin_object_size") ||
+				    !strcmp(name, "__builtin_dynamic_object_size"))
+					uneval_args = true;
+			}
 			call->op = '(';
 			call->fn = expr;
+			if (uneval_args)
+				parse_uneval_depth++;
 			token = expression_list(token->next, &call->args);
+			if (uneval_args)
+				parse_uneval_depth--;
 			token = expect(token, ')', "in function call");
 			expr = call;
 			continue;
@@ -1047,7 +1076,7 @@ static void check_compound_literal_storage(struct symbol *sym, int is_force)
 {
 	unsigned long mods;
 
-	if (toplevel(block_scope))
+	if (toplevel(block_scope) && !prototype_scope)
 		sym->ctype.modifiers |= MOD_TOPLEVEL;
 	if (is_force)
 		warning(sym->pos, "[force] in compound literal");
@@ -1101,9 +1130,13 @@ static struct token *type_info_expression(struct token *token,
 			warning(expr->pos,
 				"ISO C does not allow '%s' on an expression",
 				show_ident(op_ident));
-		return unary_expression(token, &expr->cast_expression);
+		parse_uneval_depth++;
+		token = unary_expression(token, &expr->cast_expression);
+		parse_uneval_depth--;
+		return token;
 	}
 	p = token;
+	parse_uneval_depth++;
 	token = typename(token->next, &expr->cast_type, &is_force);
 
 	if (!match_op(token, ')')) {
@@ -1112,6 +1145,7 @@ static struct token *type_info_expression(struct token *token,
 			[EXPR_ALIGNOF] = "at end of __alignof__",
 			[EXPR_PTRSIZEOF] = "at end of __sizeof_ptr__"
 		};
+		parse_uneval_depth--;
 		check_typename_storage(expr->cast_type);
 		return expect(token, ')', error[type]);
 	}
@@ -1137,6 +1171,7 @@ static struct token *type_info_expression(struct token *token,
 	} else {
 		check_typename_storage(expr->cast_type);
 	}
+	parse_uneval_depth--;
 	return token;
 }
 
