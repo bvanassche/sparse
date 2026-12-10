@@ -568,27 +568,17 @@ static bool resolve_global_sym_addr_u(struct expression *expr,
 				      struct symbol **visiting, int depth);
 
 /*
- * First stream of the translation unit that is being emitted. Symbols with
- * external linkage are shared between the translation units processed by a
- * single compile invocation and hence are linked via same_symbol and
- * ident->symbols to the declarations of earlier translation units.
- */
-static int unit_first_stream;
-
-static bool in_earlier_unit(const struct symbol *sym)
-{
-	return sym->pos.stream < unit_first_stream;
-}
-
-/*
- * Return the next declaration in the same_symbol chain of @sym, skipping
- * declarations from earlier translation units.
+ * Symbols with external linkage are shared between the translation units
+ * processed by a single compile invocation and hence are linked via
+ * same_symbol and ident->symbols to the declarations of earlier translation
+ * units. Return the next declaration in the same_symbol chain of @sym,
+ * skipping declarations from earlier translation units.
  */
 static struct symbol *next_unit_same_symbol(struct symbol *sym)
 {
 	do {
 		sym = sym->same_symbol;
-	} while (sym && in_earlier_unit(sym));
+	} while (sym && in_earlier_translation_unit(sym));
 	return sym;
 }
 
@@ -615,7 +605,7 @@ static struct symbol *find_tu_global_def(struct symbol *sym)
 			if (p->namespace != NS_SYMBOL ||
 			    !(p->ctype.modifiers & MOD_TOPLEVEL) ||
 			    !(p->ctype.modifiers & MOD_STATIC) ||
-			    in_earlier_unit(p))
+			    in_earlier_translation_unit(p))
 				continue;
 			if (p->initializer)
 				return p;
@@ -628,7 +618,7 @@ static struct symbol *find_tu_global_def(struct symbol *sym)
 		return tentative;
 	for (s = sym->ident->symbols; s; s = s->next_id) {
 		if (s->namespace != NS_SYMBOL || s == sym ||
-		    in_earlier_unit(s))
+		    in_earlier_translation_unit(s))
 			continue;
 		if (!(s->ctype.modifiers & MOD_TOPLEVEL))
 			continue;
@@ -1487,7 +1477,6 @@ void emit_unit_end(void)
 		sym->aux = NULL;
 	} END_FOR_EACH_PTR(sym);
 	free_ptr_list(&unit_syms);
-	unit_first_stream = input_stream_nr;
 }
 
 /* conditionally switch sections */
@@ -1759,7 +1748,7 @@ static void emit_object_pre(const char *name, unsigned long modifiers,
 	if (alignment)
 		printf("\t.align %lu\n", alignment);
 	printf("\t.type\t%s, @object\n", name);
-	printf("\t.size\t%s, %d\n", name, byte_size);
+	printf("\t.size\t%s, %u\n", name, byte_size);
 	printf("%s:\n", name);
 }
 
@@ -2426,19 +2415,83 @@ static void emit_store(struct expression *dest_expr, struct storage *dest,
 	printf("\tst.%d\t\tv%d,[v%d]\n", bits, src->pseudo, dest->pseudo);
 }
 
+/*
+ * Find the maximum bit size and alignment among all file-scope declarations of
+ * @sym in the current translation unit.
+ */
+static int find_tu_best_extent(struct symbol *sym, unsigned long *best_align)
+{
+	struct symbol *root, *p, *s;
+	int best_bit_size = sym->bit_size;
+	unsigned long align = sym->ctype.alignment;
+
+	root = sym;
+	for (p = next_unit_same_symbol(sym); p; p = next_unit_same_symbol(p)) {
+		root = p;
+		if (!(p->ctype.modifiers & MOD_TOPLEVEL))
+			continue;
+		if (!p->examined)
+			examine_symbol_type(p);
+		if (p->bit_size > best_bit_size)
+			best_bit_size = p->bit_size;
+		if (p->ctype.alignment > align)
+			align = p->ctype.alignment;
+	}
+	if (sym->ident) {
+		for (s = sym->ident->symbols; s; s = s->next_id) {
+			if (s->namespace != NS_SYMBOL || s == sym ||
+			    !(s->ctype.modifiers & MOD_TOPLEVEL) ||
+			    in_earlier_translation_unit(s))
+				continue;
+			for (p = s; p; p = next_unit_same_symbol(p)) {
+				if (p == root) {
+					if (!s->examined)
+						examine_symbol_type(s);
+					if (s->bit_size > best_bit_size)
+						best_bit_size = s->bit_size;
+					if (s->ctype.alignment > align)
+						align = s->ctype.alignment;
+					break;
+				}
+			}
+		}
+	}
+	*best_align = align;
+	return best_bit_size;
+}
+
 static void emit_scalar_noinit(struct symbol *sym)
 {
-	emit_global_noinit(show_ident(sym->ident),
-			   sym->ctype.modifiers, sym->ctype.alignment,
-			   sym->bit_size / 8);
+	unsigned long best_align;
+	int best_bit_size = find_tu_best_extent(sym, &best_align);
+	unsigned int byte_size = best_bit_size > 0 ?
+				 bits_to_bytes(best_bit_size) : 0;
+
+	emit_global_noinit(show_ident(sym->ident), sym->ctype.modifiers,
+			   best_align, byte_size);
 	stor_sym_init(sym);
 }
 
 static void emit_array_noinit(struct symbol *sym)
 {
+	struct symbol *base_type = sym->ctype.base_type;
+	unsigned long best_align;
+	int best_bit_size = find_tu_best_extent(sym, &best_align);
+	unsigned int byte_size;
+
+	if (best_bit_size > 0) {
+		byte_size = bits_to_bytes(best_bit_size);
+	} else if (best_bit_size == 0) {
+		byte_size = 0;
+	} else {
+		struct symbol *elem = base_type ? base_type->ctype.base_type : NULL;
+
+		byte_size = (elem && elem->bit_size > 0) ?
+			    bits_to_bytes(elem->bit_size) : 0;
+	}
+
 	emit_global_noinit(show_ident(sym->ident),
-			   sym->ctype.modifiers, sym->ctype.alignment,
-			   sym->bit_size / 8);
+			   sym->ctype.modifiers, best_align, byte_size);
 	stor_sym_init(sym);
 }
 
@@ -4932,10 +4985,16 @@ static void x86_symbol(struct symbol *sym)
 	switch (type->type) {
 
 	case SYM_ARRAY:
-		if (sym->initializer)
+		if (sym->initializer) {
 			emit_array(sym);
-		else
-			emit_array_noinit(sym);
+		} else {
+			struct symbol *def = find_tu_global_def(sym);
+
+			if (!def || (!def->initializer && !has_earlier_tentative_def(sym)))
+				emit_array_noinit(sym);
+			else if (is_unit_symbol(sym))
+				stor_sym_init(sym);
+		}
 		break;
 
 	case SYM_BASETYPE:
