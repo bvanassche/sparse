@@ -113,6 +113,8 @@ struct decl_state {
 	struct ctype ctype;
 	struct ident **ident;
 	struct symbol_op *mode;
+	struct symbol *typeof_target;		// object named by typeof(typeof(x))
+	struct symbol *typeof_base;		// base type set by that typeof()
 	struct expression *cleanup;
 	unsigned long f_modifiers;		// function attributes
 	unsigned long ident_modifiers;		// declarator-id C23 attributes
@@ -237,6 +239,7 @@ struct symbol {
 			struct statement *inline_stmt;
 			struct symbol_list *inline_symbol_list;
 			struct expression *initializer;
+			struct symbol *typeof_target;
 			struct expression *cleanup;
 			struct range range;
 			struct entrypoint *ep;
@@ -426,6 +429,7 @@ extern void bind_symbol_with_scope(struct symbol *, struct ident *, enum namespa
 
 extern struct symbol *strip_array_qualifiers(struct symbol *);
 extern struct symbol *examine_symbol_type(struct symbol *);
+extern struct symbol *typeof_unwrap_target(struct symbol *type);
 extern struct symbol *examine_pointer_target(struct symbol *);
 extern struct symbol *get_enum_base_type(struct range range, int packed);
 extern const char *show_as(struct ident *as);
@@ -664,6 +668,13 @@ static inline int get_sym_type(struct symbol *type)
 	if (type->type == SYM_ENUM)
 		type = type->ctype.base_type;
 	return type->type;
+}
+
+static inline bool is_fn_sym(struct symbol *sym)
+{
+	while (sym && sym->type == SYM_NODE)
+		sym = sym->ctype.base_type;
+	return sym && sym->type == SYM_FN;
 }
 
 static inline long long extend_value(long long val, struct symbol *ctype)

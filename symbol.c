@@ -558,17 +558,114 @@ static unsigned int implicit_array_size(struct symbol *node, unsigned int count)
 	return bit_size;
 }
 
+static struct symbol *typeof_expr_symbol(struct expression *expr)
+{
+	while (expr && expr->type == EXPR_PREOP && expr->op == '(')
+		expr = expr->unop;
+	if (!expr || expr->type != EXPR_SYMBOL)
+		return NULL;
+	return expr->symbol;
+}
+
+struct symbol *typeof_unwrap_target(struct symbol *type)
+{
+	int depth = 0;
+
+	while (type && depth++ < 64) {
+		if (type->ctype.modifiers & MOD_USERTYPE)
+			return NULL;
+		if (type->has_mode)
+			return NULL;
+		if (type->type == SYM_TYPEOF) {
+			if (type->initializer)
+				return typeof_expr_symbol(type->initializer);
+			type = type->ctype.base_type;
+			continue;
+		}
+		if (type->type == SYM_NODE) {
+			if (type->typeof_target)
+				return type->typeof_target;
+			type = type->ctype.base_type;
+			continue;
+		}
+		return NULL;
+	}
+	return NULL;
+}
+
+/*
+ * If @sym is a redeclaration of a symbol with typeof() of that same symbol,
+ * e.g. 'extern typeof(x) x;', return the declaration named by typeof() in the
+ * current translation unit or preamble; otherwise return NULL.
+ */
+static struct symbol *typeof_self_redecl_prev(struct symbol *sym)
+{
+	struct symbol *type = sym->ctype.base_type;
+	struct symbol *prev = sym->same_symbol;
+	struct symbol *target;
+
+	if (sym->namespace != NS_SYMBOL || !type ||
+	    (sym->ctype.modifiers & MOD_USERTYPE))
+		return NULL;
+	target = sym->typeof_target ? sym->typeof_target :
+		 typeof_unwrap_target(type);
+	while (target && in_earlier_translation_unit(target))
+		target = target->same_symbol;
+	if (!target)
+		return NULL;
+	for (; prev; prev = prev->same_symbol) {
+		struct symbol *t;
+
+		if (in_earlier_translation_unit(prev))
+			continue;
+		for (t = target; t; t = t->same_symbol) {
+			if (in_earlier_translation_unit(t))
+				continue;
+			if (prev == t)
+				return target;
+		}
+	}
+	return NULL;
+}
+
 static struct symbol * examine_node_type(struct symbol *sym)
 {
-	struct symbol *base_type = examine_base_type(sym);
+	struct symbol *typeof_prev =
+		sym->type == SYM_NODE ? typeof_self_redecl_prev(sym) : NULL;
+	bool explicit_as_mod = sym->ctype.as ||
+		(sym->ctype.modifiers & (MOD_NODEREF | MOD_SAFE));
+	struct symbol *base_type;
 	int bit_size;
 	unsigned long alignment;
+
+	if (typeof_prev)
+		examine_symbol_type(typeof_prev);
+	base_type = examine_base_type(sym);
 
 	/* SYM_NODE - figure out what the type of the node was.. */
 	bit_size = 0;
 	alignment = 0;
 	if (!base_type)
 		return sym;
+
+	/*
+	 * The address space, noderef and safe attributes of an object are
+	 * properties of the object, and typeof() drops them. Hence, let a
+	 * redeclaration of an object with typeof() of that same object, e.g.
+	 * 'extern typeof(x) x;', inherit them once the type has been
+	 * examined and is known not to be a function. Do not do this for
+	 * other redeclarations, such that a redeclaration that omits them is
+	 * reported. Neither do this if the redeclaration specifies any of
+	 * them itself, e.g. 'extern __noderef typeof(x) x;' or
+	 * 'extern typeof(__noderef typeof(x)) x;', such that a mismatch is
+	 * reported.
+	 */
+	if (typeof_prev && !is_fn_sym(sym) && !explicit_as_mod) {
+		if (!sym->ctype.as && typeof_prev->ctype.as)
+			sym->ctype.as = typeof_prev->ctype.as;
+		sym->ctype.modifiers |= typeof_prev->ctype.modifiers &
+					(MOD_NODEREF | MOD_SAFE);
+	}
 
 	bit_size = base_type->bit_size;
 	alignment = base_type->ctype.alignment;
@@ -732,6 +829,8 @@ struct symbol *strip_array_qualifiers(struct symbol *type)
 
 static struct symbol *examine_typeof_helper(struct symbol *sym, bool qual)
 {
+	struct symbol *typeof_target =
+		qual ? typeof_expr_symbol(sym->initializer) : NULL;
 	struct symbol *base = evaluate_expression(sym->initializer);
 	unsigned long mod = 0;
 
@@ -751,6 +850,7 @@ static struct symbol *examine_typeof_helper(struct symbol *sym, bool qual)
 	if (base->type == SYM_BITFIELD)
 		warning(base->pos, "typeof applied to bitfield type");
 	sym->type = SYM_NODE;
+	sym->typeof_target = typeof_target;
 	sym->ctype.modifiers = mod;
 	sym->ctype.base_type = base;
 	return examine_node_type(sym);

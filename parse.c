@@ -1337,6 +1337,17 @@ static struct token *enum_specifier(struct token *token, struct symbol *sym, str
 	return ret;
 }
 
+/*
+ * Record the object named by a nested typeof(), e.g. 'x' in
+ * 'extern typeof(typeof(x)) x;', if the declarator did not derive another
+ * type from the typeof() type, such that self-redeclarations are recognized.
+ */
+static void apply_typeof_target(struct symbol *sym, struct decl_state *ctx)
+{
+	if (ctx->typeof_target && sym->ctype.base_type == ctx->typeof_base)
+		sym->typeof_target = ctx->typeof_target;
+}
+
 static struct token *typeof_specifier_helper(struct token *token, struct symbol *sym, struct decl_state *ctx, bool qual)
 {
 
@@ -1348,16 +1359,36 @@ static struct token *typeof_specifier_helper(struct token *token, struct symbol 
 		struct symbol *sym;
 		token = typename(token->next, &sym, NULL);
 		check_typename_storage(sym);
-		sym = examine_symbol_type(sym);
-		if (!qual) {
-			sym->ctype.modifiers &= ~MOD_QUALIFIER;
-			if (!sym->ctype.base_type || sym->ctype.base_type->type != SYM_ARRAY)
-				sym->ctype.modifiers &= ~MOD_ATOMIC;
-			sym->ctype.as = NULL;
-			sym->ctype.base_type = strip_array_qualifiers(sym->ctype.base_type);
+		{
+			struct symbol *typeof_target = qual ? typeof_unwrap_target(sym) : NULL;
+			bool has_explicit_qual = sym->ctype.as ||
+				(sym->ctype.modifiers & (MOD_NODEREF | MOD_SAFE));
+
+			sym = examine_symbol_type(sym);
+			if (!qual) {
+				sym->ctype.modifiers &= ~MOD_QUALIFIER;
+				if (!sym->ctype.base_type || sym->ctype.base_type->type != SYM_ARRAY)
+					sym->ctype.modifiers &= ~MOD_ATOMIC;
+				sym->ctype.as = NULL;
+				sym->ctype.base_type = strip_array_qualifiers(sym->ctype.base_type);
+			}
+			if (typeof_target && !has_explicit_qual && !sym->ctype.as &&
+			    !is_fn_sym(sym)) {
+				/*
+				 * Any noderef or safe attribute comes from the
+				 * base type and is picked up again when the
+				 * declared symbol is examined. Do not let it
+				 * look like an explicit attribute that would
+				 * prevent inheriting the address space of the
+				 * typeof() target.
+				 */
+				sym->ctype.modifiers &= ~(MOD_NODEREF | MOD_SAFE);
+				ctx->typeof_target = typeof_target;
+				ctx->typeof_base = sym->ctype.base_type;
+			}
+			ctx->ctype.base_type = sym->ctype.base_type;
+			apply_ctype(token->pos, &ctx->ctype, &sym->ctype);
 		}
-		ctx->ctype.base_type = sym->ctype.base_type;
-		apply_ctype(token->pos, &ctx->ctype, &sym->ctype);
 	} else {
 		struct symbol *typeof_sym = alloc_symbol(token->pos, qual? SYM_TYPEOF : SYM_TYPEOF_UNQUAL);
 		token = parse_expression(token->next, &typeof_sym->initializer);
@@ -2759,6 +2790,7 @@ struct token *typename(struct token *token, struct symbol **p, int *forced)
 	ctx.ctype.modifiers |= ctx.ident_modifiers;
 	apply_modifiers(token->pos, &ctx);
 	sym->ctype = ctx.ctype;
+	apply_typeof_target(sym, &ctx);
 	sym->packed = ctx.packed;
 	sym->c23_auto = ctx.autotype && ctx.has_auto;
 	sym->explicit_alignment = ctx.explicit_alignment;
@@ -3968,6 +4000,7 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 
 	decl->ctype = ctx.ctype;
 	decl->ctype.modifiers |= mod;
+	apply_typeof_target(decl, &ctx);
 	decl->cleanup = ctx.cleanup;
 	decl->packed = ctx.packed;
 	decl->c23_auto = ctx.autotype && ctx.has_auto;
@@ -4258,6 +4291,7 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 		apply_modifiers(token->pos, &ctx);
 		decl->ctype = ctx.ctype;
 		decl->ctype.modifiers |= mod;
+		apply_typeof_target(decl, &ctx);
 		decl->cleanup = ctx.cleanup;
 		decl->packed = ctx.packed;
 		decl->c23_auto = ctx.autotype && ctx.has_auto;
