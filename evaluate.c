@@ -77,7 +77,7 @@ static bool decl_in_same_function(const struct symbol *prev,
 
 static void examine_fn_arguments(struct symbol *fn);
 
-static bool has_unprototyped_fn(struct symbol *sym, int depth)
+bool has_unprototyped_fn(struct symbol *sym, int depth)
 {
 	struct symbol *arg;
 

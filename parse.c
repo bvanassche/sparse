@@ -1468,10 +1468,27 @@ static bool expr_needs_typeof_defer(struct expression *expr,
 		if (is_fn_sym(s) && !def &&
 		    (in_preamble(s) || inline_fn_body_depth))
 			return true;
+		/*
+		 * The type of a parameter that contains an unprototyped
+		 * function type may still be completed into a composite
+		 * type when the function definition is evaluated (see
+		 * inherit_composite_prototype()).
+		 */
+		if (s->is_param && has_unprototyped_fn(s->ctype.base_type, 0))
+			return true;
 		idx = typeof_defer_enter(visited, s, deref_depth, true);
 		if (idx < 0)
 			return false;
-		if (!s->ident && s->initializer)
+		/*
+		 * The type of an __auto_type or C23 auto object that has not
+		 * yet been deduced depends on the type of its initializer,
+		 * e.g. on the type of such a parameter.
+		 */
+		if (s->ctype.base_type == &autotype_ctype && s->initializer)
+			res = expr_needs_typeof_defer(s->initializer,
+						      deref_depth, visited,
+						      depth + 1);
+		else if (!s->ident && s->initializer)
 			res = expr_needs_typeof_defer(s->initializer, 1,
 						      visited, depth + 1);
 		if (!res)

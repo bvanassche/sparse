@@ -51,6 +51,7 @@ bool is_uneval_builtin_call(struct expression *expr);
 int evaluate_arguments(struct symbol_list *argtypes, struct expression_list *args);
 struct symbol *inherit_composite_prototype(struct symbol *sym,
 					   struct symbol *base_type);
+bool has_unprototyped_fn(struct symbol *sym, int depth);
 
 extern unsigned int expand_uneval_depth;
 extern bool late_replay_active;
