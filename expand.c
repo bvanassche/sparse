@@ -1523,14 +1523,23 @@ static unsigned long bit_offset(const struct expression *expr)
 {
 	unsigned long offset = 0;
 
+	/*
+	 * A nested initializer that is not wrapped in an EXPR_POS has been
+	 * flattened by expand_pos_expression(): its entries carry offsets
+	 * relative to the enclosing object, so use the offset of its first
+	 * entry, or init_base_offset when the flattened initializer is empty.
+	 * A nested initializer below an EXPR_POS starts at the offset of that
+	 * EXPR_POS, even if its first member is not initialized.
+	 */
+	if (expr->type == EXPR_INITIALIZER) {
+		struct expression *first = first_ptr_list((struct ptr_list *)expr->expr_list);
+		if (first)
+			return bit_offset(first);
+		return bytes_to_bits(expr->init_base_offset);
+	}
 	while (expr->type == EXPR_POS) {
 		offset += bytes_to_bits(expr->init_offset);
 		expr = expr->init_expr;
-	}
-	if (expr && expr->type == EXPR_INITIALIZER) {
-		struct expression *first = first_ptr_list((struct ptr_list *)expr->expr_list);
-		if (first)
-			return offset + bit_offset(first);
 	}
 	if (expr && expr->ctype)
 		offset += expr->ctype->bit_offset;
