@@ -3372,11 +3372,13 @@ int main(int argc, char **argv)
 {
 	struct string_list *filelist = NULL;
 	struct symbol_list *symlist;
-	LLVMModuleRef module;
+	LLVMModuleRef module = NULL;
 	int ret = 0;
 	char *file;
 
 	symlist = sparse_initialize(argc, argv, &filelist);
+	if (die_if_error)
+		goto err;
 
 	context = LLVMContextCreate();
 	module = LLVMModuleCreateWithNameInContext("sparse", context);
@@ -3385,31 +3387,41 @@ int main(int argc, char **argv)
 	int tu_idx = 0;
 
 	compile(module, symlist);
+	if (die_if_error)
+		goto err;
 
 	FOR_EACH_PTR(filelist, file) {
 		if (tu_idx > 0)
 			reset_preamble_static_globals();
 		tu_idx++;
 		symlist = sparse(file);
-		if (die_if_error) {
-			ret = 1;
-			goto out;
-		}
+		if (die_if_error)
+			goto err;
 		compile(module, symlist);
+		/* Errors may also be reported while expanding or linearizing. */
+		if (die_if_error)
+			goto err;
 	} END_FOR_EACH_PTR(file);
 
 	complete_by_value_structs(module);
+	if (die_if_error)
+		goto err;
 	LLVMVerifyModule(module, LLVMPrintMessageAction, NULL);
 
 	LLVMWriteBitcodeToFD(module, STDOUT_FILENO, 0, 0);
+	goto out;
 
+err:
+	ret = 1;
 out:
 	free_ptr_list(&preamble_local_statics);
 	free_ptr_list(&tu_static_fn_vals);
 	free_ptr_list(&static_fn_vals);
 	free_ptr_list(&opaque_structs);
-	LLVMDisposeModule(module);
-	LLVMContextDispose(context);
+	if (module)
+		LLVMDisposeModule(module);
+	if (context)
+		LLVMContextDispose(context);
 
 	report_stats();
 	return ret;
