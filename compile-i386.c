@@ -206,6 +206,9 @@ static struct storage *x86_symbol_expr(struct symbol *sym);
 static void x86_symbol(struct symbol *sym);
 static struct storage *x86_statement(struct statement *stmt);
 static struct storage *x86_expression(struct expression *expr);
+static bool is_agg_ctype(struct symbol *ctype);
+static void emit_indir_store(struct storage *ptr, struct storage *val,
+			     struct symbol *ctype);
 
 enum registers {
 	NOREG,
@@ -2995,15 +2998,27 @@ static void emit_norm_128_bitint(struct storage *addr, struct symbol *ctype)
 	}
 }
 
+static bool is_indirect_lvalue(struct expression *expr);
+static struct storage *emit_indir_load(struct storage *ptr, struct symbol *ctype);
+static void emit_indir_store(struct storage *ptr, struct storage *val,
+			     struct symbol *ctype);
+
 static struct storage *emit_inc_dec(struct expression *expr, int postop)
 {
-	struct storage *addr;
+	struct storage *addr, *indir_ptr = NULL;
 	struct storage *retval;
 	char opname[16];
 
 	if (!expr->ctype || expr->ctype == &bad_ctype)
 		return NULL;
-	addr = x86_address_gen(expr->unop);
+	if (is_indirect_lvalue(expr->unop)) {
+		indir_ptr = x86_expression(expr->unop->unop);
+		if (!indir_ptr)
+			return NULL;
+		addr = emit_indir_load(indir_ptr, expr->ctype);
+	} else {
+		addr = x86_address_gen(expr->unop);
+	}
 	if (!addr)
 		return NULL;
 
@@ -3052,6 +3067,8 @@ static struct storage *emit_inc_dec(struct expression *expr, int postop)
 				   effective_int_width(expr->ctype) < 128) {
 				emit_norm_128_bitint(addr, expr->ctype);
 			}
+			if (indir_ptr)
+				emit_indir_store(indir_ptr, addr, expr->ctype);
 			return retval;
 		}
 	}
@@ -3059,6 +3076,8 @@ static struct storage *emit_inc_dec(struct expression *expr, int postop)
 	if (expr->ctype->bit_size > 32)
 		strcpy(opname, expr->op == SPECIAL_INCREMENT ? "incl" : "decl");
 	insn(opname, addr, NULL, NULL);
+	if (indir_ptr)
+		emit_indir_store(indir_ptr, addr, expr->ctype);
 
 	return retval;
 }
@@ -4589,12 +4608,218 @@ static struct storage *x86_call_expression(struct expression *expr)
 	return retval;
 }
 
-static struct storage *x86_address_gen(struct expression *expr)
+static bool is_indirect_lvalue(struct expression *expr)
+{
+	return expr && expr->type == EXPR_PREOP && expr->op == '*' &&
+	       expr->unop && expr->unop->type != EXPR_SYMBOL;
+}
+
+static struct storage *emit_indir_load(struct storage *addr, struct symbol *ctype)
 {
 	struct function *f = current_func;
-	struct storage *addr;
 	struct storage *new;
-	char s[32];
+	int bits = ctype ? ctype->bit_size : 32;
+	char s[48];
+
+	if (ctype && bits == 0) {
+		new = stack_alloc(4);
+		new->ctype = ctype;
+		return new;
+	}
+
+	emit_move(addr, REG_EAX, NULL, "begin deref ..");
+
+	clear_reg_cache(REG_ECX->reg);
+	if (bits > 32 ||
+	    (bits > 0 && bits != 8 && bits != 16 && bits != 32 &&
+	     is_agg_ctype(ctype))) {
+		unsigned int alloc_bytes = store_alloc_bytes(bits);
+		unsigned int nbytes = bits_to_bytes(bits);
+		unsigned int off = 0;
+
+		new = stack_alloc(alloc_bytes);
+		new->ctype = ctype;
+		while (off < nbytes) {
+			unsigned int rem = nbytes - off;
+			const char *comment = NULL;
+
+			if (rem >= 4) {
+				if (off == 0) {
+					strcpy(s, "\tmovl\t(%eax), %ecx\n");
+					comment = ".... end deref low";
+				} else {
+					sprintf(s, "\tmovl\t%u(%%eax), %%ecx\n", off);
+					if (off + 4 >= nbytes)
+						comment = ".... end deref high";
+				}
+				push_text_atom(f, s);
+				clear_reg_cache(REG_ECX->reg);
+				emit_move(REG_ECX, offset_storage(new, (int)off),
+					  &uint_ctype, comment);
+				off += 4;
+			} else if (rem >= 2) {
+				sprintf(s, off ? "\tmovzwl\t%u(%%eax), %%ecx\n" :
+						 "\tmovzwl\t(%%eax), %%ecx\n", off);
+				push_text_atom(f, s);
+				clear_reg_cache(REG_ECX->reg);
+				emit_move(word_reg(REG_ECX),
+					  offset_storage(new, (int)off),
+					  &ushort_ctype,
+					  off + 2 >= nbytes ? ".... end deref high" : NULL);
+				off += 2;
+			} else {
+				sprintf(s, off ? "\tmovzbl\t%u(%%eax), %%ecx\n" :
+						 "\tmovzbl\t(%%eax), %%ecx\n", off);
+				push_text_atom(f, s);
+				clear_reg_cache(REG_ECX->reg);
+				emit_move(byte_reg(REG_ECX),
+					  offset_storage(new, (int)off),
+					  &uchar_ctype, ".... end deref high");
+				off += 1;
+			}
+		}
+	} else if (bits > 0 && bits <= 8) {
+		strcpy(s, is_signed_type(ctype) ? "\tmovsbl\t(%eax), %ecx\n" :
+						  "\tmovzbl\t(%eax), %ecx\n");
+		push_text_atom(f, s);
+		new = stack_alloc(4);
+		new->ctype = ctype;
+		emit_move(REG_ECX, new, &int_ctype, ".... end deref");
+	} else if (bits > 0 && bits <= 16) {
+		strcpy(s, is_signed_type(ctype) ? "\tmovswl\t(%eax), %ecx\n" :
+						  "\tmovzwl\t(%eax), %ecx\n");
+		push_text_atom(f, s);
+		new = stack_alloc(4);
+		new->ctype = ctype;
+		emit_move(REG_ECX, new, &int_ctype, ".... end deref");
+	} else {
+		strcpy(s, "\tmovl\t(%eax), %ecx\n");
+		push_text_atom(f, s);
+
+		new = stack_alloc(4);
+		new->ctype = ctype;
+		emit_move(REG_ECX, new, NULL, ".... end deref");
+	}
+
+	return new;
+}
+
+static void emit_indir_store(struct storage *ptr, struct storage *val,
+			     struct symbol *ctype)
+{
+	struct function *f = current_func;
+	int bits = (ctype && ctype->bit_size > 0) ? ctype->bit_size : 32;
+	char s[48];
+
+	if (ctype && ctype->bit_size == 0)
+		return;
+
+	if (bits <= 8) {
+		if (val->type == STOR_VALUE) {
+			int w = ctype ? effective_int_width(ctype) : bits;
+			int imm = (w > 0 && w <= 8) ?
+				  (int)bits_extend(val->value, w, is_signed_type(ctype)) :
+				  (int)(signed char)val->value;
+
+			clear_reg_cache(REG_EAX->reg);
+			emit_move(ptr, REG_EAX, &ptr_ctype, NULL);
+			sprintf(s, "\tmovb\t$%d, (%%eax)\n", imm);
+			push_text_atom(f, s);
+		} else {
+			clear_reg_cache(REG_ECX->reg);
+			emit_move(val, REG_ECX, ctype, NULL);
+			clear_reg_cache(REG_EAX->reg);
+			emit_move(ptr, REG_EAX, &ptr_ctype, NULL);
+			push_text_atom(f, "\tmovb\t%cl, (%eax)\n");
+		}
+	} else if (bits <= 16) {
+		if (val->type == STOR_VALUE) {
+			int w = ctype ? effective_int_width(ctype) : bits;
+			int imm = (w > 0 && w <= 16) ?
+				  (int)bits_extend(val->value, w, is_signed_type(ctype)) :
+				  (int)(short)val->value;
+
+			clear_reg_cache(REG_EAX->reg);
+			emit_move(ptr, REG_EAX, &ptr_ctype, NULL);
+			sprintf(s, "\tmovw\t$%d, (%%eax)\n", imm);
+			push_text_atom(f, s);
+		} else {
+			clear_reg_cache(REG_ECX->reg);
+			emit_move(val, REG_ECX, ctype, NULL);
+			clear_reg_cache(REG_EAX->reg);
+			emit_move(ptr, REG_EAX, &ptr_ctype, NULL);
+			push_text_atom(f, "\tmovw\t%cx, (%eax)\n");
+		}
+	} else if (bits == 32 || (bits < 32 && !is_agg_ctype(ctype))) {
+		if (val->type == STOR_VALUE) {
+			int w = ctype ? effective_int_width(ctype) : bits;
+			int imm = (w > 0 && w < 32) ?
+				  (int)bits_extend(val->value, w, is_signed_type(ctype)) :
+				  (int)val->value;
+
+			clear_reg_cache(REG_EAX->reg);
+			emit_move(ptr, REG_EAX, &ptr_ctype, NULL);
+			sprintf(s, "\tmovl\t$%d, (%%eax)\n", imm);
+			push_text_atom(f, s);
+		} else {
+			clear_reg_cache(REG_ECX->reg);
+			emit_move(val, REG_ECX, ctype, NULL);
+			clear_reg_cache(REG_EAX->reg);
+			emit_move(ptr, REG_EAX, &ptr_ctype, NULL);
+			push_text_atom(f, "\tmovl\t%ecx, (%eax)\n");
+		}
+	} else {
+		unsigned int nbytes = bits_to_bytes(bits);
+		unsigned int off = 0;
+
+		while (off < nbytes) {
+			unsigned int rem = nbytes - off;
+
+			clear_reg_cache(REG_ECX->reg);
+			if (rem >= 4) {
+				emit_move(select_word_32(val, off / 4), REG_ECX,
+					  &uint_ctype, NULL);
+				clear_reg_cache(REG_EAX->reg);
+				emit_move(ptr, REG_EAX, &ptr_ctype, NULL);
+				if (off)
+					sprintf(s, "\tmovl\t%%ecx, %u(%%eax)\n", off);
+				else
+					strcpy(s, "\tmovl\t%ecx, (%eax)\n");
+				push_text_atom(f, s);
+				off += 4;
+			} else if (rem >= 2) {
+				struct storage *src = is_mem_storage(val) ?
+					offset_storage(val, (int)off) : new_val(0);
+				emit_move(src, REG_ECX, &ushort_ctype, NULL);
+				clear_reg_cache(REG_EAX->reg);
+				emit_move(ptr, REG_EAX, &ptr_ctype, NULL);
+				if (off)
+					sprintf(s, "\tmovw\t%%cx, %u(%%eax)\n", off);
+				else
+					strcpy(s, "\tmovw\t%cx, (%eax)\n");
+				push_text_atom(f, s);
+				off += 2;
+			} else {
+				struct storage *src = is_mem_storage(val) ?
+					offset_storage(val, (int)off) : new_val(0);
+				emit_move(src, REG_ECX, &uchar_ctype, NULL);
+				clear_reg_cache(REG_EAX->reg);
+				emit_move(ptr, REG_EAX, &ptr_ctype, NULL);
+				if (off)
+					sprintf(s, "\tmovb\t%%cl, %u(%%eax)\n", off);
+				else
+					strcpy(s, "\tmovb\t%cl, (%eax)\n");
+				push_text_atom(f, s);
+				off += 1;
+			}
+		}
+	}
+	invalidate_reg_cache();
+}
+
+static struct storage *x86_address_gen(struct expression *expr)
+{
+	struct storage *addr;
 
 	if (!expr || expr->type != EXPR_PREOP || expr->op != '*' || !expr->unop)
 		return NULL;
@@ -4603,43 +4828,7 @@ static struct storage *x86_address_gen(struct expression *expr)
 	if (!addr || expr->unop->type == EXPR_SYMBOL)
 		return addr;
 
-	emit_move(addr, REG_EAX, NULL, "begin deref ..");
-
-	/* FIXME: operand size */
-	clear_reg_cache(REG_ECX->reg);
-	if (expr->ctype && expr->ctype->bit_size >= 64 &&
-	    (expr->ctype->bit_size % 32) == 0 && expr->ctype->bit_size <= 128) {
-		unsigned int nbytes = store_alloc_bytes(expr->ctype->bit_size);
-		unsigned int off;
-
-		new = stack_alloc(nbytes);
-		new->ctype = expr->ctype;
-		for (off = 0; off < nbytes; off += 4) {
-			const char *comment = NULL;
-
-			if (off == 0) {
-				strcpy(s, "\tmovl\t(%eax), %ecx\n");
-				comment = ".... end deref low";
-			} else {
-				sprintf(s, "\tmovl\t%u(%%eax), %%ecx\n", off);
-				if (off + 4 >= nbytes)
-					comment = ".... end deref high";
-			}
-			push_text_atom(f, s);
-			clear_reg_cache(REG_ECX->reg);
-			emit_move(REG_ECX, offset_storage(new, off),
-				  &uint_ctype, comment);
-		}
-	} else {
-		strcpy(s, "\tmovl\t(%eax), %ecx\n");
-		push_text_atom(f, s);
-
-		new = stack_alloc(4);
-		new->ctype = expr->ctype;
-		emit_move(REG_ECX, new, NULL, ".... end deref");
-	}
-
-	return new;
+	return emit_indir_load(addr, expr->ctype);
 }
 
 static struct storage *x86_assignment(struct expression *expr)
@@ -4653,6 +4842,14 @@ static struct storage *x86_assignment(struct expression *expr)
 	val = x86_expression(expr->right);
 	if (!val)
 		return NULL;
+	if (is_indirect_lvalue(target)) {
+		struct storage *ptr = x86_expression(target->unop);
+
+		if (!ptr)
+			return val;
+		emit_indir_store(ptr, val, target->ctype);
+		return val;
+	}
 	addr = x86_address_gen(target);
 	if (!addr)
 		return val;
