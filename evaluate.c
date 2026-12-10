@@ -1754,7 +1754,7 @@ static int evaluate_assign_op(struct expression *expr)
 
 usual:
 	target = usual_conversions(op, expr->left, expr->right,
-				tclass, sclass, target, source);
+				tclass, sclass, t, s);
 Cast:
 	expr->right = cast_to(expr->right, target);
 	return 1;
