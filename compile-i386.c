@@ -80,7 +80,8 @@ DECLARE_PTR_LIST(storage_list, struct storage);
 struct function {
 	int stack_size;
 	int pseudo_nr;
-	struct storage_list *pseudo_list;
+	struct storage_list *storage_list;
+	struct symbol_list *sym_list;
 	struct atom_list *atom_list;
 	struct str_list *str_list;
 	struct loop_stack *loop_stack;
@@ -128,6 +129,7 @@ struct storage {
 		/* STOR_SYM */
 		struct {
 			struct symbol *sym;
+			int sym_label;
 		};
 		/* STOR_VALUE */
 		struct {
@@ -146,7 +148,6 @@ struct storage {
 
 enum {
 	STOR_LABEL_VAL	= (1 << 0),
-	STOR_WANTS_FREE	= (1 << 1),
 };
 
 struct symbol_private {
@@ -186,6 +187,7 @@ struct atom {
 
 
 static struct function *current_func = NULL;
+static struct symbol_list *unit_syms = NULL;
 static struct textbuf *unit_post_text = NULL;
 static const char *current_section;
 
@@ -416,10 +418,31 @@ static const char *pretty_offset(int ofs)
 	return esp_buf;
 }
 
+static int is_unit_symbol(struct symbol *sym)
+{
+	if (!sym->ident || sym->string)
+		return 0;
+	if (sym->ctype.base_type && sym->ctype.base_type->type == SYM_FN)
+		return 1;
+	if (!(sym->ctype.modifiers & (MOD_TOPLEVEL | MOD_EXTERN)))
+		return 0;
+	if (sym->initializer && sym->initializer->type != EXPR_VALUE) {
+		struct symbol *base = sym->ctype.base_type;
+		if (base && (base->type == SYM_BASETYPE || base->type == SYM_PTR ||
+			     base->type == SYM_ENUM || base->type == SYM_RESTRICT ||
+			     base->type == SYM_FOULED))
+			return 0;
+	}
+	return 1;
+}
+
 static void stor_sym_init(struct symbol *sym)
 {
 	struct storage *stor;
 	struct symbol_private *priv;
+
+	if (sym->aux)
+		return;
 
 	priv = calloc(1, sizeof(*priv) + sizeof(*stor));
 	if (!priv)
@@ -430,6 +453,8 @@ static void stor_sym_init(struct symbol *sym)
 	priv->addr = stor;
 	stor->type = STOR_SYM;
 	stor->sym = sym;
+	sym->aux = priv;
+	add_ptr_list(&unit_syms, sym);
 }
 
 static const char *stor_op_name(struct storage *s)
@@ -444,7 +469,10 @@ static const char *stor_op_name(struct storage *s)
 		snprintf(name, sizeof(name), "%s", pretty_offset((int) arg_offset(s)));
 		break;
 	case STOR_SYM:
-		snprintf(name, sizeof(name), "%s", show_ident(s->sym->ident));
+		if (s->sym_label)
+			snprintf(name, sizeof(name), ".L%d", s->sym_label);
+		else
+			snprintf(name, sizeof(name), "%s", show_ident(s->sym->ident));
 		break;
 	case STOR_REG:
 		snprintf(name, sizeof(name), "%s", s->reg->name);
@@ -514,6 +542,8 @@ static struct storage *new_storage(enum storage_type type)
 		die("OOM in new_storage");
 
 	stor->type = type;
+	if (current_func)
+		add_ptr_list(&current_func->storage_list, stor);
 
 	return stor;
 }
@@ -526,14 +556,11 @@ static struct storage *stack_alloc(int n_bytes)
 	assert(f != NULL);
 
 	stor = new_storage(STOR_PSEUDO);
-	stor->type = STOR_PSEUDO;
 	stor->pseudo = f->pseudo_nr;
 	stor->offset = f->stack_size; /* FIXME: stack req. natural align */
 	stor->size = n_bytes;
 	f->stack_size += n_bytes;
 	f->pseudo_nr++;
-
-	add_ptr_list(&f->pseudo_list, stor);
 
 	return stor;
 }
@@ -544,10 +571,8 @@ static struct storage *new_labelsym(struct symbol *sym)
 
 	stor = new_storage(STOR_LABELSYM);
 
-	if (stor) {
-		stor->flags |= STOR_WANTS_FREE;
+	if (stor)
 		stor->labelsym = sym;
-	}
 
 	return stor;
 }
@@ -558,10 +583,8 @@ static struct storage *new_val(long long value)
 
 	stor = new_storage(STOR_VALUE);
 
-	if (stor) {
-		stor->flags |= STOR_WANTS_FREE;
+	if (stor)
 		stor->value = value;
-	}
 
 	return stor;
 }
@@ -689,8 +712,17 @@ void emit_unit_begin(const char *basename)
 
 void emit_unit_end(void)
 {
+	struct symbol *sym;
+
 	textbuf_emit(&unit_post_text);
+	current_section = NULL;
 	printf("\t.ident\t\"sparse silly x86 backend (version %s)\"\n", sparse_version);
+
+	FOR_EACH_PTR(unit_syms, sym) {
+		free(sym->aux);
+		sym->aux = NULL;
+	} END_FOR_EACH_PTR(sym);
+	free_ptr_list(&unit_syms);
 }
 
 /* conditionally switch sections */
@@ -774,23 +806,40 @@ static void emit_string_list(struct function *f)
 static void func_cleanup(struct function *f)
 {
 	struct storage *stor;
+	struct symbol *sym;
 	struct atom *atom;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(reg_info_table); i++) {
+		if (reg_info_table[i].contains) {
+			reg_info_table[i].contains->reg = NULL;
+			reg_info_table[i].contains = NULL;
+		}
+	}
+	memset(regs_in_use, 0, sizeof(regs_in_use));
 
 	FOR_EACH_PTR(f->atom_list, atom) {
 		if ((atom->type == ATOM_TEXT) && (atom->text))
 			free(atom->text);
-		if (atom->op1 && (atom->op1->flags & STOR_WANTS_FREE))
-			free(atom->op1);
-		if (atom->op2 && (atom->op2->flags & STOR_WANTS_FREE))
-			free(atom->op2);
 		free(atom);
 	} END_FOR_EACH_PTR(atom);
 
-	FOR_EACH_PTR(f->pseudo_list, stor) {
+	FOR_EACH_PTR(f->storage_list, stor) {
 		free(stor);
 	} END_FOR_EACH_PTR(stor);
 
-	free_ptr_list(&f->pseudo_list);
+	FOR_EACH_PTR(f->sym_list, sym) {
+		free(sym->aux);
+		sym->aux = NULL;
+	} END_FOR_EACH_PTR(sym);
+
+	for (i = 0; i < f->argc; i++)
+		f->argv[i]->aux = NULL;
+
+	free_ptr_list(&f->str_list);
+	free_ptr_list(&f->atom_list);
+	free_ptr_list(&f->storage_list);
+	free_ptr_list(&f->sym_list);
 	free(f);
 }
 
@@ -877,7 +926,6 @@ static void emit_func_post(struct symbol *sym)
 
 		val = new_storage(STOR_VALUE);
 		val->value = (long long) (stack_size);
-		val->flags = STOR_WANTS_FREE;
 
 		insn("addl", val, REG_ESP, NULL);
 	}
@@ -952,6 +1000,71 @@ static void emit_global_noinit(const char *name, unsigned long modifiers,
 	else
 		snprintf(s, sizeof(s), "\t.comm\t%s,%d\n", name, byte_size);
 	textbuf_push(&unit_post_text, s);
+}
+
+static int emit_local_static_scalar(struct symbol *sym)
+{
+	struct symbol *base;
+	struct symbol_private *priv;
+	char lbl[32], buf[256];
+	int label;
+
+	if (!sym || !sym->ident || sym->string)
+		return 0;
+	if (!(sym->ctype.modifiers & MOD_STATIC) ||
+	    (sym->ctype.modifiers & (MOD_TOPLEVEL | MOD_EXTERN)))
+		return 0;
+	base = sym->ctype.base_type;
+	if (!base || (base->type != SYM_BASETYPE && base->type != SYM_ENUM &&
+		      base->type != SYM_RESTRICT && base->type != SYM_FOULED &&
+		      base->type != SYM_PTR))
+		return 0;
+	if (sym->bit_size != 8 && sym->bit_size != 16 &&
+	    sym->bit_size != 32 && sym->bit_size != 64)
+		return 0;
+	if (sym->initializer && sym->initializer->type != EXPR_VALUE)
+		return 0;
+	if (sym->aux)
+		return 1;
+
+	label = new_label();
+	snprintf(lbl, sizeof(lbl), ".L%d", label);
+	stor_sym_init(sym);
+	priv = sym->aux;
+	priv->addr->sym_label = label;
+
+	if (!sym->initializer) {
+		emit_global_noinit(lbl, MOD_STATIC, sym->ctype.alignment,
+				   sym->bit_size / 8);
+		return 1;
+	}
+
+	textbuf_push(&unit_post_text, "\t.data\n");
+	if (sym->ctype.alignment) {
+		snprintf(buf, sizeof(buf), "\t.align %lu\n",
+			 sym->ctype.alignment);
+		textbuf_push(&unit_post_text, buf);
+	}
+	snprintf(buf, sizeof(buf), "\t.type\t%s, @object\n\t.size\t%s, %d\n%s:\n",
+		 lbl, lbl, sym->bit_size / 8, lbl);
+	textbuf_push(&unit_post_text, buf);
+
+	if (sym->initializer->value == 0ULL) {
+		snprintf(buf, sizeof(buf), "\t.zero\t%d\n", sym->bit_size / 8);
+	} else {
+		const char *dir = NULL;
+		long long ll = (long long) sym->initializer->value;
+
+		switch (sym->bit_size) {
+		case 8:  dir = "byte";  ll = (char) ll; break;
+		case 16: dir = "value"; ll = (short) ll; break;
+		case 32: dir = "long";  ll = (int) ll; break;
+		case 64: dir = "quad";  break;
+		}
+		snprintf(buf, sizeof(buf), "\t.%s\t%lld\n", dir, ll);
+	}
+	textbuf_push(&unit_post_text, buf);
+	return 1;
 }
 
 static int ea_current, ea_last;
@@ -1091,27 +1204,37 @@ void emit_one_symbol(struct symbol *sym)
 static void emit_copy(struct storage *dest, struct storage *src,
 		      struct symbol *ctype)
 {
-	struct storage *reg = NULL;
+	struct storage *reg, *store_reg;
 	unsigned int bit_size;
 
 	/* FIXME: Bitfield copy! */
 
-	bit_size = src->size * 8;
-	if (!bit_size)
-		bit_size = 32;
-	if ((src->type == STOR_ARG) && (bit_size < 32))
+	if (ctype && ctype->bit_size > 0)
+		bit_size = ctype->bit_size;
+	else if (src->type == STOR_PSEUDO && src->size)
+		bit_size = src->size * 8;
+	else
 		bit_size = 32;
 
-	reg = temp_from_bits(bit_size);
+	if (bit_size <= 8) {
+		reg = get_reg(&regclass_32_8);
+		store_reg = byte_reg(reg);
+	} else if (bit_size <= 16) {
+		reg = get_reg(&regclass_32_8);
+		store_reg = word_reg(reg);
+	} else {
+		reg = temp_from_bits(bit_size);
+		store_reg = reg;
+	}
+
 	emit_move(src, reg, ctype, "begin copy ..");
-
-	bit_size = dest->size * 8;
-	if (!bit_size)
-		bit_size = 32;
-	if ((dest->type == STOR_ARG) && (bit_size < 32))
-		bit_size = 32;
-
-	emit_move(reg, dest, ctype, ".... end copy");
+	emit_move(store_reg, dest, ctype, ".... end copy");
+	if (store_reg != reg) {
+		reg->reg->contains = NULL;
+		src->reg = NULL;
+		store_reg->reg->contains = NULL;
+		dest->reg = NULL;
+	}
 	put_reg(reg);
 }
 
@@ -1264,7 +1387,6 @@ static struct storage *emit_compare(struct expression *expr)
 
 	/* init EDX to 0 */
 	val = new_storage(STOR_VALUE);
-	val->flags = STOR_WANTS_FREE;
 
 	reg1 = get_reg(&regclass_32_8);
 	emit_move(val, reg1, NULL, NULL);
@@ -1289,24 +1411,12 @@ static struct storage *emit_compare(struct expression *expr)
 
 static struct storage *emit_value(struct expression *expr)
 {
-#if 0 /* old and slow way */
-	struct storage *new = stack_alloc(4);
-	struct storage *val;
-
-	val = new_storage(STOR_VALUE);
-	val->value = (long long) expr->value;
-	val->flags = STOR_WANTS_FREE;
-	insn("movl", val, new, NULL);
-
-	return new;
-#else
 	struct storage *val;
 
 	val = new_storage(STOR_VALUE);
 	val->value = (long long) expr->value;
 
-	return val;	/* FIXME: memory leak */
-#endif
+	return val;
 }
 
 static struct storage *emit_divide(struct expression *expr, struct storage *left, struct storage *right)
@@ -1319,7 +1429,6 @@ static struct storage *emit_divide(struct expression *expr, struct storage *left
 	eax_edx = get_hardreg(hardreg_storage_table + EAX_EDX, 1);
 
 	/* init EDX to 0 */
-	val->flags = STOR_WANTS_FREE;
 	emit_move(val, REG_EDX, NULL, NULL);
 
 	new = stack_alloc(expr->ctype->bit_size / 8);
@@ -1457,7 +1566,6 @@ static int emit_conditional_test(struct storage *val)
 	target_false = new_label();
 	target_val = new_storage(STOR_LABEL);
 	target_val->label = target_false;
-	target_val->flags = STOR_WANTS_FREE;
 	insn("jz", target_val, NULL, NULL);
 
 	return target_false;
@@ -1475,7 +1583,6 @@ static int emit_conditional_end(int target_false)
 	cond_end = new_label();
 	cond_end_st = new_storage(STOR_LABEL);
 	cond_end_st->label = cond_end;
-	cond_end_st->flags = STOR_WANTS_FREE;
 	insn("jmp", cond_end_st, NULL, NULL);
 
 	/* if we have both if-true and if-false statements,
@@ -1549,7 +1656,6 @@ static struct storage *emit_return_stmt(struct statement *stmt)
 	}
 
 	jmplbl = new_storage(STOR_LABEL);
-	jmplbl->flags |= STOR_WANTS_FREE;
 	jmplbl->label = f->ret_target;
 	insn("jmp", jmplbl, NULL, NULL);
 
@@ -1613,14 +1719,59 @@ static struct storage *emit_select_expr(struct expression *expr)
 	return new;
 }
 
+static void assign_local_storage(struct symbol_private *priv,
+				 struct storage *new, struct symbol *sym)
+{
+	if (priv->addr && new && new != priv->addr &&
+	    (priv->addr->type == STOR_PSEUDO ||
+	     priv->addr->type == STOR_ARG ||
+	     priv->addr->type == STOR_SYM)) {
+		switch (new->type) {
+		case STOR_PSEUDO:
+		case STOR_ARG:
+		case STOR_SYM:
+			emit_copy(priv->addr, new, sym);
+			break;
+		case STOR_REG:
+		case STOR_VALUE:
+		case STOR_LABEL:
+			emit_move(new, priv->addr, sym, NULL);
+			break;
+		default:
+			priv->addr = new;
+			break;
+		}
+	} else {
+		priv->addr = new;
+	}
+}
+
 static struct storage *emit_symbol_expr_init(struct symbol *sym)
 {
-	struct expression *expr = sym->initializer;
-	struct symbol_private *priv = sym->aux;
+	struct expression *expr;
+	struct symbol_private *priv;
 
+	if (!sym)
+		return NULL;
+
+	priv = sym->aux;
 	if (priv == NULL) {
+		if (is_unit_symbol(sym)) {
+			stor_sym_init(sym);
+			priv = sym->aux;
+			return priv->addr;
+		}
+		if (emit_local_static_scalar(sym)) {
+			priv = sym->aux;
+			return priv->addr;
+		}
+
+		expr = sym->initializer;
 		priv = calloc(1, sizeof(*priv));
+		if (!priv)
+			die("OOM in emit_symbol_expr_init");
 		sym->aux = priv;
+		add_ptr_list(&current_func->sym_list, sym);
 
 		if (expr == NULL) {
 			struct storage *new = stack_alloc(4);
@@ -1629,8 +1780,10 @@ static struct storage *emit_symbol_expr_init(struct symbol *sym)
 				new->pseudo, new->pseudo * 4);
 			priv->addr = new;
 		} else {
-			priv->addr = x86_expression(expr);
+			assign_local_storage(priv, x86_expression(expr), sym);
 		}
+	} else if (!priv->addr) {
+		priv->addr = stack_alloc(sym->bit_size > 0 ? sym->bit_size / 8 : 4);
 	}
 
 	return priv->addr;
@@ -1646,7 +1799,7 @@ static struct storage *emit_string_expr(struct expression *expr)
 
 	new = new_storage(STOR_LABEL);
 	new->label = label;
-	new->flags = STOR_LABEL_VAL | STOR_WANTS_FREE;
+	new->flags = STOR_LABEL_VAL;
 	return new;
 }
 
@@ -1682,7 +1835,6 @@ static struct storage *emit_regular_preop(struct expression *expr)
 	switch (expr->op) {
 	case '!':
 		val = new_storage(STOR_VALUE);
-		val->flags = STOR_WANTS_FREE;
 		emit_move(val, REG_EDX, NULL, NULL);
 		emit_move(target, REG_EAX, expr->unop->ctype, NULL);
 		insn("test", REG_EAX, REG_EAX, NULL);
@@ -1751,7 +1903,6 @@ static void emit_switch_statement(struct statement *stmt)
 				int next_test;
 
 				label = new_storage(STOR_LABEL);
-				label->flags |= STOR_WANTS_FREE;
 				label->label = next_test = new_label();
 
 				/* FIXME: signed/unsigned */
@@ -1759,11 +1910,6 @@ static void emit_switch_statement(struct statement *stmt)
 
 				case_val = new_val(to->value);
 				insn("cmpl", case_val, REG_EAX, NULL);
-
-				/* TODO: implement and use refcounting... */
-				label = new_storage(STOR_LABEL);
-				label->flags |= STOR_WANTS_FREE;
-				label->label = next_test;
 
 				/* FIXME: signed/unsigned */
 				insn("jg", label, NULL, NULL);
@@ -1781,7 +1927,6 @@ static void emit_switch_statement(struct statement *stmt)
 		insn("jmp", labelsym, NULL, "default");
 	} else {
 		label = new_storage(STOR_LABEL);
-		label->flags |= STOR_WANTS_FREE;
 		label->label = switch_end = new_label();
 		insn("jmp", label, NULL, "goto end of switch");
 	}
@@ -1825,6 +1970,9 @@ static void x86_symbol(struct symbol *sym)
 		break;
 
 	case SYM_BASETYPE:
+	case SYM_ENUM:
+	case SYM_RESTRICT:
+	case SYM_FOULED:
 	case SYM_PTR:
 		if (sym->initializer) {
 			if (sym->initializer->type == EXPR_VALUE) {
@@ -1866,6 +2014,8 @@ static void x86_symbol(struct symbol *sym)
 	}
 
 	if (current_func && sym->initializer && (type->type != SYM_BASETYPE) &&
+	    (type->type != SYM_ENUM) && (type->type != SYM_RESTRICT) &&
+	    (type->type != SYM_FOULED) &&
 	    (type->type != SYM_ARRAY) && (type->type != SYM_PTR)) {
 		printf(" = \n");
 		x86_expression(sym->initializer);
@@ -1942,14 +2092,12 @@ static void emit_loop(struct statement *stmt)
 				struct storage *lbv;
 				lbv = new_storage(STOR_LABEL);
 				lbv->label = loop_bottom;
-				lbv->flags = STOR_WANTS_FREE;
 				insn("jmp", lbv, NULL, "go to loop bottom");
 				have_bottom = 1;
 			}
 		} else {
 			struct storage *lbv = new_storage(STOR_LABEL);
 			lbv->label = loop_bottom;
-			lbv->flags = STOR_WANTS_FREE;
 			have_bottom = 1;
 
 			val = x86_expression(pre_condition);
@@ -1966,19 +2114,16 @@ static void emit_loop(struct statement *stmt)
 	if (!post_condition) {
 		struct storage *lbv = new_storage(STOR_LABEL);
 		lbv->label = loop_top;
-		lbv->flags = STOR_WANTS_FREE;
 		insn("jmp", lbv, NULL, "go to loop top");
 	} else if (post_condition->type == EXPR_VALUE) {
 		if (post_condition->value) {
 			struct storage *lbv = new_storage(STOR_LABEL);
 			lbv->label = loop_top;
-			lbv->flags = STOR_WANTS_FREE;
 			insn("jmp", lbv, NULL, "go to loop top");
 		}
 	} else {
 		struct storage *lbv = new_storage(STOR_LABEL);
 		lbv->label = loop_top;
-		lbv->flags = STOR_WANTS_FREE;
 
 		val = x86_expression(post_condition);
 
@@ -2051,13 +2196,11 @@ static struct storage *x86_statement(struct statement *stmt)
 			   !strcmp("break", show_ident(stmt->goto_label->ident))) {
 			struct storage *lbv = new_storage(STOR_LABEL);
 			lbv->label = loopstk_break();
-			lbv->flags = STOR_WANTS_FREE;
 			insn("jmp", lbv, NULL, "'break'; go to loop bottom");
 		} else if (stmt->goto_label && stmt->goto_label->ident &&
 			   !strcmp("continue", show_ident(stmt->goto_label->ident))) {
 			struct storage *lbv = new_storage(STOR_LABEL);
 			lbv->label = loopstk_continue();
-			lbv->flags = STOR_WANTS_FREE;
 			insn("jmp", lbv, NULL, "'continue'; go to loop top");
 		} else {
 			struct storage *labelsym = new_labelsym(stmt->goto_label);
@@ -2118,7 +2261,6 @@ static struct storage *x86_call_expression(struct expression *expr)
 	}
 	if (direct) {
 		struct storage *direct_stor = new_storage(STOR_SYM);
-		direct_stor->flags |= STOR_WANTS_FREE;
 		direct_stor->sym = direct;
 		insn("call", direct_stor, NULL, NULL);
 	} else {
@@ -2133,7 +2275,6 @@ static struct storage *x86_call_expression(struct expression *expr)
 	if (framesize) {
 		struct storage *val = new_storage(STOR_VALUE);
 		val->value = (long long) framesize;
-		val->flags = STOR_WANTS_FREE;
 		insn("addl", val, REG_ESP, NULL);
 	}
 
@@ -2181,12 +2322,12 @@ static struct storage *x86_assignment(struct expression *expr)
 	/* copy, where both operands are memory */
 	case STOR_PSEUDO:
 	case STOR_ARG:
+	case STOR_SYM:
 		emit_copy(addr, val, expr->ctype);
 		break;
 
 	/* copy, one or zero operands are memory */
 	case STOR_REG:
-	case STOR_SYM:
 	case STOR_VALUE:
 	case STOR_LABEL:
 		emit_move(val, addr, expr->left->ctype, NULL);
@@ -2253,23 +2394,34 @@ static struct storage *x86_symbol_expr(struct symbol *sym)
 
 static void x86_symbol_init(struct symbol *sym)
 {
-	struct symbol_private *priv = sym->aux;
+	struct symbol_private *priv;
 	struct expression *expr = sym->initializer;
 	struct storage *new;
+
+	if (is_unit_symbol(sym)) {
+		stor_sym_init(sym);
+		return;
+	}
+	if (emit_local_static_scalar(sym))
+		return;
+
+	priv = sym->aux;
+	if (priv && priv->addr)
+		return;
+	if (!priv) {
+		priv = calloc(1, sizeof(*priv));
+		if (!priv)
+			die("OOM in x86_symbol_init");
+		sym->aux = priv;
+		add_ptr_list(&current_func->sym_list, sym);
+	}
 
 	if (expr)
 		new = x86_expression(expr);
 	else
-		new = stack_alloc(sym->bit_size / 8);
+		new = stack_alloc(sym->bit_size >= 0 ? sym->bit_size / 8 : 0);
 
-	if (!priv) {
-		priv = calloc(1, sizeof(*priv));
-		sym->aux = priv;
-		/* FIXME: leak! we don't free... */
-		/* (well, we don't free symbols either) */
-	}
-
-	priv->addr = new;
+	assign_local_storage(priv, new, sym);
 }
 
 static struct storage *x86_label_expr(struct expression *expr)

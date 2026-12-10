@@ -59,6 +59,10 @@ int main(int argc, char **argv)
 	bits_in_bool = 8;
 
 	clean_up_symbols(sparse_initialize(argc, argv, &filelist));
+	if (ptr_list_empty((struct ptr_list *)filelist)) {
+		emit_unit_end();
+		return 0;
+	}
 	FOR_EACH_PTR(filelist, file) {
 		struct symbol_list *list;
 		const char *basename = strrchr(file, '/');
