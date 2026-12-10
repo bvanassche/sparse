@@ -543,12 +543,12 @@ static bool is_addr_preserving_cast(struct symbol *ctype)
 
 	if (!ctype)
 		return false;
-	base = ctype->type == SYM_NODE ? ctype->ctype.base_type : ctype;
+	base = unwrap_scalar_type(ctype);
 	if (!base)
 		return false;
 	if (base->type == SYM_PTR)
 		bits = ctype->bit_size > 0 ? ctype->bit_size : base->bit_size;
-	else if (is_int_type(unwrap_scalar_type(base)))
+	else if (is_int_type(base))
 		bits = effective_int_width(ctype);
 	else
 		return false;
@@ -952,6 +952,19 @@ static struct expression *resolve_scalar_init_expr(struct expression *expr)
 	return eval_scalar_init_val(expr, &lo, &hi, 0) ? expr : NULL;
 }
 
+static unsigned int wide_string_elem_bytes(struct symbol *ctype)
+{
+	while (ctype && ctype->type == SYM_NODE)
+		ctype = ctype->ctype.base_type;
+	if (ctype && (ctype->type == SYM_ARRAY || ctype->type == SYM_PTR))
+		ctype = ctype->ctype.base_type;
+	while (ctype && ctype->type == SYM_NODE)
+		ctype = ctype->ctype.base_type;
+	if (ctype && ctype->bit_size > 0)
+		return bits_to_bytes(ctype->bit_size);
+	return 0;
+}
+
 static bool is_rodata_string_sym(struct symbol *sym)
 {
 	if (!sym || !sym->string || !sym->initializer ||
@@ -959,10 +972,7 @@ static bool is_rodata_string_sym(struct symbol *sym)
 	    !sym->initializer->string || !sym->initializer->string->length)
 		return false;
 	if (sym->initializer->wide) {
-		struct symbol *base = sym->ctype.base_type;
-		struct symbol *elem = base ? base->ctype.base_type : NULL;
-		unsigned int elem_bytes = (elem && elem->bit_size > 0) ?
-			bits_to_bytes(elem->bit_size) : 0;
+		unsigned int elem_bytes = wide_string_elem_bytes(sym);
 
 		return elem_bytes == 2 || elem_bytes == 4;
 	}
@@ -1086,20 +1096,28 @@ static bool resolve_global_sym_addr_u(struct expression *expr,
 		*out_off = 0;
 		return true;
 	}
-	if (expr->type == EXPR_BINOP && (expr->op == '+' || expr->op == '-') &&
-	    expr->right && expr->right->type == EXPR_VALUE &&
-	    resolve_global_sym_addr_u(expr->left, out_sym, out_off,
-				      visiting, depth)) {
-		unsigned long long off = (unsigned long long)expr->right->value;
-		*out_off = (expr->op == '+') ? (*out_off + off) : (*out_off - off);
-		return true;
+	if (expr->type == EXPR_BINOP && (expr->op == '+' || expr->op == '-')) {
+		long long rlo = 0;
+		unsigned long long rhi = 0;
+
+		if (eval_scalar_init_val(expr->right, &rlo, &rhi, 0) &&
+		    resolve_global_sym_addr_u(expr->left, out_sym, out_off,
+					      visiting, depth)) {
+			unsigned long long off = (unsigned long long)rlo;
+			*out_off = (expr->op == '+') ? (*out_off + off) : (*out_off - off);
+			return true;
+		}
 	}
-	if (expr->type == EXPR_BINOP && expr->op == '+' &&
-	    expr->left && expr->left->type == EXPR_VALUE &&
-	    resolve_global_sym_addr_u(expr->right, out_sym, out_off,
-				      visiting, depth)) {
-		*out_off += (unsigned long long)expr->left->value;
-		return true;
+	if (expr->type == EXPR_BINOP && expr->op == '+') {
+		long long llo = 0;
+		unsigned long long lhi = 0;
+
+		if (eval_scalar_init_val(expr->left, &llo, &lhi, 0) &&
+		    resolve_global_sym_addr_u(expr->right, out_sym, out_off,
+					      visiting, depth)) {
+			*out_off += (unsigned long long)llo;
+			return true;
+		}
 	}
 	return false;
 }
@@ -1240,19 +1258,6 @@ static struct atom *new_atom(enum atom_type type)
 	atom->type = type;
 
 	return atom;
-}
-
-static unsigned int wide_string_elem_bytes(struct symbol *ctype)
-{
-	while (ctype && ctype->type == SYM_NODE)
-		ctype = ctype->ctype.base_type;
-	if (ctype && (ctype->type == SYM_ARRAY || ctype->type == SYM_PTR))
-		ctype = ctype->ctype.base_type;
-	while (ctype && ctype->type == SYM_NODE)
-		ctype = ctype->ctype.base_type;
-	if (ctype && ctype->bit_size > 0)
-		return bits_to_bytes(ctype->bit_size);
-	return 0;
 }
 
 static inline void push_cstring(struct function *f, struct string *str,
@@ -1552,6 +1557,9 @@ static void emit_atom_list(struct function *f)
 	} END_FOR_EACH_PTR(atom);
 }
 
+static void emit_rodata_string_to(int label, struct string *str,
+				  unsigned int wide_bytes, bool to_post);
+
 static void emit_string_list(struct function *f)
 {
 	struct atom *atom;
@@ -1559,21 +1567,8 @@ static void emit_string_list(struct function *f)
 	emit_section(".section\t.rodata");
 
 	FOR_EACH_PTR(f->str_list, atom) {
-		if (atom->wide_bytes) {
-			const char *dir = atom->wide_bytes == 2 ?
-					  ".short" : ".long";
-			unsigned int i;
-
-			printf("\t.align %u\n.L%d:\n",
-			       atom->wide_bytes, atom->label);
-			for (i = 0; i < atom->string->length; i++)
-				printf("\t%s\t%u\n", dir,
-				       (unsigned char)atom->string->data[i]);
-		} else {
-			/* FIXME: escape " in string */
-			printf(".L%d:\n", atom->label);
-			printf("\t.string\t%s\n", show_string(atom->string));
-		}
+		emit_rodata_string_to(atom->label, atom->string,
+				      atom->wide_bytes, false);
 
 		free(atom);
 	} END_FOR_EACH_PTR(atom);
@@ -1765,11 +1760,72 @@ static void emit_object_pre(const char *name, unsigned long modifiers,
 	printf("%s:\n", name);
 }
 
+static void emit_data_str(bool to_post, const char *s)
+{
+	if (to_post)
+		textbuf_push(&unit_post_text, s);
+	else
+		fputs(s, stdout);
+}
+
+static void emit_rodata_string_to(int label, struct string *str,
+				  unsigned int wide_bytes, bool to_post)
+{
+	char buf[128];
+
+	if (wide_bytes) {
+		const char *dir = wide_bytes == 2 ? ".short" : ".long";
+		unsigned int i;
+
+		snprintf(buf, sizeof(buf), "\t.align %u\n.L%d:\n",
+			 wide_bytes, label);
+		emit_data_str(to_post, buf);
+		for (i = 0; i < str->length; i++) {
+			snprintf(buf, sizeof(buf), "\t%s\t%u\n", dir,
+				 (unsigned char)str->data[i]);
+			emit_data_str(to_post, buf);
+		}
+		return;
+	}
+	/* FIXME: escape " in string */
+	snprintf(buf, sizeof(buf), ".L%d:\n\t.string\t", label);
+	emit_data_str(to_post, buf);
+	emit_data_str(to_post, show_string(str));
+	emit_data_str(to_post, "\n");
+}
+
+static const char *addr_target_label(struct symbol *target,
+				     char *buf, size_t bufsz)
+{
+	struct symbol_private *tpriv = target->aux;
+
+	if (tpriv && tpriv->addr && tpriv->addr->sym_label) {
+		snprintf(buf, bufsz, ".L%d", tpriv->addr->sym_label);
+		return buf;
+	}
+	return show_ident(target->ident);
+}
+
+static void emit_addr_reloc(bool to_post, struct symbol *target, long long off)
+{
+	char tbuf[32], obuf[32];
+	const char *tname = addr_target_label(target, tbuf, sizeof(tbuf));
+
+	emit_data_str(to_post, "\t.long\t");
+	emit_data_str(to_post, tname);
+	if (off)
+		snprintf(obuf, sizeof(obuf), "%+lld\n", off);
+	else
+		snprintf(obuf, sizeof(obuf), "\n");
+	emit_data_str(to_post, obuf);
+}
+
 /* emit value (only) for an initializer scalar */
-static void emit_scalar(struct expression *expr, unsigned int bit_size,
-			struct symbol *target_type)
+static void emit_scalar_to(struct expression *expr, unsigned int bit_size,
+			   struct symbol *target_type, bool to_post)
 {
 	const char *type;
+	char buf[96];
 	long long ll = 0;
 	unsigned long long v_hi = 0;
 	bool ok = eval_scalar_init_val(expr, &ll, &v_hi, 0);
@@ -1782,7 +1838,8 @@ static void emit_scalar(struct expression *expr, unsigned int bit_size,
 		return;
 
 	if (ll == 0 && v_hi == 0) {
-		printf("\t.zero\t%u\n", bits_to_bytes(bit_size));
+		snprintf(buf, sizeof(buf), "\t.zero\t%u\n", bits_to_bytes(bit_size));
+		emit_data_str(to_post, buf);
 		return;
 	}
 
@@ -1792,18 +1849,30 @@ static void emit_scalar(struct expression *expr, unsigned int bit_size,
 	case 32:	type = "long";	ll = (int) ll; break;
 	case 64:	type = "quad";	break;
 	case 96:
-		printf("\t.quad\t%lld\n\t.long\t%d\n", ll, (int)v_hi);
+		snprintf(buf, sizeof(buf), "\t.quad\t%lld\n\t.long\t%d\n",
+			 ll, (int)v_hi);
+		emit_data_str(to_post, buf);
 		return;
 	case 128:
-		printf("\t.quad\t%lld\n\t.quad\t%lld\n", ll, (long long)v_hi);
+		snprintf(buf, sizeof(buf), "\t.quad\t%lld\n\t.quad\t%lld\n",
+			 ll, (long long)v_hi);
+		emit_data_str(to_post, buf);
 		return;
 	default:
 		warning(expr->pos, "unsupported scalar bit size %u", bit_size);
-		printf("\t.zero\t%u\n", bits_to_bytes(bit_size));
+		snprintf(buf, sizeof(buf), "\t.zero\t%u\n", bits_to_bytes(bit_size));
+		emit_data_str(to_post, buf);
 		return;
 	}
 
-	printf("\t.%s\t%lld\n", type, ll);
+	snprintf(buf, sizeof(buf), "\t.%s\t%lld\n", type, ll);
+	emit_data_str(to_post, buf);
+}
+
+static void emit_scalar(struct expression *expr, unsigned int bit_size,
+			struct symbol *target_type)
+{
+	emit_scalar_to(expr, bit_size, target_type, false);
 }
 
 static void emit_global_noinit(const char *name, unsigned long modifiers,
@@ -1826,7 +1895,7 @@ static int emit_unit_rodata_string(struct symbol *sym)
 {
 	struct symbol_private *priv;
 	struct string *str;
-	char buf[128];
+	unsigned int wide_bytes = 0;
 	int label;
 
 	if (sym->aux) {
@@ -1841,29 +1910,10 @@ static int emit_unit_rodata_string(struct symbol *sym)
 	priv->addr->sym_label = label;
 
 	str = sym->initializer->string;
+	if (sym->initializer->wide)
+		wide_bytes = wide_string_elem_bytes(sym) ?: 4;
 	textbuf_push(&unit_post_text, "\t.section\t.rodata\n");
-	if (sym->initializer->wide) {
-		struct symbol *base = sym->ctype.base_type;
-		struct symbol *elem = base ? base->ctype.base_type : NULL;
-		unsigned int elem_bytes = (elem && elem->bit_size > 0) ?
-			bits_to_bytes(elem->bit_size) : 4;
-		const char *dir = elem_bytes == 2 ? ".short" : ".long";
-		unsigned int i;
-
-		snprintf(buf, sizeof(buf), "\t.align %u\n.L%d:\n",
-			 elem_bytes, label);
-		textbuf_push(&unit_post_text, buf);
-		for (i = 0; i < str->length; i++) {
-			snprintf(buf, sizeof(buf), "\t%s\t%u\n", dir,
-				 (unsigned char)str->data[i]);
-			textbuf_push(&unit_post_text, buf);
-		}
-	} else {
-		snprintf(buf, sizeof(buf), ".L%d:\n\t.string\t", label);
-		textbuf_push(&unit_post_text, buf);
-		textbuf_push(&unit_post_text, show_string(str));
-		textbuf_push(&unit_post_text, "\n");
-	}
+	emit_rodata_string_to(label, str, wide_bytes, true);
 	return label;
 }
 
@@ -2004,11 +2054,17 @@ struct array_span {
 	unsigned int start;
 	unsigned int end;
 	struct expression *expr;
+	struct symbol *addr_sym;
+	long long addr_off;
+	/* string literal initializing a row of characters at str_base */
+	struct string *str;
+	unsigned int str_base;
+	unsigned int str_elem_bytes;
 };
 
 static void array_spans_push(struct array_span **spans, unsigned int *nr,
-			     unsigned int *cap, unsigned int start,
-			     unsigned int end, struct expression *expr)
+			     unsigned int *cap, const struct array_span *s,
+			     unsigned int start, unsigned int end)
 {
 	if (*nr >= *cap) {
 		unsigned int new_cap = *cap ? *cap * 2 : 16;
@@ -2019,19 +2075,31 @@ static void array_spans_push(struct array_span **spans, unsigned int *nr,
 		*spans = buf;
 		*cap = new_cap;
 	}
-	(*spans)[(*nr)++] = (struct array_span){
-		.start = start,
-		.end = end,
-		.expr = expr,
-	};
+	(*spans)[*nr] = *s;
+	(*spans)[*nr].start = start;
+	(*spans)[*nr].end = end;
+	(*nr)++;
 }
 
+/* Return the distance in bytes between the elements of designator @pos. */
+static unsigned int array_pos_stride(struct expression *pos,
+				     unsigned int elem_bytes)
+{
+	if (pos->ctype && pos->ctype->bit_size > 0)
+		return bits_to_bytes(pos->ctype->bit_size);
+	return elem_bytes;
+}
+
+/*
+ * Insert span @add in specification order, splitting or replacing the parts
+ * of earlier spans that it overlaps.
+ */
 static void array_spans_apply(struct array_span **spans, unsigned int *nr,
-			      unsigned int *cap, unsigned int lo,
-			      unsigned int hi, struct expression *expr)
+			      unsigned int *cap, const struct array_span *add)
 {
 	struct array_span *next = NULL;
 	unsigned int next_nr = 0, next_cap = 0;
+	unsigned int lo = add->start, hi = add->end;
 	unsigned int i;
 	bool inserted = false;
 
@@ -2039,34 +2107,34 @@ static void array_spans_apply(struct array_span **spans, unsigned int *nr,
 		struct array_span s = (*spans)[i];
 
 		if (s.end <= lo) {
-			array_spans_push(&next, &next_nr, &next_cap,
-					 s.start, s.end, s.expr);
+			array_spans_push(&next, &next_nr, &next_cap, &s,
+					 s.start, s.end);
 			continue;
 		}
 		if (s.start >= hi) {
 			if (!inserted) {
 				array_spans_push(&next, &next_nr, &next_cap,
-						 lo, hi, expr);
+						 add, lo, hi);
 				inserted = true;
 			}
-			array_spans_push(&next, &next_nr, &next_cap,
-					 s.start, s.end, s.expr);
+			array_spans_push(&next, &next_nr, &next_cap, &s,
+					 s.start, s.end);
 			continue;
 		}
 		if (s.start < lo)
-			array_spans_push(&next, &next_nr, &next_cap,
-					 s.start, lo, s.expr);
+			array_spans_push(&next, &next_nr, &next_cap, &s,
+					 s.start, lo);
 		if (!inserted) {
-			array_spans_push(&next, &next_nr, &next_cap,
-					 lo, hi, expr);
+			array_spans_push(&next, &next_nr, &next_cap, add,
+					 lo, hi);
 			inserted = true;
 		}
 		if (s.end > hi)
-			array_spans_push(&next, &next_nr, &next_cap,
-					 hi, s.end, s.expr);
+			array_spans_push(&next, &next_nr, &next_cap, &s,
+					 hi, s.end);
 	}
 	if (!inserted)
-		array_spans_push(&next, &next_nr, &next_cap, lo, hi, expr);
+		array_spans_push(&next, &next_nr, &next_cap, add, lo, hi);
 
 	free(*spans);
 	*spans = next;
@@ -2074,77 +2142,240 @@ static void array_spans_apply(struct array_span **spans, unsigned int *nr,
 	*cap = next_cap;
 }
 
-static void emit_array(struct symbol *sym)
+struct array_init {
+	struct symbol *sym;
+	struct array_span *spans;
+	unsigned int nr;
+	unsigned int cap;
+	unsigned int elem_bytes;
+	unsigned int total_bytes;
+	bool allow_addr;
+};
+
+/* Clamp @span to the array size and add it to @ai. */
+static void array_init_add(struct array_init *ai, struct array_span *span)
+{
+	if (ai->total_bytes && span->end > ai->total_bytes)
+		span->end = ai->total_bytes;
+	if (span->start < span->end)
+		array_spans_apply(&ai->spans, &ai->nr, &ai->cap, span);
+}
+
+/* Return the string literal of a character array initializer, if any. */
+static struct string *array_init_string(struct expression *expr)
+{
+	if (expr->type == EXPR_PREOP && expr->op == '*' && expr->unop)
+		expr = expr->unop;
+	if (expr->type == EXPR_SYMBOL && expr->symbol &&
+	    expr->symbol->initializer)
+		expr = expr->symbol->initializer;
+	return expr->type == EXPR_STRING ? expr->string : NULL;
+}
+
+/*
+ * Add the spans for the initializer value @val of @cnt elements of type @type
+ * that are @stride bytes apart and that start at byte offset @lo. Recurse
+ * into nested designators, which expand_pos_expression() keeps for
+ * designated ranges of rows such as '[0 ... 1][2] = 5', and let a string
+ * literal initialize a whole row of characters.
+ */
+static void array_init_add_value(struct array_init *ai, struct expression *val,
+				 struct symbol *type, unsigned int lo,
+				 unsigned int cnt, unsigned int stride)
+{
+	struct array_span span = { .expr = val };
+	unsigned int i;
+
+	if (!val)
+		return;
+	if (val->type == EXPR_POS) {
+		struct expression *sub = val->init_expr;
+
+		if (sub && sub->type == EXPR_INITIALIZER) {
+			warning(sub->pos, "nested array initializer not implemented");
+			return;
+		}
+		for (i = 0; i < cnt; i++)
+			array_init_add_value(ai, sub, val->ctype,
+					     lo + i * stride + val->init_offset,
+					     val->init_nr ? val->init_nr : 1,
+					     array_pos_stride(val,
+							      ai->elem_bytes));
+		return;
+	}
+	if (val->type == EXPR_INITIALIZER) {
+		warning(val->pos, "nested array initializer not implemented");
+		return;
+	}
+	if (type && is_array_type(type)) {
+		struct symbol *chr = array_leaf_elem_type(type);
+
+		span.str = array_init_string(val);
+		if (!span.str || !chr || chr->bit_size <= 0)
+			return;
+		span.str_elem_bytes = bits_to_bytes(chr->bit_size);
+		for (i = 0; i < cnt; i++) {
+			span.start = span.str_base = lo + i * stride;
+			span.end = span.start + stride;
+			array_init_add(ai, &span);
+		}
+		return;
+	}
+	if (!resolve_scalar_init_expr(val) &&
+	    (!ai->allow_addr ||
+	     !resolve_global_sym_addr_sym(ai->sym, val, &span.addr_sym,
+					  &span.addr_off)))
+		return;
+	if (stride == ai->elem_bytes) {
+		span.start = lo;
+		span.end = lo + cnt * ai->elem_bytes;
+		array_init_add(ai, &span);
+		return;
+	}
+	for (i = 0; i < cnt; i++) {
+		span.start = lo + i * stride;
+		span.end = span.start + ai->elem_bytes;
+		array_init_add(ai, &span);
+	}
+}
+
+/*
+ * Emit the characters of the string literal span @s and return the number
+ * of bytes emitted.
+ */
+static unsigned int emit_array_string_span(const struct array_span *s,
+					   bool to_post)
+{
+	unsigned int elem_bytes = s->str_elem_bytes;
+	const char *dir = elem_bytes == 1 ? ".byte" :
+			  elem_bytes == 2 ? ".short" : ".long";
+	struct string *str = s->str;
+	unsigned int off = s->start;
+	char buf[64];
+
+	if (elem_bytes == 1 && off == s->str_base &&
+	    s->end - off >= (unsigned int)str->length) {
+		emit_data_str(to_post, "\t.string\t");
+		emit_data_str(to_post, show_string(str));
+		emit_data_str(to_post, "\n");
+		off += str->length;
+	}
+	for (; off + elem_bytes <= s->end; off += elem_bytes) {
+		unsigned int idx = (off - s->str_base) / elem_bytes;
+
+		if (idx >= (unsigned int)str->length) {
+			unsigned int rest = (s->end - off) / elem_bytes *
+					    elem_bytes;
+
+			snprintf(buf, sizeof(buf), "\t.zero\t%u\n", rest);
+			emit_data_str(to_post, buf);
+			off += rest;
+			break;
+		}
+		snprintf(buf, sizeof(buf), "\t%s\t%u\n", dir,
+			 (unsigned char)str->data[idx]);
+		emit_data_str(to_post, buf);
+	}
+	return off - s->start;
+}
+
+static void emit_array_object_header(struct symbol *sym, bool to_post,
+				     const char *name, unsigned int total_bytes)
+{
+	if (!to_post) {
+		emit_object_pre(name, sym->ctype.modifiers,
+				sym->ctype.alignment, total_bytes);
+		return;
+	}
+
+	{
+		char buf[128];
+
+		textbuf_push(&unit_post_text, "\t.data\n");
+		if (sym->ctype.alignment) {
+			snprintf(buf, sizeof(buf), "\t.align %lu\n",
+				 sym->ctype.alignment);
+			textbuf_push(&unit_post_text, buf);
+		}
+		snprintf(buf, sizeof(buf),
+			 "\t.type\t%s, @object\n\t.size\t%s, %u\n%s:\n",
+			 name, name, total_bytes, name);
+		textbuf_push(&unit_post_text, buf);
+	}
+}
+
+static void emit_array_data(struct symbol *sym, bool to_post, const char *name)
 {
 	struct symbol *base_type = sym->ctype.base_type;
 	struct symbol *elem_type;
 	struct expression *expr = sym->initializer;
 	struct expression *entry;
-	struct array_span *spans = NULL;
-	unsigned int nspans = 0, capspans = 0;
+	struct array_init ai = { .sym = sym };
 	unsigned int elem_bits = 0, elem_bytes = 0, cur_off = 0, seq_off = 0, total_bytes;
 	unsigned int i;
+	char buf[96];
 
 	assert(base_type != NULL);
 
-	stor_sym_init(sym);
-
 	total_bytes = sym->bit_size > 0 ? bits_to_bytes(sym->bit_size) : 0;
-	emit_object_pre(show_ident(sym->ident), sym->ctype.modifiers,
-		        sym->ctype.alignment, total_bytes);
 
 	{
-		struct string *str = NULL;
-		struct expression *se = expr;
-		if (se->type == EXPR_PREOP && se->op == '*' && se->unop)
-			se = se->unop;
-		if (se->type == EXPR_SYMBOL && se->symbol &&
-		    se->symbol->initializer)
-			se = se->symbol->initializer;
-		if (se->type == EXPR_STRING)
-			str = se->string;
+		struct string *str = array_init_string(expr);
+
 		if (str) {
 			int arr_bytes = sym->bit_size >= 0 ?
 					bits_to_bytes(sym->bit_size) :
 					(int)str->length;
 			struct symbol *elem = base_type->ctype.base_type;
-			unsigned int elem_bytes = (elem && elem->bit_size > 0) ?
-						  bits_to_bytes(elem->bit_size) : 1;
+			unsigned int selem_bytes = (elem && elem->bit_size > 0) ?
+						   bits_to_bytes(elem->bit_size) : 1;
 			unsigned int slen = str->length;
 
+			emit_array_object_header(sym, to_post, name, total_bytes);
 			if (arr_bytes <= 0)
 				return;
-			if (elem_bytes > 1) {
-				const char *dir = elem_bytes == 2 ? ".short" :
-						  elem_bytes == 4 ? ".long" : NULL;
+			if (selem_bytes > 1) {
+				const char *dir = selem_bytes == 2 ? ".short" :
+						  selem_bytes == 4 ? ".long" : NULL;
 				if (dir) {
-					unsigned int n = (unsigned int)arr_bytes / elem_bytes;
-					unsigned int rem = (unsigned int)arr_bytes % elem_bytes;
-					unsigned int i;
+					unsigned int n = (unsigned int)arr_bytes / selem_bytes;
+					unsigned int rem = (unsigned int)arr_bytes % selem_bytes;
 
 					for (i = 0; i < n; i++) {
 						unsigned int ch = i < slen ?
 							(unsigned char)str->data[i] : 0;
-						printf("\t%s\t%u\n", dir, ch);
+						snprintf(buf, sizeof(buf),
+							 "\t%s\t%u\n", dir, ch);
+						emit_data_str(to_post, buf);
 					}
-					if (rem)
-						printf("\t.zero\t%u\n", rem);
+					if (rem) {
+						snprintf(buf, sizeof(buf),
+							 "\t.zero\t%u\n", rem);
+						emit_data_str(to_post, buf);
+					}
 					return;
 				}
 			}
 			if ((unsigned int)arr_bytes >= slen) {
-				printf("\t.string\t%s\n", show_string(str));
-				if ((unsigned int)arr_bytes > slen)
-					printf("\t.zero\t%u\n",
-					       (unsigned int)arr_bytes - slen);
+				emit_data_str(to_post, "\t.string\t");
+				emit_data_str(to_post, show_string(str));
+				emit_data_str(to_post, "\n");
+				if ((unsigned int)arr_bytes > slen) {
+					snprintf(buf, sizeof(buf), "\t.zero\t%u\n",
+						 (unsigned int)arr_bytes - slen);
+					emit_data_str(to_post, buf);
+				}
 			} else {
-				unsigned int i;
-				for (i = 0; i < (unsigned int)arr_bytes; i++)
-					printf("\t.byte\t%d\n", (unsigned char)str->data[i]);
+				for (i = 0; i < (unsigned int)arr_bytes; i++) {
+					snprintf(buf, sizeof(buf), "\t.byte\t%d\n",
+						 (unsigned char)str->data[i]);
+					emit_data_str(to_post, buf);
+				}
 			}
 			return;
 		}
 		if (expr->type != EXPR_INITIALIZER) {
+			emit_array_object_header(sym, to_post, name, total_bytes);
 			warning(expr->pos, "unsupported array initializer");
 			return;
 		}
@@ -2160,57 +2391,112 @@ static void emit_array(struct symbol *sym)
 			elem_bits = sym->bit_size / nr;
 	}
 	elem_bytes = elem_bits > 0 ? bits_to_bytes(elem_bits) : 0;
+	ai.elem_bytes = elem_bytes;
+	ai.total_bytes = total_bytes;
+	ai.allow_addr = elem_type &&
+			elem_bits == (unsigned int)bits_in_pointer &&
+			is_addr_preserving_cast(elem_type);
 
 	if (elem_bytes) {
 		FOR_EACH_PTR(expr->expr_list, entry) {
-			struct expression *val;
-			unsigned int lo, cnt, hi;
-
 			if (entry->type == EXPR_POS) {
-				val = entry->init_expr;
-				lo = entry->init_offset;
-				cnt = entry->init_nr ? entry->init_nr : 1;
+				array_init_add_value(&ai, entry, NULL, 0, 1, 0);
+				seq_off = entry->init_offset +
+					  (entry->init_nr ? entry->init_nr : 1) *
+					  array_pos_stride(entry, elem_bytes);
 			} else {
-				val = entry;
-				lo = seq_off;
-				cnt = 1;
+				array_init_add_value(&ai, entry, elem_type,
+						     seq_off, 1, elem_bytes);
+				seq_off += elem_bytes;
 			}
-			if (!val)
-				continue;
-			if (val->type == EXPR_INITIALIZER) {
-				warning(val->pos, "nested array initializer not implemented");
-				continue;
-			}
-			if (!resolve_scalar_init_expr(val))
-				continue;
-			hi = lo + cnt * elem_bytes;
-			seq_off = hi;
-			if (total_bytes && hi > total_bytes)
-				hi = total_bytes;
-			if (lo >= hi)
-				continue;
-			array_spans_apply(&spans, &nspans, &capspans,
-					  lo, hi, val);
 		} END_FOR_EACH_PTR(entry);
 	}
 
-	for (i = 0; i < nspans; i++) {
+	for (i = 0; i < ai.nr; i++) {
+		struct symbol *target = ai.spans[i].addr_sym;
+
+		if (target && (is_rodata_string_sym(target) ||
+			       is_func_name_sym(target)))
+			emit_unit_rodata_string(target);
+	}
+
+	emit_array_object_header(sym, to_post, name, total_bytes);
+
+	for (i = 0; i < ai.nr; i++) {
+		const struct array_span *s = &ai.spans[i];
 		unsigned int off;
 
-		if (spans[i].start > cur_off) {
-			printf("\t.zero\t%u\n", spans[i].start - cur_off);
-			cur_off = spans[i].start;
+		if (s->start > cur_off) {
+			snprintf(buf, sizeof(buf), "\t.zero\t%u\n",
+				 s->start - cur_off);
+			emit_data_str(to_post, buf);
+			cur_off = s->start;
 		}
-		for (off = spans[i].start; off + elem_bytes <= spans[i].end;
+		if (s->str) {
+			cur_off += emit_array_string_span(s, to_post);
+			continue;
+		}
+		for (off = s->start; off + elem_bytes <= s->end;
 		     off += elem_bytes) {
-			emit_scalar(spans[i].expr, elem_bits, elem_type);
+			if (s->addr_sym)
+				emit_addr_reloc(to_post, s->addr_sym,
+						s->addr_off);
+			else
+				emit_scalar_to(s->expr, elem_bits,
+					       elem_type, to_post);
 			cur_off += elem_bytes;
 		}
 	}
-	free(spans);
+	free(ai.spans);
 
-	if (cur_off < total_bytes)
-		printf("\t.zero\t%u\n", total_bytes - cur_off);
+	if (cur_off < total_bytes) {
+		snprintf(buf, sizeof(buf), "\t.zero\t%u\n",
+			 total_bytes - cur_off);
+		emit_data_str(to_post, buf);
+	}
+}
+
+static int emit_local_static_array(struct symbol *sym)
+{
+	struct symbol *base;
+	struct symbol_private *priv;
+	char lbl[32];
+	int label;
+
+	if (!sym || sym->string)
+		return 0;
+	if (!(sym->ctype.modifiers & MOD_STATIC) ||
+	    (sym->ctype.modifiers & (MOD_TOPLEVEL | MOD_EXTERN)))
+		return 0;
+	base = sym->ctype.base_type;
+	if (!base || base->type != SYM_ARRAY)
+		return 0;
+	if (sym->bit_size < 0)
+		return 0;
+	if (sym->aux)
+		return 1;
+
+	label = new_label();
+	snprintf(lbl, sizeof(lbl), ".L%d", label);
+	stor_sym_init(sym);
+	priv = sym->aux;
+	priv->addr->sym_label = label;
+
+	if (!sym->initializer) {
+		emit_global_noinit(lbl, MOD_STATIC, sym->ctype.alignment,
+				   bits_to_bytes(sym->bit_size));
+		return 1;
+	}
+
+	emit_array_data(sym, true, lbl);
+	return 1;
+}
+
+static void emit_array(struct symbol *sym)
+{
+	assert(sym->ctype.base_type != NULL);
+	stor_sym_init(sym);
+	emit_array_data(sym, false, show_ident(sym->ident));
 }
 
 void emit_one_symbol(struct symbol *sym)
@@ -4238,7 +4524,8 @@ static struct storage *emit_symbol_expr_init(struct symbol *sym)
 			priv = sym->aux;
 			return priv->addr;
 		}
-		if (emit_local_static_scalar(sym)) {
+		if (emit_local_static_scalar(sym) ||
+		    emit_local_static_array(sym)) {
 			priv = sym->aux;
 			return priv->addr;
 		}
@@ -6270,7 +6557,7 @@ static void x86_symbol_init(struct symbol *sym)
 		stor_sym_init(sym);
 		return;
 	}
-	if (emit_local_static_scalar(sym))
+	if (emit_local_static_scalar(sym) || emit_local_static_array(sym))
 		return;
 
 	priv = sym->aux;
