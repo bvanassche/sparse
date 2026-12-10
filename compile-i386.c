@@ -1951,120 +1951,119 @@ static int emit_local_static_scalar(struct symbol *sym)
 	return 1;
 }
 
-static int ea_current, ea_last;
-
-static void emit_initializer(struct symbol *sym,
-			     struct expression *expr)
+/*
+ * Return the innermost element type of the array type @type. The entries of
+ * an initializer for a multi-dimensional array such as 'int a[2][3]' address
+ * leaf elements, so compute and emit spans per leaf element instead of per
+ * row.
+ */
+static struct symbol *array_leaf_elem_type(struct symbol *type)
 {
-	int distance = ea_current - ea_last - 1;
+	struct symbol *elem = type->ctype.base_type;
 
-	if (distance > 0)
-		printf("\t.zero\t%d\n", (sym->bit_size / 8) * distance);
+	for (;;) {
+		struct symbol *t = elem;
 
-	if (!expr)
-		return;
-	if (expr->type == EXPR_VALUE) {
-		struct symbol *base_type = sym->ctype.base_type;
-		long long nr;
-		assert(base_type != NULL);
-
-		nr = get_expression_value(base_type->array_size);
-		if (nr > 0)
-			emit_scalar(expr, sym->bit_size / nr, base_type->ctype.base_type);
-		else if (base_type->ctype.base_type && base_type->ctype.base_type->bit_size > 0)
-			emit_scalar(expr, base_type->ctype.base_type->bit_size, base_type->ctype.base_type);
-		return;
+		if (t && t->type == SYM_NODE)
+			t = t->ctype.base_type;
+		if (!t || t->type != SYM_ARRAY)
+			return elem;
+		elem = t->ctype.base_type;
 	}
-	if (expr->type != EXPR_INITIALIZER)
-		return;
-
-	warning(expr->pos, "nested array initializer not implemented");
 }
 
-static int sort_array_cmp(const struct expression *a,
-			  const struct expression *b)
+struct array_span {
+	unsigned int start;
+	unsigned int end;
+	struct expression *expr;
+};
+
+static void array_spans_push(struct array_span **spans, unsigned int *nr,
+			     unsigned int *cap, unsigned int start,
+			     unsigned int end, struct expression *expr)
 {
-	int a_ofs = 0, b_ofs = 0;
+	if (*nr >= *cap) {
+		unsigned int new_cap = *cap ? *cap * 2 : 16;
+		struct array_span *buf = realloc(*spans, new_cap * sizeof(*buf));
 
-	if (a->type == EXPR_POS)
-		a_ofs = (int) a->init_offset;
-	if (b->type == EXPR_POS)
-		b_ofs = (int) b->init_offset;
-
-	return a_ofs - b_ofs;
+		if (!buf)
+			die("OOM in emit_array");
+		*spans = buf;
+		*cap = new_cap;
+	}
+	(*spans)[(*nr)++] = (struct array_span){
+		.start = start,
+		.end = end,
+		.expr = expr,
+	};
 }
 
-/* move to front-end? */
-static void sort_array(struct expression *expr)
+static void array_spans_apply(struct array_span **spans, unsigned int *nr,
+			      unsigned int *cap, unsigned int lo,
+			      unsigned int hi, struct expression *expr)
 {
-	struct expression *entry, **list;
-	unsigned int elem, sorted, i;
+	struct array_span *next = NULL;
+	unsigned int next_nr = 0, next_cap = 0;
+	unsigned int i;
+	bool inserted = false;
 
-	elem = expression_list_size(expr->expr_list);
-	if (!elem)
-		return;
+	for (i = 0; i < *nr; i++) {
+		struct array_span s = (*spans)[i];
 
-	list = malloc(sizeof(entry) * elem);
-	if (!list)
-		die("OOM in sort_array");
-
-	/* this code is no doubt evil and ignores EXPR_INDEX possibly
-	 * to its detriment and other nasty things.  improvements
-	 * welcome.
-	 */
-	i = 0;
-	sorted = 0;
-	FOR_EACH_PTR(expr->expr_list, entry) {
-		if ((entry->type == EXPR_POS) || (entry->type == EXPR_VALUE)) {
-			/* add entry to list[], in sorted order */
-			if (sorted == 0) {
-				list[0] = entry;
-				sorted = 1;
-			} else {
-				for (i = 0; i < sorted; i++)
-					if (sort_array_cmp(entry, list[i]) <= 0)
-						break;
-
-				/* If inserting into the middle of list[]
-				 * instead of appending, we memmove.
-				 * This is ugly, but thankfully
-				 * uncommon.  Input data with tons of
-				 * entries very rarely have explicit
-				 * offsets.  convert to qsort eventually...
-				 */
-				if (i != sorted)
-					memmove(&list[i + 1], &list[i],
-						(sorted - i) * sizeof(entry));
-				list[i] = entry;
-				sorted++;
-			}
+		if (s.end <= lo) {
+			array_spans_push(&next, &next_nr, &next_cap,
+					 s.start, s.end, s.expr);
+			continue;
 		}
-	} END_FOR_EACH_PTR(entry);
+		if (s.start >= hi) {
+			if (!inserted) {
+				array_spans_push(&next, &next_nr, &next_cap,
+						 lo, hi, expr);
+				inserted = true;
+			}
+			array_spans_push(&next, &next_nr, &next_cap,
+					 s.start, s.end, s.expr);
+			continue;
+		}
+		if (s.start < lo)
+			array_spans_push(&next, &next_nr, &next_cap,
+					 s.start, lo, s.expr);
+		if (!inserted) {
+			array_spans_push(&next, &next_nr, &next_cap,
+					 lo, hi, expr);
+			inserted = true;
+		}
+		if (s.end > hi)
+			array_spans_push(&next, &next_nr, &next_cap,
+					 hi, s.end, s.expr);
+	}
+	if (!inserted)
+		array_spans_push(&next, &next_nr, &next_cap, lo, hi, expr);
 
-	i = 0;
-	FOR_EACH_PTR(expr->expr_list, entry) {
-		if ((entry->type == EXPR_POS) || (entry->type == EXPR_VALUE))
-			*THIS_ADDRESS(entry) = list[i++];
-	} END_FOR_EACH_PTR(entry);
-
-	free(list);
+	free(*spans);
+	*spans = next;
+	*nr = next_nr;
+	*cap = next_cap;
 }
 
 static void emit_array(struct symbol *sym)
 {
 	struct symbol *base_type = sym->ctype.base_type;
+	struct symbol *elem_type;
 	struct expression *expr = sym->initializer;
 	struct expression *entry;
+	struct array_span *spans = NULL;
+	unsigned int nspans = 0, capspans = 0;
+	unsigned int elem_bits = 0, elem_bytes = 0, cur_off = 0, seq_off = 0, total_bytes;
+	unsigned int i;
 
 	assert(base_type != NULL);
 
 	stor_sym_init(sym);
 
-	ea_last = -1;
-
+	total_bytes = sym->bit_size > 0 ? bits_to_bytes(sym->bit_size) : 0;
 	emit_object_pre(show_ident(sym->ident), sym->ctype.modifiers,
-		        sym->ctype.alignment,
-			sym->bit_size / 8);
+		        sym->ctype.alignment, total_bytes);
 
 	{
 		struct string *str = NULL;
@@ -2123,20 +2122,67 @@ static void emit_array(struct symbol *sym)
 		}
 	}
 
-	sort_array(expr);
+	elem_type = array_leaf_elem_type(base_type);
+	if (elem_type && elem_type->bit_size > 0) {
+		elem_bits = elem_type->bit_size;
+	} else if (elem_type == base_type->ctype.base_type) {
+		long long nr = get_expression_value(base_type->array_size);
 
-	FOR_EACH_PTR(expr->expr_list, entry) {
-		if (entry->type == EXPR_VALUE) {
-			ea_current = 0;
-			emit_initializer(sym, entry);
-			ea_last = ea_current;
-		} else if (entry->type == EXPR_POS) {
-			ea_current =
-			    entry->init_offset / (base_type->bit_size / 8);
-			emit_initializer(sym, entry->init_expr);
-			ea_last = ea_current;
+		if (nr > 0 && sym->bit_size > 0)
+			elem_bits = sym->bit_size / nr;
+	}
+	elem_bytes = elem_bits > 0 ? bits_to_bytes(elem_bits) : 0;
+
+	if (elem_bytes) {
+		FOR_EACH_PTR(expr->expr_list, entry) {
+			struct expression *val;
+			unsigned int lo, cnt, hi;
+
+			if (entry->type == EXPR_POS) {
+				val = entry->init_expr;
+				lo = entry->init_offset;
+				cnt = entry->init_nr ? entry->init_nr : 1;
+			} else {
+				val = entry;
+				lo = seq_off;
+				cnt = 1;
+			}
+			if (!val)
+				continue;
+			if (val->type == EXPR_INITIALIZER) {
+				warning(val->pos, "nested array initializer not implemented");
+				continue;
+			}
+			if (!resolve_scalar_init_expr(val))
+				continue;
+			hi = lo + cnt * elem_bytes;
+			seq_off = hi;
+			if (total_bytes && hi > total_bytes)
+				hi = total_bytes;
+			if (lo >= hi)
+				continue;
+			array_spans_apply(&spans, &nspans, &capspans,
+					  lo, hi, val);
+		} END_FOR_EACH_PTR(entry);
+	}
+
+	for (i = 0; i < nspans; i++) {
+		unsigned int off;
+
+		if (spans[i].start > cur_off) {
+			printf("\t.zero\t%u\n", spans[i].start - cur_off);
+			cur_off = spans[i].start;
 		}
-	} END_FOR_EACH_PTR(entry);
+		for (off = spans[i].start; off + elem_bytes <= spans[i].end;
+		     off += elem_bytes) {
+			emit_scalar(spans[i].expr, elem_bits, elem_type);
+			cur_off += elem_bytes;
+		}
+	}
+	free(spans);
+
+	if (cur_off < total_bytes)
+		printf("\t.zero\t%u\n", total_bytes - cur_off);
 }
 
 void emit_one_symbol(struct symbol *sym)
