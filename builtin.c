@@ -105,8 +105,70 @@ static int args_triadic(struct expression *expr)
 }
 
 /*
+ * Return the truth value of @cond if it is a constant expression or -1 if
+ * it is not. @cond is not modified. Evaluate a clone of @cond if it has not
+ * been evaluated yet.
+ */
+static int probe_truth_value(struct expression *cond)
+{
+	struct expression *probe;
+	int ret = -1;
+
+	if (!cond)
+		return -1;
+	probe = clone_probe_expr_readonly(cond);
+	if (!probe)
+		return -1;
+	unevaluated_expr_depth++;
+	suppress_warnings++;
+	suppress_errors++;
+	if (probe->ctype || evaluate_expression(probe)) {
+		expand_expression_cost_conservative(probe);
+		if (probe->type == EXPR_VALUE)
+			ret = probe->value || probe->value_hi;
+		else if (probe->type == EXPR_FVALUE)
+			ret = probe->fvalue != 0.0;
+	}
+	suppress_errors--;
+	suppress_warnings--;
+	unevaluated_expr_depth--;
+	return ret;
+}
+
+/*
+ * Return the association selected by the not yet evaluated generic
+ * selection @expr, evaluated in an unevaluated context, or NULL if the
+ * selection fails.
+ */
+static struct expression *probe_generic_selection(struct expression *expr)
+{
+	struct expression *probe;
+	struct symbol *ctype;
+
+	if (expr->ctype)
+		return NULL;
+	probe = clone_probe_expr_readonly(expr);
+	if (!probe)
+		return NULL;
+	unevaluated_expr_depth++;
+	suppress_warnings++;
+	suppress_errors++;
+	ctype = evaluate_expression(probe);
+	suppress_errors--;
+	suppress_warnings--;
+	unevaluated_expr_depth--;
+	if (!ctype || probe->type == EXPR_GENERIC)
+		return NULL;
+	return probe;
+}
+
+/*
  * Whether evaluating @expr may involve a function call or a statement
- * expression.
+ * expression. Subexpressions that are never evaluated, e.g. the controlling
+ * expression and the unselected associations of a generic selection, the
+ * unchosen arm of __builtin_choose_expr(), dead arms of a conditional
+ * operator with a constant condition, and short-circuited right-hand
+ * operands of logical operators, are ignored.
  */
 bool expr_has_call_or_stmt(struct expression *expr, int depth)
 {
@@ -132,12 +194,26 @@ bool expr_has_call_or_stmt(struct expression *expr, int depth)
 			if (!strcmp(name, "__builtin_constant_p") ||
 			    !strcmp(name, "__builtin_safe_p"))
 				return false;
-			if (!strcmp(name, "__builtin_choose_expr")) {
+			if (!strcmp(name, "__builtin_expect")) {
 				struct expression *arg;
 
 				FOR_EACH_PTR(expr->args, arg) {
 					if (expr_has_call_or_stmt(arg, depth + 1))
 						return true;
+				} END_FOR_EACH_PTR(arg);
+				return false;
+			}
+			if (!strcmp(name, "__builtin_choose_expr")) {
+				struct expression *arg;
+				int idx = 0, cond = -1;
+
+				FOR_EACH_PTR(expr->args, arg) {
+					if (idx == 0)
+						cond = probe_truth_value(arg);
+					else if ((cond < 0 || cond == (idx == 1)) &&
+						 expr_has_call_or_stmt(arg, depth + 1))
+						return true;
+					idx++;
 				} END_FOR_EACH_PTR(arg);
 				return false;
 			}
@@ -170,17 +246,34 @@ bool expr_has_call_or_stmt(struct expression *expr, int depth)
 	case EXPR_COMPARE:
 	case EXPR_COMMA:
 	case EXPR_ASSIGNMENT:
-	case EXPR_LOGICAL:
 		return expr_has_call_or_stmt(expr->left, depth + 1) ||
 		       expr_has_call_or_stmt(expr->right, depth + 1);
+	case EXPR_LOGICAL: {
+		int cond;
+
+		if (expr_has_call_or_stmt(expr->left, depth + 1))
+			return true;
+		cond = probe_truth_value(expr->left);
+		if ((expr->op == SPECIAL_LOGICAL_AND && cond == 0) ||
+		    (expr->op == SPECIAL_LOGICAL_OR && cond == 1))
+			return false;
+		return expr_has_call_or_stmt(expr->right, depth + 1);
+	}
 	case EXPR_CAST:
 	case EXPR_FORCE_CAST:
 	case EXPR_IMPLIED_CAST:
 		return expr_has_call_or_stmt(expr->cast_expression, depth + 1);
 	case EXPR_CONDITIONAL:
 	case EXPR_SELECT:
-		return expr_has_call_or_stmt(expr->conditional, depth + 1) ||
-		       expr_has_call_or_stmt(expr->cond_true, depth + 1) ||
+		if (expr_has_call_or_stmt(expr->conditional, depth + 1))
+			return true;
+		switch (probe_truth_value(expr->conditional)) {
+		case 0:
+			return expr_has_call_or_stmt(expr->cond_false, depth + 1);
+		case 1:
+			return expr_has_call_or_stmt(expr->cond_true, depth + 1);
+		}
+		return expr_has_call_or_stmt(expr->cond_true, depth + 1) ||
 		       expr_has_call_or_stmt(expr->cond_false, depth + 1);
 	case EXPR_INITIALIZER: {
 		struct expression *e;
@@ -198,7 +291,10 @@ bool expr_has_call_or_stmt(struct expression *expr, int depth)
 		return expr_has_call_or_stmt(expr->idx_expression, depth + 1);
 	case EXPR_GENERIC: {
 		struct type_expression *map;
+		struct expression *sel = probe_generic_selection(expr);
 
+		if (sel)
+			return expr_has_call_or_stmt(sel, depth + 1);
 		if (expr_has_call_or_stmt(expr->def, depth + 1))
 			return true;
 		for (map = expr->map; map; map = map->next) {
