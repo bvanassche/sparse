@@ -2365,20 +2365,27 @@ static void emit_case_statement(struct statement *stmt)
 	x86_statement(stmt->case_statement);
 }
 
+static void loopstk_push(int cont_lbl, int loop_bottom_lbl);
+static void loopstk_pop(void);
+
 static void emit_switch_statement(struct statement *stmt)
 {
 	struct storage *val = x86_expression(stmt->switch_expression);
 	struct symbol *sym, *default_sym = NULL;
 	struct storage *labelsym, *label;
-	int switch_end = 0;
+	int switch_end = new_label();
+	int cont_lbl = current_func->loop_stack ?
+		current_func->loop_stack->continue_lbl : 0;
 
-	emit_move(val, REG_EAX, stmt->switch_expression->ctype, "begin case");
+	if (val && stmt->switch_expression)
+		emit_move(val, REG_EAX, stmt->switch_expression->ctype, "begin case");
 
 	/*
 	 * This is where a _real_ back-end would go through the
 	 * cases to decide whether to use a lookup table or a
 	 * series of comparisons etc
 	 */
+	if (stmt->switch_case)
 	FOR_EACH_PTR(stmt->switch_case->symbol_list, sym) {
 		struct statement *case_stmt = sym->stmt;
 		struct expression *expr = case_stmt->case_expression;
@@ -2427,17 +2434,18 @@ static void emit_switch_statement(struct statement *stmt)
 		insn("jmp", labelsym, NULL, "default");
 	} else {
 		label = new_storage(STOR_LABEL);
-		label->label = switch_end = new_label();
+		label->label = switch_end;
 		insn("jmp", label, NULL, "goto end of switch");
 	}
 
+	loopstk_push(cont_lbl, switch_end);
 	x86_statement(stmt->switch_statement);
+	loopstk_pop();
 
-	if (stmt->switch_break->used)
+	if (stmt->switch_break && stmt->switch_break->used)
 		emit_labelsym(stmt->switch_break, NULL);
 
-	if (switch_end)
-		emit_label(switch_end, NULL);
+	emit_label(switch_end, NULL);
 }
 
 static void x86_struct_member(struct symbol *sym)
@@ -2725,14 +2733,18 @@ static struct storage *x86_statement(struct statement *stmt)
 			printf("\tgoto *v%d\n", val->pseudo);
 		} else if (stmt->goto_label && stmt->goto_label->ident &&
 			   !strcmp("break", show_ident(stmt->goto_label->ident))) {
-			struct storage *lbv = new_storage(STOR_LABEL);
-			lbv->label = loopstk_break();
-			insn("jmp", lbv, NULL, "'break'; go to loop bottom");
+			if (current_func->loop_stack) {
+				struct storage *lbv = new_storage(STOR_LABEL);
+				lbv->label = loopstk_break();
+				insn("jmp", lbv, NULL, "'break'; go to loop bottom");
+			}
 		} else if (stmt->goto_label && stmt->goto_label->ident &&
 			   !strcmp("continue", show_ident(stmt->goto_label->ident))) {
-			struct storage *lbv = new_storage(STOR_LABEL);
-			lbv->label = loopstk_continue();
-			insn("jmp", lbv, NULL, "'continue'; go to loop top");
+			if (current_func->loop_stack && loopstk_continue()) {
+				struct storage *lbv = new_storage(STOR_LABEL);
+				lbv->label = loopstk_continue();
+				insn("jmp", lbv, NULL, "'continue'; go to loop top");
+			}
 		} else {
 			struct storage *labelsym = new_labelsym(stmt->goto_label);
 			insn("jmp", labelsym, NULL, NULL);
