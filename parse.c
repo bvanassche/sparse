@@ -3999,14 +3999,24 @@ static struct token *parse_function_body(struct token *token, struct symbol *dec
 		add_symbol(list, decl);
 	decl->definition = decl;
 	prev = decl->same_symbol;
-	if (prev && prev->definition) {
+	if (prev && prev->definition &&
+	    !(in_earlier_translation_unit(prev->definition) &&
+	      (prev->definition->ctype.modifiers & MOD_STATIC) &&
+	      (decl->ctype.modifiers & MOD_STATIC))) {
 		warning(decl->pos, "multiple definitions for function '%s'",
 			show_ident(decl->ident));
 		info(prev->definition->pos, " the previous one is here");
 	} else {
 		while (prev) {
-			rebind_scope(prev, decl->scope);
-			prev->definition = decl;
+			if ((prev->ctype.modifiers & MOD_TOPLEVEL) &&
+			    !in_preamble(prev) &&
+			    !in_earlier_translation_unit(prev))
+				rebind_scope(prev, decl->scope);
+			if (!in_earlier_translation_unit(prev) &&
+			    !(in_preamble(prev) && !in_preamble(decl) &&
+			      (decl->ctype.modifiers & MOD_STATIC) &&
+			      !(prev->ctype.modifiers & MOD_INLINE)))
+				prev->definition = decl;
 			prev = prev->same_symbol;
 		}
 	}

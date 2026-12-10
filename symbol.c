@@ -1945,6 +1945,21 @@ static void link_declaration(struct symbol *sym)
 				return;
 			}
 		}
+		/*
+		 * The preamble is parsed before the first file scope is
+		 * created. Hence, a static declaration from the preamble is
+		 * not in the scope of a file_scope declaration in this
+		 * translation unit although the latter may redeclare the former.
+		 */
+		if (sym->namespace == NS_SYMBOL && sym->scope == file_scope &&
+		    (sym->ctype.modifiers & MOD_TOPLEVEL) &&
+		    !next->enum_member && in_preamble(next) &&
+		    (next->ctype.modifiers & (MOD_TOPLEVEL | MOD_STATIC)) ==
+		    (MOD_TOPLEVEL | MOD_STATIC)) {
+			sym->same_symbol = next;
+			inherit_declaration(sym, next);
+			return;
+		}
 		if (next->enum_member ||
 		    !(next->ctype.modifiers & (MOD_TOPLEVEL | MOD_EXTERN)))
 			shadowed = true;
@@ -2002,7 +2017,7 @@ static void inherit_static(struct symbol *sym)
 			continue;
 		if (prev->namespace != NS_SYMBOL || prev->enum_member)
 			return;
-		if (prev->scope != file_scope)
+		if (prev->scope != file_scope && !in_preamble(prev))
 			return;
 
 		sym->ctype.modifiers |= prev->ctype.modifiers & MOD_STATIC;
