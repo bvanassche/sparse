@@ -1276,13 +1276,36 @@ static bool is_emitted_compound_literal(struct symbol *sym,
 	return eval_scalar_init_val(sym->initializer, &ll, &v_hi, 0);
 }
 
-/*
- * Warn if the static initializer @expr takes the address of a static compound
- * literal that is_emitted_compound_literal() rejects, e.g. because it has a
- * floating-point type, instead of silently not emitting it.
- */
-static void warn_compound_literal_init(struct expression *expr)
+static bool expr_has_label(struct expression *expr, int depth)
 {
+	if (!expr || depth > 64)
+		return false;
+	switch (expr->type) {
+	case EXPR_LABEL:
+		return true;
+	case EXPR_CAST:
+	case EXPR_FORCE_CAST:
+	case EXPR_IMPLIED_CAST:
+		return expr_has_label(expr->cast_expression, depth + 1);
+	case EXPR_PREOP:
+		return expr_has_label(expr->unop, depth + 1);
+	case EXPR_BINOP:
+		return expr_has_label(expr->left, depth + 1) ||
+		       expr_has_label(expr->right, depth + 1);
+	default:
+		return false;
+	}
+}
+
+/*
+ * Warn if the static initializer @expr cannot be emitted because it references a
+ * compound literal that is_emitted_compound_literal() rejects or an unsupported
+ * label-address expression (e.g. &&l1 - &&l0), instead of failing silently.
+ */
+static void warn_unsupported_static_init(struct expression *expr)
+{
+	struct expression *orig = expr;
+
 	while (expr) {
 		if (expr->type == EXPR_CAST || expr->type == EXPR_FORCE_CAST ||
 		    expr->type == EXPR_IMPLIED_CAST) {
@@ -1302,6 +1325,8 @@ static void warn_compound_literal_init(struct expression *expr)
 	if (expr && expr->type == EXPR_SYMBOL &&
 	    is_compound_literal_sym(expr->symbol))
 		warning(expr->pos, "compound literal initializer not implemented");
+	else if (expr_has_label(orig, 0))
+		warning(orig->pos, "label address initializer not implemented");
 }
 
 static bool is_emitted_global_target(struct symbol *sym,
@@ -1391,6 +1416,12 @@ static bool resolve_global_sym_addr_u(struct expression *expr,
 	}
 	if (!expr)
 		return false;
+	if (expr->type == EXPR_LABEL && expr->label_symbol &&
+	    expr->label_symbol->stmt) {
+		*out_sym = expr->label_symbol;
+		*out_off = 0;
+		return true;
+	}
 	if (expr->type == EXPR_SYMBOL && expr->symbol &&
 	    is_emitted_global_target(expr->symbol, visiting, depth)) {
 		*out_sym = expr->symbol;
@@ -2106,6 +2137,8 @@ static const char *addr_target_label(struct symbol *target)
 {
 	struct symbol_private *tpriv = target->aux;
 
+	if (target->namespace == NS_LABEL)
+		return xasprintf(".LS%p", target);
 	if (tpriv && tpriv->addr && tpriv->addr->sym_label)
 		return xasprintf(".L%d", tpriv->addr->sym_label);
 	return sym_asm_name(target);
@@ -2265,7 +2298,7 @@ static int emit_local_static_scalar(struct symbol *sym)
 			apply_scalar_cast_step(sym, &ll, &v_hi);
 		} else {
 			if (!sym->aux)
-				warn_compound_literal_init(sym->initializer);
+				warn_unsupported_static_init(sym->initializer);
 			return 0;
 		}
 	}
@@ -2577,7 +2610,7 @@ static void array_init_add_bitfield(struct array_init *ai,
 	long long ll = 0;
 
 	if (!eval_scalar_init_val(val, &ll, &hi, 0)) {
-		warn_compound_literal_init(val);
+		warn_unsupported_static_init(val);
 		return;
 	}
 	apply_scalar_cast_step(type, &ll, &hi);
@@ -2871,7 +2904,7 @@ static void array_init_add_value(struct array_init *ai, struct expression *val,
 	    (!allow_addr ||
 	     !resolve_global_sym_addr_sym(ai->sym, val, &span.addr_sym,
 					  &span.addr_off))) {
-		warn_compound_literal_init(val);
+		warn_unsupported_static_init(val);
 		return;
 	}
 	if (stride == bytes) {
@@ -3670,7 +3703,7 @@ reg_reg_move:
 	}
 
 	if (bits > 0 && bits <= 16 &&
-	    (src->type == STOR_LABEL ||
+	    (src->type == STOR_LABEL || src->type == STOR_LABELSYM ||
 	     (src->type == STOR_SYM && (src->flags & STOR_LABEL_VAL)))) {
 		if (dest->type == STOR_REG && dest->reg->name[1] == 'e') {
 			insn("movl", src, dest, comment);
@@ -3711,6 +3744,7 @@ reg_reg_move:
 	if (bits > 0 && bits <= 16 && dest->type == STOR_REG &&
 	    dest->reg->name[1] == 'e' &&
 	    src->type != STOR_VALUE && src->type != STOR_LABEL &&
+	    src->type != STOR_LABELSYM &&
 	    !(src->type == STOR_SYM && (src->flags & STOR_LABEL_VAL))) {
 		opname = is_signed ? "movsx" : "movzx";
 	} else {
@@ -3950,7 +3984,7 @@ static struct storage *emit_compare(struct expression *expr)
 		}
 	}
 	if (right_bits > 0 && right_bits <= 16 &&
-	    (right->type == STOR_LABEL ||
+	    (right->type == STOR_LABEL || right->type == STOR_LABELSYM ||
 	     (right->type == STOR_SYM && (right->flags & STOR_LABEL_VAL)))) {
 		struct storage *rreg = get_reg(get_regclass_bits(right_bits));
 		emit_move(right, rreg, expr->right ? expr->right->ctype : NULL, NULL);
@@ -5215,6 +5249,7 @@ static int needs_local_slot(struct symbol *sym, struct expression *expr,
 	if (!new || is_array)
 		return 0;
 	if ((new->type == STOR_VALUE || new->type == STOR_LABEL ||
+	     new->type == STOR_LABELSYM ||
 	     (new->type == STOR_SYM && (new->flags & STOR_LABEL_VAL))) &&
 	    (sym->ctype.modifiers & (MOD_ASSIGNED | MOD_ADDRESSABLE)))
 		return 1;
@@ -5254,6 +5289,7 @@ static void assign_local_storage(struct symbol_private *priv,
 			/* fall through */
 		case STOR_REG:
 		case STOR_LABEL:
+		case STOR_LABELSYM:
 			emit_move(new, priv->addr, sym, NULL);
 			break;
 		default:
@@ -6149,7 +6185,7 @@ static void x86_symbol(struct symbol *sym)
 				emit_addr_reloc(false, target, off);
 				stor_sym_init(sym);
 			} else {
-				warn_compound_literal_init(sym->initializer);
+				warn_unsupported_static_init(sym->initializer);
 			}
 		} else {
 			struct symbol *def = find_tu_global_def(sym);
@@ -6416,8 +6452,15 @@ static struct storage *x86_statement(struct statement *stmt)
 	case STMT_GOTO:
 		if (stmt->goto_expression) {
 			struct storage *val = x86_expression(stmt->goto_expression);
-			if (val)
-				printf("\tgoto *v%d\n", val->pseudo);
+			if (val) {
+				char s[64];
+
+				emit_move(val, REG_EAX, &ptr_ctype, NULL);
+				snprintf(s, sizeof(s), "\tjmp\t*%s\n",
+					 REG_EAX->reg->name);
+				push_text_atom(current_func, s);
+				clear_reg_cache(REG_EAX->reg);
+			}
 		} else if (stmt->goto_label && stmt->goto_label->ident &&
 			   !strcmp("break", show_ident(stmt->goto_label->ident))) {
 			if (current_func->loop_stack) {
@@ -7239,11 +7282,8 @@ static struct storage *x86_assignment(struct expression *expr)
 		/* fall through */
 	case STOR_REG:
 	case STOR_LABEL:
-		emit_move(val, addr, expr->left->ctype, NULL);
-		break;
-
 	case STOR_LABELSYM:
-		assert(0);
+		emit_move(val, addr, expr->left->ctype, NULL);
 		break;
 	}
 	return val;
@@ -7316,9 +7356,13 @@ static void x86_symbol_init(struct symbol *sym)
 
 static struct storage *x86_label_expr(struct expression *expr)
 {
-	struct storage *new = stack_alloc(4);
-	printf("\tmovi.%d\t\tv%d,.L%p\n", bits_in_pointer, new->pseudo, expr->label_symbol);
-	return new;
+	struct storage *stor = new_labelsym(expr->label_symbol);
+
+	if (stor) {
+		stor->flags |= STOR_LABEL_VAL;
+		stor->ctype = &ptr_ctype;
+	}
+	return stor;
 }
 
 static struct storage *x86_statement_expr(struct expression *expr)
@@ -7930,6 +7974,7 @@ static void emit_init_store(struct storage *dst, struct storage *val,
 		/* fall through */
 	case STOR_REG:
 	case STOR_LABEL:
+	case STOR_LABELSYM:
 		emit_move(val, dst, ctype, NULL);
 		break;
 	default:
