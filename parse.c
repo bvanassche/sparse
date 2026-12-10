@@ -3236,6 +3236,7 @@ static struct token *declaration_list(struct token *token, struct symbol_list **
 	struct ctype saved;
 	struct symbol_list *saved_type_accessed;
 	unsigned long mod, saved_f_modifiers;
+	struct symbol_op *saved_mode;
 	unsigned int saved_explicit_alignment, saved_td_align;
 	unsigned char saved_packed;
 	unsigned int ctx_exprs = context_dependent_exprs;
@@ -3253,6 +3254,7 @@ static struct token *declaration_list(struct token *token, struct symbol_list **
 	saved_explicit_alignment = ctx.explicit_alignment;
 	saved_td_align = ctx.typedef_alignment;
 	saved_f_modifiers = ctx.f_modifiers;
+	saved_mode = ctx.mode;
 	for (;;) {
 		struct symbol *decl = alloc_symbol(token->pos, SYM_NODE);
 		ctx.cleanup = NULL;
@@ -3261,6 +3263,7 @@ static struct token *declaration_list(struct token *token, struct symbol_list **
 		ctx.explicit_alignment = saved_explicit_alignment;
 		ctx.typedef_alignment = saved_td_align;
 		ctx.f_modifiers = saved_f_modifiers;
+		ctx.mode = saved_mode;
 		ctx.type_accessed_syms = saved_type_accessed;
 		ctx.ident = &decl->ident;
 
@@ -5041,6 +5044,7 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 	struct expression *saved_cleanup;
 	struct symbol *base_type;
 	unsigned long mod, saved_f_modifiers;
+	struct symbol_op *saved_mode;
 	unsigned int saved_explicit_alignment, saved_td_align;
 	unsigned char saved_packed;
 	int is_typedef;
@@ -5086,6 +5090,7 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 	saved_explicit_alignment = ctx.explicit_alignment;
 	saved_td_align = ctx.typedef_alignment;
 	saved_f_modifiers = ctx.f_modifiers;
+	saved_mode = ctx.mode;
 	saved = ctx.ctype;
 	saved_type_accessed = ctx.type_accessed_syms;
 	saved_cleanup = ctx.cleanup;
@@ -5399,6 +5404,7 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 		ctx.explicit_alignment = saved_explicit_alignment;
 		ctx.typedef_alignment = saved_td_align;
 		ctx.f_modifiers = saved_f_modifiers;
+		ctx.mode = saved_mode;
 		ctx.ctype = saved;
 		ctx.type_accessed_syms = saved_type_accessed;
 		ctx.cleanup = saved_cleanup;
