@@ -922,52 +922,103 @@ static int expand_addressof(struct expression *expr)
 
 ///
 // lookup the type of a struct's memeber at the requested offset
-static struct symbol *find_member(struct symbol *sym, int offset)
+static bool is_default_type_match(struct symbol *ent, struct symbol *target)
 {
-	struct ptr_list *head, *list;
+	if (!ent || !target || ent->bit_size != target->bit_size ||
+	    effective_int_width(ent) != effective_int_width(target))
+		return false;
+	if (is_bitfield_type(ent) || is_bitfield_type(target))
+		return false;
+	return (is_integral_type(ent) && is_integral_type(target)) ||
+	       (is_float_type(ent) && is_float_type(target));
+}
 
-	head = (struct ptr_list *) sym->symbol_list;
-	list = head;
-	if (!head)
+///
+// lookup a member or element type matching @target at @offset inside @sym
+static struct symbol *find_default_type(struct symbol *sym, int offset,
+					struct symbol *target)
+{
+	while (sym && sym->type == SYM_NODE)
+		sym = sym->ctype.base_type;
+	if (!sym || !target || offset < 0 || sym->bit_size <= 0 ||
+	    target->bit_size <= 0)
 		return NULL;
-	do {
-		int nr = list->nr;
-		int i;
-		for (i = 0; i < nr; i++) {
-			struct symbol *ent = (struct symbol *) list->list[i];
+	if ((unsigned long long)offset * bits_in_char + target->bit_size >
+	    (unsigned long long)sym->bit_size)
+		return NULL;
+
+	switch (sym->type) {
+	case SYM_STRUCT: {
+		struct symbol *ent;
+
+		FOR_EACH_PTR(sym->symbol_list, ent) {
 			int curr = ent->offset;
-			if (curr == offset)
-				return ent;
+
 			if (curr > offset)
 				return NULL;
-		}
-	} while ((list = list->next) != head);
-	return NULL;
+			if (ent->bit_size <= 0)
+				continue;
+			if (curr == offset && is_default_type_match(ent, target))
+				return ent;
+			if (curr <= offset &&
+			    (unsigned long long)(offset - curr) * bits_in_char +
+			    target->bit_size <= (unsigned long long)ent->bit_size) {
+				struct symbol *sub = find_default_type(
+					ent, offset - curr, target);
+				if (sub)
+					return sub;
+			}
+		} END_FOR_EACH_PTR(ent);
+		return NULL;
+	}
+	case SYM_UNION: {
+		struct symbol *ent;
+
+		FOR_EACH_PTR(sym->symbol_list, ent) {
+			struct symbol *sub;
+
+			if (ent->bit_size <= 0)
+				continue;
+			if (offset == 0 && is_default_type_match(ent, target))
+				return ent;
+			sub = find_default_type(ent, offset, target);
+			if (sub)
+				return sub;
+		} END_FOR_EACH_PTR(ent);
+		return NULL;
+	}
+	case SYM_ARRAY: {
+		struct symbol *elem = sym->ctype.base_type;
+		int elem_bytes;
+
+		if (!elem || elem->bit_size <= 0)
+			return NULL;
+		elem_bytes = bits_to_bytes(elem->bit_size);
+		if (elem_bytes <= 0)
+			return NULL;
+		if (offset % elem_bytes == 0 &&
+		    is_default_type_match(elem, target))
+			return elem;
+		return find_default_type(elem, offset % elem_bytes, target);
+	}
+	default:
+		if (offset == 0 && is_default_type_match(sym, target))
+			return sym;
+		return NULL;
+	}
 }
 
 ///
 // lookup a suitable default initializer value at the requested offset
-static struct expression *default_initializer(struct symbol *sym, int offset)
+static struct expression *default_initializer(struct symbol *sym, int offset,
+					      struct symbol *target)
 {
 	static struct expression value;
 	struct symbol *type;
 
-redo:
-	switch (sym->type) {
-	case SYM_NODE:
-		sym = sym->ctype.base_type;
-		goto redo;
-	case SYM_STRUCT:
-		type = find_member(sym, offset);
-		if (!type)
-			return NULL;
-		break;
-	case SYM_ARRAY:
-		type = sym->ctype.base_type;
-		break;
-	default:
+	type = find_default_type(sym, offset, target);
+	if (!type)
 		return NULL;
-	}
 
 	if (is_integral_type(type))
 		value.type = EXPR_VALUE;
@@ -979,6 +1030,7 @@ redo:
 	value.ctype = type;
 	return &value;
 }
+
 
 static struct expression *lookup_initializer_offset(struct expression *value, unsigned int offset, bool recurse)
 {
@@ -1035,7 +1087,8 @@ static struct expression *lookup_initializer_offset(struct expression *value, un
  *
  * Return NULL if no such value can be found or statically trusted.
  */
-static struct expression *constant_symbol_value(struct symbol *sym, int offset)
+static struct expression *constant_symbol_value(struct symbol *sym, int offset,
+						struct symbol *target_type)
 {
 	struct expression *value;
 
@@ -1060,7 +1113,7 @@ static struct expression *constant_symbol_value(struct symbol *sym, int offset)
 	    value->unop && value->unop->type == EXPR_SYMBOL &&
 	    (value->unop->symbol->ctype.modifiers & MOD_CONSTEXPR)) {
 		sym->expanding = 1;
-		value = constant_symbol_value(value->unop->symbol, offset);
+		value = constant_symbol_value(value->unop->symbol, offset, target_type);
 		sym->expanding = 0;
 		return value;
 	}
@@ -1068,7 +1121,7 @@ static struct expression *constant_symbol_value(struct symbol *sym, int offset)
 		bool recurse = (sym->ctype.modifiers & (MOD_CONST | MOD_CONSTEXPR)) != 0;
 		value = lookup_initializer_offset(value, offset, recurse);
 		if (!value)
-			value = default_initializer(sym, offset);
+			value = default_initializer(sym, offset, target_type);
 	}
 	return value;
 }
@@ -1108,7 +1161,7 @@ static int expand_dereference(struct expression *expr)
 	if (unop->type == EXPR_SYMBOL) {
 		struct symbol *sym = unop->symbol;
 		struct symbol *ctype = expr->ctype;
-		struct expression *value = constant_symbol_value(sym, offset);
+		struct expression *value = constant_symbol_value(sym, offset, ctype);
 
 		/* Const symbol with a constant initializer? */
 		if (value && value->ctype) {
