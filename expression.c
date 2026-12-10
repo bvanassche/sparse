@@ -531,6 +531,37 @@ static const char *strip_digit_separators(const char *str)
 	return buf;
 }
 
+/*
+ * Convert the floating-point literal @str (without digit separators) to the
+ * type selected by its suffix and store its value in @val. Parse float and
+ * double literals with strtof() and strtod() instead of narrowing the
+ * string_to_ld() result, since rounding first to long double and then to
+ * float or double can round to the wrong neighbor. Return NULL if @str is
+ * not a valid floating-point literal.
+ */
+static struct symbol *string_to_fvalue(const char *str, long double *val)
+{
+	char *end;
+	long double ld = string_to_ld(str, &end);
+
+	if (end == str || (*end && end[1]))
+		return NULL;
+
+	switch (*end) {
+	case 'f': case 'F':
+		*val = strtof(str, NULL);
+		return &float_ctype;
+	case 'l': case 'L':
+		*val = ld;
+		return &ldouble_ctype;
+	case '\0':
+		*val = strtod(str, NULL);
+		return &double_ctype;
+	default:
+		return NULL;
+	}
+}
+
 static void get_number_value(struct expression *expr, struct token *token)
 {
 	const char *str = token->number;
@@ -706,20 +737,8 @@ Eoverflow:
 			show_token(token));
 	return;
 Float:
-	expr->fvalue = string_to_ld(str, &end);
-	if (str == end)
-		goto Enoint;
-
-	if (*end && end[1])
-		goto Enoint;
-
-	if (*end == 'f' || *end == 'F')
-		expr->ctype = &float_ctype;
-	else if (*end == 'l' || *end == 'L')
-		expr->ctype = &ldouble_ctype;
-	else if (!*end)
-		expr->ctype = &double_ctype;
-	else
+	expr->ctype = string_to_fvalue(str, &expr->fvalue);
+	if (!expr->ctype)
 		goto Enoint;
 
 	expr->flags = CEF_SET_FLOAT;
