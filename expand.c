@@ -862,7 +862,8 @@ static int simplify_ibm_dd_binop(struct expression *expr)
 static int simplify_float_binop(struct expression *expr)
 {
 	struct expression *left = expr->left, *right = expr->right;
-	int rank = expr->ctype->rank;
+	/* Dispatch on the format: _Float32x has the rank of float. */
+	int size = expr->ctype->bit_size;
 	long double l, r, res;
 
 	if (left->type != EXPR_FVALUE || right->type != EXPR_FVALUE)
@@ -878,7 +879,7 @@ static int simplify_float_binop(struct expression *expr)
 	l = left->fvalue;
 	r = right->fvalue;
 
-	if (rank > 0) {
+	if (size != 32 && size != 64) {
 		switch (expr->op) {
 		case '+':	res = l + r; break;
 		case '-':	res = l - r; break;
@@ -887,7 +888,7 @@ static int simplify_float_binop(struct expression *expr)
 				res = l / r; break;
 		default: return 0;
 		}
-	} else if (rank == 0) {
+	} else if (size == 64) {
 		switch (expr->op) {
 		case '+':	res = (double) l + (double) r; break;
 		case '-':	res = (double) l - (double) r; break;
