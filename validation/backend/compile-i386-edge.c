@@ -572,6 +572,5 @@ int cmp_neg_bi(void)
  * check-error-start
 backend/compile-i386-edge.c:55:27: warning: floating point support is not implemented
 backend/compile-i386-edge.c:61:16: warning: floating point support is not implemented
-backend/compile-i386-edge.c:81:38: warning: nested array initializer not implemented
  * check-error-end
  */

@@ -2056,6 +2056,9 @@ struct array_span {
 	struct expression *expr;
 	struct symbol *addr_sym;
 	long long addr_off;
+	/* type and size of the scalar elements of this span */
+	struct symbol *type;
+	unsigned int bytes;
 	/* string literal initializing a row of characters at str_base */
 	struct string *str;
 	unsigned int str_base;
@@ -2147,6 +2150,7 @@ struct array_init {
 	struct array_span *spans;
 	unsigned int nr;
 	unsigned int cap;
+	struct symbol *elem_type;
 	unsigned int elem_bytes;
 	unsigned int total_bytes;
 	bool allow_addr;
@@ -2176,14 +2180,21 @@ static struct string *array_init_string(struct expression *expr)
  * Add the spans for the initializer value @val of @cnt elements of type @type
  * that are @stride bytes apart and that start at byte offset @lo. Recurse
  * into nested designators, which expand_pos_expression() keeps for
- * designated ranges of rows such as '[0 ... 1][2] = 5', and let a string
- * literal initialize a whole row of characters.
+ * designated ranges of rows such as '[0 ... 1][2] = 5', and into nested
+ * initializer lists, and let a string literal initialize a whole row of
+ * characters. The entries of a nested initializer list carry offsets relative
+ * to @lo: expand_pos_expression() has shifted the entries of flattened lists
+ * and the entries of a list below a repeated designator are relative to the
+ * designated sub-object.
  */
 static void array_init_add_value(struct array_init *ai, struct expression *val,
 				 struct symbol *type, unsigned int lo,
 				 unsigned int cnt, unsigned int stride)
 {
 	struct array_span span = { .expr = val };
+	struct symbol *leaf = ai->elem_type;
+	unsigned int bytes = ai->elem_bytes;
+	bool allow_addr = ai->allow_addr;
 	unsigned int i;
 
 	if (!val)
@@ -2191,10 +2202,6 @@ static void array_init_add_value(struct array_init *ai, struct expression *val,
 	if (val->type == EXPR_POS) {
 		struct expression *sub = val->init_expr;
 
-		if (sub && sub->type == EXPR_INITIALIZER) {
-			warning(sub->pos, "nested array initializer not implemented");
-			return;
-		}
 		for (i = 0; i < cnt; i++)
 			array_init_add_value(ai, sub, val->ctype,
 					     lo + i * stride + val->init_offset,
@@ -2204,7 +2211,14 @@ static void array_init_add_value(struct array_init *ai, struct expression *val,
 		return;
 	}
 	if (val->type == EXPR_INITIALIZER) {
-		warning(val->pos, "nested array initializer not implemented");
+		struct expression *entry;
+
+		for (i = 0; i < cnt; i++) {
+			FOR_EACH_PTR(val->expr_list, entry) {
+				array_init_add_value(ai, entry, NULL,
+						     lo + i * stride, 1, 0);
+			} END_FOR_EACH_PTR(entry);
+		}
 		return;
 	}
 	if (type && is_array_type(type)) {
@@ -2221,20 +2235,44 @@ static void array_init_add_value(struct array_init *ai, struct expression *val,
 		}
 		return;
 	}
+	/*
+	 * The leaves of an array of structures or unions are the members,
+	 * whose type is the type of the designator that selects them.
+	 */
+	if (is_agg_ctype(leaf)) {
+		if (!type || is_agg_ctype(type)) {
+			warning(val->pos,
+				"unsupported structure initializer");
+			return;
+		}
+		if (is_bitfield_type(type)) {
+			warning(val->pos,
+				"bit-field initializer not implemented");
+			return;
+		}
+		if (type->bit_size <= 0)
+			return;
+		leaf = type;
+		bytes = bits_to_bytes(type->bit_size);
+		allow_addr = type->bit_size == bits_in_pointer &&
+			     is_addr_preserving_cast(type);
+	}
+	span.type = leaf;
+	span.bytes = bytes;
 	if (!resolve_scalar_init_expr(val) &&
-	    (!ai->allow_addr ||
+	    (!allow_addr ||
 	     !resolve_global_sym_addr_sym(ai->sym, val, &span.addr_sym,
 					  &span.addr_off)))
 		return;
-	if (stride == ai->elem_bytes) {
+	if (stride == bytes) {
 		span.start = lo;
-		span.end = lo + cnt * ai->elem_bytes;
+		span.end = lo + cnt * bytes;
 		array_init_add(ai, &span);
 		return;
 	}
 	for (i = 0; i < cnt; i++) {
 		span.start = lo + i * stride;
-		span.end = span.start + ai->elem_bytes;
+		span.end = span.start + bytes;
 		array_init_add(ai, &span);
 	}
 }
@@ -2391,6 +2429,7 @@ static void emit_array_data(struct symbol *sym, bool to_post, const char *name)
 			elem_bits = sym->bit_size / nr;
 	}
 	elem_bytes = elem_bits > 0 ? bits_to_bytes(elem_bits) : 0;
+	ai.elem_type = elem_type;
 	ai.elem_bytes = elem_bytes;
 	ai.total_bytes = total_bytes;
 	ai.allow_addr = elem_type &&
@@ -2404,6 +2443,9 @@ static void emit_array_data(struct symbol *sym, bool to_post, const char *name)
 				seq_off = entry->init_offset +
 					  (entry->init_nr ? entry->init_nr : 1) *
 					  array_pos_stride(entry, elem_bytes);
+			} else if (entry->type == EXPR_INITIALIZER) {
+				array_init_add_value(&ai, entry, NULL, 0, 1, 0);
+				seq_off += elem_bytes;
 			} else {
 				array_init_add_value(&ai, entry, elem_type,
 						     seq_off, 1, elem_bytes);
@@ -2436,15 +2478,18 @@ static void emit_array_data(struct symbol *sym, bool to_post, const char *name)
 			cur_off += emit_array_string_span(s, to_post);
 			continue;
 		}
-		for (off = s->start; off + elem_bytes <= s->end;
-		     off += elem_bytes) {
+		for (off = s->start; off + s->bytes <= s->end;
+		     off += s->bytes) {
 			if (s->addr_sym)
 				emit_addr_reloc(to_post, s->addr_sym,
 						s->addr_off);
-			else
+			else if (s->type == elem_type)
 				emit_scalar_to(s->expr, elem_bits,
 					       elem_type, to_post);
-			cur_off += elem_bytes;
+			else
+				emit_scalar_to(s->expr, s->type->bit_size,
+					       s->type, to_post);
+			cur_off += s->bytes;
 		}
 	}
 	free(ai.spans);
