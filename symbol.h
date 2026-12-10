@@ -219,6 +219,7 @@ struct symbol {
 			unsigned int examined_once : 1;
 			unsigned int flex_array_warned : 1;
 			unsigned int array_size_vla : 1;
+			unsigned int vla_sizing : 1;
 			unsigned int reexam_visited : 1;
 			unsigned int expanding : 1;
 			unsigned int init_expanded : 2;

@@ -768,6 +768,14 @@ static struct symbol * examine_array_type(struct symbol *sym)
 		return sym;
 
 	if (array_size) {
+		unsigned int saved_vla_sizing = sym->vla_sizing;
+
+		if (saved_vla_sizing) {
+			bit_size = -1;
+			valid_size = false;
+			goto done_size;
+		}
+		sym->vla_sizing = 1;
 		if (sym->array_size_vla) {
 			bit_size = -1;
 		} else {
@@ -792,7 +800,9 @@ static struct symbol * examine_array_type(struct symbol *sym)
 					valid_size = false;
 			}
 		}
+		sym->vla_sizing = saved_vla_sizing;
 	}
+done_size:
 	if (has_flexible_array(base_type) && Wflexible_array_array &&
 	    !sym->flex_array_warned) {
 		warning(sym->pos, "array of flexible structures");

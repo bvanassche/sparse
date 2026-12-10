@@ -3003,9 +3003,14 @@ static struct symbol *evaluate_sizeof(struct expression *expr)
 	struct symbol *type;
 	int size;
 
-	type = evaluate_type_information(expr);
-	if (!type)
+	if (expr->sizing)
 		return NULL;
+	expr->sizing = 1;
+	type = evaluate_type_information(expr);
+	if (!type) {
+		expr->sizing = 0;
+		return NULL;
+	}
 
 	size = type->bit_size;
 
@@ -3033,17 +3038,24 @@ static struct symbol *evaluate_sizeof(struct expression *expr)
 	if (is_array_type(type) && size < 0) {	// VLA, 1-dimension only
 		struct expression *base, *size;
 		struct symbol *base_type;
+		struct symbol *size_res;
 
 		if (type->type == SYM_NODE)
 			type = type->ctype.base_type;	// strip the SYM_NODE
+		if (!type->array_size || type->vla_sizing ||
+		    type->array_size->sizing)
+			goto error;
 		base_type = get_base_type(type);
 		if (!base_type)
 			goto error;
+		type->vla_sizing = 1;
 		if (base_type->bit_size <= 0) {
 			base = alloc_expression(expr->pos, EXPR_SIZEOF);
 			base->cast_type = base_type;
-			if (!evaluate_sizeof(base))
+			if (!evaluate_sizeof(base)) {
+				type->vla_sizing = 0;
 				goto error;
+			}
 		} else {
 			freeze_or_capture_expr_layout(expr, base_type);
 			base = alloc_expression(expr->pos, EXPR_VALUE);
@@ -3053,16 +3065,21 @@ static struct symbol *evaluate_sizeof(struct expression *expr)
 		size = alloc_expression(expr->pos, EXPR_CAST);
 		size->cast_type = size_t_ctype;
 		size->cast_expression = type->array_size;
-		if (!evaluate_expression(size))
+		size_res = evaluate_expression(size);
+		type->vla_sizing = 0;
+		if (!size_res || !size->cast_expression ||
+		    !valid_type(size->cast_expression->ctype))
 			goto error;
 		expr->left = size;
 		expr->right = base;
 		expr->type = EXPR_BINOP;
 		expr->op = '*';
+		expr->sizing = 0;
 		return expr->ctype = size_t_ctype;
 	}
 
 error:
+	expr->sizing = 0;
 	if ((size < 0) || (size & (bits_in_char - 1)))
 		expression_error(expr, "cannot size expression");
 

@@ -171,6 +171,7 @@ struct expression {
 	unsigned value_neg:1;
 	unsigned init_sorted:1;
 	unsigned init_unsorted:1;
+	unsigned sizing:1;
 	int op;
 	struct position pos;
 	struct symbol *ctype;
