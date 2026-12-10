@@ -44,6 +44,7 @@ LIB_OBJS += expand.o
 LIB_OBJS += expression.o
 LIB_OBJS += flow.o
 LIB_OBJS += flowgraph.o
+LIB_OBJS += ieee754.o
 LIB_OBJS += inline.o
 LIB_OBJS += ir.o
 LIB_OBJS += lib.o
@@ -251,7 +252,7 @@ ldflags += $($(@)-ldflags) $(LDFLAGS)
 ldlibs  += $($(@)-ldlibs)  $(LDLIBS)
 $(PROGRAMS): % : %.o $(LIBS)
 	@echo "  LD      $@"
-	$(Q)$(LD) $(ldflags) $^ $(ldlibs) -o $@
+	$(Q)$(LD) $(ldflags) $(filter %.o,$^) $(filter-out %.o,$^) $(ldlibs) -o $@
 
 libsparse.a: $(LIB_OBJS)
 	@echo "  AR      $@"
