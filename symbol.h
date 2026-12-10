@@ -256,6 +256,7 @@ struct symbol {
 			struct statement *inline_stmt;
 			struct symbol_list *inline_symbol_list;
 			struct expression *initializer;
+			struct expression *probe_initializer;
 			struct symbol *typeof_target;
 			struct expression *cleanup;
 			struct range range;

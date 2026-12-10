@@ -4456,6 +4456,7 @@ static struct symbol *probe_clone_type(struct probe_sym_map *map,
 	copy->examined = 0;
 	copy->evaluated = 0;
 	copy->init_expanded = 0;
+	copy->probe_initializer = NULL;
 	copy->array_size_vla = 0;
 	copy->array_size_probed = 0;
 	copy->array_size_probed_error = 0;
@@ -4506,6 +4507,7 @@ static struct symbol *probe_clone_outer_sym(struct probe_sym_map *map,
 		copy->evaluated = 0;
 		copy->init_expanded = 0;
 	}
+	copy->probe_initializer = NULL;
 	probe_sym_map_add(map, orig, copy);
 	copy->ctype.base_type = probe_clone_type(map, orig->ctype.base_type,
 						 depth + 1);
@@ -4535,6 +4537,7 @@ static struct symbol *probe_clone_sym(struct probe_sym_map *map,
 		copy->evaluated = 0;
 		copy->init_expanded = 0;
 	}
+	copy->probe_initializer = NULL;
 	copy->vla_freezes = NULL;
 	probe_sym_map_add(map, orig, copy);
 	if (type_needs_probe_clone(orig->ctype.base_type, 0)) {
@@ -6246,6 +6249,7 @@ static struct symbol *evaluate_symbol(struct symbol *sym)
 			refreeze_uneval_expr(sym->initializer, 0);
 		sym->expanding = saved_expanding;
 		sym->init_expanded = 0;
+		sym->probe_initializer = NULL;
 		if (mark_underspec)
 			sym->underspecified = 0;
 	}

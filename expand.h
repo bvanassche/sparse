@@ -33,5 +33,6 @@
 
 struct expression;
 void expand_constexpr_initializer(struct expression *expr);
+int expand_expression_cost_conservative(struct expression *expr);
 
 #endif

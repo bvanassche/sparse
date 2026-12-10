@@ -55,6 +55,7 @@ static int expand_statement(struct statement *);
 // This allows testing some characteristics of the expression
 // without creating any side-effects (e.g.: is_zero_constant()).
 static int conservative;
+static int silent_override;
 
 static int expand_symbol_initializer(struct symbol *sym)
 {
@@ -1785,7 +1786,26 @@ static struct expression *constant_symbol_value(struct symbol *sym, int offset,
 	value = sym->initializer;
 	if (!value)
 		return NULL;
-	expand_symbol_initializer(sym);
+	if (conservative && sym->init_expanded < 2) {
+		if (!sym->probe_initializer) {
+			const int saved_override = silent_override;
+			struct expression *probe = clone_probe_expr(value);
+
+			if (!probe)
+				return NULL;
+			sym->expanding = 1;
+			silent_override = 1;
+			suppress_warnings++;
+			expand_expression(probe);
+			suppress_warnings--;
+			silent_override = saved_override;
+			sym->expanding = 0;
+			sym->probe_initializer = probe;
+		}
+		value = sym->probe_initializer;
+	} else {
+		expand_symbol_initializer(sym);
+	}
 	if (value->type == EXPR_PREOP && value->op == '*' &&
 	    value->unop && value->unop->type == EXPR_SYMBOL &&
 	    (value->unop->symbol->ctype.modifiers & MOD_CONSTEXPR)) {
@@ -2565,11 +2585,28 @@ static bool has_nested_union_switch(struct expression *init)
 	return switched;
 }
 
+static void init_entry_bounds(const struct expression *e,
+			      unsigned long *start, unsigned long *end)
+{
+	if (e->type == EXPR_INITIALIZER) {
+		unsigned long off = bytes_to_bits(e->init_base_offset);
+		unsigned long sz = (e->ctype && e->ctype->bit_size > 0) ?
+				   e->ctype->bit_size : 0;
+
+		*start = off;
+		*end = off + sz;
+		return;
+	}
+	*start = bit_offset(e);
+	*end = *start + bit_range(e);
+}
+
 static void sort_and_verify_initializer(struct expression *init)
 {
 	int n = ptr_list_size((struct ptr_list *)init->expr_list);
 	unsigned long whole = init->ctype ? init->ctype->bit_size : 0;
 	unsigned long max = 0, max_warn = 0;
+	bool already_sorted = init->init_sorted != 0;
 	bool ordered = true, has_overlap = false, warned = false;
 	bool multi_union_member = false;
 	struct expression *a = NULL, *e;
@@ -2578,25 +2615,27 @@ static void sort_and_verify_initializer(struct expression *init)
 
 	if (n <= 1)
 		return;
+	if (already_sorted && (silent_override || !Woverride_init))
+		return;
 
-	multi_union_member = has_nested_union_switch(init);
+	if (!already_sorted)
+		multi_union_member = has_nested_union_switch(init);
 
 	FOR_EACH_PTR(init->expr_list, e) {
 		unsigned long off, end;
 
 		if (!e->ctype || e->ctype->bit_size <= 0)
 			continue;
-		off = bit_offset(e);
+		init_entry_bounds(e, &off, &end);
 		if (off < max) {
 			ordered = false;
 			break;
 		}
-		end = off + bit_range(e);
 		if (end > max)
 			max = end;
 	} END_FOR_EACH_PTR(e);
 	if (ordered) {
-		if (multi_union_member)
+		if (!already_sorted && multi_union_member)
 			init->init_unsorted = 1;
 		return;
 	}
@@ -2606,11 +2645,12 @@ static void sort_and_verify_initializer(struct expression *init)
 		return;
 
 	FOR_EACH_PTR(init->expr_list, e) {
-		unsigned long off = bit_offset(e);
+		unsigned long off, end;
 
+		init_entry_bounds(e, &off, &end);
 		arr[i].expr = e;
 		arr[i].start = off;
-		arr[i].end = off + bit_range(e);
+		arr[i].end = end;
 		arr[i].idx = i;
 		i++;
 	} END_FOR_EACH_PTR(e);
@@ -2631,7 +2671,8 @@ static void sort_and_verify_initializer(struct expression *init)
 		if (end > max)
 			max = end;
 
-		if (!Woverride_init || (warned && !Woverride_init_all))
+		if (silent_override || !Woverride_init ||
+		    (warned && !Woverride_init_all))
 			continue;
 		if (a && off < max_warn) {
 			warning(a->pos, "Initializer entry defined twice");
@@ -2654,13 +2695,15 @@ static void sort_and_verify_initializer(struct expression *init)
 		}
 	}
 
-	if (has_overlap || multi_union_member) {
-		init->init_unsorted = 1;
-	} else if (!init->init_unsorted) {
-		i = 0;
-		FOR_EACH_PTR(init->expr_list, e) {
-			REPLACE_CURRENT_PTR(e, arr[i++].expr);
-		} END_FOR_EACH_PTR(e);
+	if (!already_sorted) {
+		if (has_overlap || multi_union_member) {
+			init->init_unsorted = 1;
+		} else if (!init->init_unsorted) {
+			i = 0;
+			FOR_EACH_PTR(init->expr_list, e) {
+				REPLACE_CURRENT_PTR(e, arr[i++].expr);
+			} END_FOR_EACH_PTR(e);
+		}
 	}
 
 	free(arr);
@@ -2845,9 +2888,12 @@ static int expand_expression(struct expression *expr)
 		return 0;
 
 	case EXPR_INITIALIZER:
-		if (!expr->init_sorted) {
+		if (!expr->init_sorted ||
+		    (!silent_override && !expr->init_override_checked)) {
 			sort_and_verify_initializer(expr);
 			expr->init_sorted = 1;
+			if (!silent_override)
+				expr->init_override_checked = 1;
 		}
 		return expand_expression_list(expr->expr_list);
 
@@ -3152,10 +3198,13 @@ long long get_expression_value_silent(struct expression *expr)
 long long get_expression_value_conservative(struct expression *expr)
 {
 	const int saved = conservative;
+	const int saved_override = silent_override;
 	long long value;
 
 	conservative = 1;
+	silent_override = 1;
 	value = __get_expression_value(expr, 2);
+	silent_override = saved_override;
 	conservative = saved;
 	return value;
 }
@@ -3205,4 +3254,18 @@ void expand_constexpr_initializer(struct expression *expr)
 	conservative = 1;
 	expand_expression(expr);
 	conservative = saved;
+}
+
+int expand_expression_cost_conservative(struct expression *expr)
+{
+	const int saved = conservative;
+	const int saved_override = silent_override;
+	int cost;
+
+	conservative = 1;
+	silent_override = 1;
+	cost = expand_expression(expr);
+	conservative = saved;
+	silent_override = saved_override;
+	return cost;
 }
