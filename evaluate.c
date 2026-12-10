@@ -6705,7 +6705,8 @@ static bool check_constexpr_vm_type(struct symbol *type)
 	return false;
 }
 
-static bool has_invalid_constexpr_qualifiers(struct symbol *type)
+static bool has_invalid_constexpr_qualifiers(struct symbol *type,
+					const struct sym_visit_frame *active)
 {
 	while (type) {
 		if (type->ctype.modifiers &
@@ -6718,9 +6719,16 @@ static bool has_invalid_constexpr_qualifiers(struct symbol *type)
 			continue;
 		case SYM_STRUCT:
 		case SYM_UNION: {
+			struct sym_visit_frame frame;
 			struct symbol *m;
+
+			/* Do not recurse forever into cyclic types. */
+			if (sym_visit_active(active, type))
+				return false;
+			frame.sym = type;
+			frame.prev = active;
 			FOR_EACH_PTR(type->symbol_list, m) {
-				if (has_invalid_constexpr_qualifiers(m))
+				if (has_invalid_constexpr_qualifiers(m, &frame))
 					return true;
 			} END_FOR_EACH_PTR(m);
 			return false;
@@ -7101,7 +7109,7 @@ static struct symbol *evaluate_symbol(struct symbol *sym)
 				sym->pos,
 				"constexpr variable '%s' cannot have variably modified type",
 				show_ident(sym->ident));
-		if (has_invalid_constexpr_qualifiers(sym))
+		if (has_invalid_constexpr_qualifiers(sym, NULL))
 			sparse_error(
 				sym->pos,
 				"constexpr variable '%s' cannot have volatile, atomic, or restrict type",
