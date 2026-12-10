@@ -57,6 +57,9 @@ static void collect_expr_local_symbols(struct expression *expr,
 static bool copy_allow_unreplaced;
 static struct scope *current_copy_fn_scope;
 static struct symbol_list *current_copied_types;
+static unsigned int static_cl_tu_gen;
+static struct symbol_list *static_cl_orig;
+static struct symbol_list *static_cl_clone;
 static void set_replace(struct symbol *old, struct symbol *new);
 static struct symbol *create_copy_symbol(struct symbol *orig);
 static void unset_replace_list(struct symbol_list *list);
@@ -145,6 +148,8 @@ static struct symbol_list *copy_vla_freezes(struct symbol_list *src)
 		} else {
 			c = alloc_symbol(sym->pos, sym->type);
 			clone_symbol_fields(c, sym);
+			c->type_accessed_syms =
+				dup_symbol_list(sym->type_accessed_syms);
 			c->ctype.base_type = copy_type(sym->ctype.base_type);
 		}
 		add_symbol(&dst, c);
@@ -557,6 +562,15 @@ static void pin_unreplaced_in_expr(struct expression *expr, int depth,
 				       pin_visited);
 		break;
 	case EXPR_CAST:
+		if (expr->cast_expression &&
+		    expr->cast_expression->type == EXPR_INITIALIZER &&
+		    expr->cast_type &&
+		    (expr->cast_type->ctype.modifiers & (MOD_STATIC | MOD_TLS))) {
+			pin_local_tags(expr->cast_type, 0, pin_visited);
+			pin_local_tags_expr(expr->cast_expression, 0, pin_visited);
+			break;
+		}
+		/* fall through */
 	case EXPR_FORCE_CAST:
 	case EXPR_IMPLIED_CAST:
 	case EXPR_SIZEOF:
@@ -1099,6 +1113,83 @@ static struct symbol_list *copy_symbol_list(struct symbol_list *src)
 	return dst;
 }
 
+static struct symbol *tu_shared_static_cl(struct symbol *orig)
+{
+	struct symbol *s, *c;
+	int idx = 0, cur = 0;
+
+	if (!in_preamble(orig) || !input_stream_tu_gen)
+		return orig;
+
+	if (static_cl_tu_gen != input_stream_tu_gen) {
+		free_ptr_list(&static_cl_orig);
+		free_ptr_list(&static_cl_clone);
+		static_cl_tu_gen = input_stream_tu_gen;
+	}
+
+	FOR_EACH_PTR(static_cl_orig, s) {
+		if (s == orig) {
+			FOR_EACH_PTR(static_cl_clone, c) {
+				if (cur++ == idx)
+					return c;
+			} END_FOR_EACH_PTR(c);
+		}
+		idx++;
+	} END_FOR_EACH_PTR(s);
+
+	{
+		struct symbol *sym = copy_type(orig);
+		struct symbol *clone = alloc_symbol(sym->pos, sym->type);
+
+		clone_symbol_fields(clone, sym);
+		clone->type_accessed_syms =
+			dup_symbol_list(sym->type_accessed_syms);
+		clone->vla_freezes = copy_vla_freezes(sym->vla_freezes);
+		clone->evaluated = 0;
+		clone->uneval_decl = 0;
+		clone->examined = 0;
+		clone->examined_once = 0;
+		clone->needs_reexam = 0;
+		clone->layout_frozen = 0;
+		clone->bit_size = 0;
+		clone->initializer = NULL;
+		clone->ctype.alignment = orig->packed ?
+					 (orig->explicit_alignment ? : 1) :
+					 (orig->explicit_alignment > orig->typedef_alignment ?
+					  orig->explicit_alignment : orig->typedef_alignment);
+		add_symbol(&static_cl_orig, orig);
+		add_symbol(&static_cl_clone, clone);
+		return clone;
+	}
+}
+
+/*
+ * If @sym is a static compound literal in the -include preamble for which
+ * tu_shared_static_cl() made a copy for the current translation unit, return
+ * that copy. If @sym is such a copy, return the compound literal it has been
+ * copied from. Otherwise return NULL.
+ */
+struct symbol *tu_static_cl_partner(struct symbol *sym)
+{
+	struct symbol *s;
+	unsigned int idx = 0;
+
+	if (!sym || static_cl_tu_gen != input_stream_tu_gen)
+		return NULL;
+	FOR_EACH_PTR(static_cl_orig, s) {
+		if (s == sym)
+			return ptr_list_nth(static_cl_clone, idx);
+		idx++;
+	} END_FOR_EACH_PTR(s);
+	idx = 0;
+	FOR_EACH_PTR(static_cl_clone, s) {
+		if (s == sym)
+			return ptr_list_nth(static_cl_orig, idx);
+		idx++;
+	} END_FOR_EACH_PTR(s);
+	return NULL;
+}
+
 static struct symbol *find_cloned_union_member(struct symbol *orig_union,
 					       struct symbol *new_union,
 					       struct symbol *orig_member)
@@ -1141,6 +1232,7 @@ copy_init_union_steps(const struct init_union_step *steps)
 	}
 	return head;
 }
+
 static struct expression * copy_expression(struct expression *expr)
 {
 	if (!expr)
@@ -1162,6 +1254,27 @@ static struct expression * copy_expression(struct expression *expr)
 			add_symbol(&current_copied_types, sym);
 			sym->ctype.base_type = copy_type(orig->ctype.base_type);
 			sym->initializer = copy_expression(orig->initializer);
+		} else if (orig && !orig->ident && orig->initializer &&
+			   (orig->ctype.modifiers & (MOD_STATIC | MOD_TLS))) {
+			sym = tu_shared_static_cl(orig);
+			if (sym != orig && !sym->initializer) {
+				struct expression *src = orig->raw_initializer ?
+					orig->raw_initializer : orig->initializer;
+
+				sym->initializer = copy_expression(src);
+				if (orig->raw_initializer) {
+					sym->raw_initializer = clone_probe_expr(
+						sym->initializer);
+					if (unevaluated_expr_depth)
+						sym->uneval_decl = 1;
+					evaluate_symbol(sym);
+				} else if (orig->evaluated) {
+					sym->evaluated = 1;
+					sym->examined = orig->examined;
+					sym->bit_size = orig->bit_size;
+					sym->ctype.alignment = orig->ctype.alignment;
+				}
+			}
 		} else {
 			sym = copy_symbol(expr->pos, orig);
 		}
@@ -1189,9 +1302,15 @@ static struct expression * copy_expression(struct expression *expr)
 		struct expression *unop = copy_expression(expr->unop);
 		expr = dup_expression(expr);
 		expr->unop = unop;
-		if (expr->type == EXPR_PREOP && expr->op == '*' &&
-		    expr->ctype && expr->ctype->replace)
-			expr->ctype = expr->ctype->replace;
+		if (expr->type == EXPR_PREOP && expr->op == '*') {
+			if (expr->ctype && expr->ctype->replace)
+				expr->ctype = expr->ctype->replace;
+			else if (expr->ctype && !expr->ctype->ident &&
+				 expr->ctype->initializer &&
+				 (expr->ctype->ctype.modifiers &
+				  (MOD_STATIC | MOD_TLS)))
+				expr->ctype = tu_shared_static_cl(expr->ctype);
+		}
 		break;
 	}
 
@@ -1243,11 +1362,28 @@ static struct expression * copy_expression(struct expression *expr)
 		if (expr->cast_expression->type == EXPR_INITIALIZER ||
 		    cast_may_be_union(expr->cast_type)) {
 			struct expression *cast = expr->cast_expression;
-			struct symbol *sym = copy_type(expr->cast_type);
+			struct symbol *sym;
+
+			if (expr->cast_expression->type == EXPR_INITIALIZER &&
+			    expr->cast_type &&
+			    (expr->cast_type->ctype.modifiers &
+			     (MOD_STATIC | MOD_TLS))) {
+				struct symbol *shared =
+					tu_shared_static_cl(expr->cast_type);
+				expr = dup_expression(expr);
+				expr->cast_expression = copy_expression(cast);
+				expr->cast_type = shared;
+				break;
+			}
+			sym = copy_type(expr->cast_type);
 			expr = dup_expression(expr);
 			expr->cast_expression = copy_expression(cast);
 			expr->cast_type = alloc_symbol(sym->pos, sym->type);
 			clone_symbol_fields(expr->cast_type, sym);
+			expr->cast_type->type_accessed_syms =
+				dup_symbol_list(sym->type_accessed_syms);
+			expr->cast_type->vla_freezes =
+				copy_vla_freezes(sym->vla_freezes);
 			break;
 		}
 	case EXPR_FORCE_CAST:
@@ -2057,6 +2193,8 @@ int inline_function(struct expression *expr, struct symbol *sym)
 			add_symbol(&arg_decl, a);
 		} else if (name) {
 			clone_symbol_fields(a, name);
+			a->type_accessed_syms =
+				dup_symbol_list(name->type_accessed_syms);
 			a->evaluated = 0;
 			a->initializer = arg;
 			add_symbol(&arg_decl, a);

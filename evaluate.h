@@ -15,6 +15,7 @@ struct symbol_list;
 // @return: the type of the expression or ``NULL``
 //	if the expression can't be evaluated
 struct symbol *evaluate_expression(struct expression *expr);
+struct symbol *evaluate_symbol(struct symbol *sym);
 
 ///
 // evaluate the type of a statement

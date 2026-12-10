@@ -142,6 +142,7 @@ extern void check_inline_extern_def_promotion(struct symbol *decl);
 
 extern int inline_function(struct expression *expr, struct symbol *sym);
 extern void uninline(struct symbol *sym);
+extern struct symbol *tu_static_cl_partner(struct symbol *sym);
 extern struct expression *copy_cleanup_expression(struct expression *expr);
 extern void init_parser(int);
 extern void init_parser_finalize(void);

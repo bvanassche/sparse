@@ -279,6 +279,7 @@ struct symbol {
 			struct symbol_list *called_syms;
 			struct symbol_list *type_accessed_syms;
 			struct expression *initializer;
+			struct expression *raw_initializer;
 			unsigned int probe_init_gen;
 			struct expression *probe_initializer;
 			struct expression *folded_initializer;

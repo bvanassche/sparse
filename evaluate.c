@@ -53,7 +53,6 @@ struct symbol *current_fn;
 
 struct ident bad_address_space = { .len = 6, .name = "bad AS", };
 
-static struct symbol *evaluate_symbol(struct symbol *sym);
 static struct symbol *evaluate_cast_expr(struct expression *expr,
 					 bool suppress_warn, bool suppress_err);
 static void freeze_or_capture_expr_layout(struct expression *expr, struct symbol *ctype);
@@ -370,7 +369,6 @@ static struct symbol *unqualify_type(struct symbol *ctype)
 	return ctype;
 }
 
-static struct symbol *evaluate_symbol(struct symbol *sym);
 static void freeze_or_capture_symbol(struct symbol *ctype);
 static void refreeze_uneval_expr(struct expression *expr, int depth);
 static void freeze_vm_type_vlas(struct symbol *type, int depth);
@@ -5890,10 +5888,37 @@ static struct symbol *evaluate_compound_literal(struct expression *expr, struct 
 	struct expression *addr = alloc_expression(expr->pos, EXPR_SYMBOL);
 	struct symbol *sym = expr->cast_type;
 
-	if (unevaluated_expr_depth)
-		sym->uneval_decl = 1;
-	sym->initializer = source;
-	evaluate_symbol(sym);
+	{
+		bool was_uneval = sym->uneval_decl;
+
+		if (was_uneval && sym->evaluated &&
+		    (sym->ctype.modifiers & (MOD_STATIC | MOD_TLS))) {
+			sym->evaluated = 0;
+			sym->examined = 0;
+			sym->bit_size = 0;
+			sym->ctype.alignment = sym->packed ?
+				(sym->explicit_alignment ? : 1) :
+				(sym->explicit_alignment > sym->typedef_alignment ?
+				 sym->explicit_alignment : sym->typedef_alignment);
+			if (sym->raw_initializer)
+				source = clone_probe_expr(sym->raw_initializer);
+		}
+		if (unevaluated_expr_depth) {
+			if (!sym->evaluated)
+				sym->uneval_decl = 1;
+		} else {
+			sym->uneval_decl = 0;
+		}
+		if (!((sym->ctype.modifiers & (MOD_STATIC | MOD_TLS)) &&
+		      sym->evaluated)) {
+			if (!sym->raw_initializer &&
+			    (sym->ctype.modifiers & (MOD_STATIC | MOD_TLS)) &&
+			    source)
+				sym->raw_initializer = clone_probe_expr(source);
+			sym->initializer = source;
+			evaluate_symbol(sym);
+		}
+	}
 
 	addr->ctype = &lazy_ptr_ctype;	/* Lazy eval */
 	addr->symbol = sym;
@@ -6807,7 +6832,6 @@ bool late_replay_active;
 unsigned int vla_freeze_capture_depth;
 struct symbol_list **vla_freeze_capture_list;
 
-static struct symbol *evaluate_symbol(struct symbol *sym);
 
 /*
  * State saved by begin_eval_pass() and restored by end_eval_pass() around an
@@ -7019,7 +7043,7 @@ static bool is_preamble_inline_def(const struct symbol *sym)
 	       base->inline_stmt && !base->stmt;
 }
 
-static struct symbol *evaluate_symbol(struct symbol *sym)
+struct symbol *evaluate_symbol(struct symbol *sym)
 {
 	struct access_frame frame, call_frame;
 	struct symbol *base_type;
