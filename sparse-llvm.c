@@ -315,6 +315,10 @@ static LLVMTypeRef sym_basetype_type(struct symbol *sym)
 		case 64:
 			ret = LLVMInt64TypeInContext(context);
 			break;
+		case 96:	/* _BitInt(65..96) on i386 */
+		case 128:	/* __int128 and _BitInt(65..128) */
+			ret = LLVMIntTypeInContext(context, sym->bit_size);
+			break;
 		default:
 			die("invalid bit size %d for type %d", sym->bit_size, sym->type);
 			break;
@@ -480,10 +484,13 @@ static LLVMTypeRef insn_symbol_type(struct instruction *insn)
 		return symbol_type(insn->type);
 
 	switch (insn->size) {
+		case 1:		return LLVMInt1TypeInContext(context);
 		case 8:		return LLVMInt8TypeInContext(context);
 		case 16:	return LLVMInt16TypeInContext(context);
 		case 32:	return LLVMInt32TypeInContext(context);
 		case 64:	return LLVMInt64TypeInContext(context);
+		case 96:
+		case 128:	return LLVMIntTypeInContext(context, insn->size);
 
 		default:
 			die("invalid bit size %d", insn->size);
@@ -1049,7 +1056,8 @@ static LLVMValueRef get_sym_value(LLVMModuleRef module, struct symbol *sym)
 	return result;
 }
 
-static LLVMValueRef constant_value(unsigned long long val, LLVMTypeRef dtype)
+static LLVMValueRef constant_value_sign(unsigned long long val, LLVMTypeRef dtype,
+					  bool is_signed)
 {
 	LLVMValueRef result;
 
@@ -1064,7 +1072,7 @@ static LLVMValueRef constant_value(unsigned long long val, LLVMTypeRef dtype)
 		}
 		break;
 	case LLVMIntegerTypeKind:
-		result = LLVMConstInt(dtype, val, 1);
+		result = LLVMConstInt(dtype, val, is_signed);
 		break;
 	case LLVMArrayTypeKind:
 	case LLVMStructTypeKind:
@@ -1076,6 +1084,18 @@ static LLVMValueRef constant_value(unsigned long long val, LLVMTypeRef dtype)
 		return NULL;
 	}
 	return result;
+}
+
+static LLVMValueRef constant_value(unsigned long long val, LLVMTypeRef dtype)
+{
+	return constant_value_sign(val, dtype, true);
+}
+
+static struct symbol *strip_int_type_nodes(struct symbol *type)
+{
+	while (type && (type->type == SYM_NODE || type->type == SYM_RESTRICT))
+		type = type->ctype.base_type;
+	return type;
 }
 
 static unsigned long long extend_const_value(unsigned long long val,
@@ -1152,13 +1172,6 @@ static inline bool is_llvm_int_type(struct symbol *type)
 	if (type->type == SYM_ENUM)
 		type = type->ctype.base_type;
 	return is_int_type(type) || is_restricted_type(type) || is_fouled_type(type);
-}
-
-static struct symbol *strip_int_type_nodes(struct symbol *type)
-{
-	while (type && (type->type == SYM_NODE || type->type == SYM_RESTRICT))
-		type = type->ctype.base_type;
-	return type;
 }
 
 static LLVMValueRef normalize_bitint_value(struct function *fn,
@@ -1508,6 +1521,39 @@ static LLVMValueRef calc_memop_addr(struct function *fn, struct instruction *ins
 	return addr;
 }
 
+/*
+ * The alignment of integer types wider than 64 bits in the LLVM data layout
+ * need not match the alignment used by sparse, e.g. 8 bytes instead of 16
+ * bytes for _BitInt(65..128) on x86_64. Use the alignment of the sparse type
+ * @ctype for the load or store @insn of such a type.
+ */
+static void set_wide_int_alignment(LLVMValueRef insn, LLVMTypeRef type,
+				   struct symbol *ctype, long long offset)
+{
+	unsigned long align = 0;
+	bool packed = false;
+	struct symbol *s;
+
+	if (!ctype || LLVMGetTypeKind(type) != LLVMIntegerTypeKind ||
+	    LLVMGetIntTypeWidth(type) <= 64)
+		return;
+	for (s = ctype; s; s = s->ctype.base_type) {
+		if (s->packed)
+			packed = true;
+		if (!align && s->ctype.alignment > 0)
+			align = s->ctype.alignment;
+		if (s->type != SYM_NODE && s->type != SYM_RESTRICT &&
+		    s->type != SYM_FOULED && s->type != SYM_ENUM)
+			break;
+	}
+	if (packed && !ctype->explicit_alignment)
+		align = 1;
+	if (!align)
+		return;
+	while (align > 1 && offset && ((unsigned long long)offset & (align - 1)))
+		align >>= 1;
+	LLVMSetAlignment(insn, align);
+}
 
 static void output_op_load(struct function *fn, struct instruction *insn)
 {
@@ -1523,20 +1569,24 @@ static void output_op_load(struct function *fn, struct instruction *insn)
 #else
 	target = LLVMBuildLoad(fn->builder, addr, name);
 #endif
+	set_wide_int_alignment(target, LLVMTypeOf(target), insn->type,
+			       insn->offset);
 
 	insn->target->priv = target;
 }
 
 static void output_op_store(struct function *fn, struct instruction *insn)
 {
-	LLVMValueRef addr, target_in;
+	LLVMValueRef addr, target_in, store;
 
 	addr = calc_memop_addr(fn, insn);
 
 	target_in = pseudo_to_rvalue(fn, insn->type, insn->target);
 
 	/* perform store */
-	LLVMBuildStore(fn->builder, target_in, addr);
+	store = LLVMBuildStore(fn->builder, target_in, addr);
+	set_wide_int_alignment(store, LLVMTypeOf(target_in), insn->type,
+			       insn->offset);
 }
 
 static LLVMValueRef bool_value(struct function *fn, LLVMValueRef value)
@@ -1599,7 +1649,14 @@ static void output_op_switch(struct function *fn, struct instruction *insn)
 		long long val;
 
 		for (val = jmp->begin; val <= jmp->end; val++) {
-			LLVMValueRef Val = val_to_value(val, insn->type);
+			LLVMValueRef Val;
+
+			if (insn->type && !is_signed_type(insn->type) &&
+			    LLVMGetIntTypeWidth(symbol_type(insn->type)) > 64)
+				Val = constant_value_sign(extend_const_value(val, insn->type),
+							  symbol_type(insn->type), false);
+			else
+				Val = val_to_value(val, insn->type);
 			LLVMAddCase(target, Val, jmp->target->priv);
 		}
 	} END_FOR_EACH_PTR(jmp);
@@ -2819,6 +2876,99 @@ static bool agg_apply_list(LLVMModuleRef module, struct agg_node *node,
 	return true;
 }
 
+/*
+ * Extend the 128-bit value (*@lo, *@hi) from @width bits to 128 bits.
+ */
+static void extend_int128(unsigned long long *lo, unsigned long long *hi,
+			  int width, bool is_signed)
+{
+	if (width <= 0 || width >= 128)
+		return;
+	if (width > 64) {
+		*hi = bits_extend(*hi, width - 64, is_signed);
+		return;
+	}
+	if (width < 64)
+		*lo = bits_extend(*lo, width, is_signed);
+	*hi = is_signed && (long long)*lo < 0 ? ~0ULL : 0;
+}
+
+/*
+ * Return the constant for a cast of the integer constant @expr to the
+ * integer type @sym that is wider than 64 bits or NULL if @expr is not such
+ * a cast. expand_cast() does not fold casts of negative values to unsigned
+ * types wider than 64 bits outside constant expressions.
+ */
+static bool eval_wide_int_const(struct expression *expr,
+				unsigned long long *lo,
+				unsigned long long *hi)
+{
+	struct symbol *src_type;
+	unsigned long long inner_lo = 0, inner_hi = 0;
+
+	if (!expr)
+		return false;
+	switch (expr->type) {
+	case EXPR_VALUE: {
+		int width;
+
+		src_type = strip_int_type_nodes(expr->ctype);
+		if (!src_type || !is_int_type(src_type))
+			return false;
+		inner_lo = expr->value;
+		width = effective_int_width(src_type);
+		if (width > 64) {
+			inner_hi = expr->value_hi;
+			if (expr->value_neg && !inner_hi &&
+			    (long long)inner_lo < 0)
+				inner_hi = ~0ULL;
+		}
+		extend_int128(&inner_lo, &inner_hi, width,
+			      is_signed_type(src_type));
+		*lo = inner_lo;
+		*hi = inner_hi;
+		return true;
+	}
+	case EXPR_CAST:
+	case EXPR_IMPLIED_CAST:
+	case EXPR_FORCE_CAST: {
+		struct symbol *dst_type = strip_int_type_nodes(expr->cast_type ?: expr->ctype);
+
+		if (!dst_type || dst_type->type == SYM_PTR || !is_int_type(dst_type))
+			return false;
+		if (!eval_wide_int_const(expr->cast_expression, &inner_lo,
+					 &inner_hi))
+			return false;
+		extend_int128(&inner_lo, &inner_hi,
+			      effective_int_width(dst_type),
+			      is_signed_type(dst_type));
+		*lo = inner_lo;
+		*hi = inner_hi;
+		return true;
+	}
+	default:
+		return false;
+	}
+}
+
+static LLVMValueRef wide_int_cast_const(struct symbol *sym, LLVMTypeRef dtype,
+					struct expression *expr)
+{
+	struct symbol *dst_type = strip_int_type_nodes(sym);
+	unsigned long long lo = 0, hi = 0;
+	uint64_t words[2];
+
+	if (!dst_type || dst_type->type == SYM_PTR)
+		return NULL;
+	if (!eval_wide_int_const(expr->cast_expression, &lo, &hi))
+		return NULL;
+	extend_int128(&lo, &hi, effective_int_width(dst_type),
+		      is_signed_type(dst_type));
+	words[0] = lo;
+	words[1] = hi;
+	return LLVMConstIntOfArbitraryPrecision(dtype, 2, words);
+}
+
 static LLVMValueRef expr_to_const_val(LLVMModuleRef module, struct symbol *sym,
 				      struct expression *initializer)
 {
@@ -2829,16 +2979,44 @@ static LLVMValueRef expr_to_const_val(LLVMModuleRef module, struct symbol *sym,
 
 	switch (initializer->type) {
 	case EXPR_VALUE:
-		if (effective_int_width(initializer->ctype) > 64 &&
-		    LLVMGetTypeKind(dtype) == LLVMIntegerTypeKind) {
-			uint64_t words[2] = {
-				initializer->value,
-				initializer->value_hi,
-			};
+		if (LLVMGetTypeKind(dtype) == LLVMIntegerTypeKind &&
+		    LLVMGetIntTypeWidth(dtype) > 64) {
+			unsigned long long lo = initializer->value, hi = 0;
+			struct symbol *ctype = strip_int_type_nodes(initializer->ctype);
+			int width = ctype ? effective_int_width(ctype) :
+				    effective_int_width(sym);
+			bool is_signed = ctype ? is_signed_type(ctype) :
+					 is_signed_type(sym);
+			uint64_t words[2];
+
+			if (width > 64) {
+				hi = initializer->value_hi;
+				if (initializer->value_neg && !hi &&
+				    (long long)lo < 0)
+					hi = ~0ULL;
+			}
+			extend_int128(&lo, &hi, width, is_signed);
+			extend_int128(&lo, &hi, effective_int_width(sym),
+				      is_signed_type(sym));
+			words[0] = lo;
+			words[1] = hi;
 			return LLVMConstIntOfArbitraryPrecision(dtype, 2, words);
 		}
 		return constant_value(extend_const_value(initializer->value, sym),
 				      dtype);
+	case EXPR_IMPLIED_CAST:
+	case EXPR_CAST:
+	case EXPR_FORCE_CAST:
+		if (effective_int_width(sym) > 64 &&
+		    LLVMGetTypeKind(dtype) == LLVMIntegerTypeKind) {
+			LLVMValueRef res = wide_int_cast_const(sym, dtype,
+							       initializer);
+
+			if (res)
+				return res;
+		}
+		warning(initializer->pos, "can't initialize type: %s", show_typename(sym));
+		return NULL;
 	case EXPR_FVALUE:
 		if (!is_llvm_fp_type(dtype)) {
 			warning(initializer->pos, "can't initialize type: %s", show_typename(sym));
@@ -3386,13 +3564,14 @@ static int compile(LLVMModuleRef module, struct symbol_list *list)
 
 #define X86_LINUX_LAYOUT \
 	"e-p:32:32:32-i1:8:8-i8:8:8-i16:16:16-i32:32:32-" \
-	"i64:32:64-f32:32:32-f64:32:64-v64:64:64-v128:128:128-" \
-	"a0:0:64-f80:32:32-n8:16:32-S128"
+	"i64:32:64-i128:128-f32:32:32-f64:32:64-" \
+	"v64:64:64-v128:128:128-a0:0:64-f80:32:32-n8:16:32-S128"
 
 #define X86_64_LINUX_LAYOUT \
 	"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-" \
-	"i64:64:64-f32:32:32-f64:64:64-v64:64:64-v128:128:128-" \
-	"a0:0:64-s0:64:64-f80:128:128-n8:16:32:64-S128"
+	"i64:64:64-i128:128-f32:32:32-f64:64:64-" \
+	"v64:64:64-v128:128:128-a0:0:64-s0:64:64-f80:128:128-" \
+	"n8:16:32:64-S128"
 
 static void set_target(LLVMModuleRef module)
 {
