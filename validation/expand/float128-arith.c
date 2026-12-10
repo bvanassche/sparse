@@ -21,6 +21,9 @@ int trunc_u(void) { return (unsigned long long)(BIG / 2) == 0xffffffffffffffffUL
 int trunc_neg(void) { return (int)(-BIG / P2(64)) == -1; }
 int f32x_cast(void) { return (_Float32x)0.1 == 0.1; }
 
+constexpr Q q_hi = P2(100) + (Q)1;
+constexpr double d_inexact = q_hi + (Q)0;
+
 /*
  * check-name: float128-arith
  * check-command: test-linearize -std=c23 -Wno-decl $file
@@ -30,6 +33,7 @@ int f32x_cast(void) { return (_Float32x)0.1 == 0.1; }
  * check-output-excludes: ret\\.32 *\\$0$
  *
  * check-error-start
+expand/float128-arith.c:25:35: error: constexpr initializer not representable in target type
 expand/float128-arith.c:18:34: warning: division by zero
  * check-error-end
  */

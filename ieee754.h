@@ -57,6 +57,14 @@ extern int compare_ibm_dd(unsigned long long hi1, unsigned long long lo1,
 			  bool *unordered);
 extern long double decode_ibm_dd_ld(unsigned long long dhi,
 				    unsigned long long dlo);
+extern bool ibm_dd_exact_in_float(unsigned long long dhi,
+				  unsigned long long dlo,
+				  struct symbol *ctype);
 extern void negate_ibm_dd(unsigned long long *hi, unsigned long long *lo);
+extern bool binary128_exact_in_float(unsigned long long hi,
+				     unsigned long long lo,
+				     struct symbol *ctype);
+extern bool int128_exact_in_float(long long lo, unsigned long long hi,
+				  bool is_signed, struct symbol *ctype);
 
 #endif

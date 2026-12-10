@@ -984,6 +984,110 @@ int compare_binary128(unsigned long long hi1, unsigned long long lo1,
 	return 0;
 }
 
+/*
+ * Return whether the normalized nonzero magnitude (@exp, @nhi, @nlo) (bit 63
+ * of @nhi set) is exactly representable as a canonical IBM double-double pair
+ * (hi + lo) of IEEE 754 binary64 values.
+ */
+static bool norm_sig_exact_in_ibm_dd(int exp, unsigned long long nhi,
+				     unsigned long long nlo)
+{
+	int hi_exp = exp, res_exp, chk_exp, lz;
+	unsigned long long hi_hi = nhi, hi_lo = nlo;
+	unsigned long long diff_hi, diff_lo, res_hi, res_lo;
+
+	if (exp > 1023)
+		return false;
+	if (!round_norm_sig(&hi_exp, &hi_hi, &hi_lo, 53, -1022))
+		return false;
+	if (hi_exp > 1023)
+		return false;
+	if (hi_exp > exp) {
+		diff_lo = 0ULL - nlo;
+		diff_hi = (0ULL - nhi) - (nlo != 0 ? 1ULL : 0ULL);
+	} else if (hi_hi > nhi) {
+		diff_lo = 0ULL - nlo;
+		diff_hi = hi_hi - nhi - (nlo != 0 ? 1ULL : 0ULL);
+	} else {
+		diff_hi = nhi - hi_hi;
+		diff_lo = nlo;
+	}
+	if (!diff_hi && !diff_lo)
+		return true;
+	lz = norm_u128(diff_hi, diff_lo, &res_hi, &res_lo);
+	res_exp = exp - lz;
+	chk_exp = res_exp;
+	diff_hi = res_hi;
+	diff_lo = res_lo;
+	if (!round_norm_sig(&chk_exp, &diff_hi, &diff_lo, 53, -1022))
+		return false;
+	return chk_exp == res_exp && diff_hi == res_hi && diff_lo == res_lo;
+}
+
+/*
+ * Return whether the IEEE 754 binary128 value (@hi, @lo) is exactly
+ * representable in the floating-point format of @ctype (or is NaN).
+ */
+bool binary128_exact_in_float(unsigned long long hi, unsigned long long lo,
+			      struct symbol *ctype)
+{
+	unsigned long long rhi = hi, rlo = lo;
+	int prec, min_exp, max_exp;
+
+	if (is_nan_binary128(hi, lo))
+		return true;
+	if (is_ibm_double_double_type(ctype)) {
+		unsigned long long mag_hi = hi & ~(1ULL << 63);
+		unsigned long long nhi, nlo;
+		int exp;
+
+		if (!mag_hi && !lo)
+			return true;
+		if (((hi >> 48) & 0x7fff) == 0x7fff)
+			return true;
+		unpack_binary128(hi, lo, &exp, &nhi, &nlo);
+		return norm_sig_exact_in_ibm_dd(exp, nhi, nlo);
+	}
+	if (!float_format_params(ctype, &prec, &min_exp, &max_exp))
+		return false;
+	round_binary128(&rhi, &rlo, ctype);
+	return rhi == hi && rlo == lo;
+}
+
+/*
+ * Return whether the 128-bit integer (@hi, @lo) is exactly representable in
+ * the floating-point format of @ctype.
+ */
+bool int128_exact_in_float(long long lo, unsigned long long hi,
+			   bool is_signed, struct symbol *ctype)
+{
+	unsigned long long ulo = (unsigned long long)lo;
+	unsigned long long uhi = hi;
+	unsigned long long nhi, nlo;
+	int prec, min_exp, max_exp, exp, lz, drop;
+
+	if (is_signed && (uhi & (1ULL << 63))) {
+		ulo = 0ULL - ulo;
+		uhi = ~uhi + (ulo == 0 ? 1ULL : 0ULL);
+	}
+	if (!uhi && !ulo)
+		return true;
+	lz = norm_u128(uhi, ulo, &nhi, &nlo);
+	exp = 127 - lz;
+	if (is_ibm_double_double_type(ctype))
+		return norm_sig_exact_in_ibm_dd(exp, nhi, nlo);
+	if (!float_format_params(ctype, &prec, &min_exp, &max_exp))
+		return false;
+	if (exp > max_exp)
+		return false;
+	drop = 128 - prec;
+	if (drop < 64)
+		return (nlo & ((1ULL << drop) - 1)) == 0;
+	if (drop == 64)
+		return nlo == 0;
+	return nlo == 0 && (nhi & ((1ULL << (drop - 64)) - 1)) == 0;
+}
+
 static bool is_nan_b64(unsigned long long d)
 {
 	return (d & 0x7ff0000000000000ULL) == 0x7ff0000000000000ULL &&
@@ -1762,4 +1866,49 @@ long double decode_ibm_dd_ld(unsigned long long dhi, unsigned long long dlo)
 			   LDBL_MANT_DIG, LDBL_MIN_EXP - 1, LDBL_MAX_EXP - 1,
 			   &bhi, &blo);
 	return decode_binary128_ld(bhi, blo);
+}
+
+/*
+ * Return whether the IBM double-double value (@dhi, @dlo) is exactly
+ * representable in the floating-point format of @ctype (or is NaN).
+ */
+bool ibm_dd_exact_in_float(unsigned long long dhi, unsigned long long dlo,
+			   struct symbol *ctype)
+{
+	int prec, min_exp, max_exp;
+	unsigned long long chi, clo, h128_hi, h128_lo, l128_hi, l128_lo;
+	unsigned long long bhi, blo, rhi, rlo;
+	bool unord;
+
+	if (is_ibm_double_double_type(ctype))
+		return true;
+	if (!float_format_params(ctype, &prec, &min_exp, &max_exp))
+		return false;
+	if (is_nan_b64(dhi))
+		return true;
+	if (is_inf_b64(dhi))
+		return true;
+	if (is_zero_b64(dhi)) {
+		chi = dlo;
+		clo = 0;
+	} else if (is_zero_b64(dlo)) {
+		chi = dhi;
+		clo = 0;
+	} else {
+		two_sum_b64(dhi, dlo, &chi, &clo);
+		if (is_inf_b64(chi)) {
+			chi = dhi;
+			clo = dlo;
+		}
+	}
+	binary64_to_binary128(chi, &h128_hi, &h128_lo);
+	if (is_zero_b64(clo))
+		return binary128_exact_in_float(h128_hi, h128_lo, ctype);
+	binary64_to_binary128(clo, &l128_hi, &l128_lo);
+	add_binary128(h128_hi, h128_lo, l128_hi, l128_lo, &bhi, &blo);
+	add_binary128(bhi, blo, h128_hi ^ (1ULL << 63), h128_lo, &rhi, &rlo);
+	if (compare_binary128(rhi, rlo, l128_hi, l128_lo, &unord) != 0 ||
+	    unord)
+		return false;
+	return binary128_exact_in_float(bhi, blo, ctype);
 }

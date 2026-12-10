@@ -4153,6 +4153,23 @@ static struct expression *handle_scalar(struct expression *e, int nested,
  * { "string", ...} - we need to preserve that string literal recognizable
  * until we dig into the inner struct.
  */
+static void normalize_constexpr_int128(const struct expression *expr, int sw,
+				       bool is_signed, unsigned long long *hi,
+				       long long *lo)
+{
+	if (sw > 64) {
+		*lo = (long long)expr->value;
+		*hi = (expr->value_neg && !expr->value_hi) ?
+		      ~0ULL : expr->value_hi;
+		if (sw < 128)
+			*hi = (unsigned long long)bits_extend(
+				(long long)*hi, sw - 64, is_signed);
+	} else {
+		*lo = sw > 0 ? bits_extend(expr->value, sw, is_signed) : 0;
+		*hi = (is_signed && *lo < 0) ? ~0ULL : 0ULL;
+	}
+}
+
 static void check_constexpr_scalar_init(struct expression *orig,
 					struct symbol *target)
 {
@@ -4182,6 +4199,9 @@ static void check_constexpr_scalar_init(struct expression *orig,
 	if (is_int(tclass)) {
 		int sw, tw;
 		bool s_unsigned, t_unsigned, s_neg;
+		unsigned long long shi;
+		long long slo;
+		bool bad = false;
 
 		if (!(orig->flags & (CEF_ACE | CEF_ADDR))) {
 			sparse_error(orig->pos,
@@ -4203,12 +4223,12 @@ static void check_constexpr_scalar_init(struct expression *orig,
 		}
 		sw = effective_int_width(stype);
 		s_unsigned = (stype->ctype.modifiers & MOD_UNSIGNED) != 0;
-		s_neg = !s_unsigned &&
-			(sw > 64 ? tmp.value_neg :
-				   (sw > 0 && (tmp.value & sign_bit(sw)) != 0));
+		normalize_constexpr_int128(&tmp, sw, !s_unsigned, &shi, &slo);
+		s_neg = !s_unsigned && ((shi >> 63) != 0);
 		if (is_bool_type(ttype)) {
-			if (s_neg || tmp.value_hi != 0 ||
-			    (tmp.value != 0 && tmp.value != 1))
+			unsigned long long ulo = (unsigned long long)slo;
+
+			if (s_neg || shi != 0 || (ulo != 0 && ulo != 1))
 				sparse_error(
 					orig->pos,
 					"constexpr initializer not representable in target type");
@@ -4216,55 +4236,31 @@ static void check_constexpr_scalar_init(struct expression *orig,
 		}
 		tw = effective_int_width(ttype);
 		t_unsigned = (ttype->ctype.modifiers & MOD_UNSIGNED) != 0;
-#ifdef __SIZEOF_INT128__
 		if (s_neg) {
-			__int128 sval =
-				sw > 64 ?
-					(__int128)(((unsigned __int128)tmp.value_hi << 64) |
-						   tmp.value) :
-					(__int128)bits_extend(tmp.value, sw, 1);
-			if (t_unsigned ||
-			    (tw < 128 && sval < -((__int128)1 << (tw - 1))))
-				sparse_error(
-					orig->pos,
-					"constexpr initializer not representable in target type");
+			if (t_unsigned || tw <= 0)
+				bad = true;
+			else if (tw <= 64)
+				bad = shi != ~0ULL || slo >= 0 ||
+				      (tw < 64 && slo < -(1LL << (tw - 1)));
+			else if (tw < 128)
+				bad = (long long)shi < -(1LL << (tw - 65));
 		} else {
-			unsigned __int128 uval =
-				sw > 64 ?
-					(((unsigned __int128)tmp.value_hi << 64) |
-					 tmp.value) :
-					(unsigned __int128)(unsigned long long)zero_extend(
-						tmp.value, sw);
+			unsigned long long ulo = (unsigned long long)slo;
 			int max_bits = t_unsigned ? tw : (tw - 1);
-			if ((max_bits <= 0 && uval != 0) ||
-			    (max_bits > 0 && max_bits < 128 &&
-			     (uval >> max_bits) != 0))
-				sparse_error(
-					orig->pos,
-					"constexpr initializer not representable in target type");
+
+			if (max_bits <= 0)
+				bad = shi != 0 || ulo != 0;
+			else if (max_bits < 64)
+				bad = shi != 0 || (ulo >> max_bits) != 0;
+			else if (max_bits == 64)
+				bad = shi != 0;
+			else if (max_bits < 128)
+				bad = (shi >> (max_bits - 64)) != 0;
 		}
-#else
-		if (s_neg) {
-			long long sval = sw > 64 ? (long long)tmp.value :
-						   bits_extend(tmp.value, sw, 1);
-			if (t_unsigned ||
-			    (tw < 64 && sval < -(1LL << (tw - 1))))
-				sparse_error(
-					orig->pos,
-					"constexpr initializer not representable in target type");
-		} else {
-			unsigned long long uval =
-				sw > 64 ? tmp.value :
-					  (unsigned long long)zero_extend(tmp.value, sw);
-			int max_bits = t_unsigned ? tw : (tw - 1);
-			if ((max_bits <= 0 && uval != 0) ||
-			    (max_bits > 0 && max_bits < 64 &&
-			     (uval >> max_bits) != 0))
-				sparse_error(
-					orig->pos,
-					"constexpr initializer not representable in target type");
-		}
-#endif
+		if (bad)
+			sparse_error(
+				orig->pos,
+				"constexpr initializer not representable in target type");
 		return;
 	}
 
@@ -4277,20 +4273,49 @@ static void check_constexpr_scalar_init(struct expression *orig,
 		tmp = *orig;
 		expand_constexpr_initializer(&tmp);
 		if (sclass & TYPE_FLOAT) {
-			long double fv;
 			if (tmp.type != EXPR_FVALUE) {
 				sparse_error(
 					orig->pos,
 					"non-constant initializer for constexpr object");
 				return;
 			}
-			fv = tmp.fvalue;
-			if (stype->rank > ttype->rank && fv == fv) {
-				bool ok = ttype->rank < 0 ?
-						  ((long double)(float)fv == fv) :
-						  (ttype->rank == 0 ?
-							   ((long double)(double)fv == fv) :
-							   true);
+			if (tmp.fvalue_b128 || tmp.fvalue_dd) {
+				bool ok = tmp.fvalue_dd ?
+					ibm_dd_exact_in_float(
+							tmp.fvalue_b128_hi,
+							tmp.fvalue_b128_lo,
+							ttype) :
+					binary128_exact_in_float(
+							tmp.fvalue_b128_hi,
+							tmp.fvalue_b128_lo,
+							ttype);
+				if (!ok)
+					sparse_error(
+						orig->pos,
+						"constexpr initializer not representable in target type");
+			} else if (tmp.fvalue == tmp.fvalue) {
+				long double fv = tmp.fvalue;
+				bool ok = true;
+
+				/*
+				 * Dispatch on the target format rather than on
+				 * its rank: _Float32x has the rank of float
+				 * but is binary64, and IBM double-double / x87
+				 * can share bit_size == 128 with _Float128.
+				 */
+				if (ttype->bit_size == 32) {
+					ok = (long double)(float)fv == fv;
+				} else if (ttype->bit_size == 64) {
+					ok = (long double)(double)fv == fv;
+				} else if (is_extended80_float_type(ttype) ||
+					   is_binary128_float_type(ttype) ||
+					   is_ibm_double_double_type(ttype)) {
+					unsigned long long hi, lo;
+
+					encode_binary128(fv, &hi, &lo);
+					ok = binary128_exact_in_float(hi, lo,
+								      ttype);
+				}
 				if (!ok)
 					sparse_error(
 						orig->pos,
@@ -4298,45 +4323,22 @@ static void check_constexpr_scalar_init(struct expression *orig,
 			}
 		} else if (is_int(sclass)) {
 			int sw = effective_int_width(stype);
-			bool s_unsigned = (stype->ctype.modifiers & MOD_UNSIGNED) != 0;
-			bool s_neg = !s_unsigned &&
-				     (sw > 64 ? tmp.value_neg :
-						(sw > 0 && (tmp.value & sign_bit(sw)) != 0));
+			bool is_signed = is_signed_type(stype);
+			unsigned long long ihi;
+			long long ilo;
+
 			if (tmp.type != EXPR_VALUE) {
 				sparse_error(
 					orig->pos,
 					"non-constant initializer for constexpr object");
 				return;
 			}
-			if (s_neg) {
-				long long sval = sw > 64 ? (long long)tmp.value :
-							   bits_extend(tmp.value, sw, 1);
-				long double ld = ttype->rank < 0 ?
-							 (long double)(float)sval :
-							 (ttype->rank == 0 ?
-								  (long double)(double)sval :
-								  (long double)sval);
-				if (sval != LLONG_MIN &&
-				    (ld <= (long double)LLONG_MIN ||
-				     (long long)ld != sval))
-					sparse_error(
-						orig->pos,
-						"constexpr initializer not representable in target type");
-			} else {
-				unsigned long long uval =
-					sw > 64 ? tmp.value :
-						  (unsigned long long)zero_extend(tmp.value, sw);
-				long double ld = ttype->rank < 0 ?
-							 (long double)(float)uval :
-							 (ttype->rank == 0 ?
-								  (long double)(double)uval :
-								  (long double)uval);
-				if (ld >= 18446744073709551616.0L ||
-				    (unsigned long long)ld != uval)
-					sparse_error(
-						orig->pos,
-						"constexpr initializer not representable in target type");
-			}
+			normalize_constexpr_int128(&tmp, sw, is_signed, &ihi,
+						   &ilo);
+			if (!int128_exact_in_float(ilo, ihi, is_signed, ttype))
+				sparse_error(
+					orig->pos,
+					"constexpr initializer not representable in target type");
 		}
 	}
 }
