@@ -487,11 +487,14 @@ static struct symbol *bad_expr_type(struct expression *expr)
 static bool is_unsigned_restricted_or_int(struct symbol *sym)
 {
 	while (sym) {
+		if (sym->type == SYM_FOULED)
+			return false;
 		if (sym->type == SYM_NODE || sym->type == SYM_ENUM ||
-		    sym->type == SYM_RESTRICT || sym->type == SYM_FOULED ||
-		    sym->type == SYM_BITFIELD) {
+		    sym->type == SYM_RESTRICT || sym->type == SYM_BITFIELD) {
 			if (sym->ctype.modifiers & MOD_UNSIGNED)
 				return true;
+			if (sym->ctype.modifiers & MOD_SIGNED)
+				return false;
 			sym = sym->ctype.base_type;
 			continue;
 		}

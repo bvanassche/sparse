@@ -470,7 +470,7 @@ static inline int effective_int_width(const struct symbol *type)
 {
 	if (!type)
 		return 0;
-	while (type->type == SYM_NODE) {
+	while (type->type == SYM_NODE || type->type == SYM_RESTRICT) {
 		type = type->ctype.base_type;
 		if (!type)
 			return 0;

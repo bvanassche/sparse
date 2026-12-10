@@ -815,11 +815,34 @@ struct symbol *examine_symbol_type(struct symbol * sym)
 		sparse_error(sym->pos, "ctype on uninitialized symbol '%s'", show_typename(sym));
 		return NULL;
 	case SYM_RESTRICT:
-		examine_base_type(sym);
+	case SYM_FOULED: {
+		struct symbol *base = examine_base_type(sym);
+		if (base) {
+			struct symbol *ubase = base;
+			if (sym->bit_size <= 0)
+				sym->bit_size = base->bit_size;
+			while ((ubase->type == SYM_NODE ||
+				ubase->type == SYM_RESTRICT) &&
+			       ubase->ctype.base_type)
+				ubase = ubase->ctype.base_type;
+			if (sym->type == SYM_RESTRICT) {
+				if (!sym->ctype.alignment ||
+				    sym->ctype.alignment < base->ctype.alignment)
+					sym->ctype.alignment = base->ctype.alignment;
+				if (ubase->ctype.modifiers & MOD_BITINT) {
+					sym->ctype.modifiers |= MOD_BITINT;
+					sym->bitint_width = ubase->bitint_width;
+				}
+				sym->ctype.modifiers |= base->ctype.modifiers & MOD_SIGNEDNESS;
+				sym->rank = base->rank;
+			} else {
+				sym->ctype.alignment = int_ctype.ctype.alignment;
+				sym->ctype.modifiers &= ~MOD_SIGNEDNESS;
+				sym->ctype.modifiers |= MOD_SIGNED;
+			}
+		}
 		return sym;
-	case SYM_FOULED:
-		examine_base_type(sym);
-		return sym;
+	}
 	default:
 		sparse_error(sym->pos, "Examining unknown symbol type %d", sym->type);
 		break;
@@ -868,8 +891,10 @@ void create_fouled(struct symbol *type)
 		struct symbol *new = alloc_symbol(type->pos, type->type);
 		*new = *type;
 		new->bit_size = bits_in_int;
+		new->ctype.alignment = int_ctype.ctype.alignment;
 		new->rank = 0;
 		new->type = SYM_FOULED;
+		new->examined = 0;
 		new->ctype.base_type = type;
 		add_symbol(&restr, type);
 		add_symbol(&fouled, new);
@@ -885,7 +910,7 @@ struct symbol *befoul(struct symbol *type)
 	PREPARE_PTR_LIST(fouled, t2);
 	for (;;) {
 		if (t1 == type)
-			return t2;
+			return examine_symbol_type(t2);
 		if (!t1)
 			break;
 		NEXT_PTR_LIST(t1);
