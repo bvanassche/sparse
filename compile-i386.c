@@ -2058,6 +2058,26 @@ static void emit_func_pre(struct symbol *sym)
 
 	assert(current_func == NULL);
 	current_func = f;
+
+	if (base_type->kr_args) {
+		for (i = 0; i < f->argc; i++) {
+			if (is_bool_type(f->argv[i])) {
+				struct storage *arg_stor = &storage_base[i];
+				struct storage *reg_res = get_reg(&regclass_32_8);
+				struct storage *reg_val = get_reg(&regclass_32);
+
+				emit_move(new_val(0), reg_res, &uint_ctype, NULL);
+				emit_move(arg_stor, reg_val, &int_ctype, NULL);
+				insn("testl", reg_val, reg_val, NULL);
+				insn("setnz", byte_reg(reg_res), NULL, NULL);
+				clear_reg_cache(reg_res->reg);
+				emit_move(reg_res, arg_stor, &int_ctype, NULL);
+				put_reg(reg_val);
+				put_reg(reg_res);
+			}
+		}
+		flush_reg_cache();
+	}
 }
 
 /* function epilogue */

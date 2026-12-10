@@ -4152,14 +4152,6 @@ static struct token *parse_function_body(struct token *token, struct symbol *dec
 	return expect(token, '}', "at end of function");
 }
 
-static void promote_k_r_types(struct symbol *arg)
-{
-	struct symbol *base = arg->ctype.base_type;
-	if (base && base->ctype.base_type == &int_type && base->rank < 0) {
-		arg->ctype.base_type = &int_ctype;
-	}
-}
-
 static void apply_k_r_types(struct symbol_list *argtypes, struct symbol *fn)
 {
 	struct symbol_list *real_args = fn->ctype.base_type->arguments;
@@ -4182,9 +4174,6 @@ static void apply_k_r_types(struct symbol_list *argtypes, struct symbol *fn)
 		type->ctype.base_type = &int_ctype;
 match:
 		type->used = 1;
-		/* "char" and "short" promote to "int" */
-		promote_k_r_types(type);
-
 		arg->ctype = type->ctype;
 		arg->packed = type->packed;
 		arg->explicit_alignment = type->explicit_alignment;
