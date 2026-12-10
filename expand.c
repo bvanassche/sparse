@@ -2498,6 +2498,24 @@ int early_simplify_preop(struct expression *expr)
 	raw_bits = effective_int_width(expr->ctype);
 	if (raw_bits <= 0)
 		return 0;
+	if (expr->op == '!') {
+		int op_bits = effective_int_width(op->ctype);
+
+		if (op_bits > 64) {
+#ifdef __SIZEOF_INT128__
+			expr->value = (get_uint128(op) == 0);
+#else
+			expr->value = (op->value == 0 && op->value_hi == 0);
+#endif
+		} else {
+			expr->value = !op->value;
+		}
+		expr->value_hi = 0;
+		expr->value_neg = 0;
+		expr->type = EXPR_VALUE;
+		expr->taint = op->taint;
+		return 1;
+	}
 	if (raw_bits > 64) {
 #ifdef __SIZEOF_INT128__
 		unsigned __int128 u = get_uint128(op);
@@ -2505,13 +2523,6 @@ int early_simplify_preop(struct expression *expr)
 		switch (expr->op) {
 		case '+':
 			break;
-		case '!':
-			expr->value = (u == 0);
-			expr->value_hi = 0;
-			expr->value_neg = 0;
-			expr->type = EXPR_VALUE;
-			expr->taint = op->taint;
-			return 1;
 		case '-':
 			if (!(expr->ctype->ctype.modifiers & MOD_UNSIGNED)) {
 				unsigned __int128 mask =
@@ -2553,7 +2564,6 @@ int early_simplify_preop(struct expression *expr)
 			return -1;
 		v = -v;
 		break;
-	case '!': v = !v; break;
 	case '~': v = ~v; break;
 	default: return 0;
 	}
