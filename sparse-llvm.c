@@ -3689,9 +3689,11 @@ int main(int argc, char **argv)
 	complete_by_value_structs(module);
 	if (die_if_error)
 		goto err;
-	LLVMVerifyModule(module, LLVMPrintMessageAction, NULL);
+	if (LLVMVerifyModule(module, LLVMPrintMessageAction, NULL))
+		goto err;
 
-	LLVMWriteBitcodeToFD(module, STDOUT_FILENO, 0, 0);
+	if (LLVMWriteBitcodeToFD(module, STDOUT_FILENO, 0, 0))
+		goto err;
 	goto out;
 
 err:
