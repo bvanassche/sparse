@@ -5811,6 +5811,8 @@ static struct storage *emit_cast_expr(struct expression *expr)
 				return nv;
 			}
 		}
+		if (newbits > 0 && is_bool_type(new_type))
+			return norm_bool_storage(op, old_type);
 		if (!is_void_type(new_type) && newbits > 0 &&
 		    is_subcontainer_bitint(old_type) &&
 		    !is_float_type(new_type) &&
@@ -8308,13 +8310,28 @@ static struct expression *strip_implied_cast(struct expression *expr,
 	return expr;
 }
 
+static void store_bitfield_value(struct storage *ptr, struct storage *tmp,
+				 struct storage *val, struct symbol *ctype,
+				 struct symbol *vtype)
+{
+	unsigned int nbytes = bitfield_container_bytes(ctype);
+	unsigned int nwords = ((unsigned int)ctype->bit_size + 31) / 32;
+
+	if (is_bool_type(ctype)) {
+		val = norm_bool_storage(val, vtype);
+		vtype = &bool_ctype;
+	}
+	val = bitfield_widen(val, vtype, nwords);
+	bitfield_insert(tmp, ctype, val, (int)(nwords * 32));
+	bitfield_container_copy(ptr, tmp, nbytes, true);
+}
+
 static struct storage *emit_bitfield_assignment(struct expression *expr)
 {
 	struct expression *target = expr->left;
 	struct symbol *ctype = target->ctype;
 	struct expression *right = expr->right;
 	unsigned int nbytes = bitfield_container_bytes(ctype);
-	unsigned int nwords = ((unsigned int)ctype->bit_size + 31) / 32;
 	int bop = compound_assign_binop(expr->op);
 	struct storage *val, *ptr, *tmp;
 	struct symbol *vtype;
@@ -8345,13 +8362,7 @@ static struct storage *emit_bitfield_assignment(struct expression *expr)
 		if (!val)
 			return NULL;
 	}
-	if (is_bool_type(ctype)) {
-		val = norm_bool_storage(val, vtype);
-		vtype = &bool_ctype;
-	}
-	val = bitfield_widen(val, vtype, nwords);
-	bitfield_insert(tmp, ctype, val, (int)(nwords * 32));
-	bitfield_container_copy(ptr, tmp, nbytes, true);
+	store_bitfield_value(ptr, tmp, val, ctype, vtype);
 	return bitfield_extract_from(tmp, ctype);
 }
 
@@ -8447,7 +8458,6 @@ static void emit_init_bitfield(struct storage *slot, unsigned int off,
 			       struct expression *expr, struct symbol *ctype)
 {
 	unsigned int nbytes = bitfield_container_bytes(ctype);
-	unsigned int nwords = ((unsigned int)ctype->bit_size + 31) / 32;
 	struct expression *right = strip_implied_cast(expr, ctype);
 	struct symbol *vtype = right->ctype;
 	struct storage *val, *ptr, *tmp;
@@ -8461,13 +8471,7 @@ static void emit_init_bitfield(struct storage *slot, unsigned int off,
 	insn("leal", offset_storage(slot, (int)off), REG_EAX, NULL);
 	emit_move(REG_EAX, ptr, &ptr_ctype, NULL);
 	tmp = bitfield_container_load(ptr, nbytes);
-	if (is_bool_type(ctype)) {
-		val = norm_bool_storage(val, vtype);
-		vtype = &bool_ctype;
-	}
-	val = bitfield_widen(val, vtype, nwords);
-	bitfield_insert(tmp, ctype, val, (int)(nwords * 32));
-	bitfield_container_copy(ptr, tmp, nbytes, true);
+	store_bitfield_value(ptr, tmp, val, ctype, vtype);
 }
 
 /*
