@@ -2763,6 +2763,7 @@ static struct storage *emit_value(struct expression *expr)
 }
 
 static struct storage *select_half_64(struct storage *s, int hi);
+static struct storage *select_word_32(struct storage *s, unsigned int word);
 static void emit_norm_hi32_bitint(struct storage *reg, struct symbol *ctype);
 
 static struct storage *emit_divide(struct expression *expr, struct storage *left, struct storage *right)
@@ -2902,6 +2903,96 @@ static struct storage *emit_binop(struct expression *expr)
 
 	is_signed = is_signed_type(expr->ctype);
 
+	if (expr->op == SPECIAL_LEFTSHIFT || expr->op == SPECIAL_RIGHTSHIFT) {
+		if (expr->ctype && expr->ctype->bit_size == 64) {
+			struct storage *eax_edx = get_hardreg(hardreg_storage_table + EAX_EDX, 1);
+			struct storage *ecx = get_hardreg(hardreg_storage_table + ECX, 1);
+			struct symbol *rctype = expr->right ? expr->right->ctype : NULL;
+			int lbl_done = new_label();
+			struct storage *lbl_st;
+
+			new = stack_alloc(8);
+			new->ctype = expr->ctype;
+			if (rctype && rctype->bit_size > 32)
+				emit_move(select_word_32(right, 0), REG_ECX,
+					  &uint_ctype, NULL);
+			else
+				emit_move(right, REG_ECX, rctype, NULL);
+			emit_move(select_half_64(left, 0), REG_EAX, &uint_ctype, NULL);
+			emit_move(select_half_64(left, 1), REG_EDX, &uint_ctype, NULL);
+			if (expr->op == SPECIAL_LEFTSHIFT) {
+				push_text_atom(current_func, "\tshldl\t%cl, %eax, %edx\n");
+				insn("shll", byte_reg(REG_ECX), REG_EAX, NULL);
+				clear_reg_cache(REG_EAX->reg);
+				clear_reg_cache(REG_EDX->reg);
+				insn("testb", new_val(32), byte_reg(REG_ECX), NULL);
+				lbl_st = new_storage(STOR_LABEL);
+				lbl_st->label = lbl_done;
+				insn("jz", lbl_st, NULL, NULL);
+				emit_move(REG_EAX, REG_EDX, &uint_ctype, NULL);
+				emit_move(new_val(0), REG_EAX, &uint_ctype, NULL);
+			} else {
+				push_text_atom(current_func, "\tshrdl\t%cl, %edx, %eax\n");
+				insn(is_signed ? "sarl" : "shrl",
+				     byte_reg(REG_ECX), REG_EDX, NULL);
+				clear_reg_cache(REG_EAX->reg);
+				clear_reg_cache(REG_EDX->reg);
+				insn("testb", new_val(32), byte_reg(REG_ECX), NULL);
+				lbl_st = new_storage(STOR_LABEL);
+				lbl_st->label = lbl_done;
+				insn("jz", lbl_st, NULL, NULL);
+				emit_move(REG_EDX, REG_EAX, &uint_ctype, NULL);
+				if (is_signed) {
+					insn("sarl", new_val(31), REG_EDX, NULL);
+					clear_reg_cache(REG_EDX->reg);
+				} else {
+					emit_move(new_val(0), REG_EDX, &uint_ctype, NULL);
+				}
+			}
+			emit_label(lbl_done, NULL);
+			clear_reg_cache(REG_EAX->reg);
+			clear_reg_cache(REG_EDX->reg);
+			emit_norm_hi32_bitint(REG_EDX, expr->ctype);
+			emit_move(REG_EAX, offset_storage(new, 0), &uint_ctype, NULL);
+			emit_move(REG_EDX, offset_storage(new, 4), &uint_ctype,
+				  "end EXPR_BINOP");
+			put_reg(ecx);
+			put_reg(eax_edx);
+			return new;
+		}
+		const char *shop = (expr->op == SPECIAL_LEFTSHIFT) ? "shll" :
+				   (is_signed ? "sarl" : "shrl");
+		unsigned int bytes = expr->ctype->bit_size > 0 ?
+				     bits_to_bytes(expr->ctype->bit_size) : 4;
+
+		if (right->type == STOR_VALUE) {
+			dest = get_reg_value_typed(left, &regclass_32,
+						   expr->left ? expr->left->ctype : NULL);
+			insn(shop, new_val((unsigned int)right->value & 31U), dest, NULL);
+		} else {
+			struct storage *ecx = get_hardreg(hardreg_storage_table + ECX, 1);
+			struct symbol *rctype = expr->right ? expr->right->ctype : NULL;
+
+			if (rctype && rctype->bit_size > 32) {
+				emit_move(select_word_32(right, 0), REG_ECX,
+					  &uint_ctype, NULL);
+				clear_reg_cache(REG_ECX->reg);
+			} else {
+				emit_move(right, REG_ECX, rctype, NULL);
+			}
+			dest = get_reg_value_typed(left, &regclass_32,
+						   expr->left ? expr->left->ctype : NULL);
+			insn(shop, byte_reg(REG_ECX), dest, NULL);
+			put_reg(ecx);
+		}
+		clear_reg_cache(dest->reg);
+		new = stack_alloc(bytes < 4 ? 4 : bytes);
+		new->ctype = expr->ctype;
+		emit_move(dest, new, NULL, "end EXPR_BINOP");
+		put_reg(dest);
+		return new;
+	}
+
 	switch (expr->op) {
 	case '+':
 		opname = "add";
@@ -2917,15 +3008,6 @@ static struct storage *emit_binop(struct expression *expr)
 		break;
 	case '^':
 		opname = "xor";
-		break;
-	case SPECIAL_LEFTSHIFT:
-		opname = "shl";
-		break;
-	case SPECIAL_RIGHTSHIFT:
-		if (is_signed)
-			opname = "sar";
-		else
-			opname = "shr";
 		break;
 	case '*':
 		opname = "imul";
