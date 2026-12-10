@@ -6602,6 +6602,10 @@ static void __check_duplicates(struct symbol *sym, bool same_tu_only)
 		unsigned long mod = sym->ctype.modifiers;
 		if (mod & (MOD_STATIC | MOD_REGISTER | MOD_EXT_VISIBLE))
 			return;
+		if (sym->explicit_extern && !is_current_tu_promoted_extern_def(sym) &&
+		    sym->ctype.base_type && sym->ctype.base_type->type == SYM_FN &&
+		    (mod & (MOD_GNU_INLINE | MOD_INLINE)) == (MOD_GNU_INLINE | MOD_INLINE))
+			return;
 		if (!(mod & MOD_TOPLEVEL))
 			return;
 		if (!Wdecl)
@@ -7299,6 +7303,14 @@ void evaluate_replayed_symbols(void)
 			} else {
 				evaluate_symbol(sym);
 			}
+			if (in_preamble(sym) && sym->explicit_extern &&
+			    !sym->extern_def &&
+			    sym->ctype.base_type &&
+			    sym->ctype.base_type->type == SYM_FN &&
+			    (sym->ctype.modifiers & (MOD_GNU_INLINE | MOD_INLINE)) ==
+			    (MOD_GNU_INLINE | MOD_INLINE) &&
+			    is_current_tu_promoted_extern_def(sym))
+				check_duplicates(sym);
 		} END_FOR_EACH_PTR(sym);
 		free_ptr_list(&replayed);
 

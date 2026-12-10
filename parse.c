@@ -4003,6 +4003,10 @@ void check_inline_extern_def_promotion(struct symbol *decl)
 		if (!in_preamble(decl) && decl->scope == file_scope)
 			rebind_scope(decl, global_scope);
 		check_earlier_tu_extern_def_conflict(def, def, def);
+		if (def->evaluated && def->explicit_extern &&
+		    (def->ctype.modifiers & (MOD_GNU_INLINE | MOD_INLINE)) ==
+		    (MOD_GNU_INLINE | MOD_INLINE))
+			check_duplicates(def);
 	} else {
 		bool already_extern = false;
 
