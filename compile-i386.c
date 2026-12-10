@@ -419,6 +419,19 @@ static const char *pretty_offset(int ofs)
 	return esp_buf;
 }
 
+/*
+ * Strip the SYM_NODE, SYM_RESTRICT and SYM_FOULED wrappers from a scalar
+ * type such that the underlying integer or pointer type can be examined.
+ */
+static struct symbol *unwrap_scalar_type(struct symbol *ctype)
+{
+	while (ctype && (ctype->type == SYM_NODE ||
+			 ctype->type == SYM_RESTRICT ||
+			 ctype->type == SYM_FOULED))
+		ctype = ctype->ctype.base_type;
+	return ctype;
+}
+
 static bool is_addr_preserving_cast(struct symbol *ctype)
 {
 	struct symbol *base;
@@ -431,11 +444,26 @@ static bool is_addr_preserving_cast(struct symbol *ctype)
 		return false;
 	if (base->type == SYM_PTR)
 		bits = ctype->bit_size > 0 ? ctype->bit_size : base->bit_size;
-	else if (is_int_type(base))
+	else if (is_int_type(unwrap_scalar_type(base)))
 		bits = effective_int_width(ctype);
 	else
 		return false;
 	return bits >= bits_in_pointer;
+}
+
+static bool is_sym_addr_init_type(struct symbol *sym)
+{
+	struct symbol *base;
+
+	if (!sym)
+		return false;
+	base = sym->ctype.base_type;
+	if (!base)
+		return false;
+	if (base->type == SYM_PTR)
+		return true;
+	return sym->bit_size == bits_in_pointer &&
+	       is_addr_preserving_cast(sym);
 }
 
 static bool resolve_global_sym_addr_u(struct expression *expr,
@@ -598,7 +626,7 @@ static bool is_emitted_global_target(struct symbol *sym,
 		return false;
 	if (!sym->initializer || sym->initializer->type == EXPR_VALUE)
 		return true;
-	if (base->type != SYM_PTR)
+	if (!is_sym_addr_init_type(sym))
 		return false;
 	for (i = 0; i < depth; i++) {
 		if (visiting[i] == sym)
@@ -697,7 +725,7 @@ static int is_unit_symbol(struct symbol *sym)
 		struct symbol *target;
 		long long off;
 
-		if (base && base->type == SYM_PTR &&
+		if (is_sym_addr_init_type(sym) &&
 		    resolve_global_sym_addr_sym(sym, sym->initializer,
 						&target, &off))
 			return 1;
@@ -1371,7 +1399,7 @@ static int emit_local_static_scalar(struct symbol *sym)
 	    sym->bit_size != 32 && sym->bit_size != 64)
 		return 0;
 	if (sym->initializer) {
-		if (base->type == SYM_PTR &&
+		if (is_sym_addr_init_type(sym) &&
 		    resolve_global_sym_addr_sym(sym, sym->initializer,
 						&target, &addr_off))
 			is_addr = true;
@@ -2428,7 +2456,7 @@ static void x86_symbol(struct symbol *sym)
 						sym->bit_size / 8);
 				emit_scalar(sym->initializer, sym->bit_size);
 				stor_sym_init(sym);
-			} else if (type->type == SYM_PTR &&
+			} else if (is_sym_addr_init_type(sym) &&
 				   resolve_global_sym_addr_sym(sym, sym->initializer,
 							       &target, &off)) {
 				char tbuf[32];

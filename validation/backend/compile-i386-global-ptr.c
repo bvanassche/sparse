@@ -1,9 +1,10 @@
 /*
- * Global pointers initialized from the address of another emitted global
- * symbol (with optional address-preserving casts and constant byte offsets,
- * including commuted constant + address, self/mutual pointer references, and
- * extreme unsigned offsets wrapped to 32-bit) must emit .data/.long storage
- * and be mutated in place rather than in a per-function stack temporary.
+ * Global pointers and pointer-sized integers initialized from the address of
+ * another emitted global symbol (with optional address-preserving casts and
+ * constant byte offsets, including commuted constant + address, self/mutual
+ * pointer references, and extreme unsigned offsets wrapped to 32-bit) must
+ * emit .data/.long storage and be mutated in place rather than in a
+ * per-function stack temporary.
  * Narrowing/floating-point casts and pointers to non-emitted globals must not
  * emit invalid .long relocations.
  */
@@ -38,6 +39,8 @@ void *gp_bi31 = (void *)(unsigned long)(unsigned _BitInt(31))(unsigned long)&gx;
 int *gp_fpcast = (int *)(double)(unsigned long)&gx;
 unsigned long gaddr_nonunit = (unsigned long)&gx;
 unsigned long *pgaddr_nonunit = &gaddr_nonunit;
+unsigned short gaddr_short = (unsigned short)(unsigned long)&gx;
+unsigned short *pgaddr_short = &gaddr_short;
 double gd_nonunit = 1.0;
 double *pgd_nonunit = &gd_nonunit;
 extern double fwd_d;
@@ -106,13 +109,19 @@ int use_long_local_ptr(void)
 	return *lp_long;
 }
 
+unsigned long get_ls_addr(void)
+{
+	static unsigned long ls = (unsigned long)&gx;
+	return ls;
+}
+
 /*
  * check-name: compile-i386-global-ptr
  * check-command: compile -m32 -Wno-decl $file
  *
  * check-output-ignore
  * check-output-contains: ^gp:
- * check-output-pattern(7): \\.long[[:space:]]*gx$
+ * check-output-pattern(9): \\.long[[:space:]]*gx$
  * check-output-contains: ^gp_off:
  * check-output-contains: \\.long[[:space:]]*g_arr+8$
  * check-output-contains: ^gp_comm:
@@ -140,7 +149,10 @@ int use_long_local_ptr(void)
  * check-output-excludes: ^gp_bi24:
  * check-output-excludes: ^gp_bi31:
  * check-output-excludes: ^gp_fpcast:
- * check-output-excludes: ^pgaddr_nonunit:
+ * check-output-contains: ^gaddr_nonunit:
+ * check-output-contains: ^pgaddr_nonunit:
+ * check-output-contains: \\.long[[:space:]]*gaddr_nonunit$
+ * check-output-excludes: ^pgaddr_short:
  * check-output-excludes: ^pgd_nonunit:
  * check-output-excludes: ^p_fwd_d:
  * check-output-excludes: ^p_prev_d:
