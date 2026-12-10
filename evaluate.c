@@ -1370,13 +1370,15 @@ static struct symbol *evaluate_ptr_add(struct expression *expr, struct symbol *i
 		ctype = &ptr_ctype;
 	expr->ctype = ctype;
 
-	if (multiply == 1 && itype->bit_size == bits_in_pointer)
+	if (multiply == 1 && effective_int_width(itype) == bits_in_pointer)
 		return ctype;
 
 	if (index->type == EXPR_VALUE) {
 		struct expression *val = alloc_expression(expr->pos, EXPR_VALUE);
 		unsigned long long v = index->value, mask;
-		mask = sign_bit(itype->bit_size);
+		int width = effective_int_width(itype);
+
+		mask = sign_bit(width ? width : itype->bit_size);
 		if (!(itype->ctype.modifiers & MOD_UNSIGNED) && (v & mask))
 			v |= -mask;
 		else
@@ -1389,7 +1391,7 @@ static struct symbol *evaluate_ptr_add(struct expression *expr, struct symbol *i
 		return ctype;
 	}
 
-	if (itype->bit_size != bits_in_pointer)
+	if (effective_int_width(itype) != bits_in_pointer)
 		index = cast_to(index, ssize_t_ctype);
 
 	if (multiply > 1) {
