@@ -518,6 +518,12 @@ struct symbol_list * sparse_keep_tokens(char *filename)
 
 	/* Clear previous symbol list */
 	translation_unit_used_list = NULL;
+	/*
+	 * Errors and their accompanying info() notes only suppress warnings
+	 * and notes in the translation unit in which they have been reported.
+	 */
+	has_error = 0;
+	show_info = 1;
 	free_ptr_list(&translation_unit_replayed_list);
 	late_replay_active = false;
 	tu_first_stream = input_stream_nr;
