@@ -4123,7 +4123,8 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 			struct symbol *prev;
 			for (prev = decl->next_id; prev; prev = prev->next_id) {
 				if (prev->namespace != decl->namespace ||
-				    prev->builtin)
+				    prev->builtin ||
+				    in_earlier_translation_unit(prev))
 					continue;
 				if (prev->scope == decl->scope ||
 				    (toplevel(decl->scope) &&

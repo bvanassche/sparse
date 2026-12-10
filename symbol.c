@@ -62,7 +62,10 @@ struct symbol *lookup_symbol(struct ident *ident, enum namespace ns)
 	struct symbol *sym;
 
 	for (sym = ident->symbols; sym; sym = sym->next_id) {
-		if (sym->namespace & ns) {
+		if ((sym->namespace & ns) &&
+		    ((sym->namespace == NS_STRUCT &&
+		      sym->scope == global_scope) ||
+		     !in_earlier_translation_unit(sym))) {
 			sym->used = 1;
 			return sym;
 		}
