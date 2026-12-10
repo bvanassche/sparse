@@ -2697,12 +2697,16 @@ static struct symbol *evaluate_assignment(struct expression *expr)
 	return ltype;
 }
 
+static bool examining_fn_args;
+
 static void examine_fn_arguments(struct symbol *fn)
 {
 	unsigned int saved_expanding = fn->expanding;
+	bool saved_examining = examining_fn_args;
 	struct symbol *s;
 
 	fn->expanding = 1;
+	examining_fn_args = true;
 	FOR_EACH_PTR(fn->arguments, s) {
 		struct symbol *arg = evaluate_symbol(s);
 		/* Array/function arguments silently degenerate into pointers */
@@ -2712,16 +2716,21 @@ static void examine_fn_arguments(struct symbol *fn)
 			case SYM_ARRAY:
 			case SYM_FN:
 				ptr = alloc_symbol(s->pos, SYM_PTR);
-				if (arg->type == SYM_ARRAY)
+				if (arg->type == SYM_ARRAY) {
 					ptr->ctype = arg->ctype;
-				else
+					ptr->ctype.alignment = 0;
+					s->decayed_array = arg;
+				} else {
 					ptr->ctype.base_type = arg;
+				}
 				combine_address_space(s->pos, &ptr->ctype.as, s->ctype.as);
 				ptr->ctype.modifiers |= s->ctype.modifiers & MOD_PTRINHERIT;
 
 				s->ctype.base_type = ptr;
 				s->ctype.as = NULL;
 				s->ctype.modifiers &= ~MOD_PTRINHERIT;
+				if (!s->explicit_alignment)
+					s->ctype.alignment = 0;
 				s->bit_size = 0;
 				s->examined = 0;
 				examine_symbol_type(s);
@@ -2733,6 +2742,7 @@ static void examine_fn_arguments(struct symbol *fn)
 		}
 	} END_FOR_EACH_PTR(s);
 	fn->expanding = saved_expanding;
+	examining_fn_args = saved_examining;
 }
 
 static struct symbol *convert_to_as_mod(struct symbol *sym, struct ident *as, int mod)
@@ -3415,6 +3425,16 @@ static struct symbol *evaluate_sizeof(struct expression *expr)
 		}
 		size = alloc_expression(expr->pos, EXPR_CAST);
 		size->cast_type = size_t_ctype;
+		/*
+		 * The size expression of a VLA type from the -include preamble
+		 * is shared by all translation units and is only evaluated
+		 * once. Let freeze_vm_type_vlas() evaluate it so that the
+		 * layout freezes are recorded in type->vla_freezes and
+		 * reapplied in later translation units.
+		 */
+		if (!unevaluated_expr_depth && in_preamble(type) &&
+		    type->array_size && !type->array_size->vla_evaluated)
+			freeze_vm_type_vlas(type, 0);
 		if (unevaluated_expr_depth && type->array_size &&
 		    !type->array_size->vla_evaluated) {
 			size->cast_expression = clone_probe_expr(type->array_size);
@@ -3429,11 +3449,8 @@ static struct symbol *evaluate_sizeof(struct expression *expr)
 		if (!size_res || !size->cast_expression ||
 		    !valid_type(size->cast_expression->ctype))
 			goto error;
-		if (!unevaluated_expr_depth) {
-			if (type->vla_freezes)
-				freeze_symbol_list(&type->vla_freezes);
+		if (!unevaluated_expr_depth)
 			freeze_vm_type_vlas(type, 0);
-		}
 		expr->left = size;
 		expr->right = base;
 		expr->type = EXPR_BINOP;
@@ -5547,16 +5564,21 @@ struct symbol *clone_probe_symbol(struct symbol *sym)
 	return res;
 }
 
-void freeze_symbol_list(struct symbol_list **list)
+void freeze_symbol_list_keep(struct symbol_list *list)
 {
 	struct symbol *s;
 
-	FOR_EACH_PTR(*list, s) {
+	FOR_EACH_PTR(list, s) {
 		if (s->type == SYM_NODE)
 			freeze_symbol_initializer(s);
 		else
 			freeze_aggregate_layout(s, input_stream_tu_gen);
 	} END_FOR_EACH_PTR(s);
+}
+
+void freeze_symbol_list(struct symbol_list **list)
+{
+	freeze_symbol_list_keep(*list);
 	free_ptr_list(list);
 }
 
@@ -5566,25 +5588,68 @@ static void freeze_vm_type_vlas(struct symbol *type, int depth)
 		return;
 	switch (type->type) {
 	case SYM_NODE:
+		if (type->decayed_array) {
+			examine_symbol_type(type->decayed_array);
+			freeze_vm_type_vlas(type->decayed_array, depth + 1);
+		}
+		if (type->vla_freezes) {
+			if (in_preamble(type))
+				freeze_symbol_list_keep(type->vla_freezes);
+			else
+				freeze_symbol_list(&type->vla_freezes);
+		}
+		/* fall through */
 	case SYM_PTR:
 		freeze_vm_type_vlas(type->ctype.base_type, depth + 1);
 		break;
 	case SYM_ARRAY:
+		/*
+		 * The base type of a pointer to a VLA, e.g. an inline copy
+		 * of such a type, may not have been examined yet. Examine it
+		 * so that array_size_vla and vla_freezes are up to date.
+		 * Leave the size expressions of parameter types alone.
+		 */
+		if (!type->examined && !examining_fn_args)
+			examine_symbol_type(type);
 		if (type->array_size_vla && type->array_size &&
 		    !type->array_size->vla_evaluated) {
+			struct symbol_list **saved_list = vla_freeze_capture_list;
+			unsigned int saved_depth = vla_freeze_capture_depth;
+			struct symbol_list *captured = NULL;
+			bool capture = in_preamble(type);
+
 			type->array_size->vla_evaluated = 1;
 			if (type->array_size_probed)
 				suppress_warnings++;
 			if (type->array_size_probed_error)
 				suppress_errors++;
-			evaluate_expression(type->array_size);
+			if (capture) {
+				unevaluated_expr_depth++;
+				vla_freeze_capture_list = &captured;
+				vla_freeze_capture_depth = unevaluated_expr_depth;
+				evaluate_expression(type->array_size);
+				vla_freeze_capture_list = saved_list;
+				vla_freeze_capture_depth = saved_depth;
+				unevaluated_expr_depth--;
+				if (captured) {
+					concat_ptr_list((struct ptr_list *)captured,
+							(struct ptr_list **)&type->vla_freezes);
+					free_ptr_list(&captured);
+				}
+			} else {
+				evaluate_expression(type->array_size);
+			}
 			if (type->array_size_probed_error)
 				suppress_errors--;
 			if (type->array_size_probed)
 				suppress_warnings--;
 		}
-		if (type->vla_freezes)
-			freeze_symbol_list(&type->vla_freezes);
+		if (type->vla_freezes) {
+			if (in_preamble(type))
+				freeze_symbol_list_keep(type->vla_freezes);
+			else
+				freeze_symbol_list(&type->vla_freezes);
+		}
 		freeze_vm_type_vlas(type->ctype.base_type, depth + 1);
 		break;
 	default:
@@ -6852,8 +6917,13 @@ static struct symbol *evaluate_symbol(struct symbol *sym)
 	}
 	base_type = inherit_composite_prototype(sym, base_type);
 
-	if (!unevaluated_expr_depth)
+	if (!unevaluated_expr_depth) {
+		if (sym->decayed_array) {
+			examine_symbol_type(sym->decayed_array);
+			freeze_vm_type_vlas(sym->decayed_array, 0);
+		}
 		freeze_vm_type_vlas(base_type, 0);
+	}
 
 	if ((sym->ctype.modifiers & MOD_CONSTEXPR) &&
 	    base_type->type != SYM_FN && !(sym->ctype.modifiers & MOD_USERTYPE)) {

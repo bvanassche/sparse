@@ -2850,6 +2850,7 @@ static struct token *struct_declaration_list(struct token *token, struct symbol_
 
 static struct token *parameter_declaration(struct token *token, struct symbol *sym)
 {
+	sym->is_param = 1;
 	struct decl_state ctx = {.prefer_abstract = 1};
 	unsigned int ctx_exprs = context_dependent_exprs;
 
@@ -3893,6 +3894,7 @@ struct token *initializer(struct expression **tree, struct token *token)
 
 static void declare_argument(struct symbol *sym, struct symbol *fn)
 {
+	sym->is_param = 1;
 	if (sym->ctype.base_type == &incomplete_ctype) {
 		sym->ctype.base_type = &int_ctype;
 

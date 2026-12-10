@@ -39,3 +39,19 @@ static constexpr struct box_ce g_ce = { .pad = 1, .e = (enum e_ce)2 };
 enum e_auto : unsigned char;
 struct box_auto { char pad; enum e_auto e; };
 static auto g_auto = (struct box_auto){ .pad = 1, .e = (enum e_auto)2 };
+
+/*
+ * Runtime uses of VLA typedefs: declaring a pointer to a VLA and sizeof(VLA)
+ * must freeze the aggregates referenced by the VLA bound in each TU.
+ */
+enum e_pv : unsigned char;
+struct box_pv { char pad; enum e_pv e; };
+extern struct box_pv g_bpv;
+extern int g_npv;
+typedef int vla_pv_t[(g_bpv, g_npv)];
+
+enum e_sv : unsigned char;
+struct box_sv { char pad; enum e_sv e; };
+extern struct box_sv g_bsv;
+extern int g_nsv;
+typedef int vla_sv_t[(g_bsv, g_nsv)];

@@ -112,20 +112,35 @@ static struct symbol *copy_symbol(struct position pos, struct symbol *sym)
 	return sym->replace;
 }
 
+static struct symbol *copy_type(struct symbol *type);
+
 static struct symbol_list *copy_vla_freezes(struct symbol_list *src)
 {
 	struct symbol_list *dst = NULL;
 	struct symbol *sym;
 
 	FOR_EACH_PTR(src, sym) {
+		struct symbol *c;
+
 		if (sym->ctype.modifiers &
 		    (MOD_STATIC | MOD_EXTERN | MOD_TOPLEVEL | MOD_INLINE)) {
-			add_symbol(&dst, sym);
+			c = sym;
+		} else if (sym->type != SYM_NODE) {
+			/*
+			 * Tags and derived types must be frozen themselves
+			 * rather than a detached copy. copy_type() only
+			 * returns a different symbol for function-local tags
+			 * that are cloned for this copy.
+			 */
+			c = copy_type(sym);
+		} else if (sym->replace) {
+			c = sym->replace;
 		} else {
-			struct symbol *c = alloc_symbol(sym->pos, sym->type);
+			c = alloc_symbol(sym->pos, sym->type);
 			clone_symbol_fields(c, sym);
-			add_symbol(&dst, c);
+			c->ctype.base_type = copy_type(sym->ctype.base_type);
 		}
+		add_symbol(&dst, c);
 	} END_FOR_EACH_PTR(sym);
 	return dst;
 }
@@ -150,8 +165,9 @@ static struct symbol *copy_type(struct symbol *type)
 	switch (type->type) {
 	case SYM_NODE: {
 		struct symbol *base = copy_type(type->ctype.base_type);
+		struct symbol *da = copy_type(type->decayed_array);
 		struct symbol *n;
-		if (base == type->ctype.base_type)
+		if (base == type->ctype.base_type && da == type->decayed_array)
 			return type;
 		n = alloc_symbol(type->pos, SYM_NODE);
 		*n = *type;
@@ -159,6 +175,7 @@ static struct symbol *copy_type(struct symbol *type)
 		n->called_syms = NULL;
 		n->call_replayed_gen = 0;
 		n->ctype.base_type = base;
+		n->decayed_array = da;
 		n->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
 		if (!copy_allow_unreplaced && base &&
 		    (base->bit_size < 0 || !base->examined))
@@ -1229,7 +1246,18 @@ int inline_function(struct expression *expr, struct symbol *sym)
 		FOR_EACH_PTR(arg_decl, name) {
 			struct symbol *old_base = name->ctype.base_type;
 			struct symbol *new_base = copy_type(old_base);
+			struct symbol *old_decayed = name->decayed_array;
 			name->ctype.base_type = new_base;
+			name->decayed_array = copy_type(old_decayed);
+			if (name->decayed_array &&
+			    name->decayed_array != old_decayed &&
+			    old_decayed) {
+				if (old_decayed->vla_warned)
+					name->decayed_array->vla_warned = 1;
+				if (old_decayed->examined &&
+				    !sym_needs_reexam(old_decayed))
+					name->decayed_array->examined = 1;
+			}
 			if (!copy_allow_unreplaced && new_base != old_base &&
 			    new_base && (new_base->bit_size < 0 || !new_base->examined))
 				name->examined = 0;

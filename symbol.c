@@ -516,6 +516,10 @@ static bool sym_needs_reexam_rec(struct symbol *sym,
 	case SYM_ENUM:
 		return !sym->defined;
 	case SYM_NODE:
+		if (sym->decayed_array &&
+		    sym_needs_reexam_rec(sym->decayed_array, visited, depth + 1))
+			return true;
+		return sym_needs_reexam_rec(sym->ctype.base_type, visited, depth + 1);
 	case SYM_PTR:
 	case SYM_BITFIELD:
 	case SYM_RESTRICT:
@@ -1028,8 +1032,10 @@ static struct symbol * examine_array_type(struct symbol *sym)
 					bit_size = 0;
 					valid_size = false;
 				} else if (probe->type != EXPR_VALUE) {
-					if (Wvla)
+					if (Wvla && !sym->vla_warned) {
 						warning(probe->pos, "Variable length array is used.");
+						sym->vla_warned = 1;
+					}
 					bit_size = -1;
 					if (valid_size && valid_type(probe->ctype)) {
 						sym->array_size_vla = 1;
@@ -1091,8 +1097,10 @@ static struct symbol * examine_array_type(struct symbol *sym)
 				valid_size = false;
 				free_ptr_list(&vla_freezes);
 			} else if (eval_expr->type != EXPR_VALUE) {
-				if (Wvla)
+				if (Wvla && !sym->vla_warned) {
 					warning(eval_expr->pos, "Variable length array is used.");
+					sym->vla_warned = 1;
+				}
 				bit_size = -1;
 				if (valid_type(eval_expr->ctype)) {
 					sym->array_size_vla = 1;
@@ -1102,8 +1110,12 @@ static struct symbol * examine_array_type(struct symbol *sym)
 								(struct ptr_list **)&sym->vla_freezes);
 						free_ptr_list(&vla_freezes);
 					}
-					if (!unevaluated_expr_depth && sym->vla_freezes)
-						freeze_symbol_list(&sym->vla_freezes);
+					if (!unevaluated_expr_depth && sym->vla_freezes) {
+						if (in_preamble(sym))
+							freeze_symbol_list_keep(sym->vla_freezes);
+						else
+							freeze_symbol_list(&sym->vla_freezes);
+					}
 				} else {
 					valid_size = false;
 					free_ptr_list(&vla_freezes);
@@ -1411,6 +1423,28 @@ static struct symbol * examine_node_type(struct symbol *sym)
 	if (!base_type)
 		return sym;
 
+	if (sym->is_param &&
+	    (base_type->type == SYM_ARRAY || base_type->type == SYM_FN)) {
+		struct symbol *ptr = alloc_symbol(sym->pos, SYM_PTR);
+		if (base_type->type == SYM_ARRAY) {
+			ptr->ctype = base_type->ctype;
+			ptr->ctype.alignment = 0;
+			sym->decayed_array = base_type;
+		} else {
+			ptr->ctype.base_type = base_type;
+		}
+		combine_address_space(sym->pos, &ptr->ctype.as, sym->ctype.as);
+		ptr->ctype.modifiers |= sym->ctype.modifiers & MOD_PTRINHERIT;
+		sym->ctype.base_type = ptr;
+		sym->ctype.as = NULL;
+		sym->ctype.modifiers &= ~MOD_PTRINHERIT;
+		if (!sym->explicit_alignment)
+			sym->ctype.alignment = 0;
+		base_type = examine_symbol_type(ptr);
+		if (!base_type)
+			return sym;
+	}
+
 	/*
 	 * The address space, noderef and safe attributes of an object are
 	 * properties of the object, and typeof() drops them. Hence, let a
@@ -1464,7 +1498,9 @@ static struct symbol * examine_node_type(struct symbol *sym)
 	sym->bit_size = bit_size;
 	sym->bitint_width = base_type->bitint_width;
 	sym->rank = base_type->rank;
-	if (valid_init && needs_reexamination(base_type))
+	if (valid_init &&
+	    (needs_reexamination(base_type) ||
+	     (sym->decayed_array && needs_reexamination(sym->decayed_array))))
 		sym->needs_reexam = 1;
 	return sym;
 }

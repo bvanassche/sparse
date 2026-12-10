@@ -67,6 +67,22 @@ __SIZE_TYPE__ test_vla_sizeof(int n, void *p)
 	return sz;
 }
 
+/* Runtime pointer-to-VLA declaration and sizeof(VLA) freeze the layout. */
+static void tu2_vla(void)
+{
+	auto x = ({ vla_pv_t *p = (void *)0; p != (void *)0; });
+	auto y = sizeof(vla_sv_t);
+	_Static_assert(sizeof(x) == sizeof(int), "pv x");
+	_Static_assert(sizeof(y) == sizeof(sizeof(int)), "sv y");
+	(void)x;
+	(void)y;
+}
+
+enum e_pv : unsigned char { EPV_A = 1 } __attribute__((aligned(16)));
+enum e_sv : unsigned char { ESV_A = 1 } __attribute__((aligned(16)));
+_Static_assert(_Alignof(struct box_pv) == 1 && sizeof(struct box_pv) == 2, "pv frozen");
+_Static_assert(_Alignof(struct box_sv) == 1 && sizeof(struct box_sv) == 2, "sv frozen");
+
 /*
  * check-name: reexam-init-freeze-uneval
  * check-command: sparse -std=gnu23 -Wno-decl -Wno-vla -include ./reexam-init-freeze-uneval.inc ./reexam-init-freeze-uneval-tu1.inc $file

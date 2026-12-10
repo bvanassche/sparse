@@ -8,3 +8,11 @@ void tu1_uneval(void)
 	(void)sizeof(g_ce);
 	(void)sizeof(g_auto);
 }
+
+int tu1_vla(void)
+{
+	vla_pv_t *p = (void *)0;
+
+	(void)sizeof(vla_sv_t);
+	return p != (void *)0;
+}

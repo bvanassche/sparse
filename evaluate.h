@@ -35,6 +35,7 @@ extern unsigned int unevaluated_expr_depth;
 extern unsigned int vla_freeze_capture_depth;
 extern struct symbol_list **vla_freeze_capture_list;
 void freeze_symbol_list(struct symbol_list **list);
+void freeze_symbol_list_keep(struct symbol_list *list);
 struct expression *clone_probe_expr(struct expression *expr);
 struct expression *clone_probe_expr_readonly(struct expression *expr);
 struct symbol *clone_probe_symbol(struct symbol *sym);

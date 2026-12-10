@@ -222,6 +222,7 @@ struct symbol {
 			unsigned int inline_clone : 1;
 			unsigned int examined_once : 1;
 			unsigned int flex_array_warned : 1;
+			unsigned int vla_warned : 1;
 			unsigned int array_size_vla : 1;
 			unsigned int vla_sizing : 1;
 			unsigned int array_size_probed : 1;
@@ -244,6 +245,7 @@ struct symbol {
 			unsigned int has_alignas : 1;
 			unsigned int kr_args : 1;
 			unsigned int no_proto : 1;
+			unsigned int is_param : 1;
 			unsigned int context_dependent : 1;
 			unsigned int underspecified : 1;
 			unsigned int c23_auto : 1;
@@ -254,6 +256,7 @@ struct symbol {
 			int		rank:3;	// arithmetic's rank
 			struct expression *array_size;
 			struct symbol_list *vla_freezes;
+			struct symbol *decayed_array;
 			struct ctype ctype;
 			struct symbol_list *arguments;
 			struct symbol_list *proto_syms;
