@@ -3144,8 +3144,16 @@ static void linearize_argument(struct entrypoint *ep, struct symbol *arg, int nr
 	struct symbol *fntype = ep->name ? ep->name->ctype.base_type : NULL;
 	pseudo_t val = argument_pseudo(ep, nr);
 
-	if (fntype && fntype->kr_args && is_kr_float_param(arg))
-		val = cast_pseudo(ep, val, &double_ctype, arg);
+	if (fntype && fntype->kr_args) {
+		struct symbol *promoted = kr_promoted_param_type(arg);
+		if (promoted) {
+			if (is_bool_type(arg))
+				val = add_cmp_op(ep, arg, OP_SET_NE, promoted,
+						 val, value_pseudo(0));
+			else
+				val = cast_pseudo(ep, val, promoted, arg);
+		}
+	}
 	ad.type = arg;
 	ad.address = symbol_pseudo(ep, arg);
 	linearize_store_gen(ep, val, &ad);

@@ -71,9 +71,10 @@ static LLVMTypeRef sym_func_type(struct symbol *sym)
 
 	FOR_EACH_PTR(sym->arguments, arg) {
 		struct symbol *arg_sym = arg->ctype.base_type;
+		struct symbol *promoted;
 
-		if (sym->kr_args && is_kr_float_param(arg_sym))
-			arg_sym = &double_ctype;
+		if (sym->kr_args && (promoted = kr_promoted_param_type(arg_sym)))
+			arg_sym = promoted;
 		arg_type[idx++] = symbol_type(arg_sym);
 	} END_FOR_EACH_PTR(arg);
 

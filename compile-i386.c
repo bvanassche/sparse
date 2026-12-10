@@ -2036,8 +2036,8 @@ static void emit_func_pre(struct symbol *sym)
 			struct symbol *slot_type = arg;
 			unsigned int abytes;
 
-			if (base_type->kr_args && is_kr_float_param(arg))
-				slot_type = &double_ctype;
+			if (base_type->kr_args)
+				slot_type = kr_promoted_param_type(arg) ?: arg;
 			if (slot_type->bit_size == 0)
 				abytes = 0;
 			else if (slot_type->bit_size > 0)

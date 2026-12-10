@@ -686,11 +686,23 @@ static inline int is_float_type(struct symbol *type)
 	return type->ctype.base_type == &fp_type;
 }
 
-static inline bool is_kr_float_param(const struct symbol *sym)
+static inline struct symbol *kr_promoted_param_type(const struct symbol *sym)
 {
 	while (sym && sym->type == SYM_NODE)
 		sym = sym->ctype.base_type;
-	return sym == &float_ctype;
+	if (sym == &float_ctype)
+		return &double_ctype;
+	if (sym && sym->type == SYM_ENUM) {
+		sym = sym->ctype.base_type;
+		while (sym && sym->type == SYM_NODE)
+			sym = sym->ctype.base_type;
+		if (sym == &bool_ctype ||
+		    (sym && sym->ctype.base_type == &int_type &&
+		     !(sym->ctype.modifiers & MOD_BITINT) &&
+		     sym->bit_size > 0 && sym->bit_size < bits_in_int))
+			return &int_ctype;
+	}
+	return NULL;
 }
 
 static inline int is_byte_type(struct symbol *type)

@@ -1467,11 +1467,11 @@ static const char *unprototyped_difference(struct symbol *t1, struct symbol *t2)
 }
 
 /*
- * Promote K&R 'float' parameter types to 'double' for function-type
- * compatibility (C11 6.7.6.3p15 & 6.5.2.2p6) without mutating the
- * parameter's declared type inside the function body (C11 6.9.1p7/p10).
+ * Promote K&R 'float' and narrow enumeration parameter types for function-type
+ * compatibility (C11 6.7.6.3p15 & 6.5.2.2p6) without mutating the parameter's
+ * declared type inside the function body (C11 6.9.1p7/p10).
  */
-static void promote_kr_float(struct ctype *c)
+static void promote_kr_arg(struct ctype *c)
 {
 	struct symbol *t = c->base_type;
 	unsigned long mod = 0;
@@ -1487,6 +1487,19 @@ static void promote_kr_float(struct ctype *c)
 		c->modifiers |= mod;
 		c->as = as;
 		c->base_type = &double_ctype;
+	} else if (t && t->type == SYM_ENUM) {
+		t = t->ctype.base_type;
+		while (t && t->type == SYM_NODE)
+			t = t->ctype.base_type;
+		if (t == &bool_ctype ||
+		    (t && t->ctype.base_type == &int_type &&
+		     !(t->ctype.modifiers & MOD_BITINT) &&
+		     t->bit_size > 0 && t->bit_size < bits_in_int)) {
+			c->modifiers &= ~MOD_SIGNEDNESS;
+			c->modifiers |= mod & ~MOD_SIGNEDNESS;
+			c->as = as;
+			c->base_type = &int_ctype;
+		}
 	}
 }
 
@@ -1631,9 +1644,9 @@ const char *type_difference(struct ctype *c1, struct ctype *c2,
 					ac1 = arg1->ctype;
 					ac2 = arg2->ctype;
 					if (t1->kr_args)
-						promote_kr_float(&ac1);
+						promote_kr_arg(&ac1);
 					if (t2->kr_args)
-						promote_kr_float(&ac2);
+						promote_kr_arg(&ac2);
 					diffstr = type_difference(&ac1, &ac2,
 								  MOD_IGN, MOD_IGN);
 					if (diffstr) {
@@ -3599,29 +3612,32 @@ static int evaluate_fn_arguments(struct symbol_list *argtypes,
 		} else if (!target->forced_arg){
 			static char where[30];
 			examine_symbol_type(target);
-			if (kr_args && is_kr_float_param(target)) {
-				unsigned long keep = 0;
-				struct ident *as = NULL;
-				struct symbol *cur = target;
+			if (kr_args) {
+				struct symbol *promoted = kr_promoted_param_type(target);
+				if (promoted) {
+					unsigned long keep = 0;
+					struct ident *as = NULL;
+					struct symbol *cur = target;
 
-				while (cur && cur->type == SYM_NODE) {
-					keep |= cur->ctype.modifiers &
-						(MOD_NOCAST | MOD_NODEREF | MOD_SAFE);
-					if (!as && cur->ctype.as)
-						as = cur->ctype.as;
-					cur = cur->ctype.base_type;
-				}
-				if (keep || as) {
-					struct symbol *wrapped = alloc_symbol(target->pos, SYM_NODE);
-					wrapped->ctype.base_type = &double_ctype;
-					wrapped->ctype.modifiers = keep;
-					wrapped->ctype.as = as;
-					wrapped->bit_size = double_ctype.bit_size;
-					wrapped->ctype.alignment = double_ctype.ctype.alignment;
-					wrapped->examined = 1;
-					target = wrapped;
-				} else {
-					target = &double_ctype;
+					while (cur && cur->type == SYM_NODE) {
+						keep |= cur->ctype.modifiers &
+							(MOD_NOCAST | MOD_NODEREF | MOD_SAFE);
+						if (!as && cur->ctype.as)
+							as = cur->ctype.as;
+						cur = cur->ctype.base_type;
+					}
+					if (keep || as) {
+						struct symbol *wrapped = alloc_symbol(target->pos, SYM_NODE);
+						wrapped->ctype.base_type = promoted;
+						wrapped->ctype.modifiers = keep;
+						wrapped->ctype.as = as;
+						wrapped->bit_size = promoted->bit_size;
+						wrapped->ctype.alignment = promoted->ctype.alignment;
+						wrapped->examined = 1;
+						target = wrapped;
+					} else {
+						target = promoted;
+					}
 				}
 			}
 			sprintf(where, "argument %d", i);

@@ -360,6 +360,15 @@ Float:
 	expr->ctype = newtype;
 }
 
+void cast_value_silent(struct expression *expr, struct symbol *newtype, struct expression *old)
+{
+	const int saved = conservative;
+
+	conservative = 1;
+	cast_value(expr, newtype, old);
+	conservative = saved;
+}
+
 /* Return true if constant shift size is valid */
 static bool check_shift_count(struct expression *expr, struct expression *right)
 {

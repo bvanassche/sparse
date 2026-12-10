@@ -1127,20 +1127,55 @@ struct expression *copy_cleanup_expression(struct expression *expr)
 
 /*
  * Convert a K&R promoted call-site argument back to the parameter's declared
- * type on inline entry without re-running assignment diagnostics (such as
- * -Wnocast), since argument checking already ran against the promoted type.
+ * type on inline entry without re-running assignment or constant-truncation
+ * diagnostics (such as -Wnocast and -Wcast-truncate), since argument checking
+ * already ran against the promoted type.
  */
 static struct expression *cast_kr_inline_arg(struct expression *arg,
 					     struct symbol *target)
 {
 	struct expression *cast;
+	struct symbol *promoted;
 
 	if (!arg || !arg->ctype || arg->ctype == &bad_ctype)
 		return arg;
 	if (!target->examined)
 		examine_symbol_type(target);
-	if (!is_kr_float_param(target))
+	promoted = kr_promoted_param_type(target);
+	if (!promoted)
 		return arg;
+	if (is_bool_type(target) && !is_bool_type(arg->ctype)) {
+		struct expression *cmp = alloc_expression(arg->pos, EXPR_COMPARE);
+		struct expression *zero = alloc_const_expression(arg->pos, 0);
+
+		zero->ctype = promoted;
+		cmp->op = SPECIAL_NOTEQUAL;
+		cmp->ctype = target;
+		cmp->left = arg;
+		cmp->right = zero;
+		if (arg->ctype != promoted) {
+			if (arg->type == EXPR_VALUE) {
+				struct expression *lval = alloc_expression(arg->pos, EXPR_VALUE);
+				cast_value_silent(lval, promoted, arg);
+				lval->flags = arg->flags & ~CEF_ADDR;
+				cmp->left = lval;
+			} else {
+				struct expression *lcast = alloc_expression(arg->pos, EXPR_FORCE_CAST);
+				lcast->ctype = promoted;
+				lcast->cast_type = promoted;
+				lcast->cast_expression = arg;
+				lcast->flags = arg->flags & ~(CEF_CONST_MASK | CEF_ADDR);
+				cmp->left = lcast;
+			}
+		}
+		return cmp;
+	}
+	if (arg->type == EXPR_VALUE && !is_float_type(target)) {
+		cast = alloc_expression(arg->pos, EXPR_VALUE);
+		cast_value_silent(cast, target, arg);
+		cast->flags = arg->flags & ~CEF_ADDR;
+		return cast;
+	}
 	cast = alloc_expression(arg->pos, EXPR_FORCE_CAST);
 	cast->ctype = target;
 	cast->cast_type = target;
