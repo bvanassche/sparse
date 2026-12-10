@@ -393,6 +393,8 @@ static struct symbol_list *sparse_initial(void)
 	return sparse_tokenstream(pre_buffer_begin);
 }
 
+int first_file_stream, tu_first_stream;
+
 struct symbol_list *sparse_initialize(int argc, char **argv, struct string_list **filelist)
 {
 	char **args;
@@ -463,6 +465,7 @@ struct symbol_list *sparse_initialize(int argc, char **argv, struct string_list 
 	 *	 Hence the evaluate_symbol_list() here under.
 	 */
 	evaluate_symbol_list(list);
+	first_file_stream = tu_first_stream = input_stream_nr;
 	return list;
 }
 
@@ -472,6 +475,7 @@ struct symbol_list * sparse_keep_tokens(char *filename)
 
 	/* Clear previous symbol list */
 	translation_unit_used_list = NULL;
+	tu_first_stream = input_stream_nr;
 
 	new_file_scope();
 	res = sparse_file(filename);

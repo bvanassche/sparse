@@ -813,6 +813,19 @@ struct expression *copy_cleanup_expression(struct expression *expr)
 	return dup;
 }
 
+static bool static_def_for_nonstatic_inline(const struct symbol *def)
+{
+	const struct symbol *p, *first = NULL;
+
+	if (!(def->ctype.modifiers & MOD_STATIC))
+		return false;
+	for (p = def->same_symbol; p; p = p->same_symbol) {
+		if (!in_earlier_translation_unit(p))
+			first = p;
+	}
+	return first && !(first->ctype.modifiers & MOD_STATIC);
+}
+
 int inline_function(struct expression *expr, struct symbol *sym)
 {
 	struct symbol_list * fn_symbol_list;
@@ -823,7 +836,19 @@ int inline_function(struct expression *expr, struct symbol *sym)
 	struct expression *arg;
 
 	if (!fn->inline_stmt) {
-		sparse_error(fn->pos, "marked inline, but without a definition");
+		/*
+		 * A function that has been declared inline may have been
+		 * defined without 'inline'. Call such a function instead of
+		 * inlining it, unless an external-linkage inline declaration
+		 * was followed by an incompatible static definition. A
+		 * definition in an earlier translation unit does not count
+		 * since an inline function must be defined in the translation
+		 * unit in which it is declared.
+		 */
+		if (in_earlier_translation_unit(sym))
+			sparse_error(expr->pos, "marked inline, but without a definition");
+		else if (!fn->stmt || static_def_for_nonstatic_inline(sym))
+			sparse_error(fn->pos, "marked inline, but without a definition");
 		return 0;
 	}
 	if (fn->expanding)
