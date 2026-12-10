@@ -1,7 +1,41 @@
 /*
- * 64-bit mul, unsigned div, and 64/128-bit increment/decrement on i386 must
- * emit 32-bit carry/borrow and cross-product sequences instead of incq/decq.
+ * 64-bit increment/decrement and return on i386 must emit 32-bit carry/borrow
+ * pairs (addl/adcl, subl/sbbl) and EDX:EAX returns instead of 64-bit-only
+ * incq/decq/movq instructions.
  */
+long long postinc_ll(void)
+{
+	long long x = 0xffffffffLL;
+
+	return x++;
+}
+
+long long preinc_ll(void)
+{
+	long long x = 0xffffffffLL;
+
+	return ++x;
+}
+
+long long predec_ll(void)
+{
+	long long x = 0x100000000LL;
+
+	return --x;
+}
+
+long long ret_ll_imm(void)
+{
+	return 0x123456789abcdef0LL;
+}
+
+extern long long ext_ll(void);
+
+long long ret_call_ll(void)
+{
+	return ext_ll();
+}
+
 int inc_stale_reg(int x)
 {
 	int y = x + 1;
@@ -20,6 +54,16 @@ int inc_corrupt_4b(int a)
 
 	x++;
 	return guard;
+}
+
+signed _BitInt(48) ret_s48_neg(void)
+{
+	return -1LL;
+}
+
+signed _BitInt(33) ret_s33_neg(void)
+{
+	return -1LL;
 }
 
 long long mul64_fn(long long a, long long b)
@@ -58,10 +102,17 @@ void dec_s96_wrap(void)
  * check-command: compile -m32 -std=gnu23 -Wno-decl $file
  *
  * check-output-ignore
+ * check-output-contains: ^postinc_ll:
+ * check-output-contains: ^preinc_ll:
+ * check-output-contains: ^predec_ll:
+ * check-output-contains: ^ret_ll_imm:
+ * check-output-contains: ^ret_call_ll:
  * check-output-contains: ^inc_stale_reg:
  * check-output-contains: movl[[:space:]]*8(%esp), %eax[[:space:]]*# return
  * check-output-excludes: mov[[:space:]]*%edx, %eax
  * check-output-contains: ^inc_corrupt_4b:
+ * check-output-contains: ^ret_s48_neg:
+ * check-output-contains: ^ret_s33_neg:
  * check-output-contains: ^mul64_fn:
  * check-output-contains: mull[[:space:]]*%ecx
  * check-output-contains: end 64-bit mul
@@ -75,6 +126,10 @@ void dec_s96_wrap(void)
  * check-output-contains: movl[[:space:]]*\$0, gu65_inc+12
  * check-output-contains: ^dec_s96_wrap:
  * check-output-contains: sarl[[:space:]]*\$31, %eax
+ * check-output-contains: end function call high
+ * check-output-pattern(2): movl[[:space:]]*\$4294967295, %edx[[:space:]]*# return high
+ * check-output-excludes: movl[[:space:]]*\$65535, %edx
+ * check-output-excludes: cltd
  * check-output-excludes: incq
  * check-output-excludes: decq
  * check-output-excludes: movq

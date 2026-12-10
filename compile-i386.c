@@ -3023,8 +3023,36 @@ static struct storage *emit_return_stmt(struct statement *stmt)
 
 	if (expr && expr->ctype) {
 		val = x86_expression(expr);
-		if (val)
-			emit_move(val, REG_EAX, expr->ctype, "return");
+		if (val) {
+			if (expr->ctype->bit_size == 64) {
+				if (is_mem_storage(val) &&
+				    (val->type != STOR_PSEUDO || val->size >= 8)) {
+					emit_move(offset_storage(val, 0), REG_EAX,
+						  &uint_ctype, "return low");
+					emit_move(offset_storage(val, 4), REG_EDX,
+						  &uint_ctype, "return high");
+				} else if (val->type == STOR_VALUE) {
+					long long sv = val->ctype ?
+						extend_value(val->value, val->ctype) :
+						val->value;
+					unsigned long long v =
+						(unsigned long long)extend_value(sv, expr->ctype);
+					emit_move(new_val((long long)(unsigned int)v),
+						  REG_EAX, &uint_ctype, "return low");
+					emit_move(new_val((long long)(unsigned int)(v >> 32)),
+						  REG_EDX, &uint_ctype, "return high");
+				} else {
+					emit_move(val, REG_EAX, &uint_ctype, "return low");
+					if (is_signed_type(expr->ctype))
+						insn("cltd", NULL, NULL, "return high");
+					else
+						emit_move(new_val(0), REG_EDX,
+							  &uint_ctype, "return high");
+				}
+			} else {
+				emit_move(val, REG_EAX, expr->ctype, "return");
+			}
+		}
 	}
 
 	jmplbl = new_storage(STOR_LABEL);
@@ -4349,9 +4377,18 @@ static struct storage *x86_call_expression(struct expression *expr)
 		insn("addl", val, REG_ESP, NULL);
 	}
 
-	retval = stack_alloc(4);
-	retval->ctype = expr->ctype;
-	emit_move(REG_EAX, retval, NULL, "end function call");
+	if (expr->ctype && expr->ctype->bit_size == 64) {
+		retval = stack_alloc(8);
+		retval->ctype = expr->ctype;
+		emit_move(REG_EAX, offset_storage(retval, 0), &uint_ctype,
+			  "end function call low");
+		emit_move(REG_EDX, offset_storage(retval, 4), &uint_ctype,
+			  "end function call high");
+	} else {
+		retval = stack_alloc(4);
+		retval->ctype = expr->ctype;
+		emit_move(REG_EAX, retval, NULL, "end function call");
+	}
 
 	return retval;
 }
