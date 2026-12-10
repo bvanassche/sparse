@@ -2838,8 +2838,13 @@ bool is_function_type_decl(const struct symbol *sym)
 		case SYM_TYPEOF:
 		case SYM_TYPEOF_UNQUAL:
 			expr = type->initializer;
-			if (!expr)
-				return false;
+			if (!expr) {
+				/* Deferred typeof(type-name) or mode wrapper. */
+				if (type->typeof_mode)
+					return false;
+				type = type->ctype.base_type;
+				break;
+			}
 			while (expr->type == EXPR_PREOP && expr->unop) {
 				if (expr->op == '(') {
 					expr = expr->unop;

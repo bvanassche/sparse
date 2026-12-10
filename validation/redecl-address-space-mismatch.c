@@ -86,22 +86,6 @@ redecl-address-space-mismatch.c:21:24: error: symbol 'other_expr' redeclared wit
 redecl-address-space-mismatch.c:21:24:    int [addressable] [toplevel] other_expr
 redecl-address-space-mismatch.c:20:14: note: previously declared as:
 redecl-address-space-mismatch.c:20:14:    int [addressable] [noderef] [toplevel] __percpu other_expr
-redecl-address-space-mismatch.c:24:12: error: symbol 'fn' redeclared with different type (different address spaces):
-redecl-address-space-mismatch.c:24:12:    void extern [addressable] [noderef] [toplevel] fn( ... )
-redecl-address-space-mismatch.c:23:15: note: previously declared as:
-redecl-address-space-mismatch.c:23:15:    void extern [addressable] [noderef] [toplevel] __percpu fn( ... )
-redecl-address-space-mismatch.c:28:19: error: symbol 'typeof_fn' redeclared with different type (different address spaces):
-redecl-address-space-mismatch.c:28:19:    void extern [addressable] [toplevel] typeof_fn( ... )
-redecl-address-space-mismatch.c:27:27: note: previously declared as:
-redecl-address-space-mismatch.c:27:27:    void extern [addressable] [noderef] [toplevel] __percpu typeof_fn( ... )
-redecl-address-space-mismatch.c:32:27: error: symbol 'typedef_typeof_fn' redeclared with different type (different address spaces):
-redecl-address-space-mismatch.c:32:27:    void extern [addressable] [toplevel] typedef_typeof_fn( ... )
-redecl-address-space-mismatch.c:31:25: note: previously declared as:
-redecl-address-space-mismatch.c:31:25:    void extern [addressable] [noderef] [toplevel] [usertype] __percpu typedef_typeof_fn( ... )
-redecl-address-space-mismatch.c:36:25: error: symbol 'deref_typeof_fn' redeclared with different type (different address spaces):
-redecl-address-space-mismatch.c:36:25:    void extern [addressable] [toplevel] deref_typeof_fn( ... )
-redecl-address-space-mismatch.c:35:29: note: previously declared as:
-redecl-address-space-mismatch.c:35:29:    void extern [addressable] [noderef] [toplevel] __percpu deref_typeof_fn( ... )
 redecl-address-space-mismatch.c:39:5: error: symbol 'nd_mismatch' redeclared with different type (different modifiers):
 redecl-address-space-mismatch.c:39:5:    int [addressable] [toplevel] nd_mismatch
 redecl-address-space-mismatch.c:38:37: note: previously declared as:
@@ -134,5 +118,21 @@ redecl-address-space-mismatch.c:67:11: error: symbol 'td_safe_x' redeclared with
 redecl-address-space-mismatch.c:67:11:    int *[addressable] [toplevel] [usertype] td_safe_x
 redecl-address-space-mismatch.c:65:12: note: previously declared as:
 redecl-address-space-mismatch.c:65:12:    int *extern [addressable] [safe] [toplevel] td_safe_x
+redecl-address-space-mismatch.c:24:12: error: symbol 'fn' redeclared with different type (different address spaces):
+redecl-address-space-mismatch.c:24:12:    void extern [addressable] [noderef] [toplevel] fn( ... )
+redecl-address-space-mismatch.c:23:15: note: previously declared as:
+redecl-address-space-mismatch.c:23:15:    void extern [addressable] [noderef] [toplevel] __percpu fn( ... )
+redecl-address-space-mismatch.c:28:19: error: symbol 'typeof_fn' redeclared with different type (different address spaces):
+redecl-address-space-mismatch.c:28:19:    void extern [addressable] [toplevel] typeof_fn( ... )
+redecl-address-space-mismatch.c:27:27: note: previously declared as:
+redecl-address-space-mismatch.c:27:27:    void extern [addressable] [noderef] [toplevel] __percpu typeof_fn( ... )
+redecl-address-space-mismatch.c:32:27: error: symbol 'typedef_typeof_fn' redeclared with different type (different address spaces):
+redecl-address-space-mismatch.c:32:27:    void extern [addressable] [toplevel] typedef_typeof_fn( ... )
+redecl-address-space-mismatch.c:31:25: note: previously declared as:
+redecl-address-space-mismatch.c:31:25:    void extern [addressable] [noderef] [toplevel] [usertype] __percpu typedef_typeof_fn( ... )
+redecl-address-space-mismatch.c:36:25: error: symbol 'deref_typeof_fn' redeclared with different type (different address spaces):
+redecl-address-space-mismatch.c:36:25:    void extern [addressable] [toplevel] deref_typeof_fn( ... )
+redecl-address-space-mismatch.c:35:29: note: previously declared as:
+redecl-address-space-mismatch.c:35:29:    void extern [addressable] [noderef] [toplevel] __percpu deref_typeof_fn( ... )
  * check-error-end
  */

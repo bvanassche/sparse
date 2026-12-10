@@ -4961,11 +4961,11 @@ static void check_nondef_declarator(struct symbol *decl, struct decl_state *ctx,
 		/* Function declarations are automatically extern unless specifically static */
 		if (!(decl->ctype.modifiers & (MOD_STATIC | MOD_AUTO)))
 			decl->ctype.modifiers |= MOD_EXTERN;
-	} else if (!is_typedef && (decl->ctype.modifiers & MOD_INLINE) &&
-		   is_function_type_decl(decl)) {
-		/* E.g. 'inline typeof(f) f;' also declares a function. */
+	} else if (!is_typedef && is_function_type_decl(decl)) {
+		/* E.g. 'typeof(f) g;' also declares a function. */
 		decl->ctype.modifiers |= ctx->f_modifiers;
-		if (!(decl->ctype.modifiers & (MOD_STATIC | MOD_AUTO)))
+		if (!(decl->ctype.modifiers & (MOD_STATIC | MOD_AUTO)) &&
+		    !match_op(token, '='))
 			decl->ctype.modifiers |= MOD_EXTERN;
 	} else if (first_decl && !is_typedef && base_type == &void_ctype &&
 		   !(decl->ctype.modifiers & MOD_EXTERN)) {

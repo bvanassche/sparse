@@ -18,6 +18,10 @@ inline int pf(int x)
 
 inline typeof((pf)) pf;
 
+static double (*fp_d)(double);
+inline typeof(*fp_d) g_fp;
+extern inline typeof(*fp_d) g_fp_ext;
+
 /*
  * check-name: inline-typeof-redecl-multi-tu
  * check-command: sparse -Wno-decl $file ./inline-typeof-redecl-multi-tu-tu2.inc
