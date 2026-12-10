@@ -1893,27 +1893,1134 @@ static pseudo_t linearize_cast(struct entrypoint *ep, struct expression *expr)
 	return cast_pseudo(ep, src, orig->ctype, expr->ctype);
 }
 
-static pseudo_t linearize_initializer(struct entrypoint *ep, struct expression *initializer, struct access_data *ad)
+struct init_repeat {
+	unsigned int nr;
+	unsigned int stride;
+	const struct init_repeat *parent;
+};
+
+#define INIT_UNROLL_LIMIT 64
+
+static void emit_init_stores_unrolled(struct entrypoint *ep, pseudo_t value,
+				      struct access_data *ad,
+				      const struct init_repeat *rep)
 {
+	unsigned int saved_offset, i;
+
+	if (!rep) {
+		linearize_store_gen(ep, value, ad);
+		return;
+	}
+	saved_offset = ad->offset;
+	for (i = 0; i < rep->nr; i++) {
+		ad->offset = saved_offset + i * rep->stride;
+		emit_init_stores_unrolled(ep, value, ad, rep->parent);
+	}
+	ad->offset = saved_offset;
+}
+
+static void emit_init_stores_loop(struct entrypoint *ep, pseudo_t value,
+				  pseudo_t base_ptr, struct symbol *type,
+				  const struct init_repeat *rep)
+{
+	struct basic_block *pre_bb, *loop_bb, *exit_bb;
+	struct instruction *phi_node;
+	pseudo_t end_ptr, phi_entry, loop_ptr, next_ptr, cond, phi_back;
+	unsigned long long span;
+
+	if (!ep->active)
+		return;
+	if (!rep) {
+		struct access_data store_ad = { NULL, };
+		store_ad.address = base_ptr;
+		store_ad.type = type;
+		linearize_store_gen(ep, value, &store_ad);
+		return;
+	}
+
+	pre_bb = ep->active;
+	span = (unsigned long long)rep->nr * rep->stride;
+	end_ptr = add_binary_op(ep, &ptr_ctype, OP_ADD, base_ptr,
+				value_pseudo(span));
+	loop_bb = alloc_basic_block(ep, current_pos);
+	exit_bb = alloc_basic_block(ep, current_pos);
+
+	phi_node = alloc_phi_node(loop_bb, &ptr_ctype, NULL);
+	add_phi_node(loop_bb, phi_node);
+	phi_entry = alloc_phi(pre_bb, base_ptr, &ptr_ctype);
+	link_phi(phi_node, phi_entry);
+	add_goto(ep, loop_bb);
+
+	set_activeblock(ep, loop_bb);
+	loop_ptr = phi_node->target;
+	emit_init_stores_loop(ep, value, loop_ptr, type, rep->parent);
+
+	next_ptr = add_binary_op(ep, &ptr_ctype, OP_ADD, loop_ptr,
+				 value_pseudo(rep->stride));
+	cond = add_cmp_op(ep, &bool_ctype, OP_SET_NE, &ptr_ctype,
+			  next_ptr, end_ptr);
+	phi_back = alloc_phi(ep->active, next_ptr, &ptr_ctype);
+	link_phi(phi_node, phi_back);
+	add_branch(ep, cond, loop_bb, exit_bb);
+
+	set_activeblock(ep, exit_bb);
+}
+
+static void emit_init_stores(struct entrypoint *ep, pseudo_t value,
+			     struct access_data *ad,
+			     const struct init_repeat *rep,
+			     unsigned int total_stores)
+{
+	pseudo_t base_ptr;
+
+	if (!ep->active)
+		return;
+	if (!rep) {
+		linearize_store_gen(ep, value, ad);
+		return;
+	}
+	if (total_stores <= INIT_UNROLL_LIMIT) {
+		emit_init_stores_unrolled(ep, value, ad, rep);
+		return;
+	}
+
+	base_ptr = ad->address;
+	if (base_ptr->type == PSEUDO_SYM) {
+		struct instruction *symaddr;
+
+		symaddr = alloc_typed_instruction(OP_SYMADDR, &ptr_ctype);
+		base_ptr = alloc_pseudo(symaddr);
+		symaddr->target = base_ptr;
+		use_pseudo(symaddr, ad->address, &symaddr->src);
+		add_one_insn(ep, symaddr);
+	}
+	if (ad->offset)
+		base_ptr = add_binary_op(ep, &ptr_ctype, OP_ADD, base_ptr,
+					 value_pseudo(ad->offset));
+	emit_init_stores_loop(ep, value, base_ptr, ad->type, rep);
+}
+
+#define LIN_UNION_INLINE_DIMS 8
+
+struct lin_union_dim {
+	unsigned int nr;
+	unsigned int stride;
+};
+
+struct lin_union_box {
+	unsigned long long base;
+	unsigned int ndims;
+	unsigned int cap;
+	struct lin_union_dim inline_dims[LIN_UNION_INLINE_DIMS];
+	struct lin_union_dim *heap_dims;
+};
+
+static inline struct lin_union_dim *lin_box_dims(struct lin_union_box *b)
+{
+	return b->heap_dims ? b->heap_dims : b->inline_dims;
+}
+
+static inline const struct lin_union_dim *
+lin_box_dims_const(const struct lin_union_box *b)
+{
+	return b->heap_dims ? b->heap_dims : b->inline_dims;
+}
+
+static void lin_box_free(struct lin_union_box *b)
+{
+	free(b->heap_dims);
+	b->heap_dims = NULL;
+	b->ndims = 0;
+	b->cap = 0;
+}
+
+static bool lin_box_ensure_cap(struct lin_union_box *b, unsigned int need)
+{
+	unsigned int new_cap;
+	struct lin_union_dim *buf;
+
+	if (need <= LIN_UNION_INLINE_DIMS)
+		return true;
+	if (b->heap_dims && need <= b->cap)
+		return true;
+	new_cap = b->cap ? b->cap * 2 : LIN_UNION_INLINE_DIMS * 2;
+	while (new_cap < need)
+		new_cap *= 2;
+	buf = calloc(new_cap, sizeof(*buf));
+	if (!buf)
+		return false;
+	if (b->ndims)
+		memcpy(buf, lin_box_dims_const(b), b->ndims * sizeof(*buf));
+	free(b->heap_dims);
+	b->heap_dims = buf;
+	b->cap = new_cap;
+	return true;
+}
+
+static bool lin_box_copy(struct lin_union_box *dst,
+			 const struct lin_union_box *src)
+{
+	dst->base = src->base;
+	dst->ndims = 0;
+	dst->cap = 0;
+	dst->heap_dims = NULL;
+	if (!lin_box_ensure_cap(dst, src->ndims))
+		return false;
+	if (src->ndims)
+		memcpy(lin_box_dims(dst), lin_box_dims_const(src),
+		       src->ndims * sizeof(struct lin_union_dim));
+	dst->ndims = src->ndims;
+	return true;
+}
+
+static bool lin_box_slice_tail(struct lin_union_box *dst,
+			       const struct lin_union_box *src)
+{
+	unsigned int n = src->ndims > 0 ? src->ndims - 1 : 0;
+
+	dst->base = 0;
+	dst->ndims = 0;
+	dst->cap = 0;
+	dst->heap_dims = NULL;
+	if (!lin_box_ensure_cap(dst, n))
+		return false;
+	if (n)
+		memcpy(lin_box_dims(dst), lin_box_dims_const(src) + 1,
+		       n * sizeof(struct lin_union_dim));
+	dst->ndims = n;
+	return true;
+}
+
+static bool lin_box_append_dim(struct lin_union_box *b,
+			       unsigned int nr, unsigned int stride)
+{
+	struct lin_union_dim *dims;
+
+	if (nr <= 1)
+		return true;
+	if (!lin_box_ensure_cap(b, b->ndims + 1))
+		return false;
+	dims = lin_box_dims(b);
+	dims[b->ndims].nr = nr;
+	dims[b->ndims].stride = stride;
+	b->ndims++;
+	return true;
+}
+
+struct lin_box_list {
+	struct lin_union_box *items;
+	unsigned int nr;
+	unsigned int cap;
+	struct lin_union_box inline_buf[8];
+};
+
+struct lin_active_union {
+	struct lin_union_box box;
+	struct symbol *union_type;
+	struct symbol *member;
+	unsigned int depth;
+};
+
+struct lin_union_set {
+	struct lin_active_union *items;
+	unsigned int nr;
+	unsigned int cap;
+	struct lin_active_union inline_buf[8];
+};
+
+static void lin_box_list_init(struct lin_box_list *list)
+{
+	list->items = list->inline_buf;
+	list->nr = 0;
+	list->cap = ARRAY_SIZE(list->inline_buf);
+}
+
+static void lin_box_list_free(struct lin_box_list *list)
+{
+	unsigned int i;
+
+	for (i = 0; i < list->nr; i++)
+		lin_box_free(&list->items[i]);
+	if (list->items != list->inline_buf)
+		free(list->items);
+}
+
+static void lin_box_list_push(struct lin_box_list *list,
+			      const struct lin_union_box *box)
+{
+	if (list->nr == list->cap) {
+		unsigned int new_cap = list->cap * 2;
+		struct lin_union_box *buf = calloc(new_cap, sizeof(*buf));
+		if (!buf)
+			return;
+		memcpy(buf, list->items, list->nr * sizeof(*buf));
+		if (list->items != list->inline_buf)
+			free(list->items);
+		list->items = buf;
+		list->cap = new_cap;
+	}
+	if (!lin_box_copy(&list->items[list->nr], box))
+		return;
+	list->nr++;
+}
+
+static void lin_union_set_init(struct lin_union_set *set)
+{
+	set->items = set->inline_buf;
+	set->nr = 0;
+	set->cap = ARRAY_SIZE(set->inline_buf);
+}
+
+static void lin_union_set_free(struct lin_union_set *set)
+{
+	unsigned int i;
+
+	for (i = 0; i < set->nr; i++)
+		lin_box_free(&set->items[i].box);
+	if (set->items != set->inline_buf)
+		free(set->items);
+}
+
+static void lin_union_set_move(struct lin_union_set *dst,
+			       struct lin_union_set *src)
+{
+	lin_union_set_free(dst);
+	if (src->items == src->inline_buf) {
+		dst->items = dst->inline_buf;
+		dst->nr = src->nr;
+		dst->cap = ARRAY_SIZE(dst->inline_buf);
+		memcpy(dst->inline_buf, src->inline_buf,
+		       src->nr * sizeof(src->inline_buf[0]));
+	} else {
+		dst->items = src->items;
+		dst->nr = src->nr;
+		dst->cap = src->cap;
+	}
+	src->items = src->inline_buf;
+	src->nr = 0;
+	src->cap = ARRAY_SIZE(src->inline_buf);
+}
+
+static void lin_union_set_push(struct lin_union_set *set,
+			       const struct lin_union_box *box,
+			       struct symbol *union_type,
+			       struct symbol *member,
+			       unsigned int depth)
+{
+	if (set->nr == set->cap) {
+		unsigned int new_cap = set->cap * 2;
+		struct lin_active_union *buf = calloc(new_cap, sizeof(*buf));
+		if (!buf)
+			return;
+		memcpy(buf, set->items, set->nr * sizeof(*buf));
+		if (set->items != set->inline_buf)
+			free(set->items);
+		set->items = buf;
+		set->cap = new_cap;
+	}
+	if (!lin_box_copy(&set->items[set->nr].box, box))
+		return;
+	set->items[set->nr].union_type = union_type;
+	set->items[set->nr].member = member;
+	set->items[set->nr].depth = depth;
+	set->nr++;
+}
+
+static bool lin_box_span(const struct lin_union_box *b,
+			 unsigned long long *span_out,
+			 bool *hierarchical)
+{
+	const struct lin_union_dim *dims = lin_box_dims_const(b);
+	unsigned long long span = 0;
+	int i;
+
+	*hierarchical = true;
+	for (i = (int)b->ndims - 1; i >= 0; i--) {
+		unsigned int nr = dims[i].nr;
+		unsigned int stride = dims[i].stride;
+		unsigned long long step;
+
+		if (nr < 2 || stride == 0) {
+			*hierarchical = false;
+			return false;
+		}
+		if (i + 1 < (int)b->ndims && stride <= dims[i + 1].stride)
+			*hierarchical = false;
+		if (span >= stride)
+			*hierarchical = false;
+		step = (unsigned long long)(nr - 1) * stride;
+		if (step / stride != nr - 1 || step > ~0ULL - span) {
+			*hierarchical = false;
+			return false;
+		}
+		span += step;
+	}
+	if (b->base > ~0ULL - span) {
+		*hierarchical = false;
+		return false;
+	}
+	*span_out = span;
+	return true;
+}
+
+static bool lin_box_prepend_dim(struct lin_union_box *b,
+				unsigned int nr, unsigned int stride)
+{
+	struct lin_union_dim *dims;
+
+	if (nr <= 1)
+		return true;
+	if (!lin_box_ensure_cap(b, b->ndims + 1))
+		return false;
+	dims = lin_box_dims(b);
+	if (b->ndims)
+		memmove(dims + 1, dims, b->ndims * sizeof(*dims));
+	dims[0].nr = nr;
+	dims[0].stride = stride;
+	b->ndims++;
+	return true;
+}
+
+static bool lin_box_intersect_span(const struct lin_union_box *e,
+				   const struct lin_union_box *b,
+				   unsigned long long w,
+				   struct lin_box_list *out)
+{
+	const struct lin_union_dim *e_dims = lin_box_dims_const(e);
+	const struct lin_union_dim *b_dims = lin_box_dims_const(b);
+	unsigned long long e_span, b_span, b_hi;
+	bool e_hier, b_hier;
+
+	if (!lin_box_span(e, &e_span, &e_hier) ||
+	    !lin_box_span(b, &b_span, &b_hier))
+		return false;
+	if (w > ~0ULL - (b->base + b_span))
+		return false;
+	b_hi = b->base + b_span + w;
+	if (e->base + e_span < b->base || b_hi < e->base)
+		return true;
+	if (e->ndims == 0 && b->ndims == 0) {
+		lin_box_list_push(out, e);
+		return true;
+	}
+	if (!e_hier || !b_hier)
+		return false;
+
+	if (b->ndims == 0) {
+		unsigned int S = e_dims[0].stride;
+		unsigned int nE = e_dims[0].nr;
+		struct lin_union_box e_sub;
+		unsigned long long sub_span;
+		bool sub_hier, ok = false;
+		unsigned long long i_ov_lo, i_ov_hi, i_full_lo, i_full_hi, i;
+
+		if (!lin_box_slice_tail(&e_sub, e))
+			return false;
+		if (!lin_box_span(&e_sub, &sub_span, &sub_hier) || sub_span >= S)
+			goto out_b0;
+
+		if (b->base <= e->base + sub_span) {
+			i_ov_lo = 0;
+		} else {
+			unsigned long long d = b->base - (e->base + sub_span);
+			i_ov_lo = (d - 1) / S + 1;
+			if (i_ov_lo > nE)
+				i_ov_lo = nE;
+		}
+		if (b_hi < e->base) {
+			i_ov_hi = 0;
+		} else {
+			unsigned long long q = (b_hi - e->base) / S;
+			i_ov_hi = q >= nE ? nE : q + 1;
+		}
+
+		if (b->base <= e->base) {
+			i_full_lo = 0;
+		} else {
+			unsigned long long d = b->base - e->base;
+			i_full_lo = (d - 1) / S + 1;
+			if (i_full_lo > nE)
+				i_full_lo = nE;
+		}
+		if (b_hi < e->base + sub_span) {
+			i_full_hi = 0;
+		} else {
+			unsigned long long q = (b_hi - (e->base + sub_span)) / S;
+			i_full_hi = q >= nE ? nE : q + 1;
+		}
+
+		if (i_full_lo >= i_full_hi) {
+			for (i = i_ov_lo; i < i_ov_hi; i++) {
+				e_sub.base = e->base + i * S;
+				if (!lin_box_intersect_span(&e_sub, b, w, out))
+					goto out_b0;
+			}
+			ok = true;
+			goto out_b0;
+		}
+
+		for (i = i_ov_lo; i < i_full_lo; i++) {
+			e_sub.base = e->base + i * S;
+			if (!lin_box_intersect_span(&e_sub, b, w, out))
+				goto out_b0;
+		}
+		{
+			struct lin_union_box full;
+
+			if (!lin_box_copy(&full, &e_sub))
+				goto out_b0;
+			full.base = e->base + i_full_lo * S;
+			if (!lin_box_prepend_dim(&full,
+						 (unsigned int)(i_full_hi - i_full_lo), S)) {
+				lin_box_free(&full);
+				goto out_b0;
+			}
+			lin_box_list_push(out, &full);
+			lin_box_free(&full);
+		}
+		for (i = i_full_hi; i < i_ov_hi; i++) {
+			e_sub.base = e->base + i * S;
+			if (!lin_box_intersect_span(&e_sub, b, w, out))
+				goto out_b0;
+		}
+		ok = true;
+out_b0:
+		lin_box_free(&e_sub);
+		return ok;
+	}
+
+	{
+		unsigned int sE = e->ndims > 0 ? e_dims[0].stride : 0;
+		unsigned int sB = b_dims[0].stride;
+		unsigned int S = sE >= sB ? sE : sB;
+		unsigned int nE, nB;
+		struct lin_union_box e_sub = { 0 }, b_sub = { 0 };
+		unsigned long long e_sub_span, b_sub_span, r;
+		bool e_sub_hier, b_sub_hier, ok = false;
+		long long q;
+
+		if (sE == S) {
+			nE = e_dims[0].nr;
+			if (!lin_box_slice_tail(&e_sub, e))
+				goto out_eb;
+		} else {
+			nE = 1;
+			if (!lin_box_copy(&e_sub, e))
+				goto out_eb;
+		}
+		e_sub.base = 0;
+
+		if (sB == S) {
+			nB = b_dims[0].nr;
+			if (!lin_box_slice_tail(&b_sub, b))
+				goto out_eb;
+		} else {
+			nB = 1;
+			if (!lin_box_copy(&b_sub, b))
+				goto out_eb;
+		}
+		b_sub.base = 0;
+
+		if (!lin_box_span(&e_sub, &e_sub_span, &e_sub_hier) ||
+		    !lin_box_span(&b_sub, &b_sub_span, &b_sub_hier) ||
+		    e_sub_span >= S || w > ~0ULL - b_sub_span ||
+		    b_sub_span + w >= S)
+			goto out_eb;
+
+		if (b->base >= e->base) {
+			unsigned long long diff = b->base - e->base;
+			q = (long long)(diff / S);
+			r = diff % S;
+		} else {
+			unsigned long long diff = e->base - b->base;
+			unsigned long long q_abs = (diff - 1) / S + 1;
+			q = -(long long)q_abs;
+			r = q_abs * S - diff;
+		}
+
+		{
+			unsigned long long i_lo = q > 0 ? (unsigned long long)q : 0;
+			long long i_hi_b = (long long)nB + q;
+			unsigned long long i_hi = i_hi_b <= 0 ? 0 :
+				((unsigned long long)i_hi_b < nE ?
+				 (unsigned long long)i_hi_b : nE);
+
+			if (i_lo < i_hi) {
+				struct lin_box_list sub_out;
+				unsigned int k;
+
+				lin_box_list_init(&sub_out);
+				e_sub.base = 0;
+				b_sub.base = r;
+				if (!lin_box_intersect_span(&e_sub, &b_sub, w, &sub_out)) {
+					lin_box_list_free(&sub_out);
+					goto out_eb;
+				}
+				for (k = 0; k < sub_out.nr; k++) {
+					struct lin_union_box *res = &sub_out.items[k];
+					res->base = e->base + i_lo * S + res->base;
+					if (!lin_box_prepend_dim(res,
+								 (unsigned int)(i_hi - i_lo), S)) {
+						lin_box_list_free(&sub_out);
+						goto out_eb;
+					}
+					lin_box_list_push(out, res);
+				}
+				lin_box_list_free(&sub_out);
+			}
+		}
+
+		if (r > 0) {
+			long long q1 = q + 1;
+			unsigned long long i_lo = q1 > 0 ? (unsigned long long)q1 : 0;
+			long long i_hi_b = (long long)nB + q1;
+			unsigned long long i_hi = i_hi_b <= 0 ? 0 :
+				((unsigned long long)i_hi_b < nE ?
+				 (unsigned long long)i_hi_b : nE);
+
+			if (i_lo < i_hi) {
+				struct lin_box_list sub_out;
+				unsigned int k;
+
+				lin_box_list_init(&sub_out);
+				e_sub.base = S - r;
+				b_sub.base = 0;
+				if (!lin_box_intersect_span(&e_sub, &b_sub, w, &sub_out)) {
+					lin_box_list_free(&sub_out);
+					goto out_eb;
+				}
+				for (k = 0; k < sub_out.nr; k++) {
+					struct lin_union_box *res = &sub_out.items[k];
+					res->base = e->base + i_lo * S +
+						    (res->base - (S - r));
+					if (!lin_box_prepend_dim(res,
+								 (unsigned int)(i_hi - i_lo), S)) {
+						lin_box_list_free(&sub_out);
+						goto out_eb;
+					}
+					lin_box_list_push(out, res);
+				}
+				lin_box_list_free(&sub_out);
+			}
+		}
+		ok = true;
+out_eb:
+		lin_box_free(&e_sub);
+		lin_box_free(&b_sub);
+		return ok;
+	}
+}
+
+static bool lin_box_to_coords(const struct lin_union_box *root,
+			      const struct lin_union_box *sub,
+			      unsigned int *lo, unsigned int *hi)
+{
+	const struct lin_union_dim *r_dims = lin_box_dims_const(root);
+	const struct lin_union_dim *s_dims = lin_box_dims_const(sub);
+	unsigned long long rem;
+	unsigned int k, m = 0;
+
+	if (sub->base < root->base)
+		return false;
+	rem = sub->base - root->base;
+	for (k = 0; k < root->ndims; k++) {
+		unsigned int S = r_dims[k].stride;
+		unsigned int nR = r_dims[k].nr;
+		unsigned long long q = rem / S;
+		unsigned int cnt;
+
+		rem %= S;
+		if (m < sub->ndims && s_dims[m].stride == S)
+			cnt = s_dims[m++].nr;
+		else
+			cnt = 1;
+		if (q >= nR || cnt == 0 || q + cnt > nR)
+			return false;
+		lo[k] = (unsigned int)q;
+		hi[k] = (unsigned int)(q + cnt);
+	}
+	return rem == 0 && m == sub->ndims;
+}
+
+static bool lin_box_from_coords(const struct lin_union_box *root,
+				const unsigned int *lo, const unsigned int *hi,
+				struct lin_union_box *out)
+{
+	const struct lin_union_dim *r_dims = lin_box_dims_const(root);
+	unsigned int k;
+
+	out->base = root->base;
+	out->ndims = 0;
+	out->cap = 0;
+	out->heap_dims = NULL;
+	for (k = 0; k < root->ndims; k++) {
+		unsigned int cnt = hi[k] - lo[k];
+		out->base += (unsigned long long)lo[k] * r_dims[k].stride;
+		if (cnt > 1 && !lin_box_append_dim(out, cnt, r_dims[k].stride)) {
+			lin_box_free(out);
+			return false;
+		}
+	}
+	return true;
+}
+
+static void lin_box_subtract_list(const struct lin_union_box *root,
+				  const struct lin_box_list *subs,
+				  struct lin_box_list *out)
+{
+	unsigned int inline_coords[8 * LIN_UNION_INLINE_DIMS];
+	unsigned int *coords = inline_coords;
+	unsigned int *slo, *shi, *clo, *chi, *ilo, *ihi, *plo, *phi;
+	unsigned int ndims = root->ndims;
+	struct lin_box_list cur, next;
+	unsigned int s, c;
+
+	if (ndims > LIN_UNION_INLINE_DIMS) {
+		coords = calloc(8 * (size_t)ndims, sizeof(*coords));
+		if (!coords)
+			return;
+	}
+	slo = coords;
+	shi = slo + ndims;
+	clo = shi + ndims;
+	chi = clo + ndims;
+	ilo = chi + ndims;
+	ihi = ilo + ndims;
+	plo = ihi + ndims;
+	phi = plo + ndims;
+
+	lin_box_list_init(&cur);
+	lin_box_list_push(&cur, root);
+
+	for (s = 0; s < subs->nr && cur.nr > 0; s++) {
+		if (!lin_box_to_coords(root, &subs->items[s], slo, shi))
+			continue;
+		lin_box_list_init(&next);
+		for (c = 0; c < cur.nr; c++) {
+			unsigned int k;
+			bool overlap = true;
+
+			if (!lin_box_to_coords(root, &cur.items[c], clo, chi)) {
+				lin_box_list_push(&next, &cur.items[c]);
+				continue;
+			}
+			for (k = 0; k < ndims; k++) {
+				ilo[k] = clo[k] > slo[k] ? clo[k] : slo[k];
+				ihi[k] = chi[k] < shi[k] ? chi[k] : shi[k];
+				if (ilo[k] >= ihi[k]) {
+					overlap = false;
+					break;
+				}
+			}
+			if (!overlap) {
+				lin_box_list_push(&next, &cur.items[c]);
+				continue;
+			}
+			for (k = 0; k < ndims; k++) {
+				if (clo[k] < ilo[k]) {
+					struct lin_union_box piece;
+
+					memcpy(plo, clo, ndims * sizeof(*plo));
+					memcpy(phi, chi, ndims * sizeof(*phi));
+					phi[k] = ilo[k];
+					if (lin_box_from_coords(root, plo, phi, &piece)) {
+						lin_box_list_push(&next, &piece);
+						lin_box_free(&piece);
+					}
+				}
+				if (ihi[k] < chi[k]) {
+					struct lin_union_box piece;
+
+					memcpy(plo, clo, ndims * sizeof(*plo));
+					memcpy(phi, chi, ndims * sizeof(*phi));
+					plo[k] = ihi[k];
+					if (lin_box_from_coords(root, plo, phi, &piece)) {
+						lin_box_list_push(&next, &piece);
+						lin_box_free(&piece);
+					}
+				}
+				clo[k] = ilo[k];
+				chi[k] = ihi[k];
+			}
+		}
+		lin_box_list_free(&cur);
+		cur = next;
+		if (next.items == next.inline_buf)
+			cur.items = cur.inline_buf;
+	}
+
+	for (c = 0; c < cur.nr; c++)
+		lin_box_list_push(out, &cur.items[c]);
+	lin_box_list_free(&cur);
+	if (coords != inline_coords)
+		free(coords);
+}
+
+static void lin_union_set_drop_span(struct lin_union_set *set,
+				    const struct lin_union_box *box,
+				    unsigned int span,
+				    unsigned int min_depth)
+{
+	struct lin_union_set next;
+	unsigned int i;
+
+	if (!span || !set->nr)
+		return;
+	lin_union_set_init(&next);
+	for (i = 0; i < set->nr; i++) {
+		struct lin_active_union *e = &set->items[i];
+		unsigned int e_size;
+		struct lin_box_list inter, rem;
+		unsigned int k;
+
+		if (e->depth < min_depth || !e->union_type ||
+		    e->union_type->bit_size <= 0) {
+			lin_union_set_push(&next, &e->box, e->union_type,
+					   e->member, e->depth);
+			continue;
+		}
+		e_size = bits_to_bytes(e->union_type->bit_size);
+		if (e_size > span) {
+			lin_union_set_push(&next, &e->box, e->union_type,
+					   e->member, e->depth);
+			continue;
+		}
+		lin_box_list_init(&inter);
+		if (!lin_box_intersect_span(&e->box, box, span - e_size, &inter)) {
+			lin_box_list_free(&inter);
+			continue;
+		}
+		if (inter.nr == 0) {
+			lin_box_list_free(&inter);
+			lin_union_set_push(&next, &e->box, e->union_type,
+					   e->member, e->depth);
+			continue;
+		}
+		lin_box_list_init(&rem);
+		lin_box_subtract_list(&e->box, &inter, &rem);
+		for (k = 0; k < rem.nr; k++)
+			lin_union_set_push(&next, &rem.items[k], e->union_type,
+					   e->member, e->depth);
+		lin_box_list_free(&rem);
+		lin_box_list_free(&inter);
+	}
+	lin_union_set_move(set, &next);
+	lin_union_set_free(&next);
+}
+
+static void emit_union_zero_box(struct entrypoint *ep,
+				struct access_data *ad,
+				struct symbol *member,
+				const struct lin_union_box *box,
+				const struct init_repeat *rep,
+				unsigned int total_stores)
+{
+	const struct lin_union_dim *dims = lin_box_dims_const(box);
+	struct init_repeat inline_reps[LIN_UNION_INLINE_DIMS];
+	struct init_repeat *reps = inline_reps;
+	const struct init_repeat *cur_rep = rep;
+	unsigned int cur_total = total_stores;
+	struct access_data zad = *ad;
+	unsigned int d;
+
+	if (box->ndims > LIN_UNION_INLINE_DIMS) {
+		reps = calloc(box->ndims, sizeof(*reps));
+		if (!reps)
+			return;
+	}
+	for (d = 0; d < box->ndims; d++) {
+		reps[d].nr = dims[d].nr;
+		reps[d].stride = dims[d].stride;
+		reps[d].parent = cur_rep;
+		cur_rep = &reps[d];
+		cur_total = cur_total > INIT_UNROLL_LIMIT / reps[d].nr ?
+			    INIT_UNROLL_LIMIT + 1 : cur_total * reps[d].nr;
+	}
+	zad.offset = ad->offset + (unsigned int)box->base;
+	zad.type = member;
+	emit_init_stores(ep, value_pseudo(0), &zad, cur_rep, cur_total);
+	if (reps != inline_reps)
+		free(reps);
+}
+
+static bool init_entry_covers_member(const struct expression *expr,
+				     unsigned int u_off,
+				     const struct symbol *member,
+				     bool zero_nested)
+{
+	if (!expr || !member || member->bit_size <= 0)
+		return true;
+	if (expr->type == EXPR_INITIALIZER) {
+		unsigned long long end;
+
+		if (!zero_nested || !expr->ctype || expr->ctype->bit_size <= 0)
+			return false;
+		end = (unsigned long long)expr->init_base_offset +
+		      bits_to_bytes(expr->ctype->bit_size);
+		return expr->init_base_offset <= u_off &&
+		       end >= (unsigned long long)u_off +
+			      bits_to_bytes(member->bit_size);
+	}
+	if (expr->type == EXPR_POS && (expr->init_nr == 1 || expr->init_nr == 0)) {
+		const struct expression *sub = expr->init_expr;
+
+		if (sub && (sub->type == EXPR_POS || sub->type == EXPR_INITIALIZER))
+			return false;
+		return expr->init_offset == u_off &&
+		       expr->ctype && expr->ctype->bit_offset == 0 &&
+		       expr->ctype->bit_size >= member->bit_size;
+	}
+	return false;
+}
+
+static void lin_union_set_apply_step(struct entrypoint *ep,
+				     struct lin_union_set *set,
+				     const struct init_union_step *step,
+				     const struct lin_union_box *box,
+				     unsigned int depth,
+				     struct access_data *ad, bool covers,
+				     const struct init_repeat *rep,
+				     unsigned int total_stores)
+{
+	struct lin_union_set next;
+	struct lin_box_list switched;
+	unsigned int i, k;
+
+	if (!step->union_type || step->union_type->bit_size <= 0)
+		return;
+
+	lin_union_set_init(&next);
+	lin_box_list_init(&switched);
+
+	for (i = 0; i < set->nr; i++) {
+		struct lin_active_union *e = &set->items[i];
+		struct lin_box_list inter, rem;
+
+		if (e->union_type != step->union_type) {
+			lin_union_set_push(&next, &e->box, e->union_type,
+					   e->member, e->depth);
+			continue;
+		}
+		lin_box_list_init(&inter);
+		if (!lin_box_intersect_span(&e->box, box, 0, &inter)) {
+			if (e->member != step->member)
+				lin_box_list_push(&switched, box);
+			lin_box_list_free(&inter);
+			continue;
+		}
+		if (inter.nr == 0) {
+			lin_box_list_free(&inter);
+			lin_union_set_push(&next, &e->box, e->union_type,
+					   e->member, e->depth);
+			continue;
+		}
+		if (e->member != step->member) {
+			for (k = 0; k < inter.nr; k++)
+				lin_box_list_push(&switched, &inter.items[k]);
+		}
+		lin_box_list_init(&rem);
+		lin_box_subtract_list(&e->box, &inter, &rem);
+		for (k = 0; k < rem.nr; k++)
+			lin_union_set_push(&next, &rem.items[k], e->union_type,
+					   e->member, e->depth);
+		lin_box_list_free(&rem);
+		lin_box_list_free(&inter);
+	}
+
+	lin_union_set_move(set, &next);
+	lin_union_set_free(&next);
+
+	for (k = 0; k < switched.nr; k++) {
+		lin_union_set_drop_span(set, &switched.items[k],
+					bits_to_bytes(step->union_type->bit_size),
+					depth + 1);
+		if (ep && !covers && step->member && step->member->bit_size > 0)
+			emit_union_zero_box(ep, ad, step->member,
+					    &switched.items[k],
+					    rep, total_stores);
+	}
+
+	lin_union_set_push(set, box, step->union_type, step->member, depth);
+	lin_box_list_free(&switched);
+}
+
+static unsigned int apply_union_steps_lin(struct entrypoint *ep,
+					  struct lin_union_set *set,
+					  const struct expression *expr,
+					  const struct init_union_step *steps,
+					  const struct lin_union_box *cur_box,
+					  unsigned int base_depth,
+					  struct access_data *ad,
+					  bool zero_nested,
+					  const struct init_repeat *rep,
+					  unsigned int total_stores)
+{
+	unsigned int depth = base_depth;
+
+	for (; steps; steps = steps->next) {
+		struct lin_union_box b;
+		bool covers;
+
+		if (!steps->union_type || steps->union_type->bit_size <= 0)
+			continue;
+		if (!lin_box_copy(&b, cur_box))
+			continue;
+		b.base += steps->offset;
+		covers = !ep || init_entry_covers_member(expr, steps->offset,
+							 steps->member,
+							 zero_nested);
+		lin_union_set_apply_step(ep, set, steps, &b, depth, ad, covers,
+					 rep, total_stores);
+		lin_box_free(&b);
+		depth++;
+	}
+	return depth;
+}
+
+static void handle_union_switch_zero_rec(struct entrypoint *ep,
+					 struct lin_union_set *set,
+					 struct expression *expr,
+					 const struct lin_union_box *cur_box,
+					 unsigned int base_depth,
+					 struct access_data *ad,
+					 bool zero_nested,
+					 const struct init_repeat *rep,
+					 unsigned int total_stores)
+{
+	if (!expr)
+		return;
+	if (expr->type == EXPR_INITIALIZER) {
+		if (expr->init_union_steps)
+			apply_union_steps_lin(ep, set, expr,
+					      expr->init_union_steps,
+					      cur_box, base_depth, ad,
+					      zero_nested, rep, total_stores);
+		return;
+	}
+	if (expr->type == EXPR_POS) {
+		struct lin_union_box next_box;
+		unsigned int next_depth = base_depth;
+
+		if (expr->pos_union_steps)
+			next_depth = apply_union_steps_lin(ep, set, expr,
+							   expr->pos_union_steps,
+							   cur_box, base_depth,
+							   ad, zero_nested,
+							   rep, total_stores);
+		if (!lin_box_copy(&next_box, cur_box))
+			return;
+		next_box.base += expr->init_offset;
+		if (expr->init_nr > 1 && expr->ctype &&
+		    expr->ctype->bit_size > 0) {
+			unsigned int stride = bits_to_bytes(expr->ctype->bit_size);
+
+			if (stride > 0 &&
+			    !lin_box_append_dim(&next_box, expr->init_nr, stride)) {
+				lin_box_free(&next_box);
+				return;
+			}
+		}
+		if (expr->init_expr &&
+		    (expr->init_expr->type == EXPR_POS ||
+		     expr->init_expr->type == EXPR_INITIALIZER))
+			handle_union_switch_zero_rec(ep, set, expr->init_expr,
+						     &next_box, next_depth, ad,
+						     zero_nested, rep,
+						     total_stores);
+		lin_box_free(&next_box);
+	}
+}
+
+static void handle_union_switch_zero(struct entrypoint *ep,
+				     struct lin_union_set *set,
+				     struct expression *expr,
+				     struct access_data *ad, bool zero_nested,
+				     const struct init_repeat *rep,
+				     unsigned int total_stores)
+{
+	struct lin_union_box root_box = { 0 };
+
+	handle_union_switch_zero_rec(ep, set, expr, &root_box, 0, ad,
+				     zero_nested, rep, total_stores);
+}
+
+static pseudo_t linearize_initializer(struct entrypoint *ep,
+				      struct expression *initializer,
+				      struct access_data *ad, bool zero_nested,
+				      const struct init_repeat *rep,
+				      unsigned int total_stores)
+{
+	if (!initializer)
+		return VOID;
 	switch (initializer->type) {
 	case EXPR_INITIALIZER: {
 		struct expression *expr;
+		struct lin_union_set unions;
+		bool seen = false;
+
+		if (zero_nested && initializer->ctype &&
+		    initializer->ctype->bit_size > 0) {
+			struct access_data zad = *ad;
+			zad.offset = ad->offset + initializer->init_base_offset;
+			zad.type = initializer->ctype;
+			emit_init_stores(ep, value_pseudo(0), &zad, rep,
+					 total_stores);
+		}
+		lin_union_set_init(&unions);
 		FOR_EACH_PTR(initializer->expr_list, expr) {
-			linearize_initializer(ep, expr, ad);
+			bool zn = initializer->init_unsorted && seen;
+
+			if (initializer->init_unsorted)
+				handle_union_switch_zero(ep, &unions, expr, ad,
+							 zn, rep, total_stores);
+			linearize_initializer(ep, expr, ad, zn, rep,
+					      total_stores);
+			seen = true;
 		} END_FOR_EACH_PTR(expr);
+		lin_union_set_free(&unions);
 		break;
 	}
 	case EXPR_POS: {
-		unsigned int saved = ad->offset;
-		ad->offset = initializer->init_offset;
-		linearize_initializer(ep, initializer->init_expr, ad);
-		ad->offset = saved;
+		unsigned int saved_offset = ad->offset;
+		unsigned int nr = initializer->init_nr ? initializer->init_nr : 1;
+		unsigned int stride = (initializer->ctype &&
+				       initializer->ctype->bit_size > 0) ?
+				      bits_to_bytes(initializer->ctype->bit_size) : 0;
+		struct expression *init_expr = initializer->init_expr;
+		struct init_repeat cur_rep;
+		const struct init_repeat *next_rep = rep;
+		unsigned int next_total = total_stores;
+
+		if (nr > 1 && stride > 0) {
+			cur_rep.nr = nr;
+			cur_rep.stride = stride;
+			cur_rep.parent = rep;
+			next_rep = &cur_rep;
+			next_total = total_stores > INIT_UNROLL_LIMIT / nr ?
+				     INIT_UNROLL_LIMIT + 1 : total_stores * nr;
+		}
+		ad->offset = saved_offset + initializer->init_offset;
+		if (zero_nested && init_expr &&
+		    init_expr->type != EXPR_INITIALIZER &&
+		    init_expr->type != EXPR_POS &&
+		    initializer->ctype && initializer->ctype->bit_size > 0 &&
+		    is_array_type(initializer->ctype) &&
+		    (!init_expr->ctype ||
+		     initializer->ctype->bit_size > init_expr->ctype->bit_size)) {
+			struct access_data zad = *ad;
+			zad.type = initializer->ctype;
+			emit_init_stores(ep, value_pseudo(0), &zad, next_rep,
+					 next_total);
+		}
+		linearize_initializer(ep, init_expr, ad, zero_nested,
+				      next_rep, next_total);
+		ad->offset = saved_offset;
 		break;
 	}
 	default: {
 		pseudo_t value = linearize_expression(ep, initializer);
 		ad->type = initializer->ctype;
-		linearize_store_gen(ep, value, ad);
+		emit_init_stores(ep, value, ad, rep, total_stores);
 		return value;
 	}
 	}
@@ -2057,7 +3164,7 @@ static pseudo_t linearize_one_symbol(struct entrypoint *ep, struct symbol *sym)
 		linearize_store_gen(ep, value_pseudo(0), &ad);
 	}
 
-	value = linearize_initializer(ep, sym->initializer, &ad);
+	value = linearize_initializer(ep, sym->initializer, &ad, false, NULL, 1);
 	return value;
 }
 
