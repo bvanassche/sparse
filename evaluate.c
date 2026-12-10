@@ -6274,7 +6274,7 @@ static void replay_called_symbol(struct symbol *sym)
 		return;
 	sym->call_replayed_gen = input_stream_tu_gen;
 
-	def = sym->definition;
+	def = current_tu_definition(sym);
 	if (def && !in_earlier_translation_unit(def)) {
 		if (!in_preamble(def))
 			return;
@@ -6318,7 +6318,7 @@ static bool has_non_preamble_callee(struct symbol *sym,
 
 		if (!s || !(s->ctype.modifiers & MOD_INLINE))
 			continue;
-		def = s->definition;
+		def = current_tu_definition(s);
 		if (!def || !in_preamble(def))
 			return true;
 		if (sym_in_list(*visited, def))
@@ -6334,7 +6334,7 @@ static bool has_non_preamble_callee(struct symbol *sym,
 
 		if (!s)
 			continue;
-		def = s->definition;
+		def = current_tu_definition(s);
 		if (s->ctype.modifiers & MOD_STATIC) {
 			if (def && !in_preamble(def))
 				return true;
@@ -6378,7 +6378,7 @@ static struct symbol *preamble_inline_reuninline_target(struct symbol *sym)
 
 	if (!sym || !in_preamble(sym) || !sym->evaluated)
 		return NULL;
-	def = sym->definition;
+	def = current_tu_definition(sym);
 	target = (def && in_preamble(def)) ? def : sym;
 	base_type = target->ctype.base_type;
 	if (!base_type || base_type->type != SYM_FN || !base_type->inline_stmt)
@@ -6453,43 +6453,49 @@ static struct symbol *evaluate_symbol(struct symbol *sym)
 					replay_called_symbol(s);
 				} END_FOR_EACH_PTR(s);
 			}
-			if (sym->definition && sym->definition != sym &&
-			    !in_earlier_translation_unit(sym->definition)) {
+			struct symbol *def = current_tu_definition(sym);
+
+			if (def && def != sym &&
+			    !in_earlier_translation_unit(def)) {
 				bool did_expand = false;
 
-				if (!sym->definition->evaluated) {
+				if (!def->evaluated) {
 					base_type = get_base_type(sym);
 					if (base_type &&
 					    base_type->type == SYM_FN) {
-						evaluate_symbol_isolated(sym->definition);
-						if (!in_preamble(sym->definition)) {
+						evaluate_symbol_isolated(def);
+						/*
+						 * A definition queued by access_symbol() is
+						 * expanded by the caller of sparse().
+						 */
+						if (!in_preamble(def) && !def->accessed) {
 							struct access_frame_state saved;
 
 							isolate_access_frames(&saved);
-							expand_symbol(sym->definition);
+							expand_symbol(def);
 							restore_access_frames(&saved);
 							did_expand = true;
 						}
 					}
 				}
-				if (!in_preamble(sym->definition)) {
+				if (!in_preamble(def)) {
 					struct access_frame_state saved;
 
 					isolate_access_frames(&saved);
-					FOR_EACH_PTR(sym->definition->accessed_syms, s) {
+					FOR_EACH_PTR(def->accessed_syms, s) {
 						access_symbol(s);
 					} END_FOR_EACH_PTR(s);
 					if (!did_expand) {
-						FOR_EACH_PTR(sym->definition->called_syms, s) {
+						FOR_EACH_PTR(def->called_syms, s) {
 							replay_called_symbol(s);
 						} END_FOR_EACH_PTR(s);
 					}
 					restore_access_frames(&saved);
 				} else {
-					FOR_EACH_PTR(sym->definition->accessed_syms, s) {
+					FOR_EACH_PTR(def->accessed_syms, s) {
 						access_symbol(s);
 					} END_FOR_EACH_PTR(s);
-					FOR_EACH_PTR(sym->definition->called_syms, s) {
+					FOR_EACH_PTR(def->called_syms, s) {
 						replay_called_symbol(s);
 					} END_FOR_EACH_PTR(s);
 				}
@@ -6568,16 +6574,17 @@ static struct symbol *evaluate_symbol(struct symbol *sym)
 	/* And finally, evaluate the body of the symbol too */
 	if (base_type->type == SYM_FN) {
 		struct symbol *curr = current_fn;
+		struct symbol *def = current_tu_definition(sym);
 
-		if (sym->definition && sym->definition != sym) {
+		if (def && def != sym) {
 			examine_fn_arguments(base_type);
 			pop_eval_call_frame(&call_frame, sym);
 			pop_eval_access_frame(&frame, sym);
-			if (in_earlier_translation_unit(sym->definition) ||
+			if (in_earlier_translation_unit(def) ||
 			    (deferring_duplicate_checks &&
-			     is_preamble_inline_def(sym->definition)))
+			     is_preamble_inline_def(def)))
 				return base_type;
-			return evaluate_symbol_isolated(sym->definition);
+			return evaluate_symbol_isolated(def);
 		}
 
 		unsigned int saved_expanding = base_type->expanding;

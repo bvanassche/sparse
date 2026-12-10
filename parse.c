@@ -3924,6 +3924,105 @@ static void declare_argument(struct symbol *sym, struct symbol *fn)
 	bind_symbol(sym, sym->ident, NS_SYMBOL);
 }
 
+static bool allow_cross_tu_inline_redef(struct symbol *prev_def,
+					struct symbol *decl)
+{
+	if (!in_earlier_translation_unit(prev_def))
+		return false;
+	if ((prev_def->ctype.modifiers & MOD_STATIC) &&
+	    (decl->ctype.modifiers & MOD_STATIC))
+		return true;
+	return is_inline_only_def(prev_def) || is_inline_only_def(decl);
+}
+
+static bool preserve_earlier_tu_non_inline_def(struct symbol *prev,
+					       struct symbol *decl)
+{
+	return in_preamble(prev) && prev->definition &&
+	       in_earlier_translation_unit(prev->definition) &&
+	       !is_inline_only_def(prev->definition) &&
+	       is_inline_only_def(decl);
+}
+
+static bool is_extern_def_trigger(const struct symbol *sym)
+{
+	return (sym->ctype.modifiers & MOD_TOPLEVEL) &&
+	       !(sym->ctype.modifiers & MOD_STATIC) &&
+	       (!(sym->ctype.modifiers & MOD_INLINE) || sym->explicit_extern);
+}
+
+static bool promotes_inline_extern_def(const struct symbol *def,
+				       const struct symbol *decl)
+{
+	if (is_gnu_inline_extern_def(decl))
+		return true;
+	return !def->explicit_extern && is_extern_def_trigger(decl);
+}
+
+static void check_earlier_tu_extern_def_conflict(struct symbol *report_sym,
+						 struct symbol *def,
+						 struct symbol *exclude_def)
+{
+	struct symbol *p;
+
+	if (!report_sym->ident)
+		return;
+	for (p = report_sym->ident->symbols; p; p = p->next_id) {
+		if (p->namespace != NS_SYMBOL || p->scope != global_scope ||
+		    !in_earlier_translation_unit(p))
+			continue;
+		if (p->extern_def) {
+			warning(report_sym->pos,
+				"multiple definitions for function '%s'",
+				show_ident(report_sym->ident));
+			info(p->pos, " the previous one is here");
+			return;
+		}
+		if (p->definition && p->definition != exclude_def &&
+		    !allow_cross_tu_inline_redef(p->definition, def)) {
+			warning(report_sym->pos,
+				"multiple definitions for function '%s'",
+				show_ident(report_sym->ident));
+			info(p->definition->pos, " the previous one is here");
+			return;
+		}
+	}
+}
+
+void check_inline_extern_def_promotion(struct symbol *decl)
+{
+	struct symbol *def = decl->definition;
+	struct symbol *p;
+
+	if (!def || !is_extern_inline(def) ||
+	    !promotes_inline_extern_def(def, decl) ||
+	    in_earlier_translation_unit(def) || def->extern_def)
+		return;
+
+	if (!in_preamble(def) || in_preamble(decl)) {
+		def->extern_def = 1;
+		if (!in_preamble(decl) && decl->scope == file_scope)
+			rebind_scope(decl, global_scope);
+		check_earlier_tu_extern_def_conflict(def, def, def);
+	} else {
+		bool already_extern = false;
+
+		for (p = decl->same_symbol; p; p = p->same_symbol) {
+			if (!in_earlier_translation_unit(p) &&
+			    !in_preamble(p) && p->extern_def) {
+				already_extern = true;
+				break;
+			}
+		}
+		if (!already_extern) {
+			decl->extern_def = 1;
+			if (decl->scope == file_scope)
+				rebind_scope(decl, global_scope);
+			check_earlier_tu_extern_def_conflict(decl, decl, def);
+		}
+	}
+}
+
 static struct token *parse_function_body(struct token *token, struct symbol *decl,
 	struct symbol_list **list)
 {
@@ -3958,8 +4057,12 @@ static struct token *parse_function_body(struct token *token, struct symbol *dec
 			if (Wexternal_function_has_definition)
 				warning(decl->pos, "function '%s' with external linkage has definition", show_ident(decl->ident));
 		}
-		if (!(decl->ctype.modifiers & MOD_STATIC))
+		if (!(decl->ctype.modifiers & MOD_STATIC)) {
 			decl->ctype.modifiers |= MOD_EXTERN;
+			if (!in_preamble(decl) && is_extern_inline(decl) &&
+			    !is_gnu_inline_extern_def(decl))
+				rebind_scope(decl, file_scope);
+		}
 	} else {
 		if (decl->ctype.modifiers & MOD_STATIC) {
 			sparse_error(decl->pos, "invalid storage class for function '%s'",
@@ -3998,21 +4101,41 @@ static struct token *parse_function_body(struct token *token, struct symbol *dec
 	if (!(decl->ctype.modifiers & MOD_INLINE))
 		add_symbol(list, decl);
 	decl->definition = decl;
+	if (is_gnu_inline_extern_def(decl)) {
+		decl->extern_def = 1;
+	} else if (is_extern_inline(decl)) {
+		for (prev = decl->same_symbol; prev; prev = prev->same_symbol) {
+			if (!in_earlier_translation_unit(prev) &&
+			    promotes_inline_extern_def(decl, prev)) {
+				decl->extern_def = 1;
+				break;
+			}
+		}
+	}
 	prev = decl->same_symbol;
 	if (prev && prev->definition &&
-	    !(in_earlier_translation_unit(prev->definition) &&
-	      (prev->definition->ctype.modifiers & MOD_STATIC) &&
-	      (decl->ctype.modifiers & MOD_STATIC))) {
+	    !allow_cross_tu_inline_redef(prev->definition, decl)) {
 		warning(decl->pos, "multiple definitions for function '%s'",
 			show_ident(decl->ident));
 		info(prev->definition->pos, " the previous one is here");
 	} else {
+		if (decl->extern_def)
+			check_earlier_tu_extern_def_conflict(decl, decl, decl);
 		while (prev) {
 			if ((prev->ctype.modifiers & MOD_TOPLEVEL) &&
 			    !in_preamble(prev) &&
-			    !in_earlier_translation_unit(prev))
-				rebind_scope(prev, decl->scope);
+			    !in_earlier_translation_unit(prev)) {
+				if (decl->extern_def &&
+				    (prev->explicit_extern ||
+				     is_gnu_inline_extern_def(prev)) &&
+				    (prev->ctype.modifiers & MOD_INLINE))
+					rebind_scope(prev, global_scope);
+				else if (!decl->extern_def ||
+					 (prev->ctype.modifiers & MOD_INLINE))
+					rebind_scope(prev, decl->scope);
+			}
 			if (!in_earlier_translation_unit(prev) &&
+			    !preserve_earlier_tu_non_inline_def(prev, decl) &&
 			    !(in_preamble(prev) && !in_preamble(decl) &&
 			      (decl->ctype.modifiers & MOD_STATIC) &&
 			      !(prev->ctype.modifiers & MOD_INLINE)))
@@ -4202,6 +4325,8 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 	decl->ctype = ctx.ctype;
 	decl->ctype.modifiers |= mod;
 	apply_typeof_target(decl, &ctx);
+	if (ctx.storage_class & MOD_EXTERN)
+		decl->explicit_extern = 1;
 	decl->cleanup = ctx.cleanup;
 	decl->packed = ctx.packed;
 	decl->c23_auto = ctx.autotype && ctx.has_auto;
@@ -4362,10 +4487,14 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 			sparse_error(decl->pos, "cleanup attribute may only be applied to local variables");
 			decl->cleanup = NULL;
 		}
+		if (!is_typedef && should_bind_in_file_scope(decl))
+			rebind_scope(decl, file_scope);
 		check_declaration(decl);
 		if (decl->same_symbol) {
 			decl->definition = decl->same_symbol->definition;
 			decl->op = decl->same_symbol->op;
+			if (!is_typedef)
+				check_inline_extern_def_promotion(decl);
 			/*
 			 * Typedefs and declarations that are not definitions
 			 * are not added to the symbol list. Hence,
@@ -4382,6 +4511,8 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 				defer_check_duplicates(decl);
 			}
 		}
+		if (!is_typedef && should_bind_in_file_scope(decl))
+			rebind_scope(decl, file_scope);
 
 		if (!is_typedef && (decl->c23_auto || ctx.is_constexpr) &&
 		    (!decl->ctype.base_type ||
@@ -4515,6 +4646,8 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 		decl->ctype = ctx.ctype;
 		decl->ctype.modifiers |= mod;
 		apply_typeof_target(decl, &ctx);
+		if (ctx.storage_class & MOD_EXTERN)
+			decl->explicit_extern = 1;
 		decl->cleanup = ctx.cleanup;
 		decl->packed = ctx.packed;
 		decl->c23_auto = ctx.autotype && ctx.has_auto;

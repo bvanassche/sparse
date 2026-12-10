@@ -16,6 +16,6 @@ int use_f(int x)
  * check-command: sparse ./inline-defined-other-file.inc $file
  *
  * check-error-start
-inline-defined-other-file.c:11:17: error: marked inline, but without a definition
+inline-defined-other-file.c:6:13: error: marked inline, but without a definition
  * check-error-end
  */

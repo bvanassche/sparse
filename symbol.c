@@ -190,7 +190,7 @@ void access_symbol(struct symbol *sym)
 			sym->replayed_gen = input_stream_tu_gen;
 			add_symbol(&translation_unit_replayed_list, sym);
 		}
-		def = sym->definition;
+		def = current_tu_definition(sym);
 		if (def && def != sym &&
 		    !in_earlier_translation_unit(def) &&
 		    (def->ctype.modifiers & MOD_STATIC) &&
@@ -203,7 +203,7 @@ void access_symbol(struct symbol *sym)
 		if (sym->ctype.base_type &&
 		    sym->ctype.base_type->type == SYM_FN &&
 		    !sym->ctype.base_type->stmt) {
-			struct symbol *def = sym->definition;
+			struct symbol *def = current_tu_definition(sym);
 
 			if (def && def != sym &&
 			    !in_earlier_translation_unit(def) &&
@@ -1366,6 +1366,22 @@ static struct symbol *typeof_self_redecl_prev(struct symbol *sym)
 	return NULL;
 }
 
+bool should_bind_in_file_scope(struct symbol *decl)
+{
+	if (in_preamble(decl) || !(decl->ctype.modifiers & MOD_TOPLEVEL))
+		return false;
+	if (decl->extern_def || is_gnu_inline_extern_def(decl) ||
+	    (decl->explicit_extern && decl->definition &&
+	     decl->definition->extern_def &&
+	     !in_earlier_translation_unit(decl->definition)))
+		return false;
+	if (is_extern_inline(decl))
+		return true;
+	return decl->definition && is_extern_inline(decl->definition) &&
+	       decl->definition->explicit_extern &&
+	       !in_earlier_translation_unit(decl->definition);
+}
+
 static struct symbol * examine_node_type(struct symbol *sym)
 {
 	struct symbol *typeof_prev =
@@ -1881,11 +1897,42 @@ static void inherit_declaration(struct symbol *sym, struct symbol *prev)
 		sym->explicit_alignment = prev->explicit_alignment;
 }
 
-static void link_declaration(struct symbol *sym)
+static bool is_external_toplevel(const struct symbol *sym)
+{
+	return (sym->ctype.modifiers & (MOD_TOPLEVEL | MOD_STATIC)) ==
+	       MOD_TOPLEVEL;
+}
+
+static struct symbol *find_earlier_tu_decl(struct symbol *start,
+					   const struct symbol *sym)
+{
+	struct symbol *p;
+
+	for (p = start; p; p = p->next_id) {
+		if (p->namespace == sym->namespace &&
+		    p->scope == sym->scope &&
+		    in_earlier_translation_unit(p) &&
+		    !p->enum_member)
+			return p;
+	}
+	return NULL;
+}
+
+/*
+ * Link @sym to an earlier declaration from the preamble or from the current
+ * translation unit. Return the most recent declaration from an earlier
+ * translation unit in the scope of @sym via @earlier.
+ */
+static void link_declaration(struct symbol *sym, struct symbol **earlier)
 {
 	int warned = 0;
+	bool file_scope_decl = false;
 	bool shadowed = false;
+	struct symbol *earlier_tu_same = NULL;
 	struct symbol *next = sym;
+	bool static_toplevel = sym->namespace == NS_SYMBOL &&
+		(sym->ctype.modifiers & (MOD_TOPLEVEL | MOD_STATIC)) ==
+		(MOD_TOPLEVEL | MOD_STATIC);
 
 	while ((next = next->next_id) != NULL) {
 		if (next->namespace != sym->namespace) {
@@ -1896,6 +1943,25 @@ static void link_declaration(struct symbol *sym)
 			continue;
 		}
 		if (sym->scope == next->scope) {
+			if (in_earlier_translation_unit(next)) {
+				if (!earlier_tu_same && !next->enum_member)
+					earlier_tu_same = next;
+				continue;
+			}
+			/*
+			 * Non-preamble bare inline declarations are bound in
+			 * file_scope to isolate them across translation units,
+			 * but still have external linkage. Do not link a later
+			 * static declaration to a non-preamble bare inline
+			 * declaration in file_scope, while keeping preamble
+			 * and explicit extern inline conflicts linked.
+			 */
+			if (static_toplevel && !next->enum_member &&
+			    !in_preamble(next) &&
+			    is_external_toplevel(next) &&
+			    (next->ctype.modifiers & MOD_INLINE) &&
+			    !next->explicit_extern && !next->extern_def)
+				continue;
 			if (!(sym->ctype.modifiers & MOD_TOPLEVEL) &&
 			    !next->enum_member &&
 			    get_sym_type(sym) == SYM_FN &&
@@ -1919,6 +1985,7 @@ static void link_declaration(struct symbol *sym)
 			}
 			sym->same_symbol = next;
 			inherit_declaration(sym, next);
+			*earlier = earlier_tu_same;
 			return;
 		}
 		if (in_earlier_translation_unit(next))
@@ -1926,24 +1993,56 @@ static void link_declaration(struct symbol *sym)
 		/*
 		 * Extern in block level matches a TOPLEVEL non-static symbol,
 		 * or an unshadowed visible TOPLEVEL static symbol (C11 6.2.2p4).
+		 * A TOPLEVEL non-static symbol also matches an earlier TOPLEVEL
+		 * non-static symbol across file_scope and global_scope.
 		 */
-		if (sym->ctype.modifiers & MOD_EXTERN) {
-			if (!next->enum_member &&
-			    (next->ctype.modifiers & (MOD_TOPLEVEL|MOD_STATIC)) == MOD_TOPLEVEL) {
+		if (!file_scope_decl &&
+		    ((sym->ctype.modifiers & MOD_EXTERN) ||
+		     (sym->namespace == NS_SYMBOL &&
+		      is_external_toplevel(sym)))) {
+			if (!next->enum_member && is_external_toplevel(next)) {
 				sym->same_symbol = next;
 				inherit_declaration(sym, next);
+				if (!earlier_tu_same && sym->scope == global_scope)
+					earlier_tu_same =
+						find_earlier_tu_decl(next->next_id, sym);
+				*earlier = earlier_tu_same;
 				return;
 			}
 			if (!shadowed && sym->namespace == NS_SYMBOL &&
 			    !(sym->ctype.modifiers & MOD_TOPLEVEL) &&
+			    (sym->ctype.modifiers & MOD_EXTERN) &&
 			    !next->enum_member &&
-			    (next->ctype.modifiers & (MOD_TOPLEVEL|MOD_STATIC)) ==
-			    (MOD_TOPLEVEL|MOD_STATIC)) {
+			    (next->ctype.modifiers & (MOD_TOPLEVEL | MOD_STATIC)) ==
+			    (MOD_TOPLEVEL | MOD_STATIC)) {
 				sym->ctype.modifiers |= MOD_STATIC;
 				sym->same_symbol = next;
 				inherit_declaration(sym, next);
+				*earlier = earlier_tu_same;
 				return;
 			}
+		}
+		/*
+		 * Link a static declaration to an earlier extern inline or
+		 * gnu_inline external definition such that conflicts are
+		 * reported. Keep a -include preamble 'extern inline
+		 * __attribute__((gnu_inline))' declaration overridable and a
+		 * bare preamble inline declaration isolated.
+		 */
+		if (!file_scope_decl && static_toplevel &&
+		    sym->scope == file_scope && next->scope == global_scope &&
+		    !next->enum_member &&
+		    is_external_toplevel(next) &&
+		    (next->ctype.modifiers & MOD_INLINE) &&
+		    (in_preamble(next) ?
+		     next->extern_def ||
+		     (next->explicit_extern &&
+		      !(next->ctype.modifiers & MOD_GNU_INLINE)) :
+		     next->explicit_extern || next->extern_def)) {
+			sym->same_symbol = next;
+			inherit_declaration(sym, next);
+			*earlier = earlier_tu_same;
+			return;
 		}
 		/*
 		 * The preamble is parsed before the first file scope is
@@ -1960,8 +2059,11 @@ static void link_declaration(struct symbol *sym)
 			inherit_declaration(sym, next);
 			return;
 		}
-		if (next->enum_member ||
-		    !(next->ctype.modifiers & (MOD_TOPLEVEL | MOD_EXTERN)))
+		if (!shadowed && !next->enum_member &&
+		    (next->ctype.modifiers & MOD_TOPLEVEL))
+			file_scope_decl = true;
+		else if (next->enum_member ||
+			 !(next->ctype.modifiers & (MOD_TOPLEVEL | MOD_EXTERN)))
 			shadowed = true;
 
 		if (!Wshadow || warned)
@@ -1972,6 +2074,7 @@ static void link_declaration(struct symbol *sym)
 		warning(sym->pos, "symbol '%s' shadows an earlier one", show_ident(sym->ident));
 		info(next->pos, "originally declared here");
 	}
+	*earlier = earlier_tu_same;
 }
 
 static void set_visible_same(struct symbol *sym)
@@ -1998,8 +2101,77 @@ static void set_visible_same(struct symbol *sym)
 
 void check_declaration(struct symbol *sym)
 {
-	link_declaration(sym);
+	struct symbol *earlier = NULL, *last, *rest;
+
+	link_declaration(sym, &earlier);
+	if (earlier) {
+		/*
+		 * @sym also redeclares @earlier, a declaration from an earlier
+		 * translation unit. Only declarations from the preamble can be
+		 * older than @earlier. Hence, insert @earlier after the last
+		 * declaration from the current translation unit in the chain
+		 * of @sym if the rest of that chain is also in the chain of
+		 * @earlier, such that e.g. multiple definitions and multiple
+		 * initializers are reported.
+		 */
+		for (last = sym; (rest = last->same_symbol) != NULL; last = rest)
+			if (in_preamble(rest) || in_earlier_translation_unit(rest))
+				break;
+		if (!rest || in_decl_chain(earlier, rest)) {
+			struct symbol *p = sym;
+
+			last->same_symbol = earlier;
+			inherit_declaration(sym, earlier);
+			/* The declarations in between redeclare @earlier too. */
+			while (p != last) {
+				p = p->same_symbol;
+				if (!p->definition)
+					p->definition = earlier->definition;
+			}
+		}
+	}
 	set_visible_same(sym);
+}
+
+/*
+ * Return the definition of @sym to use in the current translation unit.
+ * When @sym is a preamble declaration whose ->definition still points to an
+ * earlier translation unit's non-inline definition (preserved for cross-TU
+ * duplicate-definition checks), prefer a current-TU extern/inline definition
+ * bound in file_scope that redeclares @sym.
+ */
+struct symbol *current_tu_definition(struct symbol *sym)
+{
+	struct symbol *def = sym->definition;
+	struct symbol *cur;
+
+	if (def && !in_earlier_translation_unit(def))
+		return def;
+	if (!in_preamble(sym) || !sym->ident)
+		return def;
+	for (cur = sym->ident->symbols; cur; cur = cur->next_id) {
+		struct symbol *p;
+
+		if (cur->namespace != NS_SYMBOL)
+			continue;
+		if (in_earlier_translation_unit(cur) || in_preamble(cur))
+			continue;
+		if (cur->scope != file_scope)
+			continue;
+		if (!cur->definition || in_earlier_translation_unit(cur->definition))
+			continue;
+		if (sym->ctype.modifiers & MOD_STATIC) {
+			if (!(cur->definition->ctype.modifiers & MOD_STATIC))
+				continue;
+		} else if (!is_extern_inline(cur->definition) ||
+			   is_gnu_inline_extern_def(cur->definition)) {
+			continue;
+		}
+		for (p = cur->definition->same_symbol; p; p = p->same_symbol)
+			if (p == sym)
+				return cur->definition;
+	}
+	return def;
 }
 
 static void inherit_static(struct symbol *sym)
@@ -2053,10 +2225,11 @@ void bind_symbol_with_scope(struct symbol *sym, struct ident *ident, enum namesp
 			sym->ctype.modifiers |= MOD_STATIC;
 
 		inherit_static(sym);
+		sym->ctype.modifiers |= MOD_TOPLEVEL;
 
 		scope = global_scope;
 		if (sym->ctype.modifiers & MOD_STATIC ||
-		    is_extern_inline(sym)) {
+		    (is_extern_inline(sym) && !is_gnu_inline_extern_def(sym))) {
 			scope = file_scope;
 			mod = MOD_TOPLEVEL;
 		}

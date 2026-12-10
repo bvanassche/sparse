@@ -2104,7 +2104,9 @@ static int expand_symbol_call(struct expression *expr, int cost)
 	if (ctype->ctype.modifiers & MOD_INLINE) {
 		struct symbol *def;
 
-		def = ctype->definition ? ctype->definition : ctype;
+		def = current_tu_definition(ctype);
+		if (!def)
+			def = ctype;
 		if (!in_preamble(def)) {
 			struct access_frame_state saved;
 			int ok;

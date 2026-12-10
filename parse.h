@@ -138,6 +138,7 @@ typedef void (*validate_decl_t)(struct symbol *decl);
 extern struct token *external_declaration(struct token *, struct symbol_list **, validate_decl_t);
 
 extern struct symbol *ctype_integer(int size, int want_unsigned);
+extern void check_inline_extern_def_promotion(struct symbol *decl);
 
 extern int inline_function(struct expression *expr, struct symbol *sym);
 extern void uninline(struct symbol *sym);

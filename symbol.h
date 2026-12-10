@@ -249,6 +249,8 @@ struct symbol {
 			unsigned int c23_auto : 1;
 			unsigned int has_mode : 1;
 			unsigned int has_aligned : 1;
+			unsigned int explicit_extern : 1;
+			unsigned int extern_def : 1;
 			int		rank:3;	// arithmetic's rank
 			struct expression *array_size;
 			struct symbol_list *vla_freezes;
@@ -536,6 +538,8 @@ extern const char* get_type_name(enum type type);
 extern void debug_symbol(struct symbol *);
 extern void merge_type(struct symbol *sym, struct symbol *base_type);
 extern void check_declaration(struct symbol *sym);
+extern struct symbol *current_tu_definition(struct symbol *sym);
+extern bool should_bind_in_file_scope(struct symbol *decl);
 extern void check_duplicates(struct symbol *sym);
 extern void defer_check_duplicates(struct symbol *sym);
 extern void clear_deferred_duplicate_checks(void);
@@ -756,6 +760,22 @@ static inline int is_extern_inline(struct symbol *sym)
 		(sym->ctype.modifiers & MOD_INLINE) &&
 		!(sym->ctype.modifiers & MOD_STATIC) &&
 		is_function(sym->ctype.base_type);
+}
+
+static inline bool is_gnu_inline_extern_def(const struct symbol *sym)
+{
+	return (sym->ctype.modifiers &
+		(MOD_TOPLEVEL | MOD_INLINE | MOD_GNU_INLINE)) ==
+		(MOD_TOPLEVEL | MOD_INLINE | MOD_GNU_INLINE) &&
+		!(sym->ctype.modifiers & MOD_STATIC) &&
+		!sym->explicit_extern &&
+		is_function(sym->ctype.base_type);
+}
+
+static inline bool is_inline_only_def(struct symbol *sym)
+{
+	return is_extern_inline(sym) && !sym->extern_def &&
+	       !is_gnu_inline_extern_def(sym);
 }
 
 static inline int has_flexible_array(struct symbol *type)
