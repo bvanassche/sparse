@@ -559,3 +559,421 @@ long double decode_binary128_ld(unsigned long long hi, unsigned long long lo)
 	}
 	return neg ? -v : v;
 }
+
+static bool is_nan_binary128(unsigned long long hi, unsigned long long lo)
+{
+	return ((hi >> 48) & 0x7fff) == 0x7fff &&
+	       ((hi & ((1ULL << 48) - 1)) || lo);
+}
+
+static bool is_zero_binary128(unsigned long long hi, unsigned long long lo)
+{
+	return !(hi & ~(1ULL << 63)) && !lo;
+}
+
+static bool is_inf_binary128(unsigned long long hi, unsigned long long lo)
+{
+	return (hi & ~(1ULL << 63)) == 0x7fff000000000000ULL && !lo;
+}
+
+/*
+ * Shift the 128-bit unsigned integer (*@hi, *@lo) right by @n bits and
+ * return whether any nonzero bit has been shifted out.
+ */
+static bool shr_u128(unsigned long long *hi, unsigned long long *lo, int n)
+{
+	unsigned long long h = *hi, l = *lo;
+	bool lost;
+
+	if (n <= 0)
+		return false;
+	if (n >= 128) {
+		*hi = 0;
+		*lo = 0;
+		return h || l;
+	}
+	if (n >= 64) {
+		lost = l || (n > 64 && (h & ((1ULL << (n - 64)) - 1)));
+		*lo = h >> (n - 64);
+		*hi = 0;
+		return lost;
+	}
+	lost = (l & ((1ULL << n) - 1)) != 0;
+	*lo = (l >> n) | (h << (64 - n));
+	*hi = h >> n;
+	return lost;
+}
+
+/* Compute the 128-bit product (*@hi, *@lo) of @a and @b. */
+static void mul_u64(unsigned long long a, unsigned long long b,
+		    unsigned long long *hi, unsigned long long *lo)
+{
+	unsigned long long a0 = a & 0xffffffffULL, a1 = a >> 32;
+	unsigned long long b0 = b & 0xffffffffULL, b1 = b >> 32;
+	unsigned long long p00 = a0 * b0, p01 = a0 * b1;
+	unsigned long long p10 = a1 * b0, p11 = a1 * b1;
+	unsigned long long mid = (p00 >> 32) + (p01 & 0xffffffffULL) +
+				 (p10 & 0xffffffffULL);
+
+	*lo = (mid << 32) | (p00 & 0xffffffffULL);
+	*hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+}
+
+static unsigned long long add_carry(unsigned long long a, unsigned long long b,
+				    unsigned int *carry)
+{
+	unsigned long long s = a + b;
+
+	*carry += s < a;
+	return s;
+}
+
+/*
+ * Round (-1)^@sign * (@nhi, @nlo) * 2^(@exp - 127) to binary128, where
+ * (@nhi, @nlo) is normalized and has bit 0 set if any nonzero bits of the
+ * exact value have been discarded (sticky bit).
+ */
+static void round_pack_binary128(unsigned long long sign, int exp,
+				 unsigned long long nhi, unsigned long long nlo,
+				 unsigned long long *hi, unsigned long long *lo)
+{
+	if (!round_norm_sig(&exp, &nhi, &nlo, 113, -16382)) {
+		*hi = sign;
+		*lo = 0;
+		return;
+	}
+	pack_binary128(sign, exp, nhi, nlo, hi, lo);
+}
+
+static void add_binary128_prec(unsigned long long hi1, unsigned long long lo1,
+			       unsigned long long hi2, unsigned long long lo2,
+			       int prec, int min_exp, int max_exp,
+			       unsigned long long *hi, unsigned long long *lo)
+{
+	unsigned long long s1 = hi1 & (1ULL << 63), s2 = hi2 & (1ULL << 63);
+	unsigned long long ah, al, bh, bl, rh, rl, nh, nl;
+	int e1, e2;
+	bool sticky;
+
+	if (is_inf_binary128(hi1, lo1) || is_inf_binary128(hi2, lo2)) {
+		if (is_inf_binary128(hi1, lo1) && is_inf_binary128(hi2, lo2) &&
+		    s1 != s2) {
+			*hi = 0x7fff800000000000ULL;
+			*lo = 0;
+		} else if (is_inf_binary128(hi1, lo1)) {
+			*hi = hi1;
+			*lo = lo1;
+		} else {
+			*hi = hi2;
+			*lo = lo2;
+		}
+		return;
+	}
+	if (is_zero_binary128(hi2, lo2)) {
+		/* -0 + -0 is -0 and +0 + -0 is +0 when rounding to nearest. */
+		if (is_zero_binary128(hi1, lo1)) {
+			*hi = s1 & s2;
+			*lo = 0;
+			return;
+		}
+		if (prec == 113) {
+			*hi = hi1;
+			*lo = lo1;
+			return;
+		}
+		unpack_binary128(hi1, lo1, &e1, &nh, &nl);
+		goto pack;
+	}
+	if (is_zero_binary128(hi1, lo1)) {
+		if (prec == 113) {
+			*hi = hi2;
+			*lo = lo2;
+			return;
+		}
+		s1 = s2;
+		unpack_binary128(hi2, lo2, &e1, &nh, &nl);
+		goto pack;
+	}
+	unpack_binary128(hi1, lo1, &e1, &ah, &al);
+	unpack_binary128(hi2, lo2, &e2, &bh, &bl);
+	/* Make the first operand the one with the largest magnitude. */
+	if (e1 < e2 || (e1 == e2 && (ah < bh || (ah == bh && al < bl)))) {
+		unsigned long long t;
+		int te;
+
+		t = s1; s1 = s2; s2 = t;
+		t = ah; ah = bh; bh = t;
+		t = al; al = bl; bl = t;
+		te = e1; e1 = e2; e2 = te;
+	}
+	/*
+	 * Make room for a carry. The 15 least significant bits of an unpacked
+	 * binary128 significand are zero so this shift is exact. Shifting the
+	 * second operand by more than one extra bit can only discard bits if
+	 * the result does not suffer from cancellation of more than a few bits.
+	 */
+	shr_u128(&ah, &al, 2);
+	sticky = shr_u128(&bh, &bl, 2 + e1 - e2);
+	if (s1 == s2) {
+		rl = al + bl;
+		rh = ah + bh + (rl < al);
+	} else {
+		rl = al - bl;
+		rh = ah - bh - (al < bl);
+		/* Subtract the discarded fraction of the second operand. */
+		if (sticky && rl-- == 0)
+			rh--;
+		if (!rh && !rl) {
+			/* x - x is +0 when rounding to nearest. */
+			*hi = 0;
+			*lo = 0;
+			return;
+		}
+	}
+	if (sticky)
+		rl |= 1;
+	e1 = e1 + 2 - norm_u128(rh, rl, &nh, &nl);
+pack:
+	if (!round_norm_sig(&e1, &nh, &nl, prec, min_exp)) {
+		*hi = s1;
+		*lo = 0;
+		return;
+	}
+	if (e1 > max_exp) {
+		*hi = s1 | 0x7fff000000000000ULL;
+		*lo = 0;
+		return;
+	}
+	pack_binary128(s1, e1, nh, nl, hi, lo);
+}
+
+static void add_binary128(unsigned long long hi1, unsigned long long lo1,
+			  unsigned long long hi2, unsigned long long lo2,
+			  unsigned long long *hi, unsigned long long *lo)
+{
+	add_binary128_prec(hi1, lo1, hi2, lo2, 113, -16382, 16383, hi, lo);
+}
+
+static void mul_binary128(unsigned long long hi1, unsigned long long lo1,
+			  unsigned long long hi2, unsigned long long lo2,
+			  unsigned long long *hi, unsigned long long *lo)
+{
+	unsigned long long sign = (hi1 ^ hi2) & (1ULL << 63);
+	unsigned long long ah, al, bh, bl, t1, x0, x1, y0, y1, z0, z1;
+	unsigned long long r0, r1, r2, r3;
+	unsigned int c1 = 0, c2 = 0;
+	int e1, e2, exp;
+
+	if (is_inf_binary128(hi1, lo1) || is_inf_binary128(hi2, lo2)) {
+		if (is_zero_binary128(hi1, lo1) ||
+		    is_zero_binary128(hi2, lo2)) {
+			*hi = 0x7fff800000000000ULL;
+			*lo = 0;
+		} else {
+			*hi = sign | 0x7fff000000000000ULL;
+			*lo = 0;
+		}
+		return;
+	}
+	if (is_zero_binary128(hi1, lo1) || is_zero_binary128(hi2, lo2)) {
+		*hi = sign;
+		*lo = 0;
+		return;
+	}
+	unpack_binary128(hi1, lo1, &e1, &ah, &al);
+	unpack_binary128(hi2, lo2, &e2, &bh, &bl);
+	/* Compute the 256-bit product (r3, r2, r1, r0) in [2^254, 2^256). */
+	mul_u64(al, bl, &t1, &r0);
+	mul_u64(al, bh, &x1, &x0);
+	mul_u64(ah, bl, &y1, &y0);
+	mul_u64(ah, bh, &z1, &z0);
+	r1 = add_carry(t1, x0, &c1);
+	r1 = add_carry(r1, y0, &c1);
+	r2 = add_carry(x1, y1, &c2);
+	r2 = add_carry(r2, z0, &c2);
+	r2 = add_carry(r2, c1, &c2);
+	r3 = z1 + c2;
+	exp = e1 + e2 + 1;
+	if (!(r3 >> 63)) {
+		r3 = (r3 << 1) | (r2 >> 63);
+		r2 = (r2 << 1) | (r1 >> 63);
+		r1 <<= 1;
+		exp--;
+	}
+	if (r1 || r0)
+		r2 |= 1;
+	round_pack_binary128(sign, exp, r3, r2, hi, lo);
+}
+
+static void div_binary128(unsigned long long hi1, unsigned long long lo1,
+			  unsigned long long hi2, unsigned long long lo2,
+			  unsigned long long *hi, unsigned long long *lo)
+{
+	unsigned long long sign = (hi1 ^ hi2) & (1ULL << 63);
+	unsigned long long ah, al, bh, bl, qh = 0, ql = 0;
+	int e1, e2, exp, i;
+
+	if (is_inf_binary128(hi1, lo1)) {
+		*hi = is_inf_binary128(hi2, lo2) ? 0x7fff800000000000ULL :
+		      sign | 0x7fff000000000000ULL;
+		*lo = 0;
+		return;
+	}
+	if (is_inf_binary128(hi2, lo2)) {
+		*hi = sign;
+		*lo = 0;
+		return;
+	}
+	if (is_zero_binary128(hi2, lo2)) {
+		*hi = is_zero_binary128(hi1, lo1) ? 0x7fff800000000000ULL :
+		      sign | 0x7fff000000000000ULL;
+		*lo = 0;
+		return;
+	}
+	if (is_zero_binary128(hi1, lo1)) {
+		*hi = sign;
+		*lo = 0;
+		return;
+	}
+	unpack_binary128(hi1, lo1, &e1, &ah, &al);
+	unpack_binary128(hi2, lo2, &e2, &bh, &bl);
+	/* Use the 113-bit integer significands and long division. */
+	shr_u128(&ah, &al, 15);
+	shr_u128(&bh, &bl, 15);
+	for (i = 0; i < 128; i++) {
+		qh = (qh << 1) | (ql >> 63);
+		ql <<= 1;
+		if (ah > bh || (ah == bh && al >= bl)) {
+			ah = ah - bh - (al < bl);
+			al -= bl;
+			ql |= 1;
+		}
+		ah = (ah << 1) | (al >> 63);
+		al <<= 1;
+	}
+	/* (qh, ql) = floor(2^127 * a / b) is in [2^126, 2^128). */
+	exp = e1 - e2;
+	if (!(qh >> 63)) {
+		qh = (qh << 1) | (ql >> 63);
+		ql <<= 1;
+		exp--;
+	}
+	if (ah || al)
+		ql |= 1;
+	round_pack_binary128(sign, exp, qh, ql, hi, lo);
+}
+
+/*
+ * Compute (@hi1, @lo1) @op (@hi2, @lo2) for the IEEE 754 binary128 operands
+ * and the operator @op ('+', '-', '*' or '/') with round-to-nearest-even and
+ * store the binary128 result in (*@hi, *@lo). A NaN operand propagates as a
+ * quiet NaN and an invalid operation yields the positive default quiet NaN.
+ * Return false if @op is not supported.
+ */
+bool binary128_arith(int op, unsigned long long hi1, unsigned long long lo1,
+		     unsigned long long hi2, unsigned long long lo2,
+		     unsigned long long *hi, unsigned long long *lo)
+{
+	if (op != '+' && op != '-' && op != '*' && op != '/')
+		return false;
+	if (is_nan_binary128(hi1, lo1) || is_nan_binary128(hi2, lo2)) {
+		if (is_nan_binary128(hi1, lo1)) {
+			*hi = hi1 | 0x0000800000000000ULL;
+			*lo = lo1;
+		} else {
+			*hi = hi2 | 0x0000800000000000ULL;
+			*lo = lo2;
+		}
+		return true;
+	}
+	switch (op) {
+	case '+':
+		add_binary128(hi1, lo1, hi2, lo2, hi, lo);
+		break;
+	case '-':
+		add_binary128(hi1, lo1, hi2 ^ (1ULL << 63), lo2, hi, lo);
+		break;
+	case '*':
+		mul_binary128(hi1, lo1, hi2, lo2, hi, lo);
+		break;
+	case '/':
+		div_binary128(hi1, lo1, hi2, lo2, hi, lo);
+		break;
+	}
+	return true;
+}
+
+/*
+ * Convert the IEEE 754 binary128 value (@hi, @lo) to an integer with @size
+ * (1..64) bits by truncating toward zero and store the result in *@val.
+ * Return false if the value is not finite or if the truncated value is not
+ * representable in the integer type.
+ */
+bool binary128_to_int64(unsigned long long hi, unsigned long long lo,
+			int size, bool is_unsigned, long long *val)
+{
+	bool neg = (hi >> 63) != 0;
+	unsigned long long nhi, nlo, mag;
+	int exp;
+
+	if (((hi >> 48) & 0x7fff) == 0x7fff)
+		return false;
+	if (is_zero_binary128(hi, lo)) {
+		*val = 0;
+		return true;
+	}
+	unpack_binary128(hi, lo, &exp, &nhi, &nlo);
+	if (exp < 0)
+		mag = 0;
+	else if (exp >= 64)
+		return false;
+	else
+		mag = nhi >> (63 - exp);
+	if (is_unsigned) {
+		if (neg && mag)
+			return false;
+		if (size < 64 && mag >= (1ULL << size))
+			return false;
+		*val = (long long)mag;
+	} else {
+		unsigned long long lim = 1ULL << (size - 1);
+
+		if (neg ? mag > lim : mag >= lim)
+			return false;
+		*val = (long long)(neg ? 0ULL - mag : mag);
+	}
+	return true;
+}
+
+/*
+ * Compare two IEEE 754 binary128 values (@hi1, @lo1) and (@hi2, @lo2).
+ * If either operand is NaN, set *@unordered to true and return 0.
+ * Otherwise set *@unordered to false and return -1, 0, or 1.
+ */
+int compare_binary128(unsigned long long hi1, unsigned long long lo1,
+		      unsigned long long hi2, unsigned long long lo2,
+		      bool *unordered)
+{
+	bool neg1, neg2;
+	unsigned long long mag1, mag2;
+
+	if (is_nan_binary128(hi1, lo1) || is_nan_binary128(hi2, lo2)) {
+		*unordered = true;
+		return 0;
+	}
+	*unordered = false;
+	if (is_zero_binary128(hi1, lo1) && is_zero_binary128(hi2, lo2))
+		return 0;
+	neg1 = (hi1 >> 63) != 0;
+	neg2 = (hi2 >> 63) != 0;
+	if (neg1 != neg2)
+		return neg1 ? -1 : 1;
+	mag1 = hi1 & ~(1ULL << 63);
+	mag2 = hi2 & ~(1ULL << 63);
+	if (mag1 != mag2)
+		return (mag1 < mag2) ^ neg1 ? -1 : 1;
+	if (lo1 != lo2)
+		return (lo1 < lo2) ^ neg1 ? -1 : 1;
+	return 0;
+}
+

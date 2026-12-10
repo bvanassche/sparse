@@ -756,14 +756,17 @@ Eoverflow:
 	error_die(expr->pos, "constant %s is too big even for unsigned long long",
 			show_token(token));
 	return;
-Float:
-	expr->ctype = string_to_fvalue(str, &expr->fvalue);
+Float: {
+	long double fval;
+
+	expr->ctype = string_to_fvalue(str, &fval);
 	if (!expr->ctype)
 		goto Enoint;
 
 	expr->flags = CEF_SET_FLOAT;
-	expr->type = EXPR_FVALUE;
+	expr_set_fvalue(expr, fval);
 	return;
+}
 
 Enoint:
 	sparse_error(expr->pos, "constant %s is not a valid number", show_token(token));

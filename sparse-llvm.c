@@ -2311,12 +2311,30 @@ static LLVMValueRef const_real(LLVMTypeRef dtype, long double v)
 	return LLVMConstRealOfString(dtype, buf);
 }
 
+static LLVMValueRef const_real_b128(LLVMTypeRef dtype, unsigned long long hi,
+				    unsigned long long lo)
+{
+	if (LLVMGetTypeKind(dtype) == LLVMFP128TypeKind) {
+		uint64_t words[2] = { lo, hi };
+		LLVMTypeRef i128 = LLVMIntTypeInContext(context, 128);
+		LLVMValueRef bits = LLVMConstIntOfArbitraryPrecision(i128, 2,
+								     words);
+
+		return LLVMConstBitCast(bits, dtype);
+	}
+	return const_real(dtype, decode_binary128_ld(hi, lo));
+}
+
 static void output_op_setfval(struct function *fn, struct instruction *insn)
 {
 	LLVMTypeRef dtype = symbol_type(insn->type);
 	LLVMValueRef target;
 
-	target = const_real(dtype, insn->fvalue);
+	if (insn->fvalue_b128)
+		target = const_real_b128(dtype, insn->fvalue_b128_hi,
+					 insn->fvalue_b128_lo);
+	else
+		target = const_real(dtype, insn->fvalue);
 	insn->target->priv = target;
 }
 
@@ -3451,6 +3469,10 @@ static LLVMValueRef expr_to_const_val(LLVMModuleRef module, struct symbol *sym,
 			warning(initializer->pos, "can't initialize type: %s", show_typename(sym));
 			return NULL;
 		}
+		if (initializer->fvalue_b128)
+			return const_real_b128(dtype,
+					       initializer->fvalue_b128_hi,
+					       initializer->fvalue_b128_lo);
 		return const_real(dtype, initializer->fvalue);
 	case EXPR_SYMBOL: {
 		struct symbol *isym = initializer->symbol;

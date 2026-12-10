@@ -1,8 +1,10 @@
 /*
  * Emit big-endian IEEE 754 binary128 static data (most significant quadword
- * first) with exact 128-bit integer conversion.
+ * first) with preserved NaN sign and exact 128-bit integer conversion.
  */
 long double ld_exact = ((unsigned __int128)1 << 100) + 1;
+long double ld_nan_a = 1e5000L - 1e5000L;
+long double ld_nan_b = -(1e5000L - 1e5000L);
 _Float128 q_round = ((unsigned __int128)1 << 127) +
 		    ((unsigned __int128)1 << 14) + 1;
 
@@ -20,6 +22,20 @@ _Float128 q_round = ((unsigned __int128)1 << 127) +
 ld_exact:
 	.quad	0x4063000000000000
 	.quad	0x0000000000001000
+.globl ld_nan_a
+	.align 16
+	.type	ld_nan_a, @object
+	.size	ld_nan_a, 16
+ld_nan_a:
+	.quad	0x7fff800000000000
+	.quad	0x0000000000000000
+.globl ld_nan_b
+	.align 16
+	.type	ld_nan_b, @object
+	.size	ld_nan_b, 16
+ld_nan_b:
+	.quad	0xffff800000000000
+	.quad	0x0000000000000000
 .globl q_round
 	.align 16
 	.type	q_round, @object

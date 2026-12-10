@@ -155,6 +155,9 @@ struct instruction {
 		};
 		struct /* setfval */ {
 			long double fvalue;
+			unsigned long long fvalue_b128_hi;
+			unsigned long long fvalue_b128_lo;
+			bool fvalue_b128;
 		};
 		struct /* call */ {
 			pseudo_t func;

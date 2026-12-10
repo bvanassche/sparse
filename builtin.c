@@ -127,7 +127,7 @@ static int probe_truth_value(struct expression *cond)
 		if (probe->type == EXPR_VALUE)
 			ret = probe->value || probe->value_hi;
 		else if (probe->type == EXPR_FVALUE)
-			ret = probe->fvalue != 0.0;
+			ret = !fvalue_is_zero(probe);
 	}
 	suppress_errors--;
 	suppress_warnings--;

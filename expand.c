@@ -38,6 +38,7 @@
 #include "lib.h"
 #include "allocate.h"
 #include "bits.h"
+#include "ieee754.h"
 #include "parse.h"
 #include "token.h"
 #include "symbol.h"
@@ -212,6 +213,7 @@ void cast_value(struct expression *expr, struct symbol *newtype, struct expressi
 		expr->value = tmp.value;
 		expr->value_hi = tmp.value_hi;
 		expr->value_neg = tmp.value_neg;
+		expr->fvalue_b128 = 0;
 #endif
 		return;
 	}
@@ -219,6 +221,7 @@ void cast_value(struct expression *expr, struct symbol *newtype, struct expressi
 	// For pointers and integers, we can just move the value around
 	expr->type = EXPR_VALUE;
 	expr->taint = old->taint;
+	expr->fvalue_b128 = 0;
 	if (old_size == new_size && old_size <= 64 && !is_bool_type(newtype)) {
 		expr->value = old->value & bits_mask(new_size);
 		expr->value_hi = 0;
@@ -300,17 +303,22 @@ Float:
 		long double fval = old->fvalue;
 
 		if (is_bool_type(newtype)) {
-			expr->type = EXPR_VALUE;
-			expr->taint = 0;
+			expr_set_value(expr, !fvalue_is_zero(old));
 			expr->ctype = newtype;
-			expr->value = (fval != 0);
-			expr->value_hi = 0;
-			expr->value_neg = 0;
 			return;
 		}
-		if (new_size <= 0 || new_size > 64 || !__builtin_isfinite(fval))
+		if (new_size <= 0 || new_size > 64)
 			return;
-		if (newtype->ctype.modifiers & MOD_UNSIGNED) {
+		if (old->fvalue_b128) {
+			bool uns = newtype->ctype.modifiers & MOD_UNSIGNED;
+
+			if (!binary128_to_int64(old->fvalue_b128_hi,
+						old->fvalue_b128_lo,
+						new_size, uns, &value))
+				return;
+		} else if (!__builtin_isfinite(fval)) {
+			return;
+		} else if (newtype->ctype.modifiers & MOD_UNSIGNED) {
 			unsigned long long uval;
 			if (!(fval > -1.0L && fval < 0x1p64L))
 				return;
@@ -338,40 +346,76 @@ Float:
 				value = (long long)(0ULL - umag);
 			}
 		}
-		expr->type = EXPR_VALUE;
-		expr->taint = 0;
+		expr_set_value(expr, 0);
 		expr->ctype = newtype;
 		goto Int;
 	}
 
 	if (!is_float_type(oldtype)) {
-		if (old_size > 64) {
-#ifdef __SIZEOF_INT128__
-			if (old->value_neg)
-				expr->fvalue = (long double)(__int128)get_uint128(old);
-			else
-				expr->fvalue = (long double)get_uint128(old);
-#else
-			if (old->value_neg)
-				expr->fvalue = (long double)(long long)old->value;
-			else
-				expr->fvalue = (long double)(unsigned long long)old->value;
-#endif
-		} else if (oldtype->ctype.modifiers & MOD_UNSIGNED)
-			expr->fvalue = (long double)(unsigned long long)get_longlong(old);
-		else
-			expr->fvalue = (long double)get_longlong(old);
-	} else
-		expr->fvalue = old->fvalue;
+		unsigned long long ihi, fhi, flo;
+		long long ilo;
+		bool is_signed = is_signed_type(oldtype);
 
-	if (newtype->rank <= 0) {
-		if (newtype->rank == 0)
-			expr->fvalue = (double)expr->fvalue;
+		if (old_size > 64) {
+			ilo = (long long)old->value;
+			ihi = (old->value_neg && !old->value_hi) ?
+			      ~0ULL : old->value_hi;
+			if (old_size < 128)
+				ihi = (unsigned long long)bits_extend(
+					(long long)ihi, old_size - 64,
+					is_signed);
+		} else {
+			ilo = old_size > 0 ?
+			      bits_extend(old->value, old_size, is_signed) : 0;
+			ihi = (is_signed && ilo < 0) ? ~0ULL : 0ULL;
+		}
+		int128_to_binary128(ilo, ihi, is_signed, newtype, &fhi, &flo);
+		if (is_binary128_float_type(newtype))
+			expr_set_fvalue_b128(expr, fhi, flo,
+					     decode_binary128_ld(fhi, flo));
 		else
-			expr->fvalue = (float)expr->fvalue;
+			expr_set_fvalue(expr, decode_binary128_ld(fhi, flo));
+		expr->ctype = newtype;
+		return;
 	}
-	expr->type = EXPR_FVALUE;
-	expr->ctype = newtype;
+
+	if (old->fvalue_b128) {
+		unsigned long long fhi = old->fvalue_b128_hi;
+		unsigned long long flo = old->fvalue_b128_lo;
+
+		round_binary128(&fhi, &flo, newtype);
+		if (is_binary128_float_type(newtype))
+			expr_set_fvalue_b128(expr, fhi, flo,
+					     decode_binary128_ld(fhi, flo));
+		else
+			expr_set_fvalue(expr, decode_binary128_ld(fhi, flo));
+		expr->ctype = newtype;
+		return;
+	}
+
+	{
+		long double fval = old->fvalue;
+
+		if (is_binary128_float_type(newtype)) {
+			unsigned long long fhi, flo;
+
+			encode_binary128(fval, &fhi, &flo);
+			round_binary128(&fhi, &flo, newtype);
+			expr_set_fvalue_b128(expr, fhi, flo,
+					     decode_binary128_ld(fhi, flo));
+			expr->ctype = newtype;
+			return;
+		}
+
+
+		/* Round by format: _Float32x has the rank of float. */
+		if (newtype->bit_size == 32)
+			fval = (float)fval;
+		else if (newtype->bit_size == 64)
+			fval = (double)fval;
+		expr_set_fvalue(expr, fval);
+		expr->ctype = newtype;
+	}
 }
 
 void cast_value_silent(struct expression *expr, struct symbol *newtype, struct expression *old)
@@ -667,6 +711,40 @@ static int simplify_cmp_binop(struct expression *expr, struct symbol *ctype)
 	return 1;
 }
 
+static void expr_fvalue_b128(const struct expression *expr,
+			     unsigned long long *hi, unsigned long long *lo)
+{
+	if (expr->fvalue_b128) {
+		*hi = expr->fvalue_b128_hi;
+		*lo = expr->fvalue_b128_lo;
+	} else {
+		encode_binary128(expr->fvalue, hi, lo);
+	}
+}
+
+/*
+ * Fold a binary128 floating-point operation exactly instead of through the
+ * host long double, which may have less precision than binary128.
+ */
+static int simplify_binary128_binop(struct expression *expr)
+{
+	unsigned long long hi1, lo1, hi2, lo2, hi, lo;
+
+	expr_fvalue_b128(expr->left, &hi1, &lo1);
+	expr_fvalue_b128(expr->right, &hi2, &lo2);
+	if (!binary128_arith(expr->op, hi1, lo1, hi2, lo2, &hi, &lo))
+		return 0;
+	if (expr->op == '/' && fvalue_is_zero(expr->right) && !conservative)
+		warning(expr->pos, "division by zero");
+	round_binary128(&hi, &lo, expr->ctype);
+	if (is_binary128_float_type(expr->ctype))
+		expr_set_fvalue_b128(expr, hi, lo,
+				     decode_binary128_ld(hi, lo));
+	else
+		expr_set_fvalue(expr, decode_binary128_ld(hi, lo));
+	return 1;
+}
+
 static int simplify_float_binop(struct expression *expr)
 {
 	struct expression *left = expr->left, *right = expr->right;
@@ -676,6 +754,10 @@ static int simplify_float_binop(struct expression *expr)
 	if (left->type != EXPR_FVALUE || right->type != EXPR_FVALUE)
 		return 0;
 
+	if (is_binary128_float_type(expr->ctype) || left->fvalue_b128 ||
+	    right->fvalue_b128)
+		return simplify_binary128_binop(expr);
+
 	l = left->fvalue;
 	r = right->fvalue;
 
@@ -684,7 +766,7 @@ static int simplify_float_binop(struct expression *expr)
 		case '+':	res = l + r; break;
 		case '-':	res = l - r; break;
 		case '*':	res = l * r; break;
-		case '/':	if (!r) goto Div;
+		case '/':	if (fvalue_is_zero(right)) goto Div;
 				res = l / r; break;
 		default: return 0;
 		}
@@ -693,7 +775,7 @@ static int simplify_float_binop(struct expression *expr)
 		case '+':	res = (double) l + (double) r; break;
 		case '-':	res = (double) l - (double) r; break;
 		case '*':	res = (double) l * (double) r; break;
-		case '/':	if (!r) goto Div;
+		case '/':	if (fvalue_is_zero(right)) goto Div;
 				res = (double) l / (double) r; break;
 		default: return 0;
 		}
@@ -702,14 +784,13 @@ static int simplify_float_binop(struct expression *expr)
 		case '+':	res = (float)l + (float)r; break;
 		case '-':	res = (float)l - (float)r; break;
 		case '*':	res = (float)l * (float)r; break;
-		case '/':	if (!r) goto Div;
+		case '/':	if (fvalue_is_zero(right)) goto Div;
 				res = (float)l / (float)r; break;
 		default: return 0;
 		}
 	}
 Done:
-	expr->type = EXPR_FVALUE;
-	expr->fvalue = res;
+	expr_set_fvalue(expr, res);
 	return 1;
 Div:
 	if (!conservative)
@@ -734,25 +815,43 @@ Div:
 static int simplify_float_cmp(struct expression *expr, struct symbol *ctype)
 {
 	struct expression *left = expr->left, *right = expr->right;
-	long double l, r;
+	unsigned long long val = 0;
 
 	if (left->type != EXPR_FVALUE || right->type != EXPR_FVALUE)
 		return 0;
 
-	l = left->fvalue;
-	r = right->fvalue;
-	switch (expr->op) {
-	case '<':		expr->value = l < r; break;
-	case '>':		expr->value = l > r; break;
-	case SPECIAL_LTE:	expr->value = l <= r; break;
-	case SPECIAL_GTE:	expr->value = l >= r; break;
-	case SPECIAL_EQUAL:	expr->value = l == r; break;
-	case SPECIAL_NOTEQUAL:	expr->value = l != r; break;
+	if (left->fvalue_b128 || right->fvalue_b128) {
+		unsigned long long hi1, lo1, hi2, lo2;
+		bool unordered;
+		int cmp;
+
+		expr_fvalue_b128(left, &hi1, &lo1);
+		expr_fvalue_b128(right, &hi2, &lo2);
+		cmp = compare_binary128(hi1, lo1, hi2, lo2, &unordered);
+		switch (expr->op) {
+		case '<':		val = !unordered && cmp < 0; break;
+		case '>':		val = !unordered && cmp > 0; break;
+		case SPECIAL_LTE:	val = !unordered && cmp <= 0; break;
+		case SPECIAL_GTE:	val = !unordered && cmp >= 0; break;
+		case SPECIAL_EQUAL:	val = !unordered && cmp == 0; break;
+		case SPECIAL_NOTEQUAL:	val = unordered || cmp != 0; break;
+		default:		return 0;
+		}
+	} else {
+		long double l = left->fvalue;
+		long double r = right->fvalue;
+
+		switch (expr->op) {
+		case '<':		val = l < r; break;
+		case '>':		val = l > r; break;
+		case SPECIAL_LTE:	val = l <= r; break;
+		case SPECIAL_GTE:	val = l >= r; break;
+		case SPECIAL_EQUAL:	val = l == r; break;
+		case SPECIAL_NOTEQUAL:	val = l != r; break;
+		default:		return 0;
+		}
 	}
-	expr->value_hi = 0;
-	expr->value_neg = 0;
-	expr->type = EXPR_VALUE;
-	expr->taint = 0;
+	expr_set_value(expr, val);
 	return 1;
 }
 
@@ -796,7 +895,7 @@ static int expand_logical(struct expression *expr)
 		left_true = (left->value || left->value_hi);
 	} else if (left->type == EXPR_FVALUE) {
 		left_const = true;
-		left_true = (left->fvalue != 0.0);
+		left_true = !fvalue_is_zero(left);
 	}
 	if (left_const) {
 		unsigned int taint = left->type == EXPR_VALUE ? left->taint : 0;
@@ -824,7 +923,7 @@ static int expand_logical(struct expression *expr)
 	    (right->type == EXPR_VALUE || right->type == EXPR_FVALUE)) {
 		bool right_true = (right->type == EXPR_VALUE)
 			? (right->value != 0 || right->value_hi != 0)
-			: (right->fvalue != 0.0);
+			: !fvalue_is_zero(right);
 		unsigned int taint =
 			(left->type == EXPR_VALUE ? left->taint : 0) |
 			(right->type == EXPR_VALUE ? right->taint : 0);
@@ -939,7 +1038,7 @@ static int expand_conditional(struct expression *expr)
 		unsigned flags = expr->flags;
 		bool cond_false = (cond->type == EXPR_VALUE)
 			? (!cond->value && !cond->value_hi)
-			: (cond->fvalue == 0.0);
+			: fvalue_is_zero(cond);
 		if (cond_false)
 			valt = valf;
 		if (!valt)
@@ -2022,6 +2121,7 @@ static int expand_dereference(struct expression *expr)
 				expr->value = value->value;
 				expr->value_hi = value->value_hi;
 				expr->value_neg = value->value_neg;
+				expr->fvalue_b128 = 0;
 				expr->taint = 0;
 				if (sym->ctype.modifiers & MOD_CONSTEXPR)
 					expr->flags = is_int_type(ctype) ? CEF_SET_ICE : CEF_ADDR;
@@ -2029,8 +2129,13 @@ static int expand_dereference(struct expression *expr)
 			} else if (value->type == EXPR_FVALUE) {
 				if (!is_float_type(ctype))
 					return UNSAFE;
-				expr->type = EXPR_FVALUE;
-				expr->fvalue = value->fvalue;
+				if (value->fvalue_b128)
+					expr_set_fvalue_b128(expr,
+							     value->fvalue_b128_hi,
+							     value->fvalue_b128_lo,
+							     value->fvalue);
+				else
+					expr_set_fvalue(expr, value->fvalue);
 				if (sym->ctype.modifiers & MOD_CONSTEXPR)
 					expr->flags = CEF_SET_FLOAT;
 				return 0;
@@ -2144,13 +2249,21 @@ static int simplify_float_preop(struct expression *expr)
 	case '+': break;
 	case '-': v = -v; break;
 	case '!':
-		expr_set_value(expr, v == 0.0);
+		expr_set_value(expr, fvalue_is_zero(op));
 		propagate_non_ice(expr, op);
 		return 1;
 	default: return 0;
 	}
-	expr->fvalue = v;
-	expr->type = EXPR_FVALUE;
+	if (op->fvalue_b128) {
+		unsigned long long hi = op->fvalue_b128_hi;
+		unsigned long long lo = op->fvalue_b128_lo;
+
+		if (expr->op == '-')
+			hi ^= 1ULL << 63;
+		expr_set_fvalue_b128(expr, hi, lo, v);
+	} else {
+		expr_set_fvalue(expr, v);
+	}
 	return 1;
 }
 
@@ -3775,7 +3888,7 @@ redo:
 	case EXPR_VALUE:
 		return expr->value != 0 || expr->value_hi != 0;
 	case EXPR_FVALUE:
-		return expr->fvalue != 0;
+		return !fvalue_is_zero(expr);
 	default:
 		return -1;
 	}

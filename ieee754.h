@@ -25,5 +25,14 @@ extern void encode_x87(unsigned long long hi, unsigned long long lo,
 		       unsigned long long *mant, unsigned int *sexp);
 extern long double decode_binary128_ld(unsigned long long hi,
 				       unsigned long long lo);
+extern bool binary128_arith(int op, unsigned long long hi1,
+			    unsigned long long lo1, unsigned long long hi2,
+			    unsigned long long lo2, unsigned long long *hi,
+			    unsigned long long *lo);
+extern bool binary128_to_int64(unsigned long long hi, unsigned long long lo,
+			       int size, bool is_unsigned, long long *val);
+extern int compare_binary128(unsigned long long hi1, unsigned long long lo1,
+			     unsigned long long hi2, unsigned long long lo2,
+			     bool *unordered);
 
 #endif

@@ -39,6 +39,11 @@ static void setfval_128_bits(const struct instruction *insn,
 			     unsigned long long *hi,
 			     unsigned long long *lo)
 {
+	if (insn->fvalue_b128) {
+		*hi = insn->fvalue_b128_hi;
+		*lo = insn->fvalue_b128_lo;
+		return;
+	}
 	encode_binary128(insn->fvalue, hi, lo);
 }
 

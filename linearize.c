@@ -21,6 +21,7 @@
 #include "linearize.h"
 #include "optimize.h"
 #include "flow.h"
+#include "ieee754.h"
 #include "target.h"
 #include "utils.h"
 
@@ -1128,6 +1129,22 @@ static pseudo_t add_setfval(struct entrypoint *ep, struct symbol *ctype, long do
 	return target;
 }
 
+static pseudo_t add_setfval_b128(struct entrypoint *ep, struct symbol *ctype,
+				 long double fval, unsigned long long hi,
+				 unsigned long long lo)
+{
+	struct instruction *insn = alloc_typed_instruction(OP_SETFVAL, ctype);
+	pseudo_t target = alloc_pseudo(insn);
+
+	insn->target = target;
+	insn->fvalue = fval;
+	insn->fvalue_b128_hi = hi;
+	insn->fvalue_b128_lo = lo;
+	insn->fvalue_b128 = true;
+	add_one_insn(ep, insn);
+	return target;
+}
+
 static pseudo_t add_symbol_address(struct entrypoint *ep, struct expression *expr)
 {
 	struct instruction *insn = alloc_typed_instruction(OP_SYMADDR, expr->ctype);
@@ -1190,10 +1207,20 @@ static pseudo_t linearize_inc_dec(struct entrypoint *ep, struct expression *expr
 
 	old = linearize_load_gen(ep, &ad);
 	op = opcode_float(op, expr->ctype);
-	if (is_float_type(expr->ctype))
-		one = add_setfval(ep, expr->ctype, expr->op_value);
-	else
+	if (is_float_type(expr->ctype)) {
+		unsigned long long hi, lo;
+
+		if (is_binary128_float_type(expr->ctype)) {
+			encode_binary128((long double)expr->op_value, &hi, &lo);
+			one = add_setfval_b128(ep, expr->ctype,
+					       (long double)expr->op_value,
+					       hi, lo);
+		} else {
+			one = add_setfval(ep, expr->ctype, expr->op_value);
+		}
+	} else {
 		one = value_pseudo(expr->op_value);
+	}
 	if (ad.btype != ad.type)
 		old = cast_pseudo(ep, old, ad.type, ad.btype);
 	new = add_binary_op(ep, ad.btype, op, old, one);
@@ -1468,7 +1495,10 @@ static inline pseudo_t add_convert_to_bool(struct entrypoint *ep, pseudo_t src, 
 	if (src->type == PSEUDO_VAL && (src->value == 0 || src->value == 1))
 		return src;
 	if (is_float_type(type)) {
-		zero = add_setfval(ep, type, 0.0);
+		if (is_binary128_float_type(type))
+			zero = add_setfval_b128(ep, type, 0.0L, 0, 0);
+		else
+			zero = add_setfval(ep, type, 0.0);
 		op = map_opcode(OP_SET_NE, type);
 	} else {
 		zero = value_pseudo(0);
@@ -1880,7 +1910,7 @@ static pseudo_t linearize_cond_branch(struct entrypoint *ep, struct expression *
 		add_goto(ep, (expr->value || expr->value_hi) ? bb_true : bb_false);
 		break;
 	case EXPR_FVALUE:
-		add_goto(ep, expr->fvalue ? bb_true : bb_false);
+		add_goto(ep, !fvalue_is_zero(expr) ? bb_true : bb_false);
 		break;
 	case EXPR_LOGICAL:
 		linearize_logical_branch(ep, expr, bb_true, bb_false);
@@ -3223,6 +3253,10 @@ static pseudo_t linearize_expression(struct entrypoint *ep, struct expression *e
 		return add_setval(ep, expr->ctype, expr);
 
 	case EXPR_FVALUE:
+		if (expr->fvalue_b128)
+			return add_setfval_b128(ep, expr->ctype, expr->fvalue,
+						expr->fvalue_b128_hi,
+						expr->fvalue_b128_lo);
 		return add_setfval(ep, expr->ctype, expr->fvalue);
 
 	case EXPR_STATEMENT:

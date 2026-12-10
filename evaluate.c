@@ -40,6 +40,7 @@
 #include "lib.h"
 #include "allocate.h"
 #include "bits.h"
+#include "ieee754.h"
 #include "parse.h"
 #include "scope.h"
 #include "token.h"
@@ -3150,6 +3151,8 @@ static struct symbol *evaluate_preop(struct expression *expr)
 			expr->left = arg;
 			expr->right = alloc_expression(expr->pos, EXPR_FVALUE);
 			expr->right->ctype = ctype;
+			if (is_binary128_float_type(ctype))
+				expr->right->fvalue_b128 = 1;
 			expr->right->fvalue = 0;
 		} else if (is_fouled_type(ctype)) {
 			warning(expr->pos, "%s degrades to integer",

@@ -1084,6 +1084,11 @@ static bool eval_float_init_b128(struct expression *expr,
 		return false;
 	switch (expr->type) {
 	case EXPR_FVALUE:
+		if (expr->fvalue_b128) {
+			*hi = expr->fvalue_b128_hi;
+			*lo = expr->fvalue_b128_lo;
+			return true;
+		}
 		encode_binary128(expr->fvalue, hi, lo);
 		return true;
 	case EXPR_PREOP:
