@@ -2173,6 +2173,8 @@ static struct symbol *evaluate_conditional_expression(struct expression *expr)
 		int is_true = expr_truth_value(expr->conditional);
 		struct expression *arg = is_true ? *cond : expr->cond_false;
 		expr->flags = arg->flags & ~CEF_CONST_MASK;
+		if (!(expr->conditional->flags & CEF_ICE))
+			expr->flags &= ~CEF_CLR_ICE;
 	}
 
 	lclass = classify_type(ltype, &ltype);
@@ -2324,6 +2326,14 @@ Err:
 	return NULL;
 
 out:
+	/*
+	 * An integer constant expression shall have integer type [6.6(6)],
+	 * even if the selected operand is an integer constant expression,
+	 * e.g. (0 ? 2.0 : 3) has type double.
+	 */
+	if (!is_int_type(ctype) && !is_restricted_type(ctype) &&
+	    !is_fouled_type(ctype))
+		expr->flags &= ~CEF_CLR_ICE;
 	expr->ctype = ctype;
 	return ctype;
 

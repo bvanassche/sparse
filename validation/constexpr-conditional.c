@@ -24,10 +24,10 @@ static int a[] = {
  * check-name: constexprness in conditionals
  *
  * check-error-start
-constexpr-conditional.c:12:13: error: bad constant expression
+constexpr-conditional.c:12:17: error: bad constant expression
 constexpr-conditional.c:13:19: error: bad constant expression
-constexpr-conditional.c:14:12: error: bad constant expression
-constexpr-conditional.c:16:42: error: bad constant expression
+constexpr-conditional.c:14:10: error: bad constant expression
+constexpr-conditional.c:16:46: error: bad constant expression
 constexpr-conditional.c:18:48: error: bad constant expression
 constexpr-conditional.c:20:14: error: bad constant expression
  * check-error-end

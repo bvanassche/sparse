@@ -731,31 +731,50 @@ static int expand_binop(struct expression *expr)
 	return cost + 1;
 }
 
+/*
+ * An expression folded from an operand @op that is a floating-point constant
+ * or that is not an integer constant expression is not an integer constant
+ * expression either [6.6(6)].
+ */
+static void propagate_non_ice(struct expression *expr,
+			      const struct expression *op)
+{
+	if (op->type == EXPR_FVALUE || !(op->flags & CEF_ICE))
+		expr->flags &= ~CEF_CLR_ICE;
+}
+
 static int expand_logical(struct expression *expr)
 {
 	struct expression *left = expr->left;
 	struct expression *right;
 	int cost, rcost;
+	bool left_const = false;
+	bool left_true = false;
 
 	/* Do immediate short-circuiting ... */
 	cost = expand_expression(left);
 	if (left->type == EXPR_VALUE) {
+		left_const = true;
+		left_true = (left->value || left->value_hi);
+	} else if (left->type == EXPR_FVALUE) {
+		left_const = true;
+		left_true = (left->fvalue != 0.0);
+	}
+	if (left_const) {
+		unsigned int taint = left->type == EXPR_VALUE ? left->taint : 0;
+
 		if (expr->op == SPECIAL_LOGICAL_AND) {
-			if (!left->value && !left->value_hi) {
-				expr->type = EXPR_VALUE;
-				expr->value = 0;
-				expr->value_hi = 0;
-				expr->value_neg = 0;
-				expr->taint = left->taint;
+			if (!left_true) {
+				expr_set_value(expr, 0);
+				expr->taint = taint;
+				propagate_non_ice(expr, left);
 				return 0;
 			}
 		} else {
-			if (left->value || left->value_hi) {
-				expr->type = EXPR_VALUE;
-				expr->value = 1;
-				expr->value_hi = 0;
-				expr->value_neg = 0;
-				expr->taint = left->taint;
+			if (left_true) {
+				expr_set_value(expr, 1);
+				expr->taint = taint;
+				propagate_non_ice(expr, left);
 				return 0;
 			}
 		}
@@ -763,16 +782,23 @@ static int expand_logical(struct expression *expr)
 
 	right = expr->right;
 	rcost = expand_expression(right);
-	if (left->type == EXPR_VALUE && right->type == EXPR_VALUE) {
+	if (left_const &&
+	    (right->type == EXPR_VALUE || right->type == EXPR_FVALUE)) {
+		bool right_true = (right->type == EXPR_VALUE)
+			? (right->value != 0 || right->value_hi != 0)
+			: (right->fvalue != 0.0);
+		unsigned int taint =
+			(left->type == EXPR_VALUE ? left->taint : 0) |
+			(right->type == EXPR_VALUE ? right->taint : 0);
+
 		/*
 		 * We know the left value doesn't matter, since
 		 * otherwise we would have short-circuited it..
 		 */
-		expr->type = EXPR_VALUE;
-		expr->value = (right->value != 0 || right->value_hi != 0);
-		expr->value_hi = 0;
-		expr->value_neg = 0;
-		expr->taint = left->taint | right->taint;
+		expr_set_value(expr, right_true);
+		expr->taint = taint;
+		propagate_non_ice(expr, left);
+		propagate_non_ice(expr, right);
 		return 0;
 	}
 
@@ -870,17 +896,21 @@ static int expand_conditional(struct expression *expr)
 	int cost, cond_cost;
 
 	cond_cost = expand_expression(cond);
-	if (cond->type == EXPR_VALUE) {
+	if (cond->type == EXPR_VALUE || cond->type == EXPR_FVALUE) {
 		struct symbol *ctype = expr->ctype;
 		unsigned flags = expr->flags;
-		if (!cond->value && !cond->value_hi)
+		bool cond_false = (cond->type == EXPR_VALUE)
+			? (!cond->value && !cond->value_hi)
+			: (cond->fvalue == 0.0);
+		if (cond_false)
 			valt = valf;
 		if (!valt)
 			valt = cond;
 		cost = expand_expression(valt);
 		*expr = *valt;
 		expr->flags = flags;
-		if (expr->type == EXPR_VALUE)
+		propagate_non_ice(expr, cond);
+		if (expr->type == EXPR_VALUE && cond->type == EXPR_VALUE)
 			expr->taint |= cond->taint;
 		if (ctype == &void_ctype && expr->ctype != &void_ctype) {
 			if (expr->type == EXPR_VALUE || expr->type == EXPR_FVALUE) {
@@ -2008,6 +2038,10 @@ static int simplify_float_preop(struct expression *expr)
 	switch (expr->op) {
 	case '+': break;
 	case '-': v = -v; break;
+	case '!':
+		expr_set_value(expr, v == 0.0);
+		propagate_non_ice(expr, op);
+		return 1;
 	default: return 0;
 	}
 	expr->fvalue = v;
