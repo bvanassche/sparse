@@ -1429,11 +1429,24 @@ static void emit_comment(const char *fmt, ...)
 	push_text_atom(f, tmpbuf);
 }
 
+static void flush_reg_cache(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(reg_info_table); i++) {
+		if (reg_info_table[i].contains) {
+			reg_info_table[i].contains->reg = NULL;
+			reg_info_table[i].contains = NULL;
+		}
+	}
+}
+
 static void emit_label (int label, const char *comment)
 {
 	struct function *f = current_func;
 	char s[64];
 
+	flush_reg_cache();
 	if (!comment)
 		sprintf(s, ".L%d:\n", label);
 	else
@@ -1447,6 +1460,7 @@ static void emit_labelsym (struct symbol *sym, const char *comment)
 	struct function *f = current_func;
 	char s[64];
 
+	flush_reg_cache();
 	if (!comment)
 		sprintf(s, ".LS%p:\n", sym);
 	else
@@ -1573,12 +1587,7 @@ static void func_cleanup(struct function *f)
 	struct atom *atom;
 	unsigned int i;
 
-	for (i = 0; i < ARRAY_SIZE(reg_info_table); i++) {
-		if (reg_info_table[i].contains) {
-			reg_info_table[i].contains->reg = NULL;
-			reg_info_table[i].contains = NULL;
-		}
-	}
+	flush_reg_cache();
 	memset(regs_in_use, 0, sizeof(regs_in_use));
 
 	FOR_EACH_PTR(f->atom_list, atom) {
@@ -5041,7 +5050,7 @@ static struct storage *x86_statement(struct statement *stmt)
 		break;
 
 	case STMT_LABEL:
-		printf(".L%p:\n", stmt->label_identifier);
+		emit_labelsym(stmt->label_identifier, NULL);
 		x86_statement(stmt->label_statement);
 		break;
 
@@ -5291,6 +5300,7 @@ static struct storage *x86_call_expression(struct expression *expr)
 		strcpy(s, "\tcall\t*%eax\n");
 		push_text_atom(f, s);
 	}
+	invalidate_reg_cache();
 
 	/* FIXME: pay attention to BITS_IN_POINTER */
 	adj = sret ? framesize - 4 : framesize;
