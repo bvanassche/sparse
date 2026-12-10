@@ -6401,15 +6401,12 @@ static struct symbol *evaluate_generic_selection(struct expression *expr)
 
 found:
 	*expr = *res;
+	expr->evaluating = 0;
 	return evaluate_expression(expr);
 }
 
-struct symbol *evaluate_expression(struct expression *expr)
+static struct symbol *__evaluate_expression(struct expression *expr)
 {
-	if (!expr)
-		return NULL;
-	if (expr->ctype)
-		return expr->ctype;
 
 	switch (expr->type) {
 	case EXPR_VALUE:
@@ -6541,6 +6538,22 @@ struct symbol *evaluate_expression(struct expression *expr)
 		return NULL;
 	}
 	return NULL;
+}
+
+struct symbol *evaluate_expression(struct expression *expr)
+{
+	struct symbol *ctype;
+
+	if (!expr)
+		return NULL;
+	if (expr->ctype)
+		return expr->ctype;
+	if (expr->evaluating)
+		return NULL;
+	expr->evaluating = 1;
+	ctype = __evaluate_expression(expr);
+	expr->evaluating = 0;
+	return ctype;
 }
 
 /*

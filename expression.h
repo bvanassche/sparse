@@ -174,6 +174,7 @@ struct expression {
 	unsigned sizing:1;
 	unsigned init_override_checked:1;
 	unsigned vla_evaluated:1;
+	unsigned evaluating:1;
 	int op;
 	struct position pos;
 	struct symbol *ctype;
