@@ -4983,7 +4983,10 @@ void check_duplicates(struct symbol *sym)
 
 	while ((next = next->same_symbol) != NULL) {
 		const char *typediff;
-		evaluate_symbol(next);
+		if (next->ctype.modifiers & (MOD_TOPLEVEL | MOD_EXTERN))
+			evaluate_symbol(next);
+		else
+			examine_symbol_type(next);
 		if (initialized && next->initializer) {
 			sparse_error(sym->pos, "symbol '%s' has multiple initializers (originally initialized at %s:%d)",
 				show_ident(sym->ident),
@@ -5534,6 +5537,9 @@ struct symbol *evaluate_statement(struct statement *stmt)
 			if (unevaluated_expr_depth)
 				s->uneval_decl = 1;
 			evaluate_symbol(s);
+			if (!unevaluated_expr_depth && s->same_symbol &&
+			    !(s->ctype.modifiers & (MOD_EXTERN | MOD_INLINE)))
+				check_duplicates(s);
 		} END_FOR_EACH_PTR(s);
 		return NULL;
 	}

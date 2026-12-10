@@ -35,6 +35,18 @@
 #include "evaluate.h"
 
 static void copy_statement(struct statement *src, struct statement *dst);
+static void remap_cloned_same_symbol(struct symbol *newsym)
+{
+	struct symbol *prev = newsym->same_symbol;
+
+	if (!prev)
+		return;
+	if (prev->replace)
+		newsym->same_symbol = prev->replace;
+	else if (!(prev->ctype.modifiers & (MOD_EXTERN | MOD_STATIC | MOD_TOPLEVEL)))
+		newsym->same_symbol = NULL;
+}
+
 static struct statement *copy_one_statement(struct statement *stmt);
 static struct expression *copy_expression(struct expression *expr);
 static bool copy_allow_unreplaced;
@@ -478,6 +490,7 @@ static struct statement *copy_one_statement(struct statement *stmt)
 					newsym->examined = 0;
 				newsym->initializer = copy_expression(sym->initializer);
 				newsym->cleanup = copy_expression(sym->cleanup);
+				remap_cloned_same_symbol(newsym);
 			}
 			add_symbol(&newstmt->declaration, newsym);
 		} END_FOR_EACH_PTR(sym);
@@ -575,6 +588,7 @@ static struct statement *copy_one_statement(struct statement *stmt)
 					newsym->examined = 0;
 				newsym->initializer = copy_expression(sym->initializer);
 				newsym->cleanup = copy_expression(sym->cleanup);
+				remap_cloned_same_symbol(newsym);
 			}
 			add_symbol(&stmt->iterator_syms, newsym);
 		} END_FOR_EACH_PTR(sym);

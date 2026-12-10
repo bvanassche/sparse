@@ -1,4 +1,4 @@
-static void test_const(volatile int x)
+static void test_const(void)
 {
 	const int x = 0;
 	typeof(1?x:x)		i3; i3 = 0;	// should be OK
