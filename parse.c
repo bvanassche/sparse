@@ -3222,10 +3222,18 @@ static void validate_for_loop_decl(struct symbol *sym)
 {
 	unsigned long storage = sym->ctype.modifiers & MOD_STORAGE;
 
-	if (storage & ~(MOD_AUTO | MOD_REGISTER)) {
+	/*
+	 * A function declaration through typeof(), e.g. 'typeof(f) g;', only
+	 * gets MOD_EXTERN once its type has been examined. Hence also check
+	 * the declared type.
+	 */
+	if ((storage & ~(MOD_AUTO | MOD_REGISTER)) ||
+	    is_function_type_decl(sym)) {
 		const char *name = show_ident(sym->ident);
 		sparse_error(sym->pos, "non-local var '%s' in for-loop initializer", name);
 		sym->ctype.modifiers &= ~MOD_STORAGE;
+	} else if (is_deferred_typeof(sym->ctype.base_type)) {
+		sym->for_loop_decl = 1;
 	}
 }
 

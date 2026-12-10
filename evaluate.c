@@ -7378,13 +7378,24 @@ static void evaluate_if_statement(struct statement *stmt)
 
 static void evaluate_iterator(struct statement *stmt)
 {
+	struct symbol *s;
+
 	if (unevaluated_expr_depth) {
-		struct symbol *s;
 		FOR_EACH_PTR(stmt->iterator_syms, s) {
 			s->uneval_decl = 1;
 		} END_FOR_EACH_PTR(s);
 	}
 	evaluate_symbol_list(stmt->iterator_syms);
+	FOR_EACH_PTR(stmt->iterator_syms, s) {
+		if (s->for_loop_decl &&
+		    ((s->ctype.modifiers & MOD_STORAGE &
+		      ~(MOD_AUTO | MOD_REGISTER)) || is_fn_sym(s))) {
+			sparse_error(s->pos,
+				     "non-local var '%s' in for-loop initializer",
+				     show_ident(s->ident));
+			s->ctype.modifiers &= ~MOD_STORAGE;
+		}
+	} END_FOR_EACH_PTR(s);
 	evaluate_conditional(stmt->iterator_pre_condition, 1);
 	evaluate_conditional(stmt->iterator_post_condition,1);
 	evaluate_statement(stmt->iterator_pre_statement);

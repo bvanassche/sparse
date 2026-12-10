@@ -260,6 +260,7 @@ struct symbol {
 			unsigned int extern_def : 1;
 			unsigned int typeof_resolved : 1;
 			unsigned int typeof_resolving : 1;
+			unsigned int for_loop_decl : 1;
 			int		rank:3;	// arithmetic's rank
 			struct expression *array_size;
 			struct symbol_list *vla_freezes;
