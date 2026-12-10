@@ -301,7 +301,7 @@ static LLVMTypeRef insn_symbol_type(struct instruction *insn)
 
 static LLVMLinkage data_linkage(struct symbol *sym)
 {
-	if (sym->ctype.modifiers & MOD_STATIC)
+	if ((sym->ctype.modifiers & MOD_STATIC) || !sym->ident)
 		return LLVMPrivateLinkage;
 
 	return LLVMExternalLinkage;
