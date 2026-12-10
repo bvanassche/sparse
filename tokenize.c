@@ -447,6 +447,9 @@ static int init_stream_stat(const struct position *pos, const char *name, int fd
 	struct stat st_buf;
 	const struct stat *st = st_in;
 
+	if ((unsigned int)stream >= POS_STREAM_MAX)
+		die("Too many input streams (limit %u)", POS_STREAM_MAX);
+
 	if (stream >= input_streams_allocated) {
 		int newalloc = stream * 4 / 3 + 10;
 		input_streams = realloc(input_streams, newalloc * sizeof(struct stream));
