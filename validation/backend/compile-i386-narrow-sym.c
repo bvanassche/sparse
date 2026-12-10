@@ -259,5 +259,5 @@ struct sel_s3 sel_s3_fn(int c)
  * check-output-contains: ^store_u128_neg:
  * check-output-contains: movl[[:space:]]*%edx, 12(%esp)
  * check-output-excludes: cmovz[[:space:]].*, %[abcd]l
- * check-output-excludes: movl[[:space:]]*(%esp), %eax[[:space:]]*# reload register
+ * check-output-pattern(3): movsxb[[:space:]]*(%esp), %eax[[:space:]]*# reload register
  */

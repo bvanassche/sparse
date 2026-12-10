@@ -2928,10 +2928,7 @@ static struct storage *emit_binop(struct expression *expr)
 			opname = "shr";
 		break;
 	case '*':
-		if (is_signed)
-			opname = "imul";
-		else
-			opname = "mul";
+		opname = "imul";
 		break;
 	case SPECIAL_LOGICAL_AND:
 		warning(expr->pos, "bogus bitwise and for logical op (should use '2*setne + and' or something)");
@@ -2946,10 +2943,10 @@ static struct storage *emit_binop(struct expression *expr)
 		break;
 	}
 
-	dest = get_reg_value_typed(right, &regclass_32,
-				   expr->right ? expr->right->ctype : NULL);
-	src = get_reg_value_typed(left, &regclass_32,
-				  expr->left ? expr->left->ctype : NULL);
+	dest = get_reg_value_typed(left, &regclass_32,
+				   expr->left ? expr->left->ctype : NULL);
+	src = get_reg_value_typed(right, &regclass_32,
+				  expr->right ? expr->right->ctype : NULL);
 	/* Operands are always loaded into 32-bit registers (&regclass_32). */
 	suffix = "l";
 
@@ -2957,6 +2954,7 @@ static struct storage *emit_binop(struct expression *expr)
 
 	/* perform binop */
 	insn(opstr, src, dest, NULL);
+	clear_reg_cache(dest->reg);
 	put_reg(src);
 
 	/* store result in new pseudo / stack slot */
