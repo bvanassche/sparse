@@ -287,6 +287,16 @@ static struct symbol * examine_struct_union_type(struct symbol *sym, int advance
 	return sym;
 }
 
+/*
+ * null_ctype is the type of the expression '(void *)0'. It is only used to
+ * recognize null pointer constants and must not become the type of an
+ * object. The type of such an object is 'void *'.
+ */
+static struct symbol *unnull_type(struct symbol *type)
+{
+	return type == &null_ctype ? &ptr_ctype : type;
+}
+
 static struct symbol *examine_base_type(struct symbol *sym)
 {
 	struct symbol *base_type;
@@ -305,6 +315,7 @@ static struct symbol *examine_base_type(struct symbol *sym)
 		}
 		if (!type || type == sym || type->ctype.base_type == &autotype_ctype)
 			type = &bad_ctype;
+		type = unnull_type(type);
 		if (is_bitfield_type(type)) {
 			if (!sym->c23_auto)
 				warning(sym->pos, "__auto_type on bitfield");
@@ -868,6 +879,7 @@ static struct symbol *examine_typeof_helper(struct symbol *sym, bool qual)
 		sym->ctype.as = NULL;
 		base = strip_array_qualifiers(base);
 	}
+	base = unnull_type(base);
 	if (base->type == SYM_BITFIELD)
 		warning(base->pos, "typeof applied to bitfield type");
 	sym->type = SYM_NODE;
