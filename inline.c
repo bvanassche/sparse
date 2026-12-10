@@ -50,6 +50,9 @@ static void remap_cloned_same_symbol(struct symbol *newsym)
 static struct statement *copy_one_statement(struct statement *stmt);
 static struct expression *copy_expression(struct expression *expr);
 static bool copy_allow_unreplaced;
+static void set_replace(struct symbol *old, struct symbol *new);
+static void unset_replace_list(struct symbol_list *list);
+static void collect_stmt_local_symbols(struct statement *stmt, struct symbol_list **list);
 
 static struct expression * dup_expression(struct expression *expr)
 {
@@ -74,6 +77,7 @@ static void clone_symbol_fields(struct symbol *dst, const struct symbol *src)
 	dst->expanding = 0;
 	dst->init_cost = 0;
 	dst->vla_freezes = NULL;
+	dst->replace = NULL;
 }
 
 static void clone_local_symbol(struct symbol *dst, const struct symbol *src)
@@ -130,7 +134,8 @@ static struct symbol *copy_type(struct symbol *type)
 		n = alloc_symbol(type->pos, SYM_NODE);
 		*n = *type;
 		n->ctype.base_type = base;
-		if (!copy_allow_unreplaced && base && base->bit_size < 0)
+		if (!copy_allow_unreplaced && base &&
+		    (base->bit_size < 0 || !base->examined))
 			n->examined = 0;
 		return n;
 	}
@@ -163,7 +168,79 @@ static struct symbol *copy_type(struct symbol *type)
 		ptr = alloc_symbol(type->pos, SYM_PTR);
 		*ptr = *type;
 		ptr->ctype.base_type = base;
+		if (!copy_allow_unreplaced && base && !base->examined)
+			ptr->examined = 0;
 		return ptr;
+	}
+	case SYM_BITFIELD: {
+		struct symbol *base = copy_type(type->ctype.base_type);
+		struct symbol *bf;
+		if (base == type->ctype.base_type)
+			return type;
+		bf = alloc_symbol(type->pos, SYM_BITFIELD);
+		*bf = *type;
+		bf->ctype.base_type = base;
+		if (!copy_allow_unreplaced)
+			bf->examined = 0;
+		return bf;
+	}
+	case SYM_FN: {
+		struct symbol *ret;
+		struct symbol_list *new_args = NULL;
+		struct symbol_list *proto_replaced = NULL;
+		struct symbol *arg;
+		bool changed = false;
+
+		if (type->stmt || type->inline_stmt)
+			return type;
+
+		ret = copy_type(type->ctype.base_type);
+		if (ret != type->ctype.base_type)
+			changed = true;
+
+		FOR_EACH_PTR(type->arguments, arg) {
+			struct symbol *new_base = copy_type(arg->ctype.base_type);
+			if (new_base != arg->ctype.base_type) {
+				struct symbol *na = alloc_symbol(arg->pos, arg->type);
+				clone_symbol_fields(na, arg);
+				na->ctype.base_type = new_base;
+				if (!copy_allow_unreplaced) {
+					na->examined = 0;
+					na->evaluated = 0;
+				}
+				add_symbol(&new_args, na);
+				changed = true;
+				if (arg->ident && !arg->replace) {
+					set_replace(arg, na);
+					add_symbol(&proto_replaced, arg);
+				}
+			} else {
+				add_symbol(&new_args, arg);
+				if (arg->ident && !arg->replace) {
+					arg->replace = arg;
+					add_symbol(&proto_replaced, arg);
+				}
+			}
+		} END_FOR_EACH_PTR(arg);
+
+		unset_replace_list(proto_replaced);
+		free_ptr_list(&proto_replaced);
+
+		if (!changed) {
+			free_ptr_list(&new_args);
+			return type;
+		}
+		{
+			struct symbol *nfn = alloc_symbol(type->pos, SYM_FN);
+			clone_symbol_fields(nfn, type);
+			nfn->ctype.base_type = ret;
+			nfn->arguments = new_args;
+			if (!copy_allow_unreplaced) {
+				nfn->examined = 0;
+				nfn->evaluated = 0;
+			}
+			return nfn;
+		}
 	}
 	case SYM_TYPEOF:
 	case SYM_TYPEOF_UNQUAL: {
@@ -207,26 +284,28 @@ static struct expression * copy_expression(struct expression *expr)
 	 */
 	case EXPR_SYMBOL: {
 		struct symbol *sym = copy_symbol(expr->pos, expr->symbol);
-		if (sym == expr->symbol)
+		if (!sym)
 			break;
 		expr = dup_expression(expr);
 		expr->symbol = sym;
 		break;
 	}
 
-	/* Atomics, never change, just return the expression directly */
+	/* Atomics: duplicate so evaluation never mutates inline_stmt in place */
 	case EXPR_VALUE:
 	case EXPR_STRING:
 	case EXPR_FVALUE:
+		expr = dup_expression(expr);
+		break;
 	case EXPR_TYPE:
+		expr = dup_expression(expr);
+		expr->symbol = copy_type(expr->symbol);
 		break;
 
-	/* Unops: check if the subexpression is unique */
+	/* Unops */
 	case EXPR_PREOP:
 	case EXPR_POSTOP: {
 		struct expression *unop = copy_expression(expr->unop);
-		if (expr->unop == unop)
-			break;
 		expr = dup_expression(expr);
 		expr->unop = unop;
 		break;
@@ -246,8 +325,6 @@ static struct expression * copy_expression(struct expression *expr)
 	case EXPR_LOGICAL: {
 		struct expression *left = copy_expression(expr->left);
 		struct expression *right = copy_expression(expr->right);
-		if (left == expr->left && right == expr->right)
-			break;
 		expr = dup_expression(expr);
 		expr->left = left;
 		expr->right = right;
@@ -257,8 +334,6 @@ static struct expression * copy_expression(struct expression *expr)
 	case EXPR_ASSIGNMENT: {
 		struct expression *left = copy_expression(expr->left);
 		struct expression *right = copy_expression(expr->right);
-		if (expr->op == '=' && left == expr->left && right == expr->right)
-			break;
 		expr = dup_expression(expr);
 		expr->left = left;
 		expr->right = right;
@@ -277,10 +352,8 @@ static struct expression * copy_expression(struct expression *expr)
 	case EXPR_CAST:
 		if (!expr->cast_expression) {
 			struct symbol *cast_type = copy_type(expr->cast_type);
-			if (cast_type != expr->cast_type) {
-				expr = dup_expression(expr);
-				expr->cast_type = cast_type;
-			}
+			expr = dup_expression(expr);
+			expr->cast_type = cast_type;
 			return expr;
 		}
 		if (expr->cast_expression->type == EXPR_INITIALIZER ||
@@ -295,13 +368,11 @@ static struct expression * copy_expression(struct expression *expr)
 		}
 	case EXPR_FORCE_CAST:
 	case EXPR_IMPLIED_CAST:
-	case EXPR_SIZEOF: 
+	case EXPR_SIZEOF:
 	case EXPR_PTRSIZEOF:
 	case EXPR_ALIGNOF: {
 		struct expression *cast = copy_expression(expr->cast_expression);
 		struct symbol *cast_type = copy_type(expr->cast_type);
-		if (cast == expr->cast_expression && cast_type == expr->cast_type)
-			break;
 		expr = dup_expression(expr);
 		expr->cast_expression = cast;
 		expr->cast_type = cast_type;
@@ -314,8 +385,6 @@ static struct expression * copy_expression(struct expression *expr)
 		struct expression *cond = copy_expression(expr->conditional);
 		struct expression *valt = copy_expression(expr->cond_true);
 		struct expression *valf = copy_expression(expr->cond_false);
-		if (cond == expr->conditional && valt == expr->cond_true && valf == expr->cond_false)
-			break;
 		expr = dup_expression(expr);
 		expr->conditional = cond;
 		expr->cond_true = valt;
@@ -325,8 +394,10 @@ static struct expression * copy_expression(struct expression *expr)
 
 	/* Statement expression */
 	case EXPR_STATEMENT: {
+		struct symbol_list *extra = NULL;
 		struct statement *stmt;
 
+		collect_stmt_local_symbols(expr->statement, &extra);
 		/*
 		 * expand_compound() collapses a compound statement that
 		 * contains a single statement into that statement. Hence,
@@ -339,6 +410,8 @@ static struct expression * copy_expression(struct expression *expr)
 		} else {
 			stmt = copy_one_statement(expr->statement);
 		}
+		unset_replace_list(extra);
+		free_ptr_list(&extra);
 		expr = dup_expression(expr);
 		expr->statement = stmt;
 		break;
@@ -401,20 +474,13 @@ static struct expression * copy_expression(struct expression *expr)
 		break;
 	}
 	case EXPR_OFFSETOF: {
+		struct symbol *in = copy_type(expr->in);
 		struct expression *val = copy_expression(expr->down);
-		if (expr->op == '.') {
-			if (expr->down != val) {
-				expr = dup_expression(expr);
-				expr->down = val;
-			}
-		} else {
-			struct expression *idx = copy_expression(expr->index);
-			if (expr->down != val || expr->index != idx) {
-				expr = dup_expression(expr);
-				expr->down = val;
-				expr->index = idx;
-			}
-		}
+		expr = dup_expression(expr);
+		expr->in = in;
+		expr->down = val;
+		if (expr->op != '.')
+			expr->index = copy_expression(expr->index);
 		break;
 	}
 	case EXPR_GENERIC: {
@@ -439,6 +505,8 @@ static struct expression * copy_expression(struct expression *expr)
 		expr = dup_expression(expr);
 		if (expr->has_attr_expr)
 			expr->has_attr_expr = copy_expression(expr->has_attr_expr);
+		if (expr->has_attr_sym && !expr->has_attr_decl)
+			expr->has_attr_sym = copy_type(expr->has_attr_sym);
 		break;
 
 	default:
@@ -520,21 +588,22 @@ static struct statement *copy_one_statement(struct statement *stmt)
 		stmt = newstmt;
 		break;
 	}
-	case STMT_CONTEXT:
-	case STMT_EXPRESSION: {
-		struct expression *expr = copy_expression(stmt->expression);
-		if (expr == stmt->expression)
-			break;
+	case STMT_CONTEXT: {
 		stmt = dup_statement(stmt);
-		stmt->expression = expr;
+		stmt->expression = copy_expression(stmt->expression);
+		stmt->context = copy_expression(stmt->context);
+		break;
+	}
+	case STMT_EXPRESSION: {
+		stmt = dup_statement(stmt);
+		stmt->expression = copy_expression(stmt->expression);
 		break;
 	}
 	case STMT_RANGE: {
-		struct expression *expr = copy_expression(stmt->range_expression);
-		if (expr == stmt->expression)
-			break;
 		stmt = dup_statement(stmt);
-		stmt->range_expression = expr;
+		stmt->range_expression = copy_expression(stmt->range_expression);
+		stmt->range_low = copy_expression(stmt->range_low);
+		stmt->range_high = copy_expression(stmt->range_high);
 		break;
 	}
 	case STMT_COMPOUND: {
@@ -544,17 +613,10 @@ static struct statement *copy_one_statement(struct statement *stmt)
 		break;
 	}
 	case STMT_IF: {
-		struct expression *cond = stmt->if_conditional;
-		struct statement *valt = stmt->if_true;
-		struct statement *valf = stmt->if_false;
+		struct expression *cond = copy_expression(stmt->if_conditional);
+		struct statement *valt = copy_one_statement(stmt->if_true);
+		struct statement *valf = copy_one_statement(stmt->if_false);
 
-		cond = copy_expression(cond);
-		valt = copy_one_statement(valt);
-		valf = copy_one_statement(valf);
-		if (stmt->if_conditional == cond &&
-		    stmt->if_true == valt &&
-		    stmt->if_false == valf)
-			break;
 		stmt = dup_statement(stmt);
 		stmt->if_conditional = cond;
 		stmt->if_true = valt;
@@ -628,6 +690,8 @@ static struct statement *copy_one_statement(struct statement *stmt)
 	case STMT_LABEL: {
 		stmt = dup_statement(stmt);
 		stmt->label_identifier = copy_symbol(stmt->pos, stmt->label_identifier);
+		if (stmt->label_identifier)
+			stmt->label_identifier->stmt = stmt;
 		stmt->label_statement = copy_one_statement(stmt->label_statement);
 		break;
 	}
@@ -679,6 +743,10 @@ static struct symbol *create_copy_symbol(struct symbol *orig)
 	if (orig) {
 		sym = alloc_symbol(orig->pos, orig->type);
 		clone_local_symbol(sym, orig);
+		if (!copy_allow_unreplaced &&
+		    !(orig->evaluated && orig->initializer &&
+		      orig->initializer->type == EXPR_INITIALIZER))
+			sym->evaluated = 0;
 		set_replace(orig, sym);
 		orig = sym;
 	}
@@ -772,6 +840,22 @@ static void collect_expr_local_symbols(struct expression *expr, struct symbol_li
 	case EXPR_POS:
 		collect_expr_local_symbols(expr->init_expr, list);
 		break;
+	case EXPR_OFFSETOF:
+		collect_expr_local_symbols(expr->down, list);
+		if (expr->op == '[')
+			collect_expr_local_symbols(expr->index, list);
+		break;
+	case EXPR_GENERIC: {
+		struct type_expression *map;
+		collect_expr_local_symbols(expr->control, list);
+		collect_expr_local_symbols(expr->def, list);
+		for (map = expr->map; map; map = map->next)
+			collect_expr_local_symbols(map->expr, list);
+		break;
+	}
+	case EXPR_HAS_ATTRIBUTE:
+		collect_expr_local_symbols(expr->has_attr_expr, list);
+		break;
 	default:
 		break;
 	}
@@ -822,6 +906,8 @@ static void collect_stmt_local_symbols(struct statement *stmt, struct symbol_lis
 		break;
 	case STMT_CASE:
 		register_local_sym(stmt->case_label, list);
+		collect_expr_local_symbols(stmt->case_expression, list);
+		collect_expr_local_symbols(stmt->case_to, list);
 		collect_stmt_local_symbols(stmt->case_statement, list);
 		break;
 	case STMT_LABEL:
@@ -834,8 +920,16 @@ static void collect_stmt_local_symbols(struct statement *stmt, struct symbol_lis
 		collect_stmt_local_symbols(stmt->if_false, list);
 		break;
 	case STMT_EXPRESSION:
+		collect_expr_local_symbols(stmt->expression, list);
+		break;
 	case STMT_CONTEXT:
 		collect_expr_local_symbols(stmt->expression, list);
+		collect_expr_local_symbols(stmt->context, list);
+		break;
+	case STMT_RANGE:
+		collect_expr_local_symbols(stmt->range_expression, list);
+		collect_expr_local_symbols(stmt->range_low, list);
+		collect_expr_local_symbols(stmt->range_high, list);
 		break;
 	case STMT_RETURN:
 		collect_expr_local_symbols(stmt->ret_value, list);
@@ -866,8 +960,8 @@ struct expression *copy_cleanup_expression(struct expression *expr)
 	if (!expr || expr->type != EXPR_STATEMENT)
 		return expr;
 
-	collect_expr_local_symbols(expr, &syms);
 	copy_allow_unreplaced = true;
+	collect_expr_local_symbols(expr, &syms);
 	dup = copy_expression(expr);
 	copy_allow_unreplaced = false;
 	unset_replace_list(syms);
