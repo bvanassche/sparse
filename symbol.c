@@ -1576,6 +1576,14 @@ struct symbol *typeof_unwrap_target(struct symbol *type)
 		if (type->type == SYM_NODE) {
 			if (type->typeof_target)
 				return type->typeof_target;
+			/*
+			 * An explicit address space, noderef or safe attribute,
+			 * e.g. in 'typeof(__noderef typeof(x))', is not dropped
+			 * by typeof() and must not be replaced by the one of x.
+			 */
+			if (type->ctype.as ||
+			    (type->ctype.modifiers & (MOD_NODEREF | MOD_SAFE)))
+				return NULL;
 			type = type->ctype.base_type;
 			continue;
 		}
