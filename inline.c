@@ -193,6 +193,11 @@ static struct symbol *copy_type(struct symbol *type)
 		if (!copy_allow_unreplaced && base &&
 		    (base->bit_size < 0 || !base->examined))
 			n->examined = 0;
+		if (!copy_allow_unreplaced) {
+			n->deferred_typeof_check = 0;
+			if (!unevaluated_expr_depth)
+				type->deferred_typeof_check = 0;
+		}
 		return n;
 	}
 	case SYM_ARRAY: {
@@ -250,6 +255,9 @@ static struct symbol *copy_type(struct symbol *type)
 		bf->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
 		if (!copy_allow_unreplaced) {
 			bf->examined = 0;
+			bf->deferred_typeof_check = 0;
+			if (!unevaluated_expr_depth)
+				type->deferred_typeof_check = 0;
 		}
 		return bf;
 	}
@@ -276,6 +284,9 @@ static struct symbol *copy_type(struct symbol *type)
 					      r->typedef_alignment);
 			r->examined = 0;
 			r->examined_once = 0;
+			r->deferred_typeof_check = 0;
+			if (!unevaluated_expr_depth)
+				type->deferred_typeof_check = 0;
 			set_replace(type, r);
 			add_symbol(&current_copied_types, type);
 		}
@@ -390,6 +401,9 @@ static struct symbol *copy_type(struct symbol *type)
 			if (!copy_allow_unreplaced) {
 				nfn->examined = 0;
 				nfn->evaluated = 0;
+				nfn->deferred_typeof_check = 0;
+				if (!unevaluated_expr_depth)
+					type->deferred_typeof_check = 0;
 			}
 			return nfn;
 		}
@@ -411,6 +425,9 @@ static struct symbol *copy_type(struct symbol *type)
 		t->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
 		if (!copy_allow_unreplaced) {
 			t->examined = 0;
+			t->deferred_typeof_check = 0;
+			if (!unevaluated_expr_depth)
+				type->deferred_typeof_check = 0;
 		}
 		return t;
 	}
@@ -947,10 +964,18 @@ static struct symbol *create_copy_symbol(struct symbol *orig)
 	if (orig) {
 		sym = alloc_symbol(orig->pos, orig->type);
 		clone_local_symbol(sym, orig);
-		if (!copy_allow_unreplaced) {
+		if (!copy_allow_unreplaced &&
+		    !(orig->ctype.modifiers &
+		      (MOD_STATIC | MOD_EXTERN | MOD_TOPLEVEL | MOD_INLINE))) {
 			if (!(orig->evaluated && orig->initializer &&
 			      orig->initializer->type == EXPR_INITIALIZER))
 				sym->evaluated = 0;
+			sym->deferred_typeof_check = 0;
+			if (!unevaluated_expr_depth) {
+				orig->deferred_typeof_check = 0;
+				if (!in_preamble(orig))
+					orig->deferred_dup_done = 1;
+			}
 		}
 		set_replace(orig, sym);
 		orig = sym;
@@ -964,7 +989,12 @@ static struct symbol_list *create_symbol_list(struct symbol_list *src)
 	struct symbol *sym;
 
 	FOR_EACH_PTR(src, sym) {
-		struct symbol *newsym = create_copy_symbol(sym);
+		struct symbol *newsym;
+
+		if (sym && (sym->ctype.modifiers &
+			    (MOD_STATIC | MOD_EXTERN | MOD_TOPLEVEL | MOD_INLINE)))
+			continue;
+		newsym = create_copy_symbol(sym);
 		add_symbol(&dst, newsym);
 	} END_FOR_EACH_PTR(sym);
 	return dst;

@@ -2384,6 +2384,32 @@ static void add_block_extern(struct symbol *sym)
 	bind_symbol_with_scope(ext, sym->ident, NS_BLOCK_EXTERN, scope);
 }
 
+void add_pending_block_extern(struct symbol *sym)
+{
+	if (!sym || !sym->ident)
+		return;
+	add_block_extern(sym);
+}
+
+bool has_pending_block_extern(const struct symbol *sym)
+{
+	struct symbol *ext;
+
+	if (!sym || !sym->ident)
+		return false;
+	for (ext = sym->ident->symbols; ext; ext = ext->next_id) {
+		struct symbol *cand;
+
+		if (ext->namespace != NS_BLOCK_EXTERN)
+			continue;
+		cand = ext->block_extern;
+		if (cand && cand != sym && !cand->examined &&
+		    !(cand->ctype.modifiers & MOD_EXTERN) &&
+		    !in_earlier_translation_unit(cand))
+			return true;
+	}
+	return false;
+}
 
 static bool in_same_symbol_chain(struct symbol *head, struct symbol *target)
 {

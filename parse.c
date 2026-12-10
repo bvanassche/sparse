@@ -3131,6 +3131,7 @@ static struct statement *start_function(struct symbol *sym)
 	struct statement *stmt = alloc_statement(sym->pos, STMT_COMPOUND);
 
 	start_function_scope();
+	block_scope->fn = sym;
 	ret = alloc_symbol(sym->pos, SYM_NODE);
 	ret->ctype = sym->ctype.base_type->ctype;
 	ret->ctype.modifiers &= ~(MOD_STORAGE | MOD_QUALIFIER | MOD_TLS | MOD_ACCESS | MOD_NOCAST | MOD_NODEREF);

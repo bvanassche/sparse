@@ -261,6 +261,8 @@ struct symbol {
 			unsigned int typeof_resolved : 1;
 			unsigned int typeof_resolving : 1;
 			unsigned int for_loop_decl : 1;
+			unsigned int deferred_typeof_check : 1;
+			unsigned int deferred_dup_done : 1;
 			int		rank:3;	// arithmetic's rank
 			struct expression *array_size;
 			struct symbol_list *vla_freezes;
@@ -552,6 +554,8 @@ extern const char* get_type_name(enum type type);
 extern void debug_symbol(struct symbol *);
 extern void merge_type(struct symbol *sym, struct symbol *base_type);
 extern void check_declaration(struct symbol *sym);
+extern void add_pending_block_extern(struct symbol *sym);
+extern bool has_pending_block_extern(const struct symbol *sym);
 extern void set_block_extern_definition(struct symbol *decl);
 extern struct symbol *current_tu_definition(struct symbol *sym);
 extern bool should_bind_in_file_scope(struct symbol *decl);

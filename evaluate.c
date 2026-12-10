@@ -6556,6 +6556,43 @@ struct symbol *evaluate_expression(struct expression *expr)
 	return ctype;
 }
 
+static bool check_duplicate_pair(struct symbol *sym, struct symbol *next,
+				 int *initialized)
+{
+	unsigned long ignore = 0;
+	const char *typediff;
+
+	if (initialized && *initialized && next->initializer) {
+		sparse_error(sym->pos,
+			     "symbol '%s' has multiple initializers (originally initialized at %s:%d)",
+			     show_ident(sym->ident),
+			     stream_name(next->pos.stream), next->pos.line);
+		/* Only warn once */
+		*initialized = 0;
+	}
+	/*
+	 * Function attributes like pure, const and noreturn may be added by
+	 * any declaration of a function. Since a declaration inherits these
+	 * attributes from earlier declarations, only a later declaration can
+	 * have more of them. Do not report that, while keeping checks strict
+	 * for typedefs and non-functions.
+	 */
+	if (sym->namespace != NS_TYPEDEF &&
+	    sym->ctype.base_type && sym->ctype.base_type->type == SYM_FN)
+		ignore = MOD_FUN_ATTR;
+	typediff = type_difference(&sym->ctype, &next->ctype, ignore, ignore);
+	if (typediff) {
+		sparse_error(sym->pos,
+			     "symbol '%s' redeclared with different type (%s):",
+			     show_ident(sym->ident), typediff);
+		info(sym->pos, "   %s", show_typename(sym));
+		info(next->pos, "note: previously declared as:");
+		info(next->pos, "   %s", show_typename(next));
+		return false;
+	}
+	return true;
+}
+
 /*
  * Check @sym against earlier declarations of the same symbol. Skip the
  * declarations from earlier translation units if @same_tu_only is set.
@@ -6567,11 +6604,10 @@ static void __check_duplicates(struct symbol *sym, bool same_tu_only)
 	int initialized = sym->initializer != NULL;
 
 	while ((next = next->same_symbol) != NULL) {
-		unsigned long ignore = 0;
-		const char *typediff;
 		if (same_tu_only && in_earlier_translation_unit(next))
 			continue;
-		if (type_is_context_dependent(next) &&
+		if (!next->evaluated && type_is_context_dependent(next) &&
+		    sym->namespace != NS_TYPEDEF &&
 		    (same_tu_only ||
 		     (next->ctype.modifiers & (MOD_TOPLEVEL | MOD_EXTERN)) == MOD_EXTERN))
 			continue;
@@ -6579,41 +6615,19 @@ static void __check_duplicates(struct symbol *sym, bool same_tu_only)
 			evaluate_symbol(next);
 		else
 			examine_symbol_type(next);
-		if (initialized && next->initializer) {
-			sparse_error(sym->pos, "symbol '%s' has multiple initializers (originally initialized at %s:%d)",
-				show_ident(sym->ident),
-				stream_name(next->pos.stream), next->pos.line);
-			/* Only warn once */
-			initialized = 0;
-		}
 		/* A declaration at block scope is not a prior declaration. */
 		if (next->ctype.modifiers & MOD_TOPLEVEL)
 			declared++;
-		/*
-		 * Function attributes like pure, const and noreturn may be
-		 * added by any declaration of a function. Since a declaration
-		 * inherits these attributes from earlier declarations, only a
-		 * later declaration can have more of them. Do not report that,
-		 * while keeping checks strict for typedefs and non-functions.
-		 */
-		if (sym->namespace != NS_TYPEDEF &&
-		    sym->ctype.base_type && sym->ctype.base_type->type == SYM_FN)
-			ignore = MOD_FUN_ATTR;
-		typediff = type_difference(&sym->ctype, &next->ctype,
-					   ignore, ignore);
-		if (typediff) {
-			sparse_error(sym->pos, "symbol '%s' redeclared with different type (%s):",
-				show_ident(sym->ident), typediff);
-			info(sym->pos, "   %s", show_typename(sym));
-			info(next->pos, "note: previously declared as:");
-			info(next->pos, "   %s", show_typename(next));
+		if (!check_duplicate_pair(sym, next, &initialized))
 			return;
-		}
 	}
 	/* Only definitions must have been declared before. */
 	if (!declared && !same_tu_only) {
 		unsigned long mod = sym->ctype.modifiers;
 		if (mod & (MOD_STATIC | MOD_REGISTER | MOD_EXT_VISIBLE))
+			return;
+		if (sym->ctype.base_type && sym->ctype.base_type->type == SYM_FN &&
+		    !sym->ctype.base_type->stmt && !sym->ctype.base_type->inline_stmt)
 			return;
 		if (sym->explicit_extern && !is_current_tu_promoted_extern_def(sym) &&
 		    sym->ctype.base_type && sym->ctype.base_type->type == SYM_FN &&
@@ -7120,6 +7134,11 @@ static struct symbol *evaluate_symbol(struct symbol *sym)
 }
 
 static struct symbol_list *deferred_duplicate_checks;
+static bool deferred_duplicate_checks_done;
+static struct symbol *resolving_pending_for;
+
+static bool has_same_tu_prev(const struct symbol *sym);
+static void check_one_deferred_duplicate(struct symbol *sym);
 
 /*
  * Check @sym against earlier declarations of the same symbol once parsing
@@ -7128,12 +7147,31 @@ static struct symbol_list *deferred_duplicate_checks;
  */
 void defer_check_duplicates(struct symbol *sym)
 {
+	struct symbol *s;
+
+	if (sym == resolving_pending_for)
+		return;
+	if (deferred_duplicate_checks_done && !deferring_duplicate_checks) {
+		struct eval_pass_state state;
+
+		begin_eval_pass(&state);
+		deferring_duplicate_checks = true;
+		check_one_deferred_duplicate(sym);
+		deferring_duplicate_checks = false;
+		end_eval_pass(&state);
+		return;
+	}
+	FOR_EACH_PTR(deferred_duplicate_checks, s) {
+		if (s == sym)
+			return;
+	} END_FOR_EACH_PTR(s);
 	add_symbol(&deferred_duplicate_checks, sym);
 }
 
 void clear_deferred_duplicate_checks(void)
 {
 	free_ptr_list(&deferred_duplicate_checks);
+	deferred_duplicate_checks_done = false;
 }
 
 static bool has_same_tu_prev(const struct symbol *sym)
@@ -7147,59 +7185,176 @@ static bool has_same_tu_prev(const struct symbol *sym)
 	return false;
 }
 
+static void clear_translation_unit_used_list(void)
+{
+	struct symbol *s;
+
+	if (!translation_unit_used_list)
+		return;
+	FOR_EACH_PTR(translation_unit_used_list, s) {
+		s->accessed = 0;
+	} END_FOR_EACH_PTR(s);
+	free_ptr_list(&translation_unit_used_list);
+}
+
+static void resolve_pending_block_externs(struct symbol *sym)
+{
+	struct symbol *ext;
+
+	if (!sym || !sym->ident || sym->namespace != NS_SYMBOL ||
+	    (sym->ctype.modifiers & MOD_STATIC) ||
+	    type_is_context_dependent(sym))
+		return;
+
+	for (ext = sym->ident->symbols; ext; ext = ext->next_id) {
+		struct eval_pass_state state;
+		struct symbol *cand;
+
+		if (ext->namespace != NS_BLOCK_EXTERN)
+			continue;
+		cand = ext->block_extern;
+		if (!cand || cand == sym || in_earlier_translation_unit(cand))
+			continue;
+		if (cand->ctype.modifiers & MOD_EXTERN)
+			continue;
+		if (cand->examined || cand->deferred_dup_done ||
+		    type_is_context_dependent(cand))
+			continue;
+
+		begin_eval_pass(&state);
+		translation_unit_used_list = NULL;
+		has_error &= ~ERROR_CURR_PHASE;
+		{
+			struct symbol *saved_resolving = resolving_pending_for;
+			resolving_pending_for = sym;
+			examine_symbol_type(cand);
+			resolving_pending_for = saved_resolving;
+		}
+		clear_translation_unit_used_list();
+		end_eval_pass(&state);
+
+		if (!(cand->ctype.modifiers & MOD_EXTERN) ||
+		    (cand->ctype.modifiers & MOD_STATIC))
+			continue;
+		if (in_decl_chain(sym, cand))
+			continue;
+		if (in_decl_chain(cand, sym)) {
+			if (!sym->examined)
+				examine_symbol_type(sym);
+			__check_duplicates(cand, true);
+			if (!in_preamble(cand))
+				cand->deferred_dup_done = 1;
+		} else {
+			struct symbol *last;
+
+			for (last = sym;
+			     last->same_symbol && !in_preamble(last->same_symbol) &&
+			     !in_decl_chain(cand, last->same_symbol);
+			     last = last->same_symbol)
+				;
+			if (!last->same_symbol ||
+			    in_decl_chain(cand, last->same_symbol))
+				last->same_symbol = cand;
+		}
+	}
+}
+
+static struct symbol *scope_enclosing_fn(struct scope *s)
+{
+	while (s) {
+		if (s->is_func_scope)
+			return s->fn;
+		if (s == s->next)
+			break;
+		s = s->next;
+	}
+	return NULL;
+}
+
+static void check_one_deferred_duplicate(struct symbol *sym)
+{
+	struct symbol *saved_fn = current_fn;
+
+	if (sym->deferred_dup_done)
+		return;
+	if (type_is_context_dependent(sym) &&
+	    !(sym->namespace == NS_TYPEDEF && !in_preamble(sym)))
+		return;
+	if (!current_fn && sym->scope)
+		current_fn = scope_enclosing_fn(sym->scope);
+	if (sym->deferred_typeof_check) {
+		if (in_preamble(sym)) {
+			current_fn = saved_fn;
+			return;
+		}
+		translation_unit_used_list = NULL;
+		has_error &= ~ERROR_CURR_PHASE;
+		if (!sym->examined)
+			examine_symbol_type(sym);
+		if (sym->type == SYM_NODE) {
+			if (!sym->is_param && sym->namespace == NS_SYMBOL &&
+			    is_fn_sym(sym))
+				check_inline_extern_def_promotion(sym);
+			resolve_pending_block_externs(sym);
+			if (has_same_tu_prev(sym))
+				__check_duplicates(sym, true);
+		}
+		clear_translation_unit_used_list();
+		current_fn = saved_fn;
+		return;
+	}
+	resolve_pending_block_externs(sym);
+	if (!has_same_tu_prev(sym)) {
+		current_fn = saved_fn;
+		return;
+	}
+	translation_unit_used_list = NULL;
+	has_error &= ~ERROR_CURR_PHASE;
+	evaluate_symbol(sym);
+	/*
+	 * Symbols with external linkage are shared between the
+	 * translation units that are processed by a single sparse
+	 * invocation while types like bitwise types are not. Hence,
+	 * only compare with the declarations from the current
+	 * translation unit and from the preamble.
+	 */
+	__check_duplicates(sym, true);
+	/*
+	 * Inline functions whose address is taken while evaluating or
+	 * examining a deferred declaration were not evaluated in
+	 * evaluate_symbol_list(). Reset their accessed flag here; each
+	 * accessed helper has already been recorded on the evaluating
+	 * symbol's accessed_syms or examined type's type_accessed_syms
+	 * so a later translation unit (or the main translation unit
+	 * after -include) still evaluates and linearizes it when used.
+	 */
+	clear_translation_unit_used_list();
+	current_fn = saved_fn;
+}
+
 /*
  * Called after the symbol list of a translation unit has been evaluated
  * such that the evaluation order of definitions does not change.
  */
 void run_deferred_duplicate_checks(void)
 {
-	struct symbol_list *list = deferred_duplicate_checks;
-	struct symbol_list *saved_used = translation_unit_used_list;
-	int saved_has_error = has_error;
+	struct symbol_list *list;
+	struct eval_pass_state state;
 	struct symbol *sym;
 
-	deferred_duplicate_checks = NULL;
+	begin_eval_pass(&state);
+	deferred_duplicate_checks_done = false;
 	deferring_duplicate_checks = true;
-	FOR_EACH_PTR(list, sym) {
-		if (type_is_context_dependent(sym) || !has_same_tu_prev(sym))
-			continue;
-		translation_unit_used_list = NULL;
-		has_error &= ~ERROR_CURR_PHASE;
-		evaluate_symbol(sym);
-		/*
-		 * Symbols with external linkage are shared between the
-		 * translation units that are processed by a single sparse
-		 * invocation while types like bitwise types are not. Hence,
-		 * only compare with the declarations from the current
-		 * translation unit and from the preamble.
-		 */
-		__check_duplicates(sym, true);
-		/*
-		 * Inline functions whose address is taken while evaluating or
-		 * examining a deferred declaration were not evaluated in
-		 * evaluate_symbol_list(). Reset their accessed flag here; each
-		 * accessed helper has already been recorded on the evaluating
-		 * symbol's accessed_syms or examined type's type_accessed_syms
-		 * so a later translation unit (or the main translation unit
-		 * after -include) still evaluates and linearizes it when used.
-		 */
-		if (translation_unit_used_list) {
-			struct symbol *s;
-
-			FOR_EACH_PTR(translation_unit_used_list, s) {
-				s->accessed = 0;
-			} END_FOR_EACH_PTR(s);
-			free_ptr_list(&translation_unit_used_list);
-		}
-	} END_FOR_EACH_PTR(sym);
+	while ((list = deferred_duplicate_checks) != NULL) {
+		deferred_duplicate_checks = NULL;
+		FOR_EACH_PTR(list, sym) {
+			check_one_deferred_duplicate(sym);
+		} END_FOR_EACH_PTR(sym);
+		free_ptr_list(&list);
+	}
 	deferring_duplicate_checks = false;
-	free_ptr_list(&list);
-	translation_unit_used_list = saved_used;
-	/*
-	 * Whether or not warnings are reported while expanding and
-	 * linearizing must not depend on the deferred checks.
-	 */
-	has_error = saved_has_error;
+	deferred_duplicate_checks_done = true;
+	end_eval_pass(&state);
 }
 
 void evaluate_symbol_list(struct symbol_list *list)
@@ -7209,6 +7364,8 @@ void evaluate_symbol_list(struct symbol_list *list)
 	FOR_EACH_PTR(list, sym) {
 		has_error &= ~ERROR_CURR_PHASE;
 		evaluate_symbol(sym);
+		if (has_pending_block_extern(sym))
+			resolve_pending_block_externs(sym);
 		check_duplicates(sym);
 	} END_FOR_EACH_PTR(sym);
 }
@@ -7696,6 +7853,58 @@ static void evaluate_goto_statement(struct statement *stmt)
 	check_label_declaration(stmt->pos, label);
 }
 
+static bool has_prior_type_conflict(struct symbol *later, struct symbol *stop)
+{
+	unsigned long ignore = 0;
+	struct symbol *p;
+
+	if (later->namespace != NS_TYPEDEF &&
+	    later->ctype.base_type && later->ctype.base_type->type == SYM_FN)
+		ignore = MOD_FUN_ATTR;
+	for (p = later->same_symbol; p && p != stop; p = p->same_symbol) {
+		if (in_earlier_translation_unit(p))
+			continue;
+		if (!p->evaluated && type_is_context_dependent(p))
+			continue;
+		if (type_difference(&later->ctype, &p->ctype, ignore, ignore))
+			return true;
+	}
+	return false;
+}
+
+static void check_later_block_extern_duplicates(struct symbol *s)
+{
+	struct symbol *later;
+
+	if (!s->ident || s->namespace != NS_SYMBOL)
+		return;
+	for (later = s->ident->symbols; later; later = later->next_id) {
+		struct symbol *cand;
+		int init;
+
+		cand = later->namespace == NS_BLOCK_EXTERN ?
+		       later->block_extern : later;
+		if (!cand)
+			continue;
+		if (cand == s)
+			break;
+		if (cand->namespace != NS_SYMBOL || cand->builtin ||
+		    cand->enum_member || in_earlier_translation_unit(cand))
+			continue;
+		if (!in_decl_chain(cand->same_symbol, s))
+			continue;
+		if (!((cand->evaluated && !cand->deferred_typeof_check) ||
+		      cand->deferred_dup_done ||
+		      (cand->deferred_typeof_check && cand->examined &&
+		       deferred_duplicate_checks_done)))
+			continue;
+		if (has_prior_type_conflict(cand, s))
+			continue;
+		init = cand->initializer != NULL;
+		check_duplicate_pair(cand, s, &init);
+	}
+}
+
 struct symbol *evaluate_statement(struct statement *stmt)
 {
 	if (!stmt)
@@ -7705,12 +7914,28 @@ struct symbol *evaluate_statement(struct statement *stmt)
 	case STMT_DECLARATION: {
 		struct symbol *s;
 		FOR_EACH_PTR(stmt->declaration, s) {
+			bool was_ext_or_inl =
+				!!(s->ctype.modifiers & (MOD_EXTERN | MOD_INLINE));
+			bool was_ctx_dep = s->context_dependent;
+			bool was_evaluated = s->evaluated;
 			if (unevaluated_expr_depth)
 				s->uneval_decl = 1;
 			evaluate_symbol(s);
+			if (!unevaluated_expr_depth &&
+			    (s->ctype.modifiers & MOD_EXTERN))
+				s->context_dependent = 0;
+			if (!unevaluated_expr_depth && !was_ext_or_inl &&
+			    (s->ctype.modifiers & MOD_EXTERN) &&
+			    has_pending_block_extern(s))
+				resolve_pending_block_externs(s);
 			if (!unevaluated_expr_depth && s->same_symbol &&
-			    !(s->ctype.modifiers & (MOD_EXTERN | MOD_INLINE)))
-				check_duplicates(s);
+			    ((was_ctx_dep && !was_evaluated) ||
+			     !was_ext_or_inl))
+				__check_duplicates(s, true);
+			if (!unevaluated_expr_depth && was_ctx_dep &&
+			    !was_evaluated &&
+			    (s->ctype.modifiers & MOD_EXTERN))
+				check_later_block_extern_duplicates(s);
 		} END_FOR_EACH_PTR(s);
 		return NULL;
 	}
