@@ -78,6 +78,13 @@ DECLARE_PTR_LIST(str_list, struct atom);
 DECLARE_PTR_LIST(atom_list, struct atom);
 DECLARE_PTR_LIST(storage_list, struct storage);
 
+struct inline_ret_frame {
+	struct symbol *ret_sym;
+	int ret_label;
+	struct storage *ret_slot;
+	struct inline_ret_frame *next;
+};
+
 struct function {
 	int stack_size;
 	int pseudo_nr;
@@ -86,6 +93,7 @@ struct function {
 	struct atom_list *atom_list;
 	struct str_list *str_list;
 	struct loop_stack *loop_stack;
+	struct inline_ret_frame *inline_ret_stack;
 	struct symbol **argv;
 	unsigned int argc;
 	int ret_target;
@@ -3210,6 +3218,30 @@ static struct storage *emit_return_stmt(struct statement *stmt)
 	struct function *f = current_func;
 	struct expression *expr = stmt->ret_value;
 	struct storage *val = NULL, *jmplbl;
+	struct inline_ret_frame *irf;
+
+	for (irf = f->inline_ret_stack; irf; irf = irf->next) {
+		if (irf->ret_sym == stmt->ret_target) {
+			if (expr && expr->ctype) {
+				val = x86_expression(expr);
+				if (val && irf->ret_slot) {
+					if (is_mem_storage(val) ||
+					    (val->type == STOR_VALUE &&
+					     expr->ctype->bit_size > 32))
+						emit_copy(irf->ret_slot, val,
+							  expr->ctype);
+					else
+						emit_move(val, irf->ret_slot,
+							  expr->ctype,
+							  "inline return");
+				}
+			}
+			jmplbl = new_storage(STOR_LABEL);
+			jmplbl->label = irf->ret_label;
+			insn("jmp", jmplbl, NULL, NULL);
+			return irf->ret_slot;
+		}
+	}
 
 	if (expr && expr->ctype) {
 		val = x86_expression(expr);
@@ -4440,6 +4472,8 @@ static struct storage *x86_statement(struct statement *stmt)
 		struct statement *s;
 		struct storage *last = NULL;
 
+		if (stmt->args)
+			x86_statement(stmt->args);
 		FOR_EACH_PTR(stmt->stmts, s) {
 			last = x86_statement(s);
 		} END_FOR_EACH_PTR(s);
@@ -5124,7 +5158,30 @@ static struct storage *x86_label_expr(struct expression *expr)
 
 static struct storage *x86_statement_expr(struct expression *expr)
 {
-	return x86_statement(expr->statement);
+	struct statement *stmt = expr->statement;
+
+	if (stmt && stmt->type == STMT_COMPOUND && stmt->ret) {
+		struct inline_ret_frame frame;
+		struct symbol *ret_sym = stmt->ret;
+
+		frame.ret_sym = ret_sym;
+		frame.ret_label = new_label();
+		frame.ret_slot = NULL;
+		if (!is_void_type(ret_sym) && ret_sym->bit_size > 0) {
+			frame.ret_slot = stack_alloc(store_alloc_bytes(ret_sym->bit_size));
+			frame.ret_slot->ctype = ret_sym;
+		}
+		frame.next = current_func->inline_ret_stack;
+		current_func->inline_ret_stack = &frame;
+
+		x86_statement(stmt);
+
+		current_func->inline_ret_stack = frame.next;
+		emit_label(frame.ret_label, "end inline");
+		invalidate_reg_cache();
+		return frame.ret_slot;
+	}
+	return x86_statement(stmt);
 }
 
 static int x86_position_expr(struct expression *expr, struct symbol *base)
