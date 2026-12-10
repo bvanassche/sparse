@@ -101,12 +101,12 @@ extern-redecl-include-parse-replay.c:47:18:    got int
 extern-redecl-include-parse-replay.c:53:18: warning: incorrect type in initializer (different base types)
 extern-redecl-include-parse-replay.c:53:18:    expected int *q
 extern-redecl-include-parse-replay.c:53:18:    got int
-extern-redecl-include-parse-replay.c:66:18: warning: incorrect type in initializer (different base types)
-extern-redecl-include-parse-replay.c:66:18:    expected int *q
-extern-redecl-include-parse-replay.c:66:18:    got int
 extern-redecl-include-parse-replay.c:9:18: warning: incorrect type in initializer (different base types)
 extern-redecl-include-parse-replay.c:9:18:    expected int *p
 extern-redecl-include-parse-replay.c:9:18:    got int
+extern-redecl-include-parse-replay.c:66:18: warning: incorrect type in initializer (different base types)
+extern-redecl-include-parse-replay.c:66:18:    expected int *q
+extern-redecl-include-parse-replay.c:66:18:    got int
 extern-redecl-include-parse-replay.c:59:18: warning: incorrect type in initializer (different base types)
 extern-redecl-include-parse-replay.c:59:18:    expected int *p
 extern-redecl-include-parse-replay.c:59:18:    got int

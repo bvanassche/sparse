@@ -54,20 +54,37 @@ use_g:
 	ret.64      get_g
 
 
-get_g:
+f:
 .L4:
+	<entry-point>
+	load.32     %r6 <- 0[$0]
+	call.32     %r8 <- inner
+	add.32      %r9 <- %r6, %r8
+	ret.32      %r9
+
+
+get_g:
+.L6:
 	<entry-point>
 	ret.64      g
 
 
 inner:
-.L6:
+.L8:
 	<entry-point>
 	ret.32      $0
 
 
+g:
+.L10:
+	<entry-point>
+	call.32     %r16 <- helper
+	add.32      %r17 <- %r16, $1
+	ret.32      %r17
+
+
 helper:
-.L8:
+.L12:
 	<entry-point>
 	ret.32      $1
 

@@ -193,23 +193,31 @@ void access_symbol(struct symbol *sym)
 		def = current_tu_definition(sym);
 		if (def && def != sym &&
 		    !in_earlier_translation_unit(def) &&
-		    (def->ctype.modifiers & MOD_STATIC) &&
 		    (def->ctype.modifiers & MOD_INLINE))
 			access_symbol(def);
-	} else if ((sym->ctype.modifiers & (MOD_STATIC | MOD_TOPLEVEL)) ==
-		   (MOD_STATIC | MOD_TOPLEVEL)) {
-		if (in_preamble(sym))
+	} else {
+		unsigned long mods = sym->ctype.modifiers;
+		bool is_static_decl =
+			(mods & (MOD_STATIC | MOD_TOPLEVEL)) ==
+			(MOD_STATIC | MOD_TOPLEVEL) ||
+			(mods & (MOD_STATIC | MOD_EXTERN)) ==
+			(MOD_STATIC | MOD_EXTERN);
+
+		if (is_static_decl && in_preamble(sym))
 			record_access_frames(sym);
-		if (sym->ctype.base_type &&
+		if ((mods & (MOD_TOPLEVEL | MOD_EXTERN)) &&
+		    sym->ctype.base_type &&
 		    sym->ctype.base_type->type == SYM_FN &&
 		    !sym->ctype.base_type->stmt) {
 			struct symbol *def = current_tu_definition(sym);
 
 			if (def && def != sym &&
 			    !in_earlier_translation_unit(def) &&
-			    (def->ctype.modifiers & MOD_STATIC) &&
-			    (def->ctype.modifiers & MOD_INLINE))
+			    (def->ctype.modifiers & MOD_INLINE)) {
+				if (!is_static_decl && in_preamble(sym))
+					record_access_frames(sym);
 				access_symbol(def);
+			}
 		}
 	}
 }
