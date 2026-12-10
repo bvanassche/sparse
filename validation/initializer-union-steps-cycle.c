@@ -32,4 +32,9 @@ struct C i = { { 0 }, 1 };
 /*
  * check-name: initializer-union-steps-cycle
  * check-command: sparse -Wno-decl $file
+ *
+ * check-error-start
+initializer-union-steps-cycle.c:15:17: error: unnamed field has incomplete type 'struct A'
+initializer-union-steps-cycle.c:27:17: error: unnamed field has incomplete type 'struct C'
+ * check-error-end
  */

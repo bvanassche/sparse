@@ -54,6 +54,9 @@ int get_u(union u *p)
  * check-command: sparse -Wno-decl $file
  *
  * check-error-start
+member-anon-cycle.c:7:17: error: unnamed field has incomplete type 'struct s'
 member-anon-cycle.c:18:17: error: no member 'y' in struct s
+member-anon-cycle.c:30:17: error: unnamed field has incomplete type 'struct a'
+member-anon-cycle.c:43:16: error: unnamed field has incomplete type 'union u'
  * check-error-end
  */

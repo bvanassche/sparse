@@ -91,4 +91,12 @@ void f_outer(struct Outer *x, struct Outer *y)
  * check-output-pattern(2): f_outer[[:space:]]*-w-[[:space:]]*m Inner\\.\\*[[:space:]]*struct Inner
  * check-output-excludes: bad type
  * check-output-excludes: unknown type
+ *
+ * check-error-start
+dissect-struct-cycle.c:10:21: error: field 'x' has incomplete type 'struct Self'
+dissect-struct-cycle.c:23:30: error: field 'x' has incomplete type 'struct TSelf'
+dissect-struct-cycle.c:31:40: error: field 'x' has incomplete type 'struct TExprSelf'
+dissect-struct-cycle.c:44:19: error: field 'a' has incomplete type 'struct MA'
+dissect-struct-cycle.c:57:18: error: field 'a' has incomplete type 'union UA'
+ * check-error-end
  */

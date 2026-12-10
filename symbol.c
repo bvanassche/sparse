@@ -759,8 +759,48 @@ bool expr_has_reexam_type(struct expression *expr)
 	return ret;
 }
 
+/* The struct and union types whose layout is being computed. */
+static const struct sym_visit_frame *struct_layout_stack;
+
+/*
+ * Whether @member contains, by value and possibly through arrays, a struct
+ * or union whose layout is still being computed. Such an (invalid) member
+ * makes the enclosing struct or union contain itself, directly or through
+ * other structs or unions. Report it like GCC: as a member of incomplete
+ * type, since the contained type is not complete at that point.
+ */
+static bool member_contains_itself(struct symbol *member)
+{
+	struct symbol *type = member->ctype.base_type;
+	bool array = false;
+
+	while (type && (type->type == SYM_NODE || type->type == SYM_ARRAY)) {
+		if (type->type == SYM_ARRAY)
+			array = true;
+		type = type->ctype.base_type;
+	}
+	if (!type || (type->type != SYM_STRUCT && type->type != SYM_UNION) ||
+	    !sym_visit_active(struct_layout_stack, type))
+		return false;
+	if (array)
+		sparse_error(member->pos,
+			     "array type has incomplete element type '%s'",
+			     show_typename(type));
+	else if (member->ident)
+		sparse_error(member->pos, "field '%s' has incomplete type '%s'",
+			     show_ident(member->ident), show_typename(type));
+	else
+		sparse_error(member->pos,
+			     "unnamed field has incomplete type '%s'",
+			     show_typename(type));
+	return true;
+}
+
 static struct symbol * examine_struct_union_type(struct symbol *sym, int advance)
 {
+	struct sym_visit_frame frame = {
+		.sym = sym, .prev = struct_layout_stack
+	};
 	struct struct_union_info info = {
 		.packed = sym->packed,
 		.max_align = 1,
@@ -778,6 +818,7 @@ static struct symbol * examine_struct_union_type(struct symbol *sym, int advance
 	}
 
 	fn = advance ? lay_out_struct : lay_out_union;
+	struct_layout_stack = &frame;
 	FOR_EACH_PTR(sym->symbol_list, member) {
 		if (member->ctype.base_type == &autotype_ctype) {
 			sparse_error(member->pos, "member '%s' has __auto_type", show_ident(member->ident));
@@ -789,6 +830,11 @@ static struct symbol * examine_struct_union_type(struct symbol *sym, int advance
 			info.has_error = true;
 		}
 		examine_symbol_type(member);
+		if (member_contains_itself(member)) {
+			/* Leave the invalid member out of the layout. */
+			info.has_error = true;
+			continue;
+		}
 		if (needs_reexamination(member))
 			unexamined_member = true;
 		if (!member->ident)
@@ -812,6 +858,7 @@ static struct symbol * examine_struct_union_type(struct symbol *sym, int advance
 		}
 		fn(member, &info);
 	} END_FOR_EACH_PTR(member);
+	struct_layout_stack = frame.prev;
 
 	if (sym->ctype.alignment < info.max_align)
 		sym->ctype.alignment = info.max_align;

@@ -17,12 +17,11 @@ struct C g = { 1, 2 };
 /*
  * check-name: initializer-anon-cycle
  * check-command: sparse -Wno-decl $file
- * check-timeout:
+ * check-timeout: 1
  *
  * check-error-start
-initializer-anon-cycle.c:7:15: warning: bogus initializer for self-containing union U
-initializer-anon-cycle.c:10:16: warning: bogus initializer for self-containing struct A
-initializer-anon-cycle.c:15:16: warning: missing braces around initializer
-initializer-anon-cycle.c:15:16: warning: bogus initializer for self-containing struct C
+initializer-anon-cycle.c:6:18: error: unnamed field has incomplete type 'union U'
+initializer-anon-cycle.c:9:20: error: unnamed field has incomplete type 'struct A'
+initializer-anon-cycle.c:14:20: error: unnamed field has incomplete type 'struct C'
  * check-error-end
  */

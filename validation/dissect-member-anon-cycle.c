@@ -51,4 +51,10 @@ int get_u(union u *p)
  * check-output-contains: 30:17  get_a  *-r-   m a\\.a  *int
  * check-output-contains: 30:24  get_a  *-r-   m a\\.b  *int
  * check-output-contains: 40:17  get_u  *-r-   m u\\.x  *int
+ *
+ * check-error-start
+dissect-member-anon-cycle.c:7:17: error: unnamed field has incomplete type 'struct s'
+dissect-member-anon-cycle.c:24:17: error: unnamed field has incomplete type 'struct a'
+dissect-member-anon-cycle.c:34:16: error: unnamed field has incomplete type 'union u'
+ * check-error-end
  */

@@ -71,6 +71,10 @@ void set_const_use(struct ConstUse *c)
  * check-command: sparse -std=gnu11 -Wno-decl $file
  *
  * check-error-start
+struct-anon-cycle.c:8:17: error: unnamed field has incomplete type 'struct S'
+struct-anon-cycle.c:14:31: error: unnamed field has incomplete type 'struct T'
+struct-anon-cycle.c:25:26: error: unnamed field has incomplete type 'struct A'
+struct-anon-cycle.c:31:16: error: unnamed field has incomplete type 'union U'
 struct-anon-cycle.c:46:10: error: assignment to const expression
 struct-anon-cycle.c:66:10: error: assignment to const expression
  * check-error-end

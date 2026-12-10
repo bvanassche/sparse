@@ -1,7 +1,8 @@
 /*
  * Initializing a global of an invalid struct type that contains itself by
- * value, directly, through an array or through another struct, must fall
- * back to the "can't initialize type" warning instead of recursing forever.
+ * value, directly, through an array or through another struct, must not
+ * make sparse-llvm recurse forever. Such a type is diagnosed by the front
+ * end, so sparse-llvm stops before generating code.
  */
 
 struct s {
@@ -36,15 +37,13 @@ struct bf g_bf = { .x = 1 };
 
 /*
  * check-name: llvm-struct-init-cycle
- * check-command: sparse-llvm-dis -Wno-decl $file
+ * check-command: sparse-llvm -Wno-decl $file
+ * check-exit-value: 1
  *
- * check-output-ignore
- * check-output-contains: source_filename = "sparse"
  * check-error-start
-backend/llvm-struct-init-cycle.c:11:16: warning: can't initialize type: struct s [addressable] [toplevel] g_s
-backend/llvm-struct-init-cycle.c:12:20: warning: can't initialize type: struct s [addressable] [toplevel] g_s_pos
-backend/llvm-struct-init-cycle.c:18:20: warning: can't initialize type: struct arr [addressable] [toplevel] g_arr
-backend/llvm-struct-init-cycle.c:29:16: warning: can't initialize type: struct a [addressable] [toplevel] g_a
-backend/llvm-struct-init-cycle.c:35:18: warning: can't initialize type: struct bf [addressable] [toplevel] g_bf
+backend/llvm-struct-init-cycle.c:9:18: error: field 's' has incomplete type 'struct s'
+backend/llvm-struct-init-cycle.c:16:20: error: array type has incomplete element type 'struct arr'
+backend/llvm-struct-init-cycle.c:27:18: error: field 'a' has incomplete type 'struct a'
+backend/llvm-struct-init-cycle.c:33:19: error: field 's' has incomplete type 'struct bf'
  * check-error-end
  */
