@@ -4251,6 +4251,123 @@ static struct token *toplevel_asm_declaration(struct token *token, struct symbol
 	return token;
 }
 
+static void check_declarator_type(struct symbol *decl, struct decl_state *ctx,
+				  struct ident *ident, bool is_typedef,
+				  bool first_decl)
+{
+	struct symbol *base_type = decl->ctype.base_type;
+
+	if (is_typedef) {
+		if (first_decl && base_type && !base_type->ident) {
+			switch (base_type->type) {
+			case SYM_STRUCT:
+			case SYM_UNION:
+			case SYM_ENUM:
+			case SYM_RESTRICT:
+				base_type->ident = ident;
+				break;
+			default:
+				break;
+			}
+		}
+		return;
+	}
+	if (!base_type || base_type->type != SYM_FN)
+		return;
+	if (decl->cleanup) {
+		sparse_error(decl->pos, "cleanup attribute may only be applied to local variables");
+		decl->cleanup = NULL;
+	}
+	if (first_decl) {
+		if (ctx->is_constexpr) {
+			sparse_error(
+				decl->pos,
+				"function '%s' cannot be declared constexpr",
+				show_ident(decl->ident));
+		}
+		if (base_type->ctype.base_type == &autotype_ctype) {
+			sparse_error(decl->pos, "'%s()' has %s return type",
+				     show_ident(decl->ident),
+				     ctx->has_auto ? "auto" : "__auto_type");
+			base_type->ctype.base_type = &int_ctype;
+		}
+		if (base_type->ctype.base_type == &incomplete_ctype) {
+			warning(decl->pos, "'%s()' has implicit return type",
+				show_ident(decl->ident));
+			base_type->ctype.base_type = &int_ctype;
+		}
+	}
+	/* apply attributes placed after the declarator */
+	decl->ctype.modifiers |= ctx->f_modifiers;
+}
+
+static void check_nondef_declarator(struct symbol *decl, struct decl_state *ctx,
+				    struct token *token, bool is_typedef,
+				    bool first_decl)
+{
+	struct symbol *base_type = decl->ctype.base_type;
+
+	if (!is_typedef && base_type && base_type->type == SYM_FN) {
+		if (standard >= STANDARD_C23 && base_type->kr_args)
+			sparse_error(decl->pos,
+				     "identifier list not in function definition");
+		/* Function declarations are automatically extern unless specifically static */
+		if (!(decl->ctype.modifiers & (MOD_STATIC | MOD_AUTO)))
+			decl->ctype.modifiers |= MOD_EXTERN;
+	} else if (!is_typedef && (decl->ctype.modifiers & MOD_INLINE) &&
+		   is_function_type_decl(decl)) {
+		/* E.g. 'inline typeof(f) f;' also declares a function. */
+		decl->ctype.modifiers |= ctx->f_modifiers;
+		if (!(decl->ctype.modifiers & (MOD_STATIC | MOD_AUTO)))
+			decl->ctype.modifiers |= MOD_EXTERN;
+	} else if (first_decl && !is_typedef && base_type == &void_ctype &&
+		   !(decl->ctype.modifiers & MOD_EXTERN)) {
+		sparse_error(token->pos, "void declaration");
+	}
+	if (first_decl && base_type == &incomplete_ctype) {
+		warning(decl->pos, "'%s' has implicit type", show_ident(decl->ident));
+		decl->ctype.base_type = &int_ctype;
+	}
+}
+
+static struct token *finish_declarator(struct token *token, struct symbol *decl,
+				       struct decl_state *ctx,
+				       unsigned long mod, bool spec_ctx_dep,
+				       bool leading_attrs)
+{
+	unsigned int ctx_exprs = context_dependent_exprs;
+
+	if (leading_attrs)
+		token = handle_attributes(token, ctx);
+	token = declarator(token, ctx);
+	token = handle_asm_name(token, ctx);
+	token = handle_attributes(token, ctx);
+	/*
+	 * Only consider the declaration specifiers and the declarator of
+	 * this symbol here. Other declarators and initializers of the same
+	 * declaration do not affect the type of this symbol, except for
+	 * __auto_type / C23 auto and constexpr initializers handled below.
+	 */
+	decl->context_dependent = spec_ctx_dep ||
+				  ctx_exprs != context_dependent_exprs;
+	ctx->ctype.modifiers |= ctx->ident_modifiers;
+	apply_modifiers(token->pos, ctx);
+
+	decl->ctype = ctx->ctype;
+	decl->ctype.modifiers |= mod;
+	apply_typeof_target(decl, ctx);
+	if (ctx->storage_class & MOD_EXTERN)
+		decl->explicit_extern = 1;
+	decl->cleanup = ctx->cleanup;
+	decl->packed = ctx->packed;
+	decl->c23_auto = ctx->autotype && ctx->has_auto;
+	decl->explicit_alignment = ctx->explicit_alignment;
+	decl->typedef_alignment = ctx->typedef_alignment;
+	apply_fn_ptr_modifiers(decl, ctx->f_modifiers);
+	decl->endpos = token->pos;
+	return token;
+}
+
 struct token *external_declaration(struct token *token, struct symbol_list **list,
 		validate_decl_t validate_decl)
 {
@@ -4307,33 +4424,7 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 	saved_f_modifiers = ctx.f_modifiers;
 	saved = ctx.ctype;
 	saved_cleanup = ctx.cleanup;
-	ctx_exprs = context_dependent_exprs;
-	token = declarator(token, &ctx);
-	token = handle_asm_name(token, &ctx);
-	token = handle_attributes(token, &ctx);
-	/*
-	 * Only consider the declaration specifiers and the declarator of
-	 * this symbol here. Other declarators and initializers of the same
-	 * declaration do not affect the type of this symbol, except for
-	 * __auto_type / C23 auto and constexpr initializers handled below.
-	 */
-	decl->context_dependent = spec_ctx_dep ||
-				  ctx_exprs != context_dependent_exprs;
-	ctx.ctype.modifiers |= ctx.ident_modifiers;
-	apply_modifiers(token->pos, &ctx);
-
-	decl->ctype = ctx.ctype;
-	decl->ctype.modifiers |= mod;
-	apply_typeof_target(decl, &ctx);
-	if (ctx.storage_class & MOD_EXTERN)
-		decl->explicit_extern = 1;
-	decl->cleanup = ctx.cleanup;
-	decl->packed = ctx.packed;
-	decl->c23_auto = ctx.autotype && ctx.has_auto;
-	decl->explicit_alignment = ctx.explicit_alignment;
-	decl->typedef_alignment = ctx.typedef_alignment;
-	apply_fn_ptr_modifiers(decl, ctx.f_modifiers);
-	decl->endpos = token->pos;
+	token = finish_declarator(token, decl, &ctx, mod, spec_ctx_dep, false);
 
 	/* Just a type declaration? */
 	if (!ident) {
@@ -4362,44 +4453,8 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 	if (!delay_bind)
 		bind_symbol(decl, ident, is_typedef ? NS_TYPEDEF: NS_SYMBOL);
 
-	if (is_typedef) {
-		if (base_type && !base_type->ident) {
-			switch (base_type->type) {
-			case SYM_STRUCT:
-			case SYM_UNION:
-			case SYM_ENUM:
-			case SYM_RESTRICT:
-				base_type->ident = ident;
-				break;
-			default:
-				break;
-			}
-		}
-	} else if (base_type && base_type->type == SYM_FN) {
-		if (decl->cleanup) {
-			sparse_error(decl->pos, "cleanup attribute may only be applied to local variables");
-			decl->cleanup = NULL;
-		}
-		if (ctx.is_constexpr) {
-			sparse_error(
-				decl->pos,
-				"function '%s' cannot be declared constexpr",
-				show_ident(decl->ident));
-		}
-		if (base_type->ctype.base_type == &autotype_ctype) {
-			sparse_error(decl->pos, "'%s()' has %s return type",
-				     show_ident(decl->ident),
-				     ctx.has_auto ? "auto" : "__auto_type");
-			base_type->ctype.base_type = &int_ctype;
-		}
-		if (base_type->ctype.base_type == &incomplete_ctype) {
-			warning(decl->pos, "'%s()' has implicit return type",
-				show_ident(decl->ident));
-			base_type->ctype.base_type = &int_ctype;
-		}
-		/* apply attributes placed after the declarator */
-		decl->ctype.modifiers |= ctx.f_modifiers;
-
+	check_declarator_type(decl, &ctx, ident, is_typedef, true);
+	if (!is_typedef && base_type && base_type->type == SYM_FN) {
 		/* K&R argument declaration? */
 		if (lookup_type(token) || match_op(token, '{')) {
 			if (ctx.has_alignas)
@@ -4427,26 +4482,8 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 				base_type->kr_args = 1;
 			return parse_function_body(token, decl, list);
 		}
-		if (standard >= STANDARD_C23 && base_type->kr_args)
-			sparse_error(decl->pos,
-				     "identifier list not in function definition");
-
-		if (!(decl->ctype.modifiers & (MOD_STATIC | MOD_AUTO)))
-			decl->ctype.modifiers |= MOD_EXTERN;
-	} else if ((decl->ctype.modifiers & MOD_INLINE) &&
-		   is_function_type_decl(decl)) {
-		/* E.g. 'inline typeof(f) f;' also declares a function. */
-		decl->ctype.modifiers |= ctx.f_modifiers;
-		if (!(decl->ctype.modifiers & (MOD_STATIC | MOD_AUTO)))
-			decl->ctype.modifiers |= MOD_EXTERN;
-	} else if (base_type == &void_ctype && !(decl->ctype.modifiers & MOD_EXTERN)) {
-		sparse_error(token->pos, "void declaration");
 	}
-	if (base_type == &incomplete_ctype) {
-		warning(decl->pos, "'%s' has implicit type", show_ident(decl->ident));
-		decl->ctype.base_type = &int_ctype;;
-	}
-
+	check_nondef_declarator(decl, &ctx, token, is_typedef, true);
 	for (;;) {
 		if (!is_typedef && parse_uneval_depth && !toplevel(block_scope))
 			decl->uneval_decl = 1;
@@ -4640,27 +4677,8 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 		ctx.ctype = saved;
 		ctx.cleanup = saved_cleanup;
 		ctx.ident_modifiers = 0;
-		ctx_exprs = context_dependent_exprs;
-		token = handle_attributes(token, &ctx);
-		token = declarator(token, &ctx);
-		token = handle_asm_name(token, &ctx);
-		token = handle_attributes(token, &ctx);
-		decl->context_dependent = spec_ctx_dep ||
-					  ctx_exprs != context_dependent_exprs;
-		ctx.ctype.modifiers |= ctx.ident_modifiers;
-		apply_modifiers(token->pos, &ctx);
-		decl->ctype = ctx.ctype;
-		decl->ctype.modifiers |= mod;
-		apply_typeof_target(decl, &ctx);
-		if (ctx.storage_class & MOD_EXTERN)
-			decl->explicit_extern = 1;
-		decl->cleanup = ctx.cleanup;
-		decl->packed = ctx.packed;
-		decl->c23_auto = ctx.autotype && ctx.has_auto;
-		decl->explicit_alignment = ctx.explicit_alignment;
-		decl->typedef_alignment = ctx.typedef_alignment;
-		apply_fn_ptr_modifiers(decl, ctx.f_modifiers);
-		decl->endpos = token->pos;
+		token = finish_declarator(token, decl, &ctx, mod,
+					  spec_ctx_dep, true);
 		if (!ident) {
 			sparse_error(token->pos, "expected identifier name in type definition");
 			return token;
@@ -4676,26 +4694,8 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 
 		bind_symbol(decl, ident, is_typedef ? NS_TYPEDEF: NS_SYMBOL);
 
-		/* Function declarations are automatically extern unless specifically static */
-		base_type = decl->ctype.base_type;
-		if (!is_typedef && base_type && base_type->type == SYM_FN) {
-			if (decl->cleanup) {
-				sparse_error(decl->pos, "cleanup attribute may only be applied to local variables");
-				decl->cleanup = NULL;
-			}
-			decl->ctype.modifiers |= ctx.f_modifiers;
-			if (standard >= STANDARD_C23 && base_type->kr_args)
-				sparse_error(decl->pos,
-					     "identifier list not in function definition");
-			if (!(decl->ctype.modifiers & (MOD_STATIC | MOD_AUTO)))
-				decl->ctype.modifiers |= MOD_EXTERN;
-		} else if (!is_typedef &&
-			   (decl->ctype.modifiers & MOD_INLINE) &&
-			   is_function_type_decl(decl)) {
-			decl->ctype.modifiers |= ctx.f_modifiers;
-			if (!(decl->ctype.modifiers & (MOD_STATIC | MOD_AUTO)))
-				decl->ctype.modifiers |= MOD_EXTERN;
-		}
+		check_declarator_type(decl, &ctx, ident, is_typedef, false);
+		check_nondef_declarator(decl, &ctx, token, is_typedef, false);
 	}
 	return expect(token, ';', "at end of declaration");
 }
