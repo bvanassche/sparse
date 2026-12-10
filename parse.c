@@ -4146,6 +4146,8 @@ static struct token *parse_function_body(struct token *token, struct symbol *dec
 	}
 	function_computed_target_list = old_computed_target_list;
 	function_computed_goto_list = old_computed_goto_list;
+	if (match_op(token, '}'))
+		decl->endpos = token->pos;
 	return expect(token, '}', "at end of function");
 }
 
