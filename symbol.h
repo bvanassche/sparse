@@ -723,6 +723,17 @@ static inline bool is_fn_sym(struct symbol *sym)
 	return sym && sym->type == SYM_FN;
 }
 
+static inline bool in_decl_chain(const struct symbol *head,
+				 const struct symbol *target)
+{
+	const struct symbol *p;
+
+	for (p = head; p; p = p->same_symbol)
+		if (p == target)
+			return true;
+	return false;
+}
+
 static inline long long extend_value(long long val, struct symbol *ctype)
 {
 	int is_signed = !(ctype->ctype.modifiers & MOD_UNSIGNED);

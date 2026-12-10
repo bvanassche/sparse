@@ -312,6 +312,180 @@ static const char *pseudo_name(pseudo_t pseudo, char *buf)
 }
 
 static LLVMValueRef output_data(LLVMModuleRef module, struct symbol *sym);
+DECLARE_PTR_LIST(llvm_value_list, struct LLVMOpaqueValue);
+static struct llvm_value_list *static_fn_vals;
+
+static bool same_decl_chain(const struct symbol *a, const struct symbol *b)
+{
+	return in_decl_chain(a, b) || in_decl_chain(b, a);
+}
+
+static bool is_static_llvm_fn(LLVMValueRef fn)
+{
+	LLVMValueRef p;
+
+	if (LLVMGetLinkage(fn) == LLVMInternalLinkage)
+		return true;
+	FOR_EACH_PTR(static_fn_vals, p) {
+		if (p == fn)
+			return true;
+	} END_FOR_EACH_PTR(p);
+	return false;
+}
+
+static LLVMValueRef find_prior_function(struct symbol *sym)
+{
+	struct symbol *p;
+	bool is_static = !!(sym->ctype.modifiers & MOD_STATIC);
+
+	if (!sym->ident)
+		return NULL;
+	if (sym->aux)
+		return sym->aux;
+	for (p = sym->same_symbol; p; p = p->same_symbol) {
+		if (is_static && in_earlier_translation_unit(p))
+			break;
+		if (!p->aux)
+			continue;
+		if (!is_static && is_static_llvm_fn(p->aux))
+			continue;
+		return p->aux;
+	}
+	for (p = sym->ident->symbols; p; p = p->next_id) {
+		if (p->namespace != NS_SYMBOL)
+			continue;
+		if (is_static && in_earlier_translation_unit(p))
+			continue;
+		if (!p->aux || !same_decl_chain(sym, p))
+			continue;
+		if (!is_static && is_static_llvm_fn(p->aux))
+			continue;
+		return p->aux;
+	}
+	return NULL;
+}
+
+static void set_fn_aux(struct symbol *sym, LLVMValueRef fn)
+{
+	sym->aux = fn;
+}
+
+/*
+ * Call @set_aux to replace @old_val with @new_val in the aux pointer of all
+ * other declarations of the object or function @sym. Skip declarations from
+ * earlier translation units if @this_tu_only is set.
+ */
+static void replace_decl_chain_aux(struct symbol *sym, LLVMValueRef old_val,
+				   LLVMValueRef new_val, bool this_tu_only,
+				   void (*set_aux)(struct symbol *,
+						   LLVMValueRef))
+{
+	struct symbol *p;
+
+	for (p = sym->same_symbol; p; p = p->same_symbol) {
+		if (this_tu_only && in_earlier_translation_unit(p))
+			break;
+		if (p->aux == old_val)
+			set_aux(p, new_val);
+	}
+	if (!sym->ident)
+		return;
+	for (p = sym->ident->symbols; p; p = p->next_id) {
+		if (p->namespace != NS_SYMBOL)
+			continue;
+		if (this_tu_only && in_earlier_translation_unit(p))
+			continue;
+		if (p->aux == old_val && same_decl_chain(sym, p))
+			set_aux(p, new_val);
+	}
+}
+
+static void update_prior_functions(struct symbol *sym, LLVMValueRef old_fn,
+				   LLVMValueRef new_fn)
+{
+	bool is_static = !!(sym->ctype.modifiers & MOD_STATIC);
+
+	sym->aux = new_fn;
+	replace_decl_chain_aux(sym, old_fn, new_fn, is_static, set_fn_aux);
+	if (is_static) {
+		/*
+		 * @old_fn is not in the list if it was created for a
+		 * declaration with external linkage.
+		 */
+		delete_ptr_list_entry((struct ptr_list **)&static_fn_vals, old_fn, 0);
+		add_ptr_list(&static_fn_vals, new_fn);
+	}
+}
+
+static void evict_static_llvm_name(LLVMModuleRef module, const char *name)
+{
+	char local_name[256];
+	LLVMValueRef fn, gv;
+
+	fn = LLVMGetNamedFunction(module, name);
+	if (fn && (is_static_llvm_fn(fn) ||
+		   LLVMGetLinkage(fn) == LLVMInternalLinkage ||
+		   LLVMGetLinkage(fn) == LLVMPrivateLinkage)) {
+		snprintf(local_name, sizeof(local_name), "%s.static", name);
+		LLVMSetValueName(fn, local_name);
+	}
+	gv = LLVMGetNamedGlobal(module, name);
+	if (gv && (LLVMGetLinkage(gv) == LLVMPrivateLinkage ||
+		   LLVMGetLinkage(gv) == LLVMInternalLinkage)) {
+		snprintf(local_name, sizeof(local_name), "%s.static", name);
+		LLVMSetValueName(gv, local_name);
+	}
+}
+
+/* Make all declarations of @sym forget the LLVM function @old. */
+static void clear_prior_static_fn_aux(struct symbol *sym, LLVMValueRef old)
+{
+	if (sym->aux == old)
+		sym->aux = NULL;
+	replace_decl_chain_aux(sym, old, NULL, false, set_fn_aux);
+}
+
+static int is_prototype(struct symbol *sym);
+
+/*
+ * If @sym is the definition of a static function and the LLVM function found
+ * for it already has a body that was emitted for an earlier translation unit,
+ * make @sym and its other declarations forget that LLVM function such that a
+ * new LLVM function is created for @sym.
+ */
+static void forget_earlier_tu_static_fn(struct symbol *sym)
+{
+	LLVMValueRef old;
+
+	if (is_prototype(sym) || !sym->ctype.base_type ||
+	    sym->ctype.base_type->type != SYM_FN ||
+	    !(sym->ctype.modifiers & MOD_STATIC))
+		return;
+	old = find_prior_function(sym);
+	if (old && LLVMCountBasicBlocks(old) > 0 && input_stream_tu_gen > 1)
+		clear_prior_static_fn_aux(sym, old);
+}
+
+static LLVMValueRef get_fn_value(LLVMModuleRef module, struct symbol *sym,
+				 LLVMTypeRef type)
+{
+	const char *name = show_ident(sym->ident);
+	bool is_static = !!(sym->ctype.modifiers & MOD_STATIC);
+	LLVMValueRef fn;
+
+	fn = find_prior_function(sym);
+	if (!fn && !is_static) {
+		evict_static_llvm_name(module, name);
+		fn = LLVMGetNamedFunction(module, name);
+	}
+	if (!fn) {
+		fn = LLVMAddFunction(module, name, type);
+		if (is_static)
+			add_ptr_list(&static_fn_vals, fn);
+	}
+	sym->aux = fn;
+	return fn;
+}
 
 static LLVMValueRef get_sym_value(LLVMModuleRef module, struct symbol *sym)
 {
@@ -359,9 +533,7 @@ static LLVMValueRef get_sym_value(LLVMModuleRef module, struct symbol *sym)
 	}
 
 	if (LLVMGetTypeKind(type) == LLVMFunctionTypeKind) {
-		result = LLVMGetNamedFunction(module, name);
-		if (!result)
-			result = LLVMAddFunction(module, name, type);
+		result = get_fn_value(module, sym, type);
 	} else {
 		result = LLVMGetNamedGlobal(module, name);
 		if (!result)
@@ -1194,6 +1366,25 @@ static void output_fn(LLVMModuleRef module, struct entrypoint *ep)
 	int i;
 
 	function.fn = get_sym_value(module, sym);
+	nr_args = symbol_list_size(base_type->arguments);
+	if (LLVMCountBasicBlocks(function.fn) == 0) {
+		LLVMTypeRef fntype = symbol_type(sym);
+
+		if (LLVMGlobalGetValueType(function.fn) != fntype) {
+			LLVMValueRef old_fn = function.fn;
+			LLVMValueRef repl;
+			const char *fname = show_ident(sym->ident);
+
+			LLVMSetValueName(old_fn, "");
+			function.fn = LLVMAddFunction(module, fname, fntype);
+			repl = function.fn;
+			if (LLVMTypeOf(old_fn) != LLVMTypeOf(function.fn))
+				repl = LLVMConstBitCast(function.fn, LLVMTypeOf(old_fn));
+			LLVMReplaceAllUsesWith(old_fn, repl);
+			update_prior_functions(sym, old_fn, function.fn);
+			LLVMDeleteFunction(old_fn);
+		}
+	}
 	LLVMSetFunctionCallConv(function.fn, LLVMCCallConv);
 	LLVMSetLinkage(function.fn, function_linkage(sym));
 
@@ -1204,8 +1395,7 @@ static void output_fn(LLVMModuleRef module, struct entrypoint *ep)
 #endif
 
 	/* give a name to each argument */
-	nr_args = symbol_list_size(base_type->arguments);
-	for (i = 0; i < nr_args; i++) {
+	for (i = 0; i < nr_args && i < (int)LLVMCountParams(function.fn); i++) {
 		char name[MAX_PSEUDO_NAME];
 		LLVMValueRef arg;
 
@@ -1388,6 +1578,10 @@ static int compile(LLVMModuleRef module, struct symbol_list *list)
 	struct symbol *sym;
 
 	FOR_EACH_PTR(list, sym) {
+		forget_earlier_tu_static_fn(sym);
+	} END_FOR_EACH_PTR(sym);
+
+	FOR_EACH_PTR(list, sym) {
 		struct entrypoint *ep;
 		expand_symbol(sym);
 
@@ -1486,6 +1680,7 @@ int main(int argc, char **argv)
 	LLVMWriteBitcodeToFD(module, STDOUT_FILENO, 0, 0);
 
 out:
+	free_ptr_list(&static_fn_vals);
 	LLVMDisposeModule(module);
 	LLVMContextDispose(context);
 
