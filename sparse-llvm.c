@@ -57,9 +57,11 @@ static bool is_polymorphic_fn(struct symbol *sym)
 
 	if (!sym)
 		return false;
-	if (sym->type == SYM_NODE)
+	while (sym && sym->type == SYM_NODE)
 		sym = sym->ctype.base_type;
 	if (sym && sym->type == SYM_PTR)
+		sym = sym->ctype.base_type;
+	while (sym && sym->type == SYM_NODE)
 		sym = sym->ctype.base_type;
 	if (!sym || sym->type != SYM_FN)
 		return false;
@@ -78,7 +80,7 @@ static bool is_polymorphic_fn(struct symbol *sym)
 // Return the type corresponding to the SYM_FN.
 static LLVMTypeRef func_full_type(struct symbol *type)
 {
-	if (type->type == SYM_NODE)
+	while (type->type == SYM_NODE)
 		type = type->ctype.base_type;
 	if (type->type == SYM_PTR)
 		type = type->ctype.base_type;
@@ -1122,11 +1124,13 @@ static LLVMValueRef val_to_value(unsigned long long val, struct symbol *ctype)
 
 	assert(ctype);
 	dtype = symbol_type(ctype);
+	if (LLVMGetTypeKind(dtype) == LLVMFunctionTypeKind)
+		dtype = LLVMPointerType(dtype, 0);
 	result = constant_value(extend_const_value(val, ctype), dtype);
 	if (result)
 		return result;
 	sparse_error(ctype->pos, "no value possible for %s", show_typename(ctype));
-	return LLVMGetUndef(symbol_type(ctype));
+	return LLVMGetUndef(dtype);
 }
 
 static LLVMValueRef pseudo_to_value(struct function *fn, struct symbol *ctype, pseudo_t pseudo)
@@ -1153,9 +1157,13 @@ static LLVMValueRef pseudo_to_value(struct function *fn, struct symbol *ctype, p
 	case PSEUDO_VOID:
 		result = NULL;
 		break;
-	case PSEUDO_UNDEF:
-		result = LLVMGetUndef(symbol_type(ctype));
+	case PSEUDO_UNDEF: {
+		LLVMTypeRef dtype = symbol_type(ctype);
+		if (LLVMGetTypeKind(dtype) == LLVMFunctionTypeKind)
+			dtype = LLVMPointerType(dtype, 0);
+		result = LLVMGetUndef(dtype);
 		break;
+	}
 	default:
 		assert(0);
 	}
@@ -1227,12 +1235,15 @@ static LLVMValueRef value_to_pvalue(struct function *fn, struct symbol *ctype, L
 	LLVMTypeRef dtype = symbol_type(ctype);
 
 	assert(is_llvm_ptr_type(ctype));
+	if (LLVMGetTypeKind(dtype) == LLVMFunctionTypeKind)
+		dtype = LLVMPointerType(dtype, 0);
 	switch (LLVMGetTypeKind(LLVMTypeOf(val))) {
 	case LLVMIntegerTypeKind:
 		val = LLVMBuildIntToPtr(fn->builder, val, dtype, name);
 		break;
 	case LLVMPointerTypeKind:
-		val = LLVMBuildBitCast(fn->builder, val, dtype, name);
+		if (LLVMTypeOf(val) != dtype)
+			val = LLVMBuildBitCast(fn->builder, val, dtype, name);
 		break;
 	default:
 		break;
@@ -1703,23 +1714,18 @@ static void output_op_call(struct function *fn, struct instruction *insn)
 			func = LLVMGetNamedFunction(fn->module, fname);
 			if (!func)
 				func = LLVMAddFunction(fn->module, fname, call_type);
-#if LLVM_VERSION_MAJOR <= 14
-			{
-				LLVMTypeRef fptr_type = LLVMPointerType(call_type, 0);
-				if (LLVMTypeOf(func) != fptr_type)
-					func = LLVMBuildBitCast(fn->builder, func, fptr_type, "");
-			}
-#endif
-		} else if (insn->func->type == PSEUDO_REG || insn->func->type == PSEUDO_PHI) {
-			func = get_operand(fn, fntype, insn->func);
 		} else {
-			func = pseudo_to_value(fn, fntype, insn->func);
-		}
-	} else {
-		if (insn->func->type == PSEUDO_REG || insn->func->type == PSEUDO_PHI)
 			func = get_operand(fn, fntype, insn->func);
-		else
-			func = pseudo_to_value(fn, fntype, insn->func);
+		}
+#if LLVM_VERSION_MAJOR <= 14
+		{
+			LLVMTypeRef fptr_type = LLVMPointerType(call_type, 0);
+			if (LLVMTypeOf(func) != fptr_type)
+				func = LLVMBuildBitCast(fn->builder, func, fptr_type, "");
+		}
+#endif
+	} else {
+		func = get_operand(fn, fntype, insn->func);
 #if LLVM_VERSION_MAJOR > 14
 		call_type = func_full_type(fntype);
 #endif
