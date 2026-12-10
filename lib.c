@@ -211,6 +211,7 @@ void warning(struct position pos, const char * fmt, ...)
 		return;
 	}
 
+	show_info = 1;
 	if (++warnings > fmax_warnings) {
 		static int once = 0;
 		show_info = 0;
