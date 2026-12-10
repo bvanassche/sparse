@@ -222,6 +222,7 @@ struct symbol {
 			unsigned int explicit_typedef : 1;
 			unsigned int has_alignas : 1;
 			unsigned int kr_args : 1;
+			unsigned int no_proto : 1;
 			unsigned int underspecified : 1;
 			unsigned int c23_auto : 1;
 			unsigned int has_mode : 1;
@@ -645,6 +646,7 @@ static inline int is_extern_inline(struct symbol *sym)
 {
 	return (sym->ctype.modifiers & MOD_EXTERN) &&
 		(sym->ctype.modifiers & MOD_INLINE) &&
+		!(sym->ctype.modifiers & MOD_STATIC) &&
 		is_function(sym->ctype.base_type);
 }
 

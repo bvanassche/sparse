@@ -2451,10 +2451,14 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 			}
 		}
 		token = token->next;
-		if (kind == K_R)
+		if (kind == K_R) {
+			fn->no_proto = 1;
 			token = identifier_list(token, fn);
-		else if (kind == Proto)
+		} else if (kind == Proto) {
 			token = parameter_type_list(token, fn);
+		} else if (kind == Empty) {
+			fn->no_proto = 1;
+		}
 		token = expect(token, ')', "in function declarator");
 		fn->endpos = token->pos;
 		if (match_c23_attribute(token)) {
@@ -3748,7 +3752,8 @@ static struct token *parse_function_body(struct token *token, struct symbol *dec
 	function_computed_goto_list = NULL;
 
 	if (decl->ctype.modifiers & MOD_TOPLEVEL) {
-		if ((decl->ctype.modifiers & (MOD_EXTERN|MOD_INLINE)) == MOD_EXTERN) {
+		if ((decl->ctype.modifiers & (MOD_EXTERN | MOD_INLINE | MOD_STATIC)) ==
+		    MOD_EXTERN) {
 			if (Wexternal_function_has_definition)
 				warning(decl->pos, "function '%s' with external linkage has definition", show_ident(decl->ident));
 		}
@@ -4052,6 +4057,14 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 			if (standard >= STANDARD_C23 && base_type->kr_args)
 				sparse_error(decl->pos,
 					     "old-style function definition is invalid in C23");
+			/*
+			 * A function definition with an empty parameter
+			 * list is a K&R-style definition of a function
+			 * without parameters. Compare it with a prototype
+			 * in the same way as other K&R-style definitions.
+			 */
+			if (base_type->no_proto)
+				base_type->kr_args = 1;
 			return parse_function_body(token, decl, list);
 		}
 		if (standard >= STANDARD_C23 && base_type->kr_args)

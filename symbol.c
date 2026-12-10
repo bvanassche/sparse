@@ -939,11 +939,17 @@ static void inherit_declaration(struct symbol *sym, struct symbol *prev)
 void check_declaration(struct symbol *sym)
 {
 	int warned = 0;
+	bool shadowed = false;
 	struct symbol *next = sym;
 
 	while ((next = next->next_id) != NULL) {
-		if (next->namespace != sym->namespace)
+		if (next->namespace != sym->namespace) {
+			if (sym->namespace == NS_SYMBOL &&
+			    next->namespace == NS_TYPEDEF &&
+			    !in_earlier_translation_unit(next))
+				shadowed = true;
 			continue;
+		}
 		if (sym->scope == next->scope) {
 			if (!(sym->ctype.modifiers & MOD_TOPLEVEL) &&
 			    !next->enum_member &&
@@ -968,16 +974,35 @@ void check_declaration(struct symbol *sym)
 			}
 			sym->same_symbol = next;
 			inherit_declaration(sym, next);
-			return;
+			break;
 		}
-		/* Extern in block level matches a TOPLEVEL non-static symbol */
+		if (in_earlier_translation_unit(next))
+			continue;
+		/*
+		 * Extern in block level matches a TOPLEVEL non-static symbol,
+		 * or an unshadowed visible TOPLEVEL static symbol (C11 6.2.2p4).
+		 */
 		if (sym->ctype.modifiers & MOD_EXTERN) {
-			if ((next->ctype.modifiers & (MOD_TOPLEVEL|MOD_STATIC)) == MOD_TOPLEVEL) {
+			if (!next->enum_member &&
+			    (next->ctype.modifiers & (MOD_TOPLEVEL|MOD_STATIC)) == MOD_TOPLEVEL) {
 				sym->same_symbol = next;
 				inherit_declaration(sym, next);
-				return;
+				break;
+			}
+			if (!shadowed && sym->namespace == NS_SYMBOL &&
+			    !(sym->ctype.modifiers & MOD_TOPLEVEL) &&
+			    !next->enum_member &&
+			    (next->ctype.modifiers & (MOD_TOPLEVEL|MOD_STATIC)) ==
+			    (MOD_TOPLEVEL|MOD_STATIC)) {
+				sym->ctype.modifiers |= MOD_STATIC;
+				sym->same_symbol = next;
+				inherit_declaration(sym, next);
+				break;
 			}
 		}
+		if (next->enum_member ||
+		    !(next->ctype.modifiers & (MOD_TOPLEVEL | MOD_EXTERN)))
+			shadowed = true;
 
 		if (!Wshadow || warned)
 			continue;
@@ -993,15 +1018,19 @@ static void inherit_static(struct symbol *sym)
 {
 	struct symbol *prev;
 
-	// only 'plain' symbols are concerned
-	if (sym->ctype.modifiers & (MOD_STATIC|MOD_EXTERN))
+	if (sym->ctype.modifiers & MOD_STATIC)
 		return;
 
 	for (prev = sym->next_id; prev; prev = prev->next_id) {
-		if (prev->namespace != NS_SYMBOL)
+		if (prev->namespace != NS_SYMBOL &&
+		    prev->namespace != NS_TYPEDEF)
 			continue;
+		if (in_earlier_translation_unit(prev))
+			continue;
+		if (prev->namespace != NS_SYMBOL || prev->enum_member)
+			return;
 		if (prev->scope != file_scope)
-			continue;
+			return;
 
 		sym->ctype.modifiers |= prev->ctype.modifiers & MOD_STATIC;
 

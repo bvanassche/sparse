@@ -41,6 +41,7 @@
 #include "allocate.h"
 #include "bits.h"
 #include "parse.h"
+#include "scope.h"
 #include "token.h"
 #include "symbol.h"
 #include "target.h"
@@ -779,7 +780,61 @@ static struct symbol *evaluate_ptr_add(struct expression *expr, struct symbol *i
 	return ctype;
 }
 
+/*
+ * Whether the default argument promotions change @type. Arguments of
+ * such a type are not compatible with an unprototyped function type.
+ */
 static void examine_fn_arguments(struct symbol *fn);
+
+static bool changed_by_default_promotions(struct symbol *type)
+{
+	while (type && (type->type == SYM_NODE || type->type == SYM_ENUM ||
+			type->type == SYM_RESTRICT))
+		type = type->ctype.base_type;
+	if (!type || type->type == SYM_FOULED)
+		return false;
+	if (type == &float_ctype || type == &bool_ctype)
+		return true;
+	return type->ctype.base_type == &int_type &&
+		!(type->ctype.modifiers & MOD_BITINT) &&
+		type->bit_size > 0 && type->bit_size < bits_in_int;
+}
+
+/*
+ * Compare the parameters of two function types of which at least one has
+ * been declared with an empty parameter list in a C version before C23,
+ * e.g. 'int f();'. See also C11 6.7.6.3p15.
+ */
+static const char *unprototyped_difference(struct symbol *t1, struct symbol *t2)
+{
+	static char argdiff[80];
+	struct symbol *proto, *arg;
+	int i = 1;
+
+	proto = t1->no_proto && !t1->kr_args ? t2 : t1;
+	/* Neither function type has a parameter type list. */
+	if (proto->no_proto)
+		return NULL;
+	if (proto->variadic)
+		return "incompatible variadic arguments";
+	{
+		unsigned int saved_expanding = proto->expanding;
+		const char *ret = NULL;
+
+		proto->expanding = 1;
+		examine_fn_arguments(proto);
+		FOR_EACH_PTR(proto->arguments, arg) {
+			if (changed_by_default_promotions(arg)) {
+				sprintf(argdiff, "incompatible argument %d (default argument promotion)", i);
+				ret = argdiff;
+				break;
+			}
+			i++;
+		} END_FOR_EACH_PTR(arg);
+		proto->expanding = saved_expanding;
+		return ret;
+	}
+}
 
 const char *type_difference(struct ctype *c1, struct ctype *c2,
 	unsigned long mod1, unsigned long mod2)
@@ -793,8 +848,7 @@ const char *type_difference(struct ctype *c1, struct ctype *c2,
 	for (;;) {
 		unsigned long diff;
 		int type;
-		struct symbol *base1 = t1->ctype.base_type;
-		struct symbol *base2 = t2->ctype.base_type;
+		struct symbol *base1, *base2;
 
 		/*
 		 * FIXME! Collect alignment and context too here!
@@ -819,6 +873,9 @@ const char *type_difference(struct ctype *c1, struct ctype *c2,
 			break;
 		if (!t1 || !t2)
 			return "different types";
+
+		base1 = t1->ctype.base_type;
+		base2 = t2->ctype.base_type;
 
 		if (t1->type == SYM_NODE || t1->type == SYM_ENUM) {
 			t1 = base1;
@@ -885,6 +942,14 @@ const char *type_difference(struct ctype *c1, struct ctype *c2,
 			mod2 = t2->ctype.modifiers;
 			as2 = t2->ctype.as;
 
+			if ((t1->no_proto && !t1->kr_args) ||
+			    (t2->no_proto && !t2->kr_args)) {
+				const char *diffstr = unprototyped_difference(t1, t2);
+
+				if (diffstr)
+					return diffstr;
+				break;
+			}
 			if (t1->variadic != t2->variadic)
 				return "incompatible variadic arguments";
 			{
