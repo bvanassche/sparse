@@ -19,6 +19,7 @@
 #include "symbol.h"
 #include "expression.h"
 #include "linearize.h"
+#include "evaluate.h"
 #include "flow.h"
 
 struct function {
@@ -358,6 +359,8 @@ DECLARE_PTR_LIST(llvm_value_list, struct LLVMOpaqueValue);
 static struct llvm_value_list *static_fn_vals;
 /* Non-toplevel static objects (locals, block externs) in the preamble. */
 static struct symbol_list *preamble_local_statics;
+/* Static functions created while compiling the current translation unit. */
+static struct llvm_value_list *tu_static_fn_vals;
 
 static void record_preamble_local_static(struct symbol *sym)
 {
@@ -436,6 +439,24 @@ static bool is_static_llvm_fn(LLVMValueRef fn)
 	return false;
 }
 
+/*
+ * A static function declared in the -include preamble has internal linkage
+ * in each translation unit. Ignore LLVM functions created for it while
+ * compiling an earlier translation unit.
+ */
+static bool is_earlier_tu_static_fn(LLVMValueRef fn)
+{
+	LLVMValueRef p;
+
+	if (!is_static_llvm_fn(fn))
+		return false;
+	FOR_EACH_PTR(tu_static_fn_vals, p) {
+		if (p == fn)
+			return false;
+	} END_FOR_EACH_PTR(p);
+	return true;
+}
+
 static bool valid_prior_val(bool is_fn, bool is_static, LLVMValueRef val)
 {
 	if (!val)
@@ -443,7 +464,11 @@ static bool valid_prior_val(bool is_fn, bool is_static, LLVMValueRef val)
 	if (!is_fn)
 		return !(!is_static &&
 			 LLVMGetLinkage(val) == LLVMPrivateLinkage);
-	return !(!is_static && is_static_llvm_fn(val));
+	if (!is_static && is_static_llvm_fn(val))
+		return false;
+	if (is_static && is_earlier_tu_static_fn(val))
+		return false;
+	return true;
 }
 
 static LLVMValueRef find_prior_symbol(struct symbol *sym, bool is_fn)
@@ -454,7 +479,8 @@ static LLVMValueRef find_prior_symbol(struct symbol *sym, bool is_fn)
 	if (is_fn) {
 		if (!sym->ident)
 			return NULL;
-		if (sym->aux)
+		if (sym->aux &&
+		    !(is_static && is_earlier_tu_static_fn(sym->aux)))
 			return sym->aux;
 	} else {
 		if (sym->aux)
@@ -541,6 +567,9 @@ static void update_prior_functions(struct symbol *sym, LLVMValueRef old_fn,
 		 */
 		delete_ptr_list_entry((struct ptr_list **)&static_fn_vals, old_fn, 0);
 		add_ptr_list(&static_fn_vals, new_fn);
+		delete_ptr_list_entry((struct ptr_list **)&tu_static_fn_vals,
+				      old_fn, 0);
+		add_ptr_list(&tu_static_fn_vals, new_fn);
 	}
 }
 
@@ -628,10 +657,22 @@ static LLVMValueRef get_fn_value(LLVMModuleRef module, struct symbol *sym,
 	}
 	if (!fn) {
 		fn = LLVMAddFunction(module, name, type);
-		if (is_static)
+		if (is_static) {
 			add_ptr_list(&static_fn_vals, fn);
+			add_ptr_list(&tu_static_fn_vals, fn);
+		}
 	}
 	sym->aux = fn;
+	if (is_static) {
+		struct symbol *p;
+
+		for (p = sym->same_symbol; p; p = p->same_symbol) {
+			if (in_earlier_translation_unit(p))
+				break;
+			if (!p->aux || is_earlier_tu_static_fn(p->aux))
+				p->aux = fn;
+		}
+	}
 	return fn;
 }
 
@@ -2188,6 +2229,7 @@ static void reset_preamble_static_globals(void)
 		sym->aux = NULL;
 	} END_FOR_EACH_PTR(sym);
 	free_ptr_list(&preamble_local_statics);
+	free_ptr_list(&tu_static_fn_vals);
 }
 
 static void upgrade_scope_extern_globals(LLVMModuleRef module,
@@ -2222,6 +2264,80 @@ static void upgrade_scope_extern_globals(LLVMModuleRef module,
 		if (existing)
 			upgrade_prior_global(module, sym, existing);
 	} END_FOR_EACH_PTR(sym);
+}
+
+/*
+ * Forget the pseudos of the local symbols and arguments of @sym created by
+ * an earlier linearization such that the function body can be linearized
+ * again.
+ */
+static void reset_local_pseudos(struct symbol *sym)
+{
+	pseudo_t pseudo;
+
+	if (!sym->ep)
+		return;
+	FOR_EACH_PTR(sym->ep->accesses, pseudo) {
+		struct symbol *s = pseudo->sym;
+
+		if (!s)
+			continue;
+		if (s->ctype.modifiers & (MOD_TOPLEVEL | MOD_STATIC | MOD_EXTERN | MOD_TLS))
+			continue;
+		if (s->pseudo == pseudo)
+			s->pseudo = NULL;
+		s->initialized = 0;
+		if (s->type == SYM_NODE)
+			s->aux = NULL;
+	} END_FOR_EACH_PTR(pseudo);
+}
+
+/*
+ * Static functions defined in the -include preamble have internal linkage
+ * in each translation unit, but they are only compiled once, together with
+ * the preamble. Emit the body of such functions that are referenced by the
+ * current translation unit but that have not yet been defined in it, e.g.
+ * because they are only called recursively from an inlined function body
+ * or because the copy emitted for an earlier translation unit must not be
+ * used by the current translation unit.
+ */
+static void emit_preamble_static_fns(LLVMModuleRef module)
+{
+	bool again;
+
+	do {
+		struct symbol *sym;
+
+		again = false;
+		FOR_EACH_PTR(global_scope->symbols, sym) {
+			struct symbol *base;
+			struct entrypoint *ep;
+			LLVMValueRef fn;
+
+			if (!sym || !in_preamble(sym) ||
+			    !(sym->ctype.modifiers & MOD_STATIC))
+				continue;
+			base = sym->ctype.base_type;
+			if (!base || base->type != SYM_FN ||
+			    (!base->stmt && !base->inline_stmt))
+				continue;
+			fn = find_prior_function(sym);
+			if (!fn || LLVMCountBasicBlocks(fn) > 0 ||
+			    !LLVMGetFirstUse(fn))
+				continue;
+			if (base->inline_stmt) {
+				reuninline_preamble_symbol(sym);
+				expand_symbol(sym);
+			} else {
+				reset_local_pseudos(sym);
+			}
+			ep = linearize_symbol(sym);
+			if (!ep)
+				continue;
+			output_fn(module, ep);
+			again = true;
+		} END_FOR_EACH_PTR(sym);
+	} while (again);
 }
 
 static int compile(LLVMModuleRef module, struct symbol_list *list)
@@ -2269,6 +2385,7 @@ static int compile(LLVMModuleRef module, struct symbol_list *list)
 	}
 	END_FOR_EACH_PTR(sym);
 
+	emit_preamble_static_fns(module);
 	return 0;
 }
 
@@ -2356,6 +2473,7 @@ int main(int argc, char **argv)
 
 out:
 	free_ptr_list(&preamble_local_statics);
+	free_ptr_list(&tu_static_fn_vals);
 	free_ptr_list(&static_fn_vals);
 	LLVMDisposeModule(module);
 	LLVMContextDispose(context);

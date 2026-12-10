@@ -6952,7 +6952,12 @@ static struct symbol *preamble_inline_reuninline_target(struct symbol *sym)
 	return needs ? target : NULL;
 }
 
-static void reuninline_preamble_symbol(struct symbol *sym)
+/*
+ * Instantiate the body of the inline function @sym again from its inline
+ * statement, e.g. to emit a separate copy of a preamble static inline
+ * function for each translation unit.
+ */
+void reuninline_preamble_symbol(struct symbol *sym)
 {
 	struct access_frame_state saved;
 	struct symbol *base_type, *curr;
