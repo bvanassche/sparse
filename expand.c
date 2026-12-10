@@ -2088,6 +2088,24 @@ static int expand_cast(struct expression *expr)
 }
 
 /*
+ * Whether @sym is a declaration without 'inline' of a static function that
+ * has an inline definition, e.g. 'static int f(void);' following
+ * 'static inline int f(void) { ... }'. Such a function is an inline function
+ * too and calls through @sym may be inlined.
+ */
+static bool is_static_inline_redecl(struct symbol *sym)
+{
+	struct symbol *def;
+
+	if (!(sym->ctype.modifiers & MOD_STATIC))
+		return false;
+	def = current_tu_definition(sym);
+	return def && def != sym && !in_earlier_translation_unit(def) &&
+	       (def->ctype.modifiers & MOD_INLINE) &&
+	       (def->ctype.modifiers & MOD_STATIC);
+}
+
+/*
  * expand a call expression with a symbol. This
  * should expand builtins.
  */
@@ -2101,7 +2119,8 @@ static int expand_symbol_call(struct expression *expr, int cost)
 	if (fn->type != EXPR_PREOP)
 		return SIDE_EFFECTS;
 
-	if (ctype->ctype.modifiers & MOD_INLINE) {
+	if ((ctype->ctype.modifiers & MOD_INLINE) ||
+	    is_static_inline_redecl(ctype)) {
 		struct symbol *def;
 
 		def = current_tu_definition(ctype);
