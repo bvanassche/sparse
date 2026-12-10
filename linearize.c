@@ -4355,6 +4355,57 @@ static struct entrypoint *linearize_fn(struct symbol *sym, struct symbol *base_t
 	return ep;
 }
 
+/*
+ * Whether the body @ep uses a static function that has been declared but
+ * that has not been defined.
+ */
+static bool uses_undefined_static_fn(struct entrypoint *ep)
+{
+	pseudo_t pseudo;
+
+	FOR_EACH_PTR(ep->accesses, pseudo) {
+		struct symbol *sym = pseudo->sym;
+		struct symbol *def, *base;
+		struct pseudo_user *pu;
+
+		if (!sym || !(sym->ctype.modifiers & MOD_STATIC))
+			continue;
+		def = sym->definition ? sym->definition : sym;
+		base = def->ctype.base_type;
+		if (!base || base->type != SYM_FN || base->stmt ||
+		    base->inline_stmt)
+			continue;
+		FOR_EACH_PTR(pseudo->users, pu) {
+			if (pu->insn->bb)
+				return true;
+		} END_FOR_EACH_PTR(pu);
+	} END_FOR_EACH_PTR(pseudo);
+	return false;
+}
+
+/*
+ * Whether to postpone emitting the body @ep of a preamble static inline
+ * function until the first translation unit is compiled. If such a function
+ * uses a static function that is declared but not defined in the preamble,
+ * the definition of that function in the first translation unit (e.g. a
+ * static inline function that must be inlined) is not yet known while
+ * compiling the preamble. Emitting the body while compiling the preamble
+ * would result in a reference to an undefined function. Instead, have the
+ * caller instantiate the function body again for the first translation
+ * unit, unless the first translation unit itself instantiates it again.
+ */
+bool defer_preamble_static_fn(struct entrypoint *ep)
+{
+	struct symbol *sym = ep->name;
+	struct symbol *base = sym->ctype.base_type;
+
+	if (input_stream_tu_gen || !in_preamble(sym) ||
+	    !(sym->ctype.modifiers & MOD_STATIC) || !base ||
+	    !base->inline_stmt)
+		return false;
+	return uses_undefined_static_fn(ep);
+}
+
 struct entrypoint *linearize_symbol(struct symbol *sym)
 {
 	struct symbol *base_type;

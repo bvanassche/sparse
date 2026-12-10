@@ -348,6 +348,7 @@ pseudo_t value_pseudo(long long val);
 pseudo_t undef_pseudo(void);
 
 struct entrypoint *linearize_symbol(struct symbol *sym);
+bool defer_preamble_static_fn(struct entrypoint *ep);
 int unssa(struct entrypoint *ep);
 void show_entry(struct entrypoint *ep);
 void show_insn_entry(struct instruction *insn);

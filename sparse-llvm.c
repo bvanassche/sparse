@@ -2332,7 +2332,7 @@ static void emit_preamble_static_fns(LLVMModuleRef module)
 				reset_local_pseudos(sym);
 			}
 			ep = linearize_symbol(sym);
-			if (!ep)
+			if (!ep || defer_preamble_static_fn(ep))
 				continue;
 			output_fn(module, ep);
 			again = true;
@@ -2378,7 +2378,9 @@ static int compile(LLVMModuleRef module, struct symbol_list *list)
 		}
 
 		ep = linearize_symbol(sym);
-		if (ep)
+		if (ep && defer_preamble_static_fn(ep))
+			get_sym_value(module, sym);
+		else if (ep)
 			output_fn(module, ep);
 		else
 			output_data(module, sym);

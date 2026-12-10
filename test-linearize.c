@@ -37,6 +37,13 @@
 #include "symbol.h"
 #include "expression.h"
 #include "linearize.h"
+#include "evaluate.h"
+
+/*
+ * Preamble static inline functions of which showing the body has been
+ * postponed until the first translation unit has been processed.
+ */
+static struct symbol_list *deferred_preamble_fns;
 
 static void clean_up_symbols(struct symbol_list *list)
 {
@@ -47,11 +54,50 @@ static void clean_up_symbols(struct symbol_list *list)
 
 		expand_symbol(sym);
 		ep = linearize_symbol(sym);
+		if (ep && defer_preamble_static_fn(ep)) {
+			add_symbol(&deferred_preamble_fns, sym);
+			continue;
+		}
+		if (ep)
+			delete_ptr_list_entry((struct ptr_list **)
+					      &deferred_preamble_fns, sym, -1);
 		if (!(fdump_ir & PASS_FINAL))
 			continue;
 		if (ep)
 			show_entry(ep);
 	} END_FOR_EACH_PTR(sym);
+}
+
+/*
+ * Instantiate and show the postponed preamble static inline functions that
+ * have not been instantiated again by the first translation unit.
+ */
+static void show_deferred_preamble_fns(void)
+{
+	do {
+		struct symbol_list *fns = deferred_preamble_fns;
+		struct symbol *sym;
+
+		deferred_preamble_fns = NULL;
+		FOR_EACH_PTR(fns, sym) {
+			struct entrypoint *ep;
+
+			reuninline_preamble_symbol(sym);
+			expand_symbol(sym);
+			ep = linearize_symbol(sym);
+			if (ep && (fdump_ir & PASS_FINAL))
+				show_entry(ep);
+		} END_FOR_EACH_PTR(sym);
+		free_ptr_list(&fns);
+
+		while (translation_unit_used_list) {
+			struct symbol_list *late = translation_unit_used_list;
+
+			translation_unit_used_list = NULL;
+			clean_up_symbols(late);
+			free_ptr_list(&late);
+		}
+	} while (deferred_preamble_fns);
 }
 
 int main(int argc, char **argv)
@@ -62,7 +108,11 @@ int main(int argc, char **argv)
 	clean_up_symbols(sparse_initialize(argc, argv, &filelist));
 	FOR_EACH_PTR(filelist, file) {
 		clean_up_symbols(sparse(file));
+		translation_unit_used_list = NULL;
+		show_deferred_preamble_fns();
 	} END_FOR_EACH_PTR(file);
+	translation_unit_used_list = NULL;
+	show_deferred_preamble_fns();
 
 	report_stats();
 	return 0;
