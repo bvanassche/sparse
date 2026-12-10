@@ -2550,7 +2550,9 @@ struct symbol *get_bitint_type(int width, int is_signed)
 		sym->ctype.alignment = bitint64_alignment;
 		sym->rank = 2;
 	} else {
-		sym->bit_size = 128;
+		/* a whole number of limbs */
+		sym->bit_size = (width + bitint_limb_bits - 1) /
+				bitint_limb_bits * bitint_limb_bits;
 		sym->ctype.alignment = bitint128_alignment;
 		sym->rank = 3;
 	}

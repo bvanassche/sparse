@@ -168,7 +168,7 @@ _Static_assert(sizeof(t_s32) == 4, "force examine t_s32");
 _Static_assert(sizeof(t_u32) == 4, "force examine t_u32");
 _Static_assert(sizeof(t_ubi24) == 4, "force examine t_ubi24");
 _Static_assert(sizeof(t_sbi24) == 4, "force examine t_sbi24");
-_Static_assert(sizeof(t_ubi65) == 16, "force examine t_ubi65");
+_Static_assert(sizeof(t_ubi65) >= 12, "force examine t_ubi65");
 
 typedef t_s32 __attribute__((bitwise)) bw_t_s32;
 typedef t_u32 __attribute__((bitwise)) bw_t_u32;

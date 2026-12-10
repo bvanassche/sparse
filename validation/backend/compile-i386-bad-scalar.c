@@ -41,20 +41,20 @@ int f_local_static_bi(void)
 
 /*
  * check-name: compile-i386-bad-scalar
- * check-command: compile -m32 -std=gnu23 -Wno-decl $file
+ * check-command: compile --arch=i386 -std=gnu23 -Wno-decl $file
  *
  * check-output-ignore
- * check-output-excludes: \.zero[[:space:]]*536870911
- * check-output-contains: \.byte[[:space:]]*-3$
- * check-output-contains: \.value[[:space:]]*-1000$
- * check-output-contains: \.long[[:space:]]*-100000$
- * check-output-contains: \.quad[[:space:]]*-1$
+ * check-output-excludes: \\.zero[[:space:]]*536870911
+ * check-output-contains: \\.byte[[:space:]]*-3$
+ * check-output-contains: \\.value[[:space:]]*-1000$
+ * check-output-contains: \\.long[[:space:]]*-100000$
+ * check-output-contains: \\.quad[[:space:]]*-1$
  * check-output-contains: ^g_bi128_hi:
- * check-output-contains: \.quad[[:space:]]*0$
- * check-output-pattern(5): \.quad[[:space:]]*1$
- * check-output-pattern(15): \.quad[[:space:]]*-1$
+ * check-output-contains: \\.quad[[:space:]]*0$
+ * check-output-pattern(3): \\.quad[[:space:]]*1$
+ * check-output-pattern(14): \\.quad[[:space:]]*-1$
  * check-output-contains: ^g_cast_i32:
- * check-output-contains: \.long[[:space:]]*255$
+ * check-output-contains: \\.long[[:space:]]*255$
  * check-output-contains: ^g_cast_u64:
  * check-output-pattern(2): \\.quad[[:space:]]*4294967295$
  * check-output-contains: ^g_cast_u128:
@@ -63,17 +63,17 @@ int f_local_static_bi(void)
  * check-output-contains: ^g_bool_u70_z:
  * check-output-contains: ^g_int_bool_u128:
  * check-output-contains: ^g_be70:
- * check-output-contains: \.quad[[:space:]]*63$
+ * check-output-contains: \\.long[[:space:]]*63$
  * check-output-contains: ^g_ptr_u70:
- * check-output-pattern(2): \.byte[[:space:]]*1$
- * check-output-contains: \.long[[:space:]]*1$
+ * check-output-pattern(2): \\.byte[[:space:]]*1$
+ * check-output-pattern(3): \\.long[[:space:]]*1$
  * check-output-excludes: cmpq
- * check-output-contains: \.byte[[:space:]]*-1$
- * check-output-pattern(2): \.long[[:space:]]*-1$
- * check-output-pattern(1): \.comm[[:space:]]*\.L[0-9][0-9]*,16,
- * check-output-excludes: \.byte[[:space:]]*63$
- * check-output-excludes: \.long[[:space:]]*16777215$
- * check-output-excludes: \.quad[[:space:]]*281474976710655$
+ * check-output-contains: \\.byte[[:space:]]*-1$
+ * check-output-pattern(3): \\.long[[:space:]]*-1$
+ * check-output-pattern(1): \\.comm[[:space:]]*\\.L[0-9][0-9]*,16,
+ * check-output-excludes: \\.byte[[:space:]]*63$
+ * check-output-excludes: \\.long[[:space:]]*16777215$
+ * check-output-excludes: \\.quad[[:space:]]*281474976710655$
  * check-output-contains: ^g_bi65_neg:
  * check-output-contains: ^g_bi65_u:
  * check-output-contains: ^g_bi128_u_neg:

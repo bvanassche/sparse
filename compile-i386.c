@@ -930,6 +930,8 @@ static bool eval_scalar_init_val(struct expression *expr, long long *out_lo,
 		if (src_width > 0 && src_width < 64)
 			*out_lo = bits_extend(*out_lo, src_width, src_signed);
 		if (src_width > 64 && src_width < 128) {
+			if (expr->value_neg && !*out_hi && *out_lo < 0)
+				*out_hi = ~0ULL;
 			*out_hi = (unsigned long long)bits_extend(
 				(long long)*out_hi, src_width - 64, src_signed);
 		} else if (src_width > 64) {
@@ -1789,6 +1791,9 @@ static void emit_scalar(struct expression *expr, unsigned int bit_size,
 	case 16:	type = "value";	ll = (short) ll; break;
 	case 32:	type = "long";	ll = (int) ll; break;
 	case 64:	type = "quad";	break;
+	case 96:
+		printf("\t.quad\t%lld\n\t.long\t%d\n", ll, (int)v_hi);
+		return;
 	case 128:
 		printf("\t.quad\t%lld\n\t.quad\t%lld\n", ll, (long long)v_hi);
 		return;
@@ -1887,7 +1892,7 @@ static int emit_local_static_scalar(struct symbol *sym)
 	if (sym->bit_size <= 0 ||
 	    (sym->bit_size > 8 && sym->bit_size != 16 &&
 	     sym->bit_size != 32 && sym->bit_size != 64 &&
-	     sym->bit_size != 128))
+	     sym->bit_size != 96 && sym->bit_size != 128))
 		return 0;
 	if (sym->initializer) {
 		if (is_sym_addr_init_type(sym) &&
@@ -1953,6 +1958,9 @@ static int emit_local_static_scalar(struct symbol *sym)
 			snprintf(buf, sizeof(buf), "\n");
 	} else if (ll == 0 && v_hi == 0) {
 		snprintf(buf, sizeof(buf), "\t.zero\t%u\n", byte_size);
+	} else if (sym->bit_size == 96) {
+		snprintf(buf, sizeof(buf), "\t.quad\t%lld\n\t.long\t%d\n",
+			 ll, (int)v_hi);
 	} else if (sym->bit_size == 128) {
 		snprintf(buf, sizeof(buf), "\t.quad\t%lld\n\t.quad\t%lld\n",
 			 ll, (long long)v_hi);
@@ -2342,7 +2350,12 @@ static void emit_copy(struct storage *dest, struct storage *src,
 			if (width > 64) {
 				if (src->value_neg && !v_hi && (long long)v_lo < 0)
 					v_hi = ~0ULL;
-				fill = (is_signed && src->value_neg) ? 0xffffffffU : 0;
+				if (width < 128)
+					v_hi = (unsigned long long)bits_extend(
+						(long long)v_hi, width - 64,
+						is_signed);
+				fill = (is_signed && (long long)v_hi < 0) ?
+				       0xffffffffU : 0;
 			} else {
 				if (width > 0 && width < 64)
 					v_lo = (unsigned long long)bits_extend(
@@ -3804,9 +3817,10 @@ static struct storage *emit_inc_dec(struct expression *expr, int postop)
 				emit_move(hi, REG_EAX, &int_ctype, NULL);
 				emit_norm_hi32_bitint(REG_EAX, expr->ctype);
 				emit_move(REG_EAX, hi, &int_ctype, NULL);
-			} else if (expr->ctype->bit_size == 128 && words == 4 &&
+			} else if (expr->ctype->bit_size > 64 &&
+				   words == store_alloc_bytes(expr->ctype->bit_size) / 4 &&
 				   effective_int_width(expr->ctype) > 64 &&
-				   effective_int_width(expr->ctype) < 128) {
+				   effective_int_width(expr->ctype) < expr->ctype->bit_size) {
 				emit_norm_128_bitint(addr, expr->ctype);
 			}
 			if (indir_ptr)
@@ -3972,10 +3986,12 @@ static struct storage *select_word_32(struct storage *s, unsigned int word)
 			int width = effective_int_width(s->ctype);
 			int is_signed = is_signed_type(s->ctype);
 
-			if (width > 64 && width < 128)
+			if (width > 64 && width < 128) {
+				if (s->value_neg && !v_hi && (long long)s->value < 0)
+					v_hi = ~0ULL;
 				v_hi = (unsigned long long)bits_extend(
 					(long long)v_hi, width - 64, is_signed);
-			else if (width <= 64)
+			} else if (width <= 64)
 				v_hi = (is_signed &&
 					extend_value(s->value, s->ctype) < 0) ?
 				       ~0ULL : 0ULL;
@@ -4382,19 +4398,46 @@ static struct storage *emit_cast_expr(struct expression *expr)
 	if (oldbits <= 0 || (oldbits >= newbits && !need_subwidth)) {
 		if (op->type == STOR_VALUE && newbits > 0 &&
 		    !is_float_type(new_type)) {
-			if (newbits <= 32) {
-				int width = effective_int_width(new_type);
-				long long val = bits_extend(op->value,
-					(width > 0 && width <= 32) ? width : newbits,
-					is_signed_type(new_type));
-				struct storage *nv = new_val(val);
+			unsigned int sv_w[4];
+			long long lo;
+			unsigned long long hi;
+			struct storage *nv;
 
+			stor_value_words(op, old_type, sv_w);
+			lo = (long long)(((unsigned long long)sv_w[1] << 32) |
+					 sv_w[0]);
+			hi = ((unsigned long long)sv_w[3] << 32) | sv_w[2];
+			if (is_bool_type(new_type)) {
+				nv = new_val((lo != 0 || hi != 0) ? 1 : 0);
 				nv->ctype = new_type;
 				return nv;
 			}
-			if (newbits == 64 && oldbits > 64) {
-				struct storage *nv = new_val(op->value);
+			if (newbits <= 32) {
+				int width = (new_width > 0 && new_width <= 32) ?
+					    new_width : newbits;
+				long long val = bits_extend(lo, width,
+							    is_signed_type(new_type));
 
+				nv = new_val(val);
+				nv->ctype = new_type;
+				return nv;
+			}
+			if (newbits == 64) {
+				nv = new_val(lo);
+				nv->ctype = new_type;
+				return nv;
+			}
+			if (newbits > 64 && newbits <= 128) {
+				int width = new_width > 0 ? new_width : newbits;
+				int is_signed = is_signed_type(new_type);
+
+				if (width > 64 && width < 128)
+					hi = (unsigned long long)bits_extend(
+						(long long)hi, width - 64,
+						is_signed);
+				nv = new_val(lo);
+				nv->value_hi = hi;
+				nv->value_neg = is_signed && (long long)hi < 0;
 				nv->ctype = new_type;
 				return nv;
 			}
@@ -4574,13 +4617,17 @@ static struct storage *emit_regular_preop(struct expression *expr)
 				insn("orl", offset_storage(target, off), REG_EAX, NULL);
 			clear_reg_cache(REG_EAX->reg);
 		} else if (unop_bits > 64 && target->type == STOR_VALUE) {
-			unsigned int v_lo = (unsigned int)target->value;
-			unsigned int v_hi = (unsigned int)(target->value >> 32);
-			unsigned int h_lo = (unsigned int)target->value_hi;
-			unsigned int h_hi = (unsigned int)(target->value_hi >> 32);
+			unsigned int sv_w[4];
+			unsigned int nwords = store_alloc_bytes(unop_bits) / 4;
+			unsigned int acc = 0;
+			unsigned int w;
 
-			emit_move(new_val(v_lo | v_hi | h_lo | h_hi), REG_EAX,
-				  &int_ctype, NULL);
+			stor_value_words(target, expr->unop->ctype, sv_w);
+			if (nwords > 4)
+				nwords = 4;
+			for (w = 0; w < nwords; w++)
+				acc |= sv_w[w];
+			emit_move(new_val((int)acc), REG_EAX, &int_ctype, NULL);
 		} else {
 			emit_move(target, REG_EAX, expr->unop->ctype, NULL);
 		}
@@ -5919,20 +5966,26 @@ static struct storage *widen_for_compound(struct storage *old,
 		if (from_bits < to_bits) {
 			unsigned int nbytes = store_alloc_bytes(to_bits);
 			unsigned int nwords = nbytes / 4;
-			unsigned int from_words = from_bits > 32 ? 2 : 1;
+			unsigned int from_words = from_bits > 32 ?
+						  store_alloc_bytes(from_bits) / 4 : 1;
 			struct storage *tmp = stack_alloc(nbytes);
 			struct storage *eax_edx = get_hardreg(hardreg_storage_table + EAX_EDX, 1);
 			unsigned int w;
 
+			if (from_words > nwords)
+				from_words = nwords;
 			tmp->ctype = to_ctype;
 			if (from_words == 1) {
 				emit_move(old, REG_EAX, from_ctype, NULL);
 				emit_move(REG_EAX, offset_storage(tmp, 0), &int_ctype, NULL);
 			} else {
-				emit_move(select_word_32(old, 0), REG_EAX, &int_ctype, NULL);
-				emit_move(REG_EAX, offset_storage(tmp, 0), &int_ctype, NULL);
-				emit_move(select_word_32(old, 1), REG_EAX, &int_ctype, NULL);
-				emit_move(REG_EAX, offset_storage(tmp, 4), &int_ctype, NULL);
+				for (w = 0; w < from_words; w++) {
+					emit_move(select_word_32(old, w), REG_EAX,
+						  &int_ctype, NULL);
+					emit_move(REG_EAX,
+						  offset_storage(tmp, (int)(w * 4)),
+						  &int_ctype, NULL);
+				}
 			}
 			if (from_signed) {
 				insn("cltd", NULL, NULL, NULL);

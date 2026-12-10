@@ -18,8 +18,8 @@ CHECK(17, 4, 4);
 CHECK(32, 4, 4);
 CHECK(33, 8, 4);
 CHECK(64, 8, 4);
-_Static_assert(_Alignof(_BitInt(65)) == 4 && _Alignof(_BitInt(96)) == 4,
-	       "alignment of _BitInt(65..96)");
+CHECK(65, 12, 4);
+CHECK(96, 12, 4);
 CHECK(97, 16, 4);
 CHECK(128, 16, 4);
 

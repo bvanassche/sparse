@@ -23,7 +23,7 @@ void add70(unsigned _BitInt(70) a, unsigned _BitInt(70) b) { g_u70 = a + b; }
 
 /*
  * check-name: compile-i386-binop
- * check-command: compile -m32 -std=gnu23 -Wno-decl $file
+ * check-command: compile --arch=i386 -std=gnu23 -Wno-decl $file
  *
  * check-output-ignore
  * check-output-excludes: [[:space:]]mull[[:space:]].*,
@@ -32,6 +32,6 @@ void add70(unsigned _BitInt(70) a, unsigned _BitInt(70) b) { g_u70 = a + b; }
  * check-output-contains: shll[[:space:]]*\\$5, %eax
  * check-output-contains: sarl[[:space:]]*%cl, %eax
  * check-output-contains: shrl[[:space:]]*%cl, %eax
- * check-output-pattern(6): adcl[[:space:]]*%edx, %eax
+ * check-output-pattern(5): adcl[[:space:]]*%edx, %eax
  * check-output-pattern(3): sbbl[[:space:]]*%edx, %eax
  */

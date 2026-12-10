@@ -36,7 +36,7 @@ void do_neg_s70(_BitInt(70) x)
 
 /*
  * check-name: compile-i386-i128-preop
- * check-command: compile -m32 -std=gnu23 -Wno-decl $file
+ * check-command: compile --arch=i386 -std=gnu23 -Wno-decl $file
  *
  * check-output-ignore
  * check-output-contains: ^do_not_u128:
@@ -44,6 +44,6 @@ void do_neg_s70(_BitInt(70) x)
  * check-output-contains: ^do_not_u70:
  * check-output-contains: ^do_neg_u70:
  * check-output-contains: ^do_neg_s70:
- * check-output-pattern(8): notl[[:space:]]*%eax
- * check-output-pattern(9): sbbl[[:space:]]
+ * check-output-pattern(7): notl[[:space:]]*%eax
+ * check-output-pattern(7): sbbl[[:space:]]
  */

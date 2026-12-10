@@ -67,6 +67,7 @@ const struct target target_i386 = {
 	.max_fp_alignment = 4,
 	.bitint64_alignment = 4,
 	.bitint128_alignment = 4,
+	.bitint_limb_bits = 32,
 
 	.target_64bit = &target_x86_64,
 

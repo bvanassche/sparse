@@ -111,7 +111,7 @@ void dec_s96_wrap(void)
 
 /*
  * check-name: compile-i386-i64-ops
- * check-command: compile -m32 -std=gnu23 -Wno-decl $file
+ * check-command: compile --arch=i386 -std=gnu23 -Wno-decl $file
  *
  * check-output-ignore
  * check-output-contains: ^postinc_ll:
@@ -137,16 +137,16 @@ void dec_s96_wrap(void)
  * check-output-contains: andl[[:space:]]*\\$65535, %eax
  * check-output-contains: ^inc_u65_wrap:
  * check-output-contains: andl[[:space:]]*\\$1, %eax
- * check-output-contains: movl[[:space:]]*\\$0, gu65_inc+12
+ * check-output-contains: \\.size[[:space:]]*gu65_inc, 12$
  * check-output-contains: ^dec_s96_wrap:
- * check-output-contains: sarl[[:space:]]*\\$31, %eax
+ * check-output-contains: \\.size[[:space:]]*gs96_dec, 12$
  * check-output-contains: movl[[:space:]]*12(%eax), %ecx
  * check-output-contains: end function call high
  * check-output-contains: end deref high
  * check-output-pattern(6): addl[[:space:]]*\\$1,
- * check-output-pattern(13): adcl[[:space:]]*\\$0,
+ * check-output-pattern(12): adcl[[:space:]]*\\$0,
  * check-output-pattern(2): subl[[:space:]]*\\$1,
- * check-output-pattern(4): sbbl[[:space:]]*\\$0,
+ * check-output-pattern(3): sbbl[[:space:]]*\\$0,
  * check-output-pattern(1): incl[[:space:]]
  * check-output-contains: movl[[:space:]]*\\$2596069104, %eax
  * check-output-contains: movl[[:space:]]*\\$305419896, %edx

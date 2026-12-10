@@ -62,7 +62,7 @@ int get_after(void) { return g_after; }
 
 /*
  * check-name: compile-i386-init-expr
- * check-command: compile -m32 -std=gnu23 -Wno-decl -Wno-override-init $file
+ * check-command: compile --arch=i386 -std=gnu23 -Wno-decl -Wno-override-init $file
  *
  * check-output-ignore
  * check-output-contains: ^g_not:
@@ -87,19 +87,19 @@ int get_after(void) { return g_after; }
  * check-output-contains: ^g_arr_rng_ov2:
  * check-output-contains: ^g_arr_rng_ov3:
  * check-output-contains: ^g_arr70:
- * check-output-contains: \.quad[[:space:]]*31$
- * check-output-contains: \.quad[[:space:]]*255$
- * check-output-contains: \.quad[[:space:]]*21$
- * check-output-contains: \.long[[:space:]]*42$
- * check-output-contains: \.long[[:space:]]*7$
- * check-output-contains: \.long[[:space:]]*4$
- * check-output-pattern(3): \.long[[:space:]]*9$
- * check-output-pattern(4): \.long[[:space:]]*111$
- * check-output-pattern(1): \.long[[:space:]]*999$
- * check-output-pattern(1): \.long[[:space:]]*222$
- * check-output-pattern(4): \.long[[:space:]]*333$
- * check-output-excludes: \.long[[:space:]]*444$
- * check-output-pattern(2): \.long[[:space:]]*555$
- * check-output-contains: \.quad[[:space:]]*63$
- * check-output-contains: \.long[[:space:]]*305419896$
+ * check-output-contains: \\.quad[[:space:]]*31$
+ * check-output-contains: \\.quad[[:space:]]*255$
+ * check-output-contains: \\.quad[[:space:]]*21$
+ * check-output-contains: \\.long[[:space:]]*42$
+ * check-output-contains: \\.long[[:space:]]*7$
+ * check-output-contains: \\.long[[:space:]]*4$
+ * check-output-pattern(3): \\.long[[:space:]]*9$
+ * check-output-pattern(4): \\.long[[:space:]]*111$
+ * check-output-pattern(1): \\.long[[:space:]]*999$
+ * check-output-pattern(1): \\.long[[:space:]]*222$
+ * check-output-pattern(4): \\.long[[:space:]]*333$
+ * check-output-excludes: \\.long[[:space:]]*444$
+ * check-output-pattern(2): \\.long[[:space:]]*555$
+ * check-output-contains: \\.long[[:space:]]*63$
+ * check-output-contains: \\.long[[:space:]]*305419896$
  */
