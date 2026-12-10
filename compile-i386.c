@@ -365,6 +365,27 @@ static struct storage *get_reg(struct regclass *class)
 	exit(1);
 }
 
+static int reg_bits(const struct reg_info *info)
+{
+	if (info->name[1] == 'e')
+		return 32;
+	if (info->name[2] == 'l' || info->name[2] == 'h')
+		return 8;
+	return 16;
+}
+
+static bool reg_in_class(int regno, struct regclass *class)
+{
+	const unsigned char *regs = class->regs;
+
+	while (*regs != NOREG) {
+		if (*regs == regno)
+			return true;
+		regs++;
+	}
+	return false;
+}
+
 static struct storage *get_reg_value(struct storage *value, struct regclass *class)
 {
 	struct reg_info *info;
@@ -372,7 +393,8 @@ static struct storage *get_reg_value(struct storage *value, struct regclass *cla
 
 	/* Do we already have it somewhere */
 	info = value->reg;
-	if (info && info->contains == value) {
+	if (info && info->contains == value && !register_busy(info->own_regno) &&
+	    reg_in_class(info->own_regno, class)) {
 		emit_comment("already have register %s", info->name);
 		return get_hardreg(hardreg_storage_table + info->own_regno, 0);
 	}
@@ -1817,7 +1839,7 @@ reg_reg_move:
 	 * in a register..
 	 */
 	if (dest->type == STOR_REG) {
-		if (src->reg) {
+		if (src->reg && reg_bits(src->reg) == reg_bits(dest->reg)) {
 			struct reg_info *info = src->reg;
 			if (info->contains == src) {
 				src = reginfo_reg(info);

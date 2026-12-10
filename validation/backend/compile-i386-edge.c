@@ -1,5 +1,6 @@
 /*
- * Exercise switch break outside a loop (and inside a loop).
+ * Exercise switch break outside a loop (and inside a loop) and register reuse
+ * when the same operand appears twice in select/binop.
  */
 extern void sink(int x);
 
@@ -41,6 +42,11 @@ int switch_in_loop(int n)
 	return sum;
 }
 
+int select_same(int c, int x)
+{
+	int y = c ? x : x;
+	return y + y;
+}
 
 /*
  * check-name: compile-i386-edge
@@ -53,4 +59,5 @@ int switch_in_loop(int n)
  * check-output-pattern(2): jmp[[:space:]]*\\.L7[[:space:]]*# 'break'
  * check-output-contains: jmp[[:space:]]*\\.L5[[:space:]]*# 'continue'
  * check-output-excludes: jmp[[:space:]]*\\.L4[[:space:]]*# 'break'
+ * check-output-contains: ^select_same:
  */
