@@ -242,6 +242,7 @@ static LLVMTypeRef symbol_type(struct symbol *sym)
 
 	switch (sym->type) {
 	case SYM_BITFIELD:
+	case SYM_FOULED:
 		ret = LLVMIntTypeInContext(context, sym->bit_size);
 		break;
 	case SYM_RESTRICT:
@@ -942,6 +943,17 @@ static LLVMValueRef pseudo_to_rvalue(struct function *fn, struct symbol *ctype, 
 	return LLVMBuildBitCast(fn->builder, val, dtype, name);
 }
 
+static inline bool is_llvm_int_type(struct symbol *type)
+{
+	if (!type)
+		return false;
+	if (type->type == SYM_NODE)
+		type = type->ctype.base_type;
+	if (type->type == SYM_ENUM)
+		type = type->ctype.base_type;
+	return is_int_type(type) || is_restricted_type(type) || is_fouled_type(type);
+}
+
 static LLVMValueRef value_to_ivalue(struct function *fn, struct symbol *ctype, LLVMValueRef val)
 {
 	const char *name = LLVMGetValueName(val);
@@ -951,7 +963,7 @@ static LLVMValueRef value_to_ivalue(struct function *fn, struct symbol *ctype, L
 		LLVMTypeRef dtype = LLVMIntTypeInContext(context, bits_in_pointer);
 		val = LLVMBuildPtrToInt(fn->builder, val, dtype, name);
 	}
-	if (ctype && is_int_type(ctype)) {
+	if (ctype && is_llvm_int_type(ctype)) {
 		val = LLVMBuildIntCast(fn->builder, val, dtype, name);
 	}
 	return val;
@@ -983,7 +995,7 @@ static LLVMValueRef value_to_pvalue(struct function *fn, struct symbol *ctype, L
 
 static LLVMValueRef adjust_type(struct function *fn, struct symbol *ctype, LLVMValueRef val)
 {
-	if (is_int_type(ctype))
+	if (is_llvm_int_type(ctype))
 		return value_to_ivalue(fn, ctype, val);
 	if (is_llvm_ptr_type(ctype))
 		return value_to_pvalue(fn, ctype, val);
@@ -1407,13 +1419,13 @@ static void output_op_ptrcast(struct function *fn, struct instruction *insn)
 	switch (insn->opcode) {
 	case OP_UTPTR:
 	case OP_SEXT:			// FIXME
-		assert(is_int_type(otype));
+		assert(is_llvm_int_type(otype));
 		assert(is_llvm_ptr_type(insn->type));
 		op = LLVMIntToPtr;
 		break;
 	case OP_PTRTU:
 		assert(is_llvm_ptr_type(otype));
-		assert(is_int_type(insn->type));
+		assert(is_llvm_int_type(insn->type));
 		op = LLVMPtrToInt;
 		break;
 	case OP_PTRCAST:
@@ -1440,7 +1452,7 @@ static void output_op_cast(struct function *fn, struct instruction *insn, LLVMOp
 	if (is_llvm_ptr_type(insn->type))	// cast to void* is OP_CAST ...
 		return output_op_ptrcast(fn, insn);
 
-	assert(is_int_type(insn->type));
+	assert(is_llvm_int_type(insn->type));
 
 	src = get_operand(fn, otype, insn->src);
 	pseudo_name(insn->target, target_name);
@@ -1450,7 +1462,7 @@ static void output_op_cast(struct function *fn, struct instruction *insn, LLVMOp
 		op = LLVMPtrToInt;
 	} else if (is_float_type(otype)) {
 		assert(op == LLVMFPToUI || op == LLVMFPToSI);
-	} else if (is_int_type(otype)) {
+	} else if (is_llvm_int_type(otype)) {
 		unsigned int width = otype->bit_size;
 		if (insn->size < width)
 			op = LLVMTrunc;
