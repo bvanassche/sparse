@@ -1392,6 +1392,9 @@ static void output_bb(struct function *fn, struct basic_block *bb)
 		output_insn(fn, insn);
 	}
 	END_FOR_EACH_PTR(insn);
+
+	if (!LLVMGetBasicBlockTerminator(bb->priv))
+		LLVMBuildUnreachable(fn->builder);
 }
 
 #define MAX_ARGS	64
