@@ -2441,7 +2441,10 @@ static struct symbol *evaluate_preop(struct expression *expr)
 	return ctype;
 }
 
-static struct symbol *find_identifier(struct ident *ident, struct symbol_list *_list, int *offset)
+static struct symbol *find_identifier_rec(struct ident *ident,
+					  struct symbol_list *_list,
+					  int *offset,
+					  const struct sym_visit_frame *active)
 {
 	struct ptr_list *head = (struct ptr_list *)_list;
 	struct ptr_list *list = head;
@@ -2459,12 +2462,20 @@ static struct symbol *find_identifier(struct ident *ident, struct symbol_list *_
 				return sym;
 			} else {
 				struct symbol *ctype = sym->ctype.base_type;
+				struct sym_visit_frame frame;
 				struct symbol *sub;
 				if (!ctype)
 					continue;
 				if (ctype->type != SYM_UNION && ctype->type != SYM_STRUCT)
 					continue;
-				sub = find_identifier(ident, ctype->symbol_list, offset);
+				/* Skip cyclic anonymous members. */
+				if (sym_visit_active(active, ctype))
+					continue;
+				frame.sym = ctype;
+				frame.prev = active;
+				sub = find_identifier_rec(ident,
+							  ctype->symbol_list,
+							  offset, &frame);
 				if (!sub)
 					continue;
 				*offset += sym->offset;
@@ -2473,6 +2484,12 @@ static struct symbol *find_identifier(struct ident *ident, struct symbol_list *_
 		}
 	} while ((list = list->next) != head);
 	return NULL;
+}
+
+static struct symbol *find_identifier(struct ident *ident,
+				      struct symbol_list *_list, int *offset)
+{
+	return find_identifier_rec(ident, _list, offset, NULL);
 }
 
 static struct expression *evaluate_offset(struct expression *expr, unsigned long offset)
