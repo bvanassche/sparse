@@ -45,7 +45,31 @@ static LLVMTypeRef func_return_type(struct symbol *sym)
 {
 	if (sym->type == SYM_NODE)
 		sym = sym->ctype.base_type;
+	if (!sym->ctype.base_type)
+		return LLVMVoidTypeInContext(context);
 	return symbol_type(sym->ctype.base_type);
+}
+
+static bool is_polymorphic_fn(struct symbol *sym)
+{
+	struct symbol *arg;
+
+	if (!sym)
+		return false;
+	if (sym->type == SYM_NODE)
+		sym = sym->ctype.base_type;
+	if (sym && sym->type == SYM_PTR)
+		sym = sym->ctype.base_type;
+	if (!sym || sym->type != SYM_FN)
+		return false;
+	if (!sym->ctype.base_type)
+		return true;
+	FOR_EACH_PTR(sym->arguments, arg) {
+		struct symbol *arg_sym = arg->ctype.base_type;
+		if (!arg_sym || arg_sym == &incomplete_ctype || is_void_type(arg_sym))
+			return true;
+	} END_FOR_EACH_PTR(arg);
+	return false;
 }
 
 #if LLVM_VERSION_MAJOR > 14
@@ -64,11 +88,16 @@ static LLVMTypeRef func_full_type(struct symbol *type)
 static LLVMTypeRef sym_func_type(struct symbol *sym)
 {
 	int n_arg = symbol_list_size(sym->arguments);
-	LLVMTypeRef *arg_type = calloc(n_arg, sizeof(LLVMTypeRef));
+	LLVMTypeRef *arg_type;
 	LLVMTypeRef ret_type = func_return_type(sym);
 	LLVMTypeRef fn_type;
 	struct symbol *arg;
 	int idx = 0;
+
+	if (is_polymorphic_fn(sym))
+		return LLVMFunctionType(ret_type, NULL, 0, 1);
+
+	arg_type = calloc(n_arg, sizeof(LLVMTypeRef));
 
 	FOR_EACH_PTR(sym->arguments, arg) {
 		struct symbol *arg_sym = arg->ctype.base_type;
@@ -933,16 +962,6 @@ static LLVMValueRef pseudo_to_value(struct function *fn, struct symbol *ctype, p
 	return result;
 }
 
-static LLVMValueRef pseudo_to_rvalue(struct function *fn, struct symbol *ctype, pseudo_t pseudo)
-{
-	LLVMValueRef val = pseudo_to_value(fn, ctype, pseudo);
-	LLVMTypeRef dtype = symbol_type(ctype);
-	char name[MAX_PSEUDO_NAME];
-
-	pseudo_name(pseudo, name);
-	return LLVMBuildBitCast(fn->builder, val, dtype, name);
-}
-
 static inline bool is_llvm_int_type(struct symbol *type)
 {
 	if (!type)
@@ -1000,6 +1019,20 @@ static LLVMValueRef adjust_type(struct function *fn, struct symbol *ctype, LLVMV
 	if (is_llvm_ptr_type(ctype))
 		return value_to_pvalue(fn, ctype, val);
 	return val;
+}
+
+static LLVMValueRef pseudo_to_rvalue(struct function *fn, struct symbol *ctype, pseudo_t pseudo)
+{
+	LLVMValueRef val = pseudo_to_value(fn, ctype, pseudo);
+	LLVMTypeRef dtype = symbol_type(ctype);
+	char name[MAX_PSEUDO_NAME];
+
+	if (LLVMTypeOf(val) == dtype)
+		return val;
+	if (is_llvm_int_type(ctype) || is_llvm_ptr_type(ctype))
+		return adjust_type(fn, ctype, val);
+	pseudo_name(pseudo, name);
+	return LLVMBuildBitCast(fn->builder, val, dtype, name);
 }
 
 /*
@@ -1357,8 +1390,11 @@ static void output_op_switch(struct function *fn, struct instruction *insn)
 static void output_op_call(struct function *fn, struct instruction *insn)
 {
 	LLVMValueRef target, func;
+	LLVMTypeRef *arg_types = NULL;
+	LLVMTypeRef call_type = NULL;
 	struct symbol *fntype;
 	struct symbol *ctype;
+	bool poly;
 	int n_arg = 0, i;
 	struct pseudo *arg;
 	LLVMValueRef *args;
@@ -1368,25 +1404,65 @@ static void output_op_call(struct function *fn, struct instruction *insn)
 	args = calloc(n_arg, sizeof(LLVMValueRef));
 
 	PREPARE_PTR_LIST(insn->fntypes, ctype);
-	if (insn->func->type == PSEUDO_REG || insn->func->type == PSEUDO_PHI)
-		func = get_operand(fn, ctype, insn->func);
-	else
-		func = pseudo_to_value(fn, ctype, insn->func);
-	i = 0;
 	fntype = ctype;			// first symbol in the list is the function 'true' type
+	poly = is_polymorphic_fn(fntype);
+	if (poly)
+		arg_types = calloc(n_arg, sizeof(LLVMTypeRef));
+
+	i = 0;
 	FOR_EACH_PTR(insn->arguments, arg) {
 		NEXT_PTR_LIST(ctype);	// the remaining ones are the arguments' type
-		args[i++] = pseudo_to_rvalue(fn, ctype, arg);
+		args[i] = pseudo_to_rvalue(fn, ctype, arg);
+		if (poly)
+			arg_types[i] = LLVMTypeOf(args[i]);
+		i++;
 	} END_FOR_EACH_PTR(arg);
 	FINISH_PTR_LIST(ctype);
 
+	if (poly) {
+		LLVMTypeRef ret_type = insn->type ? symbol_type(insn->type)
+						  : LLVMVoidTypeInContext(context);
+		call_type = LLVMFunctionType(ret_type, arg_types, n_arg, 0);
+		if (insn->func->type == PSEUDO_SYM) {
+			const char *fname = show_ident(insn->func->sym->ident);
+			func = LLVMGetNamedFunction(fn->module, fname);
+			if (!func)
+				func = LLVMAddFunction(fn->module, fname, call_type);
+#if LLVM_VERSION_MAJOR <= 14
+			{
+				LLVMTypeRef fptr_type = LLVMPointerType(call_type, 0);
+				if (LLVMTypeOf(func) != fptr_type)
+					func = LLVMBuildBitCast(fn->builder, func, fptr_type, "");
+			}
+#endif
+		} else if (insn->func->type == PSEUDO_REG || insn->func->type == PSEUDO_PHI) {
+			func = get_operand(fn, fntype, insn->func);
+		} else {
+			func = pseudo_to_value(fn, fntype, insn->func);
+		}
+	} else {
+		if (insn->func->type == PSEUDO_REG || insn->func->type == PSEUDO_PHI)
+			func = get_operand(fn, fntype, insn->func);
+		else
+			func = pseudo_to_value(fn, fntype, insn->func);
+#if LLVM_VERSION_MAJOR > 14
+		call_type = func_full_type(fntype);
+#endif
+	}
+
 	pseudo_name(insn->target, name);
 #if LLVM_VERSION_MAJOR > 14
-	target = LLVMBuildCall2(fn->builder, func_full_type(fntype), func, args, n_arg, name);
+	if (LLVMGetTypeKind(LLVMGetReturnType(call_type)) == LLVMVoidTypeKind)
+		name[0] = '\0';
+	target = LLVMBuildCall2(fn->builder, call_type, func, args, n_arg, name);
 #else
-	(void) fntype;
+	if (LLVMGetTypeKind(LLVMGetReturnType(
+		LLVMGetElementType(LLVMTypeOf(func)))) == LLVMVoidTypeKind)
+		name[0] = '\0';
+	(void)call_type;
 	target = LLVMBuildCall(fn->builder, func, args, n_arg, name);
 #endif
+	free(arg_types);
 	free(args);
 
 	insn->target->priv = target;
