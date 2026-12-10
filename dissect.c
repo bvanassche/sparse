@@ -22,6 +22,7 @@
  * THE SOFTWARE.
  */
 
+#include <string.h>
 #include "dissect.h"
 
 #define	U_VOID	 0x00
@@ -130,10 +131,14 @@ static struct symbol *report_member(usage_t mode, struct position *pos,
 	return ret;
 }
 
+static void flush_pending_su(struct symbol *su);
+
 static void report_implicit(usage_t mode, struct position *pos, struct symbol *type)
 {
 	if (type->type != SYM_STRUCT && type->type != SYM_UNION)
 		return;
+
+	flush_pending_su(type);
 
 	if (type->ident != NULL)
 		reporter->r_member(mode, pos, type, NULL);
@@ -199,60 +204,342 @@ static void report_memdef(struct symbol *sym, struct symbol *mem)
 		reporter->r_memdef(sym, mem);
 }
 
+static bool dissect_reaches_cycle_rec(struct symbol *sym,
+				      struct symbol *target, int depth)
+{
+	while (sym) {
+		if (sym == target || sym->typeof_resolving)
+			return true;
+		if (depth++ > 256)
+			return false;
+		switch (sym->type) {
+		case SYM_NODE:
+		case SYM_BITFIELD:
+		case SYM_RESTRICT:
+		case SYM_FOULED:
+		case SYM_PTR:
+		case SYM_ARRAY:
+		case SYM_TYPEOF:
+		case SYM_TYPEOF_UNQUAL:
+			sym = sym->ctype.base_type;
+			continue;
+		case SYM_FN: {
+			struct symbol *arg;
+
+			FOR_EACH_PTR(sym->arguments, arg) {
+				if (dissect_reaches_cycle_rec(arg, target, depth + 1))
+					return true;
+			} END_FOR_EACH_PTR(arg);
+			sym = sym->ctype.base_type;
+			continue;
+		}
+		default:
+			return false;
+		}
+	}
+	return false;
+}
+
+static bool dissect_reaches_cycle(struct symbol *sym,
+				  struct symbol *target, int depth)
+{
+	return dissect_reaches_cycle_rec(sym, target, depth);
+}
+
+static void active_push(struct symbol ***active, struct symbol **stack_buf,
+			int *nactive, int *cap, struct symbol *sym)
+{
+	if (*nactive >= *cap) {
+		int new_cap = *cap * 2;
+		struct symbol **buf;
+
+		if (*active == stack_buf) {
+			buf = malloc(new_cap * sizeof(*buf));
+			if (!buf)
+				die("out of memory");
+			memcpy(buf, stack_buf, *nactive * sizeof(*buf));
+		} else {
+			buf = realloc(*active, new_cap * sizeof(*buf));
+			if (!buf)
+				die("out of memory");
+		}
+		*active = buf;
+		*cap = new_cap;
+	}
+	(*active)[(*nactive)++] = sym;
+}
+
+/*
+ * Number of examine_sym_node() invocations that are still resolving the
+ * type chain of their node. Struct and union members are only examined
+ * when no such resolution is in progress: a member may legitimately refer
+ * back to a type that is being resolved, e.g. a pointer typedef or a
+ * typeof() of an object whose type is a pointer to the struct.
+ */
+static int dissect_resolving;
+
+struct dissect_pending_su {
+	struct dissect_pending_su *next;
+	struct symbol *base, *parent, *ctx;
+	unsigned int saved_examined : 1;
+	unsigned int saved_needs_reexam : 1;
+};
+
+static struct dissect_pending_su *dissect_pending, **dissect_pending_tail =
+	&dissect_pending;
+
+static void examine_sym_node(struct symbol *node, struct symbol *parent);
+
+static void examine_su_members(struct symbol *base, struct symbol *parent,
+			       unsigned int saved_examined,
+			       unsigned int saved_needs_reexam)
+{
+	struct symbol *dctx = dissect_ctx;
+
+	if (toplevel(base->scope))
+		dissect_ctx = NULL;
+
+	if (base->ident)
+		parent = base;
+	DO_LIST(base->symbol_list, mem,
+		mem->kind = 'm');
+	DO_LIST(base->symbol_list, mem,
+		examine_sym_node(mem, parent));
+	base->examined = saved_examined;
+	base->needs_reexam = saved_needs_reexam;
+	DO_LIST(base->symbol_list, mem,
+		report_memdef(parent, mem));
+	dissect_ctx = dctx;
+}
+
+static void defer_su_members(struct symbol *base, struct symbol *parent)
+{
+	struct dissect_pending_su *p = malloc(sizeof(*p));
+
+	if (!p)
+		die("out of memory");
+	p->next = NULL;
+	p->base = base;
+	p->parent = parent;
+	p->ctx = dissect_ctx;
+	p->saved_examined = base->examined;
+	p->saved_needs_reexam = base->needs_reexam;
+	/*
+	 * Prevent show_typename() -> examine_pointer_target() ->
+	 * examine_struct_union_type() from resolving SYM_TYPEOF members in
+	 * place before dissect visits them.
+	 */
+	base->examined = 1;
+	base->needs_reexam = 0;
+	*dissect_pending_tail = p;
+	dissect_pending_tail = &p->next;
+}
+
+static void run_pending_su(struct dissect_pending_su *p)
+{
+	struct symbol *dctx = dissect_ctx;
+
+	dissect_ctx = p->ctx;
+	examine_su_members(p->base, p->parent,
+			   p->saved_examined, p->saved_needs_reexam);
+	dissect_ctx = dctx;
+	free(p);
+}
+
+static void flush_pending_su(struct symbol *su)
+{
+	struct dissect_pending_su **pp, *p;
+
+	if (!su || (su->type != SYM_STRUCT && su->type != SYM_UNION))
+		return;
+	for (pp = &dissect_pending; (p = *pp) != NULL; pp = &p->next) {
+		if (p->base == su) {
+			*pp = p->next;
+			if (!p->next)
+				dissect_pending_tail = pp;
+			run_pending_su(p);
+			return;
+		}
+	}
+}
+
+static void examine_pending_su_members(void)
+{
+	static int draining;
+	struct dissect_pending_su *p;
+
+	if (draining)
+		return;
+	draining = 1;
+	while ((p = dissect_pending) != NULL) {
+		dissect_pending = p->next;
+		if (!dissect_pending)
+			dissect_pending_tail = &dissect_pending;
+		run_pending_su(p);
+	}
+	draining = 0;
+}
+
 static void examine_sym_node(struct symbol *node, struct symbol *parent)
 {
 	struct ident *name = node->ident;
-	struct symbol *base, *dctx;
+	struct symbol *base;
+	struct symbol *stack_active[64];
+	struct symbol **active = stack_active;
+	int nactive = 0, cap = 64, i, resolving = 1;
 
 	if (node->visited)
 		return;
 	node->visited = 1;
-	node->kind = 'v';
+	if (node->type != SYM_STRUCT && node->type != SYM_UNION &&
+	    node->kind != 'm')
+		node->kind = 'v';
+	dissect_resolving++;
+	if (node->type != SYM_STRUCT && node->type != SYM_UNION &&
+	    !node->typeof_resolving) {
+		node->typeof_resolving = 1;
+		active_push(&active, stack_active, &nactive, &cap, node);
+	}
 
 	while ((base = node->ctype.base_type) != NULL)
 		switch (base->type) {
 		case SYM_TYPEOF:
-		case SYM_TYPEOF_UNQUAL:
-			node->ctype.base_type =
-				do_expression(U_VOID, base->initializer);
+		case SYM_TYPEOF_UNQUAL: {
+			struct symbol *res;
+
+			if (base->typeof_resolving) {
+				node->ctype.base_type = &bad_ctype;
+				break;
+			}
+			base->typeof_resolving = 1;
+			node->ctype.base_type = &bad_ctype;
+			res = base->initializer ?
+				do_expression(U_VOID, base->initializer) :
+				base->ctype.base_type;
+			if (base->typeof_mode && res) {
+				struct symbol *orig_res = res;
+				struct symbol *mtype;
+
+				while (res && res->type == SYM_NODE)
+					res = res->ctype.base_type;
+				if (res && (res->type == SYM_TYPEOF ||
+					    res->type == SYM_TYPEOF_UNQUAL)) {
+					struct symbol tmp = { .type = SYM_NODE };
+
+					tmp.ctype.base_type = res;
+					examine_sym_node(&tmp, parent);
+					res = tmp.ctype.base_type;
+				} else {
+					res = orig_res;
+				}
+				if (res) {
+					mtype = base->typeof_mode->to_mode(res);
+					if (mtype)
+						res = mtype;
+				}
+			}
+			if (dissect_reaches_cycle(res, node, 0))
+				res = &bad_ctype;
+			base->typeof_resolving = 0;
+			node->ctype.base_type = res;
+			break;
+		}
+
+		case SYM_NODE:
+			if (base->typeof_resolving)
+				node->ctype.base_type = &bad_ctype;
+			else
+				node->ctype.base_type = base->ctype.base_type;
+			break;
+
+		case SYM_BITFIELD:
+		case SYM_RESTRICT:
+			if (base->typeof_resolving) {
+				node->ctype.base_type = &bad_ctype;
+				break;
+			}
+			base->typeof_resolving = 1;
+			active_push(&active, stack_active, &nactive, &cap, base);
+			node = base;
 			break;
 
 		case SYM_ARRAY:
-			do_expression(U_R_VAL, base->array_size);
 		case SYM_PTR:
+			if (base->typeof_resolving) {
+				node->ctype.base_type = &bad_ctype;
+				break;
+			}
+			if (base->type == SYM_ARRAY)
+				do_expression(U_R_VAL, base->array_size);
+			base->typeof_resolving = 1;
+			active_push(&active, stack_active, &nactive, &cap, base);
 			node = base;
 			break;
 
 		case SYM_FN:
-			node->kind = 'f';
+			if (node->kind != 'm')
+				node->kind = 'f';
+			if (base->typeof_resolving) {
+				node->ctype.base_type = &bad_ctype;
+				break;
+			}
+			base->typeof_resolving = 1;
+			active_push(&active, stack_active, &nactive, &cap, base);
 			node = base;
 			break;
 
 		case SYM_STRUCT: case SYM_UNION: //case SYM_ENUM:
+			if (!base->symbol_list)
+				goto out;
 			if (base->inspected)
-				return;
+				goto out;
 			base->inspected = 1;
 			base->kind = 's';
 
-			if (!base->symbol_list)
-				return;
+			/*
+			 * The type chain of this node has been resolved; the
+			 * members may refer back to it.
+			 */
+			for (i = 0; i < nactive; i++)
+				active[i]->typeof_resolving = 0;
+			nactive = 0;
+			dissect_resolving--;
+			resolving = 0;
+			{
+				struct symbol *dctx = dissect_ctx;
 
-			dctx = dissect_ctx;
-			if (toplevel(base->scope))
-				dissect_ctx = NULL;
+				if (toplevel(base->scope))
+					dissect_ctx = NULL;
+				if (base->ident || deanon(base, name, parent))
+					reporter->r_symdef(base);
+				dissect_ctx = dctx;
+			}
+			if (dissect_resolving) {
+				defer_su_members(base, parent);
+			} else {
+				unsigned int saved_examined = base->examined;
+				unsigned int saved_needs_reexam =
+					base->needs_reexam;
 
-			if (base->ident || deanon(base, name, parent))
-				reporter->r_symdef(base);
-
-			if (base->ident)
-				parent = base;
-			DO_LIST(base->symbol_list, mem,
-				examine_sym_node(mem, parent);
-				report_memdef(parent, mem));
-			dissect_ctx = dctx;
+				base->examined = 1;
+				base->needs_reexam = 0;
+				examine_su_members(base, parent,
+						   saved_examined,
+						   saved_needs_reexam);
+			}
+			goto out;
 		default:
-			return;
+			goto out;
 		}
+out:
+	for (i = 0; i < nactive; i++)
+		active[i]->typeof_resolving = 0;
+	if (active != stack_active)
+		free(active);
+	if (resolving)
+		dissect_resolving--;
+	if (!dissect_resolving)
+		examine_pending_su_members();
 }
 
 static struct symbol *base_type(struct symbol *sym)
@@ -272,12 +559,17 @@ static struct symbol *__lookup_member(struct symbol *type, struct ident *name, i
 	struct symbol *node;
 	int addr = 0;
 
+	if (!type)
+		return NULL;
+	flush_pending_su(type);
 	FOR_EACH_PTR(type->symbol_list, node)
 		if (!name) {
 			if (addr == *p_addr)
 				return node;
 		}
 		else if (node->ident == NULL) {
+			if (!node->visited)
+				examine_sym_node(node, type->ident ? type : NULL);
 			node = __lookup_member(node->ctype.base_type, name, NULL);
 			if (node)
 				goto found;
@@ -310,6 +602,9 @@ static struct symbol *lookup_member(struct symbol *type, struct ident *name, int
 
 		mem = &bad_member;
 		mem->ident = name;
+	} else if (!mem->visited) {
+		mem->kind = 'm';
+		examine_sym_node(mem, type->ident ? type : NULL);
 	}
 
 	return mem;
@@ -684,6 +979,7 @@ static void do_file(char *file)
 	DO_LIST(file_scope->symbols, sym,
 		if (input_streams[sym->pos.stream].fd != -1 && valid_namespace(sym->namespace)) {
 			if (is_typedef(sym)) {
+				examine_sym_node(sym, NULL);
 				sym->kind = 't';
 				reporter->r_symdef(sym);
 				continue;
