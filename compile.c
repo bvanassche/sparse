@@ -63,6 +63,7 @@ int main(int argc, char **argv)
 		emit_unit_end();
 		return 0;
 	}
+	set_multi_unit(ptr_list_size((struct ptr_list *)filelist) > 1);
 	FOR_EACH_PTR(filelist, file) {
 		struct symbol_list *list;
 		const char *basename = strrchr(file, '/');

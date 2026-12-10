@@ -23,9 +23,9 @@ void set_p_mt2(struct tu2_s *q)
  * check-command: compile -m32 -Wno-decl ./backend/compile-i386-multi-tu-static-tu1.inc $file
  *
  * check-output-ignore
- * check-output-contains: ^p_mt:
- * check-output-contains: \\.long[[:space:]]*g_mt$
- * check-output-contains: movl[[:space:]]*%eax, p_mt
- * check-output-excludes: ^p_mt2:
+ * check-output-contains: ^p_mt\\.2:
+ * check-output-contains: \\.long[[:space:]]*g_mt\\.2$
+ * check-output-contains: movl[[:space:]]*%eax, p_mt\\.2
+ * check-output-excludes: ^p_mt2
  * check-output-excludes: \\.long[[:space:]]*g_mt2$
  */

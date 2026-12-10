@@ -208,6 +208,8 @@ static struct function *current_func = NULL;
 static struct symbol_list *unit_syms = NULL;
 static struct textbuf *unit_post_text = NULL;
 static const char *current_section;
+static bool multi_unit;
+static int unit_nr;
 
 static void emit_comment(const char * fmt, ...) FORMAT_ATTR(1);
 static void emit_move(struct storage *src, struct storage *dest,
@@ -657,6 +659,49 @@ static bool has_earlier_tentative_def(struct symbol *sym)
 		return true;
 	}
 	return false;
+}
+
+static bool has_internal_linkage(struct symbol *sym)
+{
+	const unsigned long mods = MOD_STATIC | MOD_TOPLEVEL;
+	struct symbol *p;
+
+	for (p = sym; p; p = next_unit_same_symbol(p)) {
+		if ((p->ctype.modifiers & mods) == mods)
+			return true;
+	}
+	return false;
+}
+
+/* Whether @sym has been declared in the -include preamble. */
+static bool declared_in_preamble(struct symbol *sym)
+{
+	struct symbol *s;
+
+	for (s = sym->ident->symbols; s; s = s->next_id) {
+		if (s->namespace == NS_SYMBOL &&
+		    (s->ctype.modifiers & MOD_TOPLEVEL) && in_preamble(s))
+			return true;
+	}
+	return false;
+}
+
+/*
+ * The output of all translation units of a compile invocation is written
+ * to a single assembler file. When compiling multiple translation units,
+ * append the number of the translation unit to the assembler name of the
+ * objects and functions with internal linkage so they cannot clash with
+ * static or external symbols of other translation units. Symbols declared
+ * in the -include preamble are only emitted once and hence keep their name.
+ */
+static const char *sym_asm_name(struct symbol *sym)
+{
+	const char *name = show_ident(sym->ident);
+
+	if (!multi_unit || !unit_nr || !sym->ident ||
+	    !has_internal_linkage(sym) || declared_in_preamble(sym))
+		return xstrdup(name);
+	return xasprintf("%s.%d", name, unit_nr);
 }
 
 static bool is_scalar_init_cast_type(struct symbol *ctype)
@@ -1329,7 +1374,7 @@ static const char *stor_op_name(struct storage *s)
 			snprintf(lbl, sizeof(lbl), ".L%d", s->sym_label);
 			sname = lbl;
 		} else {
-			sname = show_ident(s->sym->ident);
+			sname = sym_asm_name(s->sym);
 		}
 		if (s->byte_offset)
 			snprintf(name, sizeof(name), "%s%s+%d",
@@ -1587,8 +1632,14 @@ static void emit_labelsym (struct symbol *sym, const char *comment)
 	push_text_atom(f, s);
 }
 
+void set_multi_unit(bool multi)
+{
+	multi_unit = multi;
+}
+
 void emit_unit_begin(const char *basename)
 {
+	unit_nr++;
 	printf("\t.file\t\"%s\"\n", basename);
 }
 
@@ -1804,7 +1855,7 @@ static void emit_func_pre(struct symbol *sym)
 /* function epilogue */
 static void emit_func_post(struct symbol *sym)
 {
-	const char *name = show_ident(sym->ident);
+	const char *name = sym_asm_name(sym);
 	struct function *f = current_func;
 	int stack_size = f->stack_size;
 
@@ -1852,7 +1903,6 @@ static void emit_func_post(struct symbol *sym)
 	emit_atom_list(f);
 
 	/* function footer */
-	name = show_ident(sym->ident);
 	printf("\t.size\t%s, .-%s\n", name, name);
 
 	func_cleanup(f);
@@ -1907,22 +1957,19 @@ static void emit_rodata_string_to(int label, struct string *str,
 	emit_data_str(to_post, "\n");
 }
 
-static const char *addr_target_label(struct symbol *target,
-				     char *buf, size_t bufsz)
+static const char *addr_target_label(struct symbol *target)
 {
 	struct symbol_private *tpriv = target->aux;
 
-	if (tpriv && tpriv->addr && tpriv->addr->sym_label) {
-		snprintf(buf, bufsz, ".L%d", tpriv->addr->sym_label);
-		return buf;
-	}
-	return show_ident(target->ident);
+	if (tpriv && tpriv->addr && tpriv->addr->sym_label)
+		return xasprintf(".L%d", tpriv->addr->sym_label);
+	return sym_asm_name(target);
 }
 
 static void emit_addr_reloc(bool to_post, struct symbol *target, long long off)
 {
-	char tbuf[32], obuf[32];
-	const char *tname = addr_target_label(target, tbuf, sizeof(tbuf));
+	char obuf[32];
+	const char *tname = addr_target_label(target);
 
 	emit_data_str(to_post, "\t.long\t");
 	emit_data_str(to_post, tname);
@@ -2104,26 +2151,10 @@ static int emit_local_static_scalar(struct symbol *sym)
 	textbuf_push(&unit_post_text, buf);
 
 	if (is_addr) {
-		char tbuf[32];
-		const char *tname;
-		struct symbol_private *tpriv = target->aux;
-
-		if (tpriv && tpriv->addr && tpriv->addr->sym_label) {
-			snprintf(tbuf, sizeof(tbuf), ".L%d",
-				 tpriv->addr->sym_label);
-			tname = tbuf;
-		} else {
-			tname = show_ident(target->ident);
-		}
-		textbuf_push(&unit_post_text, "\t.long\t");
-		textbuf_push(&unit_post_text, tname);
-		if (addr_off > 0)
-			snprintf(buf, sizeof(buf), "+%lld\n", addr_off);
-		else if (addr_off < 0)
-			snprintf(buf, sizeof(buf), "%lld\n", addr_off);
-		else
-			snprintf(buf, sizeof(buf), "\n");
-	} else if (ll == 0 && v_hi == 0) {
+		emit_addr_reloc(true, target, addr_off);
+		return 1;
+	}
+	if (ll == 0 && v_hi == 0) {
 		snprintf(buf, sizeof(buf), "\t.zero\t%u\n", byte_size);
 	} else if (sym->bit_size == 96) {
 		snprintf(buf, sizeof(buf), "\t.quad\t%lld\n\t.long\t%d\n",
@@ -2674,7 +2705,7 @@ static void emit_array(struct symbol *sym)
 {
 	assert(sym->ctype.base_type != NULL);
 	stor_sym_init(sym);
-	emit_array_data(sym, false, xstrdup(show_ident(sym->ident)));
+	emit_array_data(sym, false, sym_asm_name(sym));
 }
 
 void emit_one_symbol(struct symbol *sym)
@@ -2948,7 +2979,7 @@ static void emit_scalar_noinit(struct symbol *sym)
 	unsigned int byte_size = best_bit_size > 0 ?
 				 bits_to_bytes(best_bit_size) : 0;
 
-	emit_global_noinit(show_ident(sym->ident), sym->ctype.modifiers,
+	emit_global_noinit(sym_asm_name(sym), sym->ctype.modifiers,
 			   best_align, byte_size);
 	stor_sym_init(sym);
 }
@@ -2971,7 +3002,7 @@ static void emit_array_noinit(struct symbol *sym)
 			    bits_to_bytes(elem->bit_size) : 0;
 	}
 
-	emit_global_noinit(show_ident(sym->ident),
+	emit_global_noinit(sym_asm_name(sym),
 			   sym->ctype.modifiers, best_align, byte_size);
 	stor_sym_init(sym);
 }
@@ -5549,37 +5580,24 @@ static void x86_symbol(struct symbol *sym)
 			long long off;
 
 			if (resolve_scalar_init_expr(sym->initializer)) {
-				emit_object_pre(show_ident(sym->ident),
+				emit_object_pre(sym_asm_name(sym),
 						sym->ctype.modifiers,
-					        sym->ctype.alignment,
+						sym->ctype.alignment,
 						sym->bit_size / 8);
 				emit_scalar(sym->initializer, sym->bit_size, sym);
 				stor_sym_init(sym);
 			} else if (is_sym_addr_init_type(sym) &&
 				   resolve_global_sym_addr_sym(sym, sym->initializer,
 							       &target, &off)) {
-				char tbuf[32];
-				const char *tname;
-
-				if (is_rodata_string_sym(target)) {
-					int lbl = emit_unit_rodata_string(target);
-					snprintf(tbuf, sizeof(tbuf), ".L%d", lbl);
-					tname = tbuf;
-				} else if (is_static_compound_literal(target)) {
+				if (is_rodata_string_sym(target))
+					emit_unit_rodata_string(target);
+				else if (is_static_compound_literal(target))
 					emit_static_compound_literal(target);
-					tname = addr_target_label(target, tbuf,
-								  sizeof(tbuf));
-				} else {
-					tname = show_ident(target->ident);
-				}
-				emit_object_pre(show_ident(sym->ident),
+				emit_object_pre(sym_asm_name(sym),
 						sym->ctype.modifiers,
-					        sym->ctype.alignment,
+						sym->ctype.alignment,
 						sym->bit_size / 8);
-				if (off)
-					printf("\t.long\t%s%+lld\n", tname, off);
-				else
-					printf("\t.long\t%s\n", tname);
+				emit_addr_reloc(false, target, off);
 				stor_sym_init(sym);
 			} else {
 				warn_compound_literal_init(sym->initializer);
