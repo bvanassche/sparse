@@ -391,6 +391,9 @@ static struct storage *get_reg_value(struct storage *value, struct regclass *cla
 	struct reg_info *info;
 	struct storage *reg;
 
+	if (!value)
+		return get_reg(class);
+
 	/* Do we already have it somewhere */
 	info = value->reg;
 	if (info && info->contains == value && !register_busy(info->own_regno) &&
@@ -811,6 +814,9 @@ static void stor_sym_init(struct symbol *sym)
 static const char *stor_op_name(struct storage *s)
 {
 	static char name[256];
+
+	if (!s)
+		return "";
 
 	switch (s->type) {
 	case STOR_PSEUDO:
@@ -1533,6 +1539,8 @@ static void emit_initializer(struct symbol *sym,
 	if (distance > 0)
 		printf("\t.zero\t%d\n", (sym->bit_size / 8) * distance);
 
+	if (!expr)
+		return;
 	if (expr->type == EXPR_VALUE) {
 		struct symbol *base_type = sym->ctype.base_type;
 		long long nr;
@@ -1722,6 +1730,9 @@ static void emit_copy(struct storage *dest, struct storage *src,
 
 	/* FIXME: Bitfield copy! */
 
+	if (!dest || !src)
+		return;
+
 	if (ctype && ctype->bit_size > 0)
 		bit_size = ctype->bit_size;
 	else if (src->type == STOR_PSEUDO && src->size)
@@ -1797,8 +1808,12 @@ static void emit_move(struct storage *src, struct storage *dest,
 {
 	unsigned int bits;
 	unsigned int is_signed;
-	unsigned int is_dest = (src->type == STOR_REG);
+	unsigned int is_dest;
 	const char *opname;
+
+	if (!src || !dest)
+		return;
+	is_dest = (src->type == STOR_REG);
 
 	if (ctype) {
 		bits = ctype->bit_size;
@@ -1874,6 +1889,9 @@ static struct storage *emit_compare(struct expression *expr)
 	struct storage *reg1, *reg2;
 	struct storage *new, *val;
 	const char *opname = NULL;
+
+	if (!left || !right)
+		return NULL;
 	unsigned int right_bits = expr->right->ctype->bit_size;
 
 	switch(expr->op) {
@@ -1976,6 +1994,9 @@ static struct storage *emit_binop(struct expression *expr)
 	char opstr[16];
 	int is_signed;
 
+	if (!left || !right)
+		return NULL;
+
 	/* Divides have special register constraints */
 	if ((expr->op == '/') || (expr->op == '%'))
 		return emit_divide(expr, left, right);
@@ -2069,6 +2090,8 @@ static int emit_conditional_test(struct storage *val)
 
 	/* load result into EAX */
 	emit_comment("begin if/conditional");
+	if (!val)
+		val = new_val(0);
 	reg = get_reg_value(val, &regclass_32);
 
 	/* compare result with zero */
@@ -2130,9 +2153,15 @@ static void emit_if_conditional(struct statement *stmt)
 
 static struct storage *emit_inc_dec(struct expression *expr, int postop)
 {
-	struct storage *addr = x86_address_gen(expr->unop);
+	struct storage *addr;
 	struct storage *retval;
 	char opname[16];
+
+	if (!expr->ctype || expr->ctype == &bad_ctype)
+		return NULL;
+	addr = x86_address_gen(expr->unop);
+	if (!addr)
+		return NULL;
 
 	strcpy(opname, opbits(expr->op == SPECIAL_INCREMENT ? "inc" : "dec",
 			      expr->ctype->bit_size));
@@ -2164,8 +2193,8 @@ static struct storage *emit_return_stmt(struct statement *stmt)
 
 	if (expr && expr->ctype) {
 		val = x86_expression(expr);
-		assert(val != NULL);
-		emit_move(val, REG_EAX, expr->ctype, "return");
+		if (val)
+			emit_move(val, REG_EAX, expr->ctype, "return");
 	}
 
 	jmplbl = new_storage(STOR_LABEL);
@@ -2332,12 +2361,16 @@ static struct storage *emit_cast_expr(struct expression *expr)
 	int oldbits, newbits;
 	struct storage *new;
 
+	if (!op || !expr->cast_expression)
+		return op;
 	old_type = expr->cast_expression->ctype;
 	new_type = expr->cast_type;
+	if (!old_type || !new_type)
+		return op;
 
 	oldbits = old_type->bit_size;
 	newbits = new_type->bit_size;
-	if (oldbits >= newbits)
+	if (oldbits <= 0 || oldbits >= newbits)
 		return op;
 
 	emit_move(op, REG_EAX, old_type, "begin cast ..");
@@ -2351,8 +2384,12 @@ static struct storage *emit_cast_expr(struct expression *expr)
 static struct storage *emit_regular_preop(struct expression *expr)
 {
 	struct storage *target = x86_expression(expr->unop);
-	struct storage *val, *new = stack_alloc(4);
+	struct storage *val, *new;
 	const char *opname = NULL;
+
+	if (!target)
+		return NULL;
+	new = stack_alloc(4);
 
 	switch (expr->op) {
 	case '!':
@@ -2752,7 +2789,8 @@ static struct storage *x86_statement(struct statement *stmt)
 	case STMT_GOTO:
 		if (stmt->goto_expression) {
 			struct storage *val = x86_expression(stmt->goto_expression);
-			printf("\tgoto *v%d\n", val->pseudo);
+			if (val)
+				printf("\tgoto *v%d\n", val->pseudo);
 		} else if (stmt->goto_label && stmt->goto_label->ident &&
 			   !strcmp("break", show_ident(stmt->goto_label->ident))) {
 			if (current_func->loop_stack) {
@@ -2796,7 +2834,10 @@ static struct storage *x86_call_expression(struct expression *expr)
 	framesize = 0;
 	FOR_EACH_PTR_REVERSE(expr->args, arg) {
 		struct storage *new = x86_expression(arg);
-		int size = arg->ctype->bit_size;
+		int size = arg->ctype ? arg->ctype->bit_size : 32;
+
+		if (!new)
+			new = new_val(0);
 
 		/*
 		 * FIXME: i386 SysV ABI dictates that values
@@ -2820,7 +2861,8 @@ static struct storage *x86_call_expression(struct expression *expr)
 	if (fn->type == EXPR_PREOP) {
 		if (fn->unop->type == EXPR_SYMBOL) {
 			struct symbol *sym = fn->unop->symbol;
-			if (sym->ctype.base_type->type == SYM_FN)
+			if (sym && sym->ctype.base_type &&
+			    sym->ctype.base_type->type == SYM_FN)
 				direct = sym;
 		}
 	}
@@ -2856,8 +2898,11 @@ static struct storage *x86_address_gen(struct expression *expr)
 	struct storage *new;
 	char s[32];
 
+	if (!expr || expr->type != EXPR_PREOP || expr->op != '*' || !expr->unop)
+		return NULL;
+
 	addr = x86_expression(expr->unop);
-	if (expr->unop->type == EXPR_SYMBOL)
+	if (!addr || expr->unop->type == EXPR_SYMBOL)
 		return addr;
 
 	emit_move(addr, REG_EAX, NULL, "begin deref ..");
@@ -2877,11 +2922,15 @@ static struct storage *x86_assignment(struct expression *expr)
 	struct expression *target = expr->left;
 	struct storage *val, *addr;
 
-	if (!expr->ctype)
+	if (!expr->ctype || expr->ctype == &bad_ctype)
 		return NULL;
 
 	val = x86_expression(expr->right);
+	if (!val)
+		return NULL;
 	addr = x86_address_gen(target);
+	if (!addr)
+		return val;
 
 	switch (val->type) {
 	/* copy, where both operands are memory */
@@ -2915,6 +2964,8 @@ static int x86_initialization(struct symbol *sym, struct expression *expr)
 
 	bits = expr->ctype->bit_size;
 	val = x86_expression(expr);
+	if (!val)
+		return 0;
 	addr = x86_symbol_expr(sym);
 	// FIXME! The "target" expression is for bitfield store information.
 	// Leave it NULL, which works fine.
@@ -3005,6 +3056,9 @@ static int x86_position_expr(struct expression *expr, struct symbol *base)
 {
 	struct storage *new = x86_expression(expr->init_expr);
 	struct symbol *ctype = expr->init_expr->ctype;
+
+	if (!new || !ctype)
+		return 0;
 
 	printf("\tinsert v%d at [%d:%d] of %s\n", new->pseudo,
 		expr->init_offset, ctype->bit_offset,

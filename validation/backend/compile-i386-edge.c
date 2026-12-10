@@ -1,6 +1,7 @@
 /*
- * Exercise switch break outside a loop (and inside a loop) and register reuse
- * when the same operand appears twice in select/binop.
+ * Exercise switch break outside a loop (and inside a loop), register reuse
+ * when the same operand appears twice in select/binop, and unsupported float
+ * expressions/returns without crashing.
  */
 extern void sink(int x);
 
@@ -48,6 +49,17 @@ int select_same(int c, int x)
 	return y + y;
 }
 
+void float_cast(double d)
+{
+	int x = (int)(d + 1.5);
+	sink(x);
+}
+
+double ret_float(void)
+{
+	return 1.5;
+}
+
 /*
  * check-name: compile-i386-edge
  * check-command: compile -m32 -std=gnu23 -Wno-decl $file
@@ -60,4 +72,10 @@ int select_same(int c, int x)
  * check-output-contains: jmp[[:space:]]*\\.L5[[:space:]]*# 'continue'
  * check-output-excludes: jmp[[:space:]]*\\.L4[[:space:]]*# 'break'
  * check-output-contains: ^select_same:
+ * check-output-contains: ^float_cast:
+ * check-output-contains: ^ret_float:
+ * check-error-start
+backend/compile-i386-edge.c:54:27: warning: floating point support is not implemented
+backend/compile-i386-edge.c:60:16: warning: floating point support is not implemented
+ * check-error-end
  */
