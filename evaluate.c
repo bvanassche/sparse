@@ -3140,6 +3140,7 @@ static void handle_list_initializer(struct expression *expr,
 {
 	struct symbol *struct_sym = ctype->type == SYM_NODE ? ctype->ctype.base_type : ctype;
 	struct expression *e, *last = NULL, *top = NULL, *next;
+	struct symbol_list *descended = NULL;
 	int jumped = 0;	// has the last designator multiple levels?
 
 	if (expr->zero_init)
@@ -3150,6 +3151,7 @@ static void handle_list_initializer(struct expression *expr,
 		struct symbol *type;
 		int lclass;
 
+		free_ptr_list(&descended);
 		if (e->type != EXPR_INDEX && e->type != EXPR_IDENTIFIER) {
 			if (!top) {
 				top = e;
@@ -3206,6 +3208,19 @@ found:
 			continue;
 		}
 
+		/*
+		 * Do not descend forever into a struct or union that
+		 * (invalidly) contains itself through its first member.
+		 */
+		if (type == struct_sym ||
+		    lookup_ptr_list_entry((struct ptr_list *)descended, type)) {
+			warning(e->pos, "bogus initializer for self-containing %s",
+				show_typename(type));
+			DELETE_CURRENT_PTR(e);
+			continue;
+		}
+		add_symbol(&descended, type);
+
 		next = first_subobject(type, lclass, v);
 		if (next) {
 			warning(e->pos, "missing braces around initializer");
@@ -3217,6 +3232,7 @@ found:
 		excess(e, lclass & TYPE_PTR ? "array" : "struct or union");
 
 	} END_FOR_EACH_PTR(e);
+	free_ptr_list(&descended);
 
 	convert_designators(last, ctype);
 	expr->ctype = ctype;

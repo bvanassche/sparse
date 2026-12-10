@@ -190,15 +190,26 @@ static void lay_out_struct(struct symbol *sym, struct struct_union_info *info)
 //
 // :note: GCC seems to only propagate the qualifiers.
 // :note: clang doesn't propagate anything at all.
-static void examine_anonymous_member(struct symbol *sym)
+static void examine_anonymous_member_rec(struct symbol *sym,
+					 const struct sym_visit_frame *active)
 {
-	unsigned long mod = sym->ctype.modifiers & MOD_QUALIFIER;
+	unsigned long mod;
+	struct sym_visit_frame frame;
 	struct symbol *sub;
 
+	if (!sym)
+		return;
+	mod = sym->ctype.modifiers & MOD_QUALIFIER;
 	if (sym->type == SYM_NODE)
 		sym = sym->ctype.base_type;
-	if (sym->type != SYM_STRUCT && sym->type != SYM_UNION)
+	if (!sym || (sym->type != SYM_STRUCT && sym->type != SYM_UNION))
 		return;
+
+	if (sym_visit_active(active, sym))
+		return;
+
+	frame.sym = sym;
+	frame.prev = active;
 
 	FOR_EACH_PTR(sym->symbol_list, sub) {
 		assert(sub->type == SYM_NODE);
@@ -206,8 +217,13 @@ static void examine_anonymous_member(struct symbol *sym)
 
 		// if nested, propagate all the way down
 		if (!sub->ident)
-			examine_anonymous_member(sub);
+			examine_anonymous_member_rec(sub, &frame);
 	} END_FOR_EACH_PTR(sub);
+}
+
+static void examine_anonymous_member(struct symbol *sym)
+{
+	examine_anonymous_member_rec(sym, NULL);
 }
 
 static struct symbol * examine_struct_union_type(struct symbol *sym, int advance)
