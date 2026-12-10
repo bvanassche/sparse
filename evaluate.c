@@ -899,8 +899,18 @@ const char *type_difference(struct ctype *c1, struct ctype *c2,
 							  &arg2->ctype,
 							  MOD_IGN, MOD_IGN);
 				if (diffstr) {
-					static char argdiff[80];
-					sprintf(argdiff, "incompatible argument %d (%s)", i, diffstr);
+					static char argdiff[200];
+					char buf[sizeof(argdiff)];
+
+					/*
+					 * @diffstr points at @argdiff if a
+					 * nested function type differs. Hence
+					 * the intermediate buffer.
+					 */
+					snprintf(buf, sizeof(buf),
+						 "incompatible argument %d (%s)",
+						 i, diffstr);
+					strcpy(argdiff, buf);
 					return argdiff;
 				}
 				NEXT_PTR_LIST(arg1);
