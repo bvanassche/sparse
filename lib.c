@@ -367,6 +367,18 @@ static struct symbol_list *sparse_tokenstream(struct token *token)
 	return translation_unit_used_list;
 }
 
+/*
+ * An error reported while evaluating a symbol only suppresses the warnings
+ * for that symbol. Since evaluate_symbol_list() and the other evaluation
+ * passes only clear ERROR_CURR_PHASE before evaluating a symbol, an error in
+ * the last evaluated symbol would otherwise suppress all warnings reported
+ * while expanding and linearizing the symbols of the translation unit.
+ */
+static void end_evaluation_phase(void)
+{
+	has_error &= ~ERROR_CURR_PHASE;
+}
+
 static struct symbol_list *sparse_file(const char *filename)
 {
 	int fd;
@@ -493,6 +505,7 @@ struct symbol_list *sparse_initialize(int argc, char **argv, struct string_list 
 	 */
 	list = translation_unit_used_list;
 	run_deferred_duplicate_checks();
+	end_evaluation_phase();
 	return list;
 }
 
@@ -546,6 +559,7 @@ struct symbol_list * sparse(char *filename)
 	run_deferred_duplicate_checks();
 	evaluate_promoted_inline_defs();
 	res = translation_unit_used_list;
+	end_evaluation_phase();
 	late_replay_active = true;
 
 	return res;
