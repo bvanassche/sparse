@@ -2,7 +2,9 @@
 // Copyright (C) 2018 Luc Van Oostenryck
 
 #include "utils.h"
+#include "lib.h"
 #include "allocate.h"
+#include <stdint.h>
 #include <string.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -41,12 +43,17 @@ char *xvasprintf(const char *fmt, va_list ap)
 	char *str;
 	int n;
 
-	va_copy(ap2, ap);
-	n = vsnprintf(NULL, 0, fmt, ap2) + 1;
-	va_end(ap2);
+	if (!fmt)
+		die("xvasprintf: NULL format");
 
-	str = __alloc_bytes(n);
-	vsnprintf(str, n, fmt, ap);
+	va_copy(ap2, ap);
+	n = vsnprintf(NULL, 0, fmt, ap2);
+	va_end(ap2);
+	if (n < 0 || (size_t)n >= SIZE_MAX)
+		die("xvasprintf: failed to format string");
+
+	str = __alloc_bytes((size_t)n + 1);
+	vsnprintf(str, (size_t)n + 1, fmt, ap);
 
 	return str;
 }
