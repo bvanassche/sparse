@@ -101,6 +101,8 @@ extern void die(const char *, ...);
 FORMAT_ATTR(2) NORETURN_ATTR
 extern void error_die(struct position, const char *, ...);
 
+extern unsigned int suppress_warnings;
+extern unsigned int suppress_errors;
 extern void info(struct position, const char *, ...) FORMAT_ATTR(2);
 extern void warning(struct position, const char *, ...) FORMAT_ATTR(2);
 extern void sparse_error(struct position, const char *, ...) FORMAT_ATTR(2);

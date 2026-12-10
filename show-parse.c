@@ -39,6 +39,7 @@
 #include "symbol.h"
 #include "scope.h"
 #include "expression.h"
+#include "evaluate.h"
 #include "target.h"
 
 static int show_symbol_expr(struct symbol *sym);
@@ -430,7 +431,34 @@ deeper:
 			append(name, " )");
 			was_ptr = 0;
 		}
-		append(name, "[%lld]", get_expression_value_silent(sym->array_size));
+		if (!sym->array_size || sym->array_size->type == EXPR_VALUE) {
+			append(name, "[%lld]",
+			       get_expression_value_silent(sym->array_size));
+		} else {
+			static int show_array_depth;
+			long long val = 0;
+
+			if (show_array_depth < 8 && !sym->vla_sizing) {
+				unsigned int saved_vla_sizing = sym->vla_sizing;
+				int saved_error = has_error;
+				struct expression *probe;
+
+				show_array_depth++;
+				sym->vla_sizing = 1;
+				unevaluated_expr_depth++;
+				suppress_warnings++;
+				suppress_errors++;
+				probe = clone_probe_expr(sym->array_size);
+				val = get_expression_value_silent(probe);
+				suppress_errors--;
+				suppress_warnings--;
+				unevaluated_expr_depth--;
+				sym->vla_sizing = saved_vla_sizing;
+				has_error = saved_error;
+				show_array_depth--;
+			}
+			append(name, "[%lld]", val);
+		}
 		break;
 
 	case SYM_RESTRICT:
@@ -483,12 +511,19 @@ void show_type(struct symbol *sym)
 
 const char *show_typename(struct symbol *sym)
 {
-	static char array[8192];
+	/*
+	 * Use a ring of buffers: show_typename() may be re-entered from
+	 * do_show_type() (nested diagnostics while probing array sizes),
+	 * and a diagnostic may use several show_typename() results.
+	 */
+	static char array[8][8192];
+	static unsigned int next;
+	char *buf = array[next++ % ARRAY_SIZE(array)];
 	struct type_name name;
 
-	name.start = name.end = array + 4096;
-	name.buf_start = array;
-	name.buf_end = array + sizeof(array) - 1;
+	name.start = name.end = buf + 4096;
+	name.buf_start = buf;
+	name.buf_end = buf + sizeof(array[0]) - 1;
 	do_show_type(sym, &name);
 	*name.end = 0;
 	return name.start;
