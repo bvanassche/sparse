@@ -117,6 +117,7 @@ struct decl_state {
 	struct symbol *typeof_base;		// base type set by that typeof()
 	struct expression *cleanup;
 	unsigned long f_modifiers;		// function attributes
+	unsigned long inner_f_modifiers;	// parenthesized inner function attributes
 	unsigned long ident_modifiers;		// declarator-id C23 attributes
 	unsigned long storage_class;
 	unsigned long typedef_mods;

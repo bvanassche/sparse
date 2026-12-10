@@ -2444,6 +2444,8 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 	struct ctype *ctype = &ctx->ctype;
 	struct token *next;
 	struct ident **p = ctx->ident;
+	unsigned long inner_f_mods = 0;
+	bool nested_fn = false;
 
 	if (ctx->ident && token_type(token) == TOKEN_IDENT) {
 		*ctx->ident = token->ident;
@@ -2469,14 +2471,44 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 	} else if (match_op(token, '(') &&
 	    is_nested(token, &next, ctx->prefer_abstract)) {
 		struct symbol *base_type = ctype->base_type;
+		struct ctype *last_fn_parent = NULL;
+		struct symbol *last_added = NULL;
 		unsigned int saved_td_align = ctx->typedef_alignment;
-		if (token->next != next)
+		unsigned long saved_f_mods = ctx->f_modifiers;
+		unsigned long saved_inner_f = ctx->inner_f_modifiers;
+		unsigned long local_inner_f = 0;
+		bool saw_ptr = false;
+
+		if (token->next != next) {
+			ctx->f_modifiers = 0;
 			next = handle_attributes(token->next, ctx);
+			local_inner_f = ctx->f_modifiers;
+			ctx->f_modifiers = saved_f_mods;
+		}
+		ctx->inner_f_modifiers = 0;
 		token = declarator(next, ctx);
+		local_inner_f |= ctx->inner_f_modifiers;
+		ctx->inner_f_modifiers = saved_inner_f;
 		token = expect(token, ')', "in nested declarator");
-		while (ctype->base_type != base_type)
-			ctype = &ctype->base_type->ctype;
+		while (ctype->base_type != base_type) {
+			last_added = ctype->base_type;
+			if (last_added->type == SYM_FN) {
+				nested_fn = true;
+				last_fn_parent = ctype;
+			}
+			if (last_added->type == SYM_PTR)
+				saw_ptr = true;
+			ctype = &last_added->ctype;
+		}
 		ctx->typedef_alignment = saved_td_align;
+		if (match_op(token, '('))
+			inner_f_mods = local_inner_f;
+		else if (last_added && last_added->type == SYM_FN && last_fn_parent)
+			last_fn_parent->modifiers |= local_inner_f;
+		else
+			ctx->inner_f_modifiers |= local_inner_f;
+		if (!nested_fn && !saw_ptr)
+			ctx->f_modifiers |= local_inner_f;
 		p = NULL;
 	}
 
@@ -2484,7 +2516,17 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 		enum kind kind = which_func(token, p, ctx->prefer_abstract);
 		struct symbol *fn, *walk;
 		fn = alloc_indirect_symbol(token->pos, ctype, SYM_FN);
-		ctype->modifiers |= ctx->f_modifiers;
+		/*
+		 * Function attributes apply to the declared function. If the
+		 * nested declarator declares a function, e.g. 'f' in
+		 * 'void (*f(void))(void)', do not also apply these to the
+		 * pointer to function that is returned by that function.
+		 * Attributes placed immediately inside '(' before '*' apply
+		 * to the outer function type instead.
+		 */
+		if (!nested_fn)
+			ctype->modifiers |= ctx->f_modifiers;
+		ctype->modifiers |= inner_f_mods;
 		for (walk = fn->ctype.base_type; walk && walk->type == SYM_PTR; walk = walk->ctype.base_type) {
 			if (walk->ctype.contexts) {
 				concat_ptr_list((struct ptr_list *)walk->ctype.contexts,
