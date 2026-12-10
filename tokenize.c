@@ -376,7 +376,7 @@ const char *quote_token(const struct token *token)
 	}
 }
 
-#define HASHED_INPUT_BITS (6)
+#define HASHED_INPUT_BITS (10)
 #define HASHED_INPUT (1 << HASHED_INPUT_BITS)
 #define HASH_PRIME 0x9e370001UL
 
