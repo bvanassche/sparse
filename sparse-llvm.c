@@ -868,7 +868,8 @@ static LLVMValueRef calc_gep(LLVMBuilderRef builder, LLVMValueRef base, LLVMValu
 	base = LLVMBuildPointerCast(builder, base, bytep, name);
 	/* addr = base + off */
 #if LLVM_VERSION_MAJOR > 14
-	addr = LLVMBuildInBoundsGEP2(builder, LLVMTypeOf(base),  base, &off, 1, name);
+	addr = LLVMBuildInBoundsGEP2(builder, LLVMInt8TypeInContext(context),
+				     base, &off, 1, name);
 #else
 	addr = LLVMBuildInBoundsGEP(builder, base, &off, 1, name);
 #endif
