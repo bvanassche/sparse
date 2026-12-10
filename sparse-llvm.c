@@ -492,6 +492,27 @@ static LLVMValueRef get_fn_value(LLVMModuleRef module, struct symbol *sym,
 	bool is_static = !!(sym->ctype.modifiers & MOD_STATIC);
 	LLVMValueRef fn;
 
+	if (!(sym->ctype.modifiers & MOD_TOPLEVEL)) {
+		struct symbol *def = current_tu_definition(sym);
+		struct symbol *p;
+
+		if (def && (def->ctype.modifiers & MOD_TOPLEVEL) &&
+		    !(is_static && in_earlier_translation_unit(def)) &&
+		    !(!is_static && (def->ctype.modifiers & MOD_STATIC))) {
+			sym = def;
+		} else {
+			for (p = sym->same_symbol; p; p = p->same_symbol) {
+				if (is_static && in_earlier_translation_unit(p))
+					break;
+				if (!is_static && (p->ctype.modifiers & MOD_STATIC))
+					continue;
+				if (p->ctype.modifiers & MOD_TOPLEVEL) {
+					sym = p;
+					break;
+				}
+			}
+		}
+	}
 	fn = find_prior_function(sym);
 	if (!fn && !is_static) {
 		evict_static_llvm_name(module, name);
