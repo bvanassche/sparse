@@ -44,11 +44,8 @@ int f(void)
  * check-output-pattern(1): ^[[:space:]]*\\.long[[:space:]]*211$
  * check-output-pattern(1): ^[[:space:]]*\\.string[[:space:]]*"abc"$
  * check-output-pattern(1): ^[[:space:]]*\\.long[[:space:]]*\\.L[0-9]*[+]8$
- * check-output-pattern(8): ^[[:space:]]*\\.long[[:space:]]*\\.L[0-9]*$
- * check-output-pattern(11): ^\\.L[0-9]*:$
+ * check-output-pattern(9): ^[[:space:]]*\\.long[[:space:]]*\\.L[0-9]*$
+ * check-output-pattern(12): ^\\.L[0-9]*:$
+ * check-output-pattern(1): ^[[:space:]]*\\.quad[[:space:]]*0x4004000000000000$
  * check-output-excludes: movl[[:space:]]*\\$211
- *
- * check-error-start
-backend/compile-i386-compound-literal-init.c:18:19: warning: compound literal initializer not implemented
- * check-error-end
  */

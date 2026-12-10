@@ -6,7 +6,8 @@
  * emit .data/.long storage and be mutated in place rather than in a
  * per-function stack temporary.
  * Narrowing/floating-point casts and pointers to non-emitted globals must not
- * emit invalid .long relocations.
+ * emit invalid .long relocations. Pointers to floating-point globals, which
+ * are emitted, must be emitted.
  */
 int gx = 10;
 int gy = 20;
@@ -153,10 +154,18 @@ unsigned long get_ls_addr(void)
  * check-output-contains: ^pgaddr_nonunit:
  * check-output-contains: \\.long[[:space:]]*gaddr_nonunit$
  * check-output-excludes: ^pgaddr_short:
- * check-output-excludes: ^pgd_nonunit:
- * check-output-excludes: ^p_fwd_d:
- * check-output-excludes: ^p_prev_d:
- * check-output-excludes: ^p_prev_sd:
+ * check-output-contains: ^pgd_nonunit:
+ * check-output-contains: \\.long[[:space:]]*gd_nonunit$
+ * check-output-contains: ^gd_nonunit:
+ * check-output-contains: ^p_fwd_d:
+ * check-output-contains: \\.long[[:space:]]*fwd_d$
+ * check-output-contains: ^fwd_d:
+ * check-output-contains: ^p_prev_d:
+ * check-output-contains: \\.long[[:space:]]*prev_d$
+ * check-output-contains: ^prev_d:
+ * check-output-contains: ^p_prev_sd:
+ * check-output-contains: \\.long[[:space:]]*prev_sd$
+ * check-output-contains: ^prev_sd:
  * check-output-excludes: ^p_prev_narrow:
  * check-output-contains: ^p_gp_enum:
  * check-output-contains: \\.long[[:space:]]*g_gp_enum$

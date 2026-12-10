@@ -46,6 +46,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <assert.h>
+#include <math.h>
 
 #include "lib.h"
 #include "allocate.h"
@@ -58,6 +59,7 @@
 #include "compile.h"
 #include "bitmap.h"
 #include "bits.h"
+#include "ieee754.h"
 #include "utils.h"
 
 struct textbuf {
@@ -219,6 +221,7 @@ static void x86_symbol(struct symbol *sym);
 static struct storage *x86_statement(struct statement *stmt);
 static struct storage *x86_expression(struct expression *expr);
 static bool is_agg_ctype(struct symbol *ctype);
+static void emit_data_str(bool to_post, const char *s);
 static void emit_indir_store(struct storage *ptr, struct storage *val,
 			     struct symbol *ctype);
 static bool is_bitfield_lvalue(struct expression *expr);
@@ -1010,6 +1013,139 @@ static unsigned int wide_string_elem_bytes(struct symbol *ctype)
 	return 0;
 }
 
+static bool is_float_init_type(struct symbol *ctype)
+{
+	ctype = unwrap_scalar_type(ctype);
+	return ctype && is_float_type(ctype);
+}
+
+/*
+ * Evaluate the constant floating-point static initializer @expr as an IEEE
+ * 754 binary128 value (*@hi, *@lo). Return false if @expr is not a
+ * floating-point constant or a cast of an integer or floating-point constant
+ * to a floating-point type.
+ */
+static bool eval_float_init_b128(struct expression *expr,
+				 unsigned long long *hi,
+				 unsigned long long *lo, int depth)
+{
+	struct expression *src;
+	unsigned long long ihi;
+	long long ilo;
+
+	if (!expr || depth > 64)
+		return false;
+	switch (expr->type) {
+	case EXPR_FVALUE:
+		encode_binary128(expr->fvalue, hi, lo);
+		return true;
+	case EXPR_PREOP:
+		if (expr->op == '(')
+			return eval_float_init_b128(expr->unop, hi, lo,
+						    depth + 1);
+		if ((expr->op != '+' && expr->op != '-') ||
+		    !is_float_init_type(expr->ctype) ||
+		    !eval_float_init_b128(expr->unop, hi, lo, depth + 1))
+			return false;
+		if (expr->op == '-')
+			*hi ^= 1ULL << 63;
+		return true;
+	case EXPR_IMPLIED_CAST:
+	case EXPR_CAST:
+	case EXPR_FORCE_CAST:
+		src = expr->cast_expression;
+		if (!src || !is_float_init_type(expr->ctype))
+			return false;
+		if (is_float_init_type(src->ctype)) {
+			if (!eval_float_init_b128(src, hi, lo, depth + 1))
+				return false;
+			round_binary128(hi, lo, expr->ctype);
+			return true;
+		}
+		if (eval_scalar_init_val(src, &ilo, &ihi, depth + 1)) {
+			struct symbol *ct = unwrap_scalar_type(src->ctype);
+			bool is_signed = ct && is_signed_type(ct);
+
+			int128_to_binary128(ilo, ihi, is_signed, expr->ctype,
+					    hi, lo);
+			return true;
+		}
+		return false;
+	default:
+		return false;
+	}
+}
+
+static bool eval_float_init_val(struct expression *expr, long double *out,
+				int depth)
+{
+	unsigned long long hi, lo;
+
+	if (!eval_float_init_b128(expr, &hi, &lo, depth))
+		return false;
+	if (out)
+		*out = decode_binary128_ld(hi, lo);
+	return true;
+}
+
+/*
+ * Emit the bit pattern of the floating-point static initializer @expr of
+ * type @ctype. Warn and emit zeroes if @expr is not a constant or if the
+ * format of @ctype is not supported.
+ */
+static void emit_float_to(struct expression *expr, struct symbol *ctype,
+			  bool to_post)
+{
+	struct symbol *base = unwrap_scalar_type(ctype);
+	unsigned int bytes = base && base->bit_size > 0 ?
+			     bits_to_bytes(base->bit_size) : 0;
+	unsigned long long hi = 0, lo = 0, mant = 0;
+	unsigned int sexp = 0;
+	char buf[128];
+
+	if (!bytes)
+		return;
+	if (!eval_float_init_b128(expr, &hi, &lo, 0)) {
+		warning(expr->pos, "unsupported floating-point initializer");
+		goto zero;
+	}
+	if (bytes == 4) {
+		unsigned int u = encode_binary32(hi, lo);
+
+		if (!u)
+			goto zero;
+		snprintf(buf, sizeof(buf), "\t.long\t0x%08x\n", u);
+	} else if (bytes == 8) {
+		unsigned long long u = encode_binary64(hi, lo);
+
+		if (!u)
+			goto zero;
+		snprintf(buf, sizeof(buf), "\t.quad\t0x%016llx\n", u);
+	} else if (is_x87_float_type(ctype)) {
+		encode_x87(hi, lo, &mant, &sexp);
+		if (!mant && !sexp)
+			goto zero;
+		snprintf(buf, sizeof(buf),
+			 "\t.quad\t0x%016llx\n\t.value\t0x%04x\n", mant, sexp);
+		emit_data_str(to_post, buf);
+		snprintf(buf, sizeof(buf), "\t.zero\t%u\n", bytes - 10);
+	} else if (is_binary128_float_type(ctype)) {
+		if (!hi && !lo)
+			goto zero;
+		snprintf(buf, sizeof(buf),
+			 "\t.quad\t0x%016llx\n\t.quad\t0x%016llx\n",
+			 arch_big_endian ? hi : lo, arch_big_endian ? lo : hi);
+	} else {
+		warning(expr->pos, "unsupported floating-point type");
+		goto zero;
+	}
+	emit_data_str(to_post, buf);
+	return;
+zero:
+	snprintf(buf, sizeof(buf), "\t.zero\t%u\n", bytes);
+	emit_data_str(to_post, buf);
+}
+
 static bool is_rodata_string_sym(struct symbol *sym)
 {
 	if (!sym || !sym->string || !sym->initializer ||
@@ -1120,6 +1256,11 @@ static bool is_emitted_compound_literal(struct symbol *sym,
 	}
 	if (!is_static_scalar_size(sym->bit_size))
 		return false;
+	if (is_float_init_type(sym)) {
+		long double v;
+
+		return eval_float_init_val(sym->initializer, &v, 0);
+	}
 	if (is_sym_addr_init_type(sym)) {
 		for (i = 0; i < depth; i++) {
 			if (visiting[i] == sym)
@@ -1208,7 +1349,8 @@ static bool is_emitted_global_target(struct symbol *sym,
 	    base->type != SYM_ENUM && base->type != SYM_RESTRICT &&
 	    base->type != SYM_FOULED)
 		return false;
-	if (!sym->initializer || resolve_scalar_init_expr(sym->initializer))
+	if (!sym->initializer || resolve_scalar_init_expr(sym->initializer) ||
+	    is_float_init_type(sym))
 		return true;
 	if (!is_sym_addr_init_type(sym))
 		return false;
@@ -1317,6 +1459,8 @@ static int is_unit_symbol(struct symbol *sym)
 		struct symbol *target;
 		long long off;
 
+		if (is_float_init_type(sym))
+			return 1;
 		if (is_sym_addr_init_type(sym) &&
 		    resolve_global_sym_addr_sym(sym, sym->initializer,
 						&target, &off))
@@ -2087,7 +2231,7 @@ static int emit_local_static_scalar(struct symbol *sym)
 	struct symbol *target = NULL;
 	long long addr_off = 0, ll = 0;
 	unsigned long long v_hi = 0;
-	bool is_addr = false;
+	bool is_addr = false, is_float = false;
 	char lbl[32], buf[256];
 	unsigned int byte_size;
 	int label;
@@ -2106,7 +2250,13 @@ static int emit_local_static_scalar(struct symbol *sym)
 	if (!is_static_scalar_size(sym->bit_size))
 		return 0;
 	if (sym->initializer) {
-		if (is_sym_addr_init_type(sym) &&
+		long double fv;
+
+		if (is_float_init_type(sym)) {
+			if (!eval_float_init_val(sym->initializer, &fv, 0))
+				return 0;
+			is_float = true;
+		} else if (is_sym_addr_init_type(sym) &&
 		    resolve_global_sym_addr_sym(sym, sym->initializer,
 						&target, &addr_off)) {
 			is_addr = true;
@@ -2151,6 +2301,10 @@ static int emit_local_static_scalar(struct symbol *sym)
 		 lbl, lbl, byte_size, lbl);
 	textbuf_push(&unit_post_text, buf);
 
+	if (is_float) {
+		emit_float_to(sym->initializer, sym, true);
+		return 1;
+	}
 	if (is_addr) {
 		emit_addr_reloc(true, target, addr_off);
 		return 1;
@@ -2705,7 +2859,15 @@ static void array_init_add_value(struct array_init *ai, struct expression *val,
 	}
 	span.type = leaf;
 	span.bytes = bytes;
-	if (!resolve_scalar_init_expr(val) &&
+	if (is_float_init_type(leaf)) {
+		long double v;
+
+		if (!eval_float_init_val(val, &v, 0)) {
+			warning(val->pos,
+				"unsupported floating-point initializer");
+			return;
+		}
+	} else if (!resolve_scalar_init_expr(val) &&
 	    (!allow_addr ||
 	     !resolve_global_sym_addr_sym(ai->sym, val, &span.addr_sym,
 					  &span.addr_off))) {
@@ -3015,6 +3177,8 @@ static void emit_array_data(struct symbol *sym, bool to_post, const char *name)
 			if (s->addr_sym)
 				emit_addr_reloc(to_post, s->addr_sym,
 						s->addr_off);
+			else if (is_float_init_type(s->type))
+				emit_float_to(s->expr, s->type, to_post);
 			else if (s->type == elem_type)
 				emit_scalar_to(s->expr, elem_bits,
 					       elem_type, to_post);
@@ -5957,7 +6121,14 @@ static void x86_symbol(struct symbol *sym)
 			struct symbol *target;
 			long long off;
 
-			if (resolve_scalar_init_expr(sym->initializer)) {
+			if (is_float_init_type(sym)) {
+				emit_object_pre(sym_asm_name(sym),
+						sym->ctype.modifiers,
+						sym->ctype.alignment,
+						sym->bit_size / 8);
+				emit_float_to(sym->initializer, sym, false);
+				stor_sym_init(sym);
+			} else if (resolve_scalar_init_expr(sym->initializer)) {
 				emit_object_pre(sym_asm_name(sym),
 						sym->ctype.modifiers,
 						sym->ctype.alignment,
