@@ -1180,6 +1180,63 @@ static void emit_array(struct symbol *sym)
 		        sym->ctype.alignment,
 			sym->bit_size / 8);
 
+	{
+		struct string *str = NULL;
+		struct expression *se = expr;
+		if (se->type == EXPR_PREOP && se->op == '*' && se->unop)
+			se = se->unop;
+		if (se->type == EXPR_SYMBOL && se->symbol &&
+		    se->symbol->initializer)
+			se = se->symbol->initializer;
+		if (se->type == EXPR_STRING)
+			str = se->string;
+		if (str) {
+			int arr_bytes = sym->bit_size >= 0 ?
+					bits_to_bytes(sym->bit_size) :
+					(int)str->length;
+			struct symbol *elem = base_type->ctype.base_type;
+			unsigned int elem_bytes = (elem && elem->bit_size > 0) ?
+						  bits_to_bytes(elem->bit_size) : 1;
+			unsigned int slen = str->length;
+
+			if (arr_bytes <= 0)
+				return;
+			if (elem_bytes > 1) {
+				const char *dir = elem_bytes == 2 ? ".short" :
+						  elem_bytes == 4 ? ".long" : NULL;
+				if (dir) {
+					unsigned int n = (unsigned int)arr_bytes / elem_bytes;
+					unsigned int rem = (unsigned int)arr_bytes % elem_bytes;
+					unsigned int i;
+
+					for (i = 0; i < n; i++) {
+						unsigned int ch = i < slen ?
+							(unsigned char)str->data[i] : 0;
+						printf("\t%s\t%u\n", dir, ch);
+					}
+					if (rem)
+						printf("\t.zero\t%u\n", rem);
+					return;
+				}
+			}
+			if ((unsigned int)arr_bytes >= slen) {
+				printf("\t.string\t%s\n", show_string(str));
+				if ((unsigned int)arr_bytes > slen)
+					printf("\t.zero\t%u\n",
+					       (unsigned int)arr_bytes - slen);
+			} else {
+				unsigned int i;
+				for (i = 0; i < (unsigned int)arr_bytes; i++)
+					printf("\t.byte\t%d\n", (unsigned char)str->data[i]);
+			}
+			return;
+		}
+		if (expr->type != EXPR_INITIALIZER) {
+			warning(expr->pos, "unsupported array initializer");
+			return;
+		}
+	}
+
 	sort_array(expr);
 
 	FOR_EACH_PTR(expr->expr_list, entry) {
