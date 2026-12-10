@@ -57,6 +57,7 @@
 #include "target.h"
 #include "compile.h"
 #include "bitmap.h"
+#include "bits.h"
 
 struct textbuf {
 	unsigned int	len;	/* does NOT include terminating null */
@@ -114,6 +115,7 @@ struct storage {
 	/* STOR_REG */
 	struct reg_info *reg;
 	struct symbol *ctype;
+	int byte_offset;
 
 	union {
 		/* STOR_PSEUDO */
@@ -134,6 +136,8 @@ struct storage {
 		/* STOR_VALUE */
 		struct {
 			long long value;
+			unsigned long long value_hi;
+			unsigned int value_neg : 1;
 		};
 		/* STOR_LABEL */
 		struct {
@@ -944,17 +948,30 @@ static const char *stor_op_name(struct storage *s)
 
 	switch (s->type) {
 	case STOR_PSEUDO:
-		snprintf(name, sizeof(name), "%s", pretty_offset((int) pseudo_offset(s)));
+		snprintf(name, sizeof(name), "%s",
+			 pretty_offset((int) pseudo_offset(s) + s->byte_offset));
 		break;
 	case STOR_ARG:
-		snprintf(name, sizeof(name), "%s", pretty_offset((int) arg_offset(s)));
+		snprintf(name, sizeof(name), "%s",
+			 pretty_offset((int) arg_offset(s) + s->byte_offset));
 		break;
-	case STOR_SYM:
-		if (s->sym_label)
-			snprintf(name, sizeof(name), ".L%d", s->sym_label);
+	case STOR_SYM: {
+		char lbl[32];
+		const char *sname;
+
+		if (s->sym_label) {
+			snprintf(lbl, sizeof(lbl), ".L%d", s->sym_label);
+			sname = lbl;
+		} else {
+			sname = show_ident(s->sym->ident);
+		}
+		if (s->byte_offset)
+			snprintf(name, sizeof(name), "%s+%d",
+				 sname, s->byte_offset);
 		else
-			snprintf(name, sizeof(name), "%s", show_ident(s->sym->ident));
+			snprintf(name, sizeof(name), "%s", sname);
 		break;
+	}
 	case STOR_REG:
 		snprintf(name, sizeof(name), "%s", s->reg->name);
 		break;
@@ -1864,18 +1881,59 @@ void emit_one_symbol(struct symbol *sym)
 	x86_symbol(sym);
 }
 
+static bool is_mem_storage(const struct storage *s)
+{
+	return s && (s->type == STOR_PSEUDO || s->type == STOR_ARG ||
+		     s->type == STOR_SYM);
+}
+
+static unsigned int clamp_copy_bytes(unsigned int bytes,
+				     const struct storage *dest,
+				     const struct storage *src)
+{
+	if (dest && dest->type == STOR_PSEUDO && dest->size > 0) {
+		if (dest->byte_offset >= dest->size)
+			return 0;
+		if (bytes > (unsigned int)(dest->size - dest->byte_offset))
+			bytes = dest->size - dest->byte_offset;
+	}
+	if (src && src->type == STOR_PSEUDO && src->size > 0) {
+		if (src->byte_offset >= src->size)
+			return 0;
+		if (bytes > (unsigned int)(src->size - src->byte_offset))
+			bytes = src->size - src->byte_offset;
+	}
+	return bytes;
+}
+
+static struct storage *offset_storage(struct storage *base, int off)
+{
+	struct storage *s;
+
+	if (!off)
+		return base;
+	s = new_storage(base->type);
+	*s = *base;
+	s->reg = NULL;
+	s->ctype = NULL;
+	s->byte_offset += off;
+	return s;
+}
+
 static void emit_copy(struct storage *dest, struct storage *src,
 		      struct symbol *ctype)
 {
 	struct storage *reg, *store_reg;
+	struct symbol *base_ctype = ctype;
 	unsigned int bit_size;
-
-	/* FIXME: Bitfield copy! */
+	bool is_compound = false;
 
 	if (!dest || !src)
 		return;
 	if (ctype && ctype->bit_size <= 0)
 		return;
+
+	/* FIXME: Bitfield copy! */
 
 	if (ctype && ctype->bit_size > 0)
 		bit_size = ctype->bit_size;
@@ -1883,6 +1941,132 @@ static void emit_copy(struct storage *dest, struct storage *src,
 		bit_size = src->size * 8;
 	else
 		bit_size = 32;
+
+	if (base_ctype && base_ctype->type == SYM_NODE)
+		base_ctype = base_ctype->ctype.base_type;
+	if (base_ctype && (base_ctype->type == SYM_STRUCT ||
+			   base_ctype->type == SYM_UNION ||
+			   base_ctype->type == SYM_ARRAY))
+		is_compound = true;
+
+	if (bit_size > 32 ||
+	    (is_compound && bit_size != 8 && bit_size != 16 && bit_size != 32)) {
+		unsigned int bytes = bits_to_bytes(bit_size);
+		unsigned int off;
+
+		if (is_mem_storage(dest) && is_mem_storage(src)) {
+			if (bytes > 4096) {
+				if (ctype)
+					warning(ctype->pos,
+						"copy of %u-byte object not implemented",
+						bytes);
+				return;
+			}
+			bytes = clamp_copy_bytes(bytes, dest, src);
+			if (!bytes)
+				return;
+			if (src->reg && src->reg->contains == src)
+				src->reg->contains = NULL;
+			src->reg = NULL;
+			if (dest->reg && dest->reg->contains == dest)
+				dest->reg->contains = NULL;
+			dest->reg = NULL;
+
+			reg = get_reg(&regclass_32_8);
+			for (off = 0; off < bytes; ) {
+				unsigned int rem = bytes - off;
+				struct storage *s = offset_storage(src, off);
+				struct storage *d = offset_storage(dest, off);
+				struct symbol *chunk_ctype;
+
+				if (rem >= 4) {
+					chunk_ctype = &uint_ctype;
+					store_reg = reg;
+					off += 4;
+				} else if (rem >= 2) {
+					chunk_ctype = &ushort_ctype;
+					store_reg = word_reg(reg);
+					off += 2;
+				} else {
+					chunk_ctype = &uchar_ctype;
+					store_reg = byte_reg(reg);
+					off += 1;
+				}
+				emit_move(s, reg, chunk_ctype, "begin copy ..");
+				emit_move(store_reg, d, chunk_ctype, ".... end copy");
+				reg->reg->contains = NULL;
+				s->reg = NULL;
+				store_reg->reg->contains = NULL;
+				d->reg = NULL;
+			}
+			put_reg(reg);
+			return;
+		}
+		if (is_mem_storage(dest) && src->type == STOR_VALUE &&
+		    bit_size > 32 && bytes <= 16) {
+			unsigned long long v_lo = (unsigned long long)src->value;
+			unsigned long long v_hi = src->value_hi;
+			int width = ctype ? effective_int_width(ctype) : 0;
+			int is_signed = ctype && is_signed_type(ctype);
+			unsigned int fill;
+
+			if (width > 64) {
+				if (src->value_neg && !v_hi && (long long)v_lo < 0)
+					v_hi = ~0ULL;
+				fill = (is_signed && src->value_neg) ? 0xffffffffU : 0;
+			} else {
+				if (width > 0 && width < 64)
+					v_lo = (unsigned long long)bits_extend(
+						(long long)v_lo, width, is_signed);
+				v_hi = (is_signed && (long long)v_lo < 0) ? ~0ULL : 0ULL;
+				fill = (unsigned int)v_hi;
+			}
+
+			bytes = clamp_copy_bytes(bytes, dest, NULL);
+			if (!bytes)
+				return;
+			if (dest->reg && dest->reg->contains == dest)
+				dest->reg->contains = NULL;
+			dest->reg = NULL;
+			for (off = 0; off < bytes; ) {
+				unsigned int rem = bytes - off;
+				struct storage *d = offset_storage(dest, off);
+				unsigned int chunk, word;
+				struct symbol *chunk_ctype;
+				unsigned int step;
+
+				if (off < 8)
+					word = (unsigned int)(v_lo >> (off * 8));
+				else if (off < 16)
+					word = (unsigned int)(v_hi >> ((off - 8) * 8));
+				else
+					word = fill;
+
+				if (rem >= 4) {
+					step = 4;
+					chunk_ctype = &uint_ctype;
+					chunk = word;
+				} else if (rem >= 2) {
+					step = 2;
+					chunk_ctype = &ushort_ctype;
+					chunk = word & 0xffffU;
+				} else {
+					step = 1;
+					chunk_ctype = &uchar_ctype;
+					chunk = word & 0xffU;
+				}
+				emit_move(new_val((long long)chunk), d,
+					  chunk_ctype, NULL);
+				d->reg = NULL;
+				off += step;
+			}
+			return;
+		}
+		if (bit_size > 32) {
+			bit_size = 32;
+			ctype = &uint_ctype;
+		}
+	}
 
 	if (bit_size <= 8) {
 		reg = get_reg(&regclass_32_8);
@@ -2105,6 +2289,8 @@ static struct storage *emit_value(struct expression *expr)
 
 	val = new_storage(STOR_VALUE);
 	val->value = (long long) expr->value;
+	val->value_hi = expr->value_hi;
+	val->value_neg = expr->value_neg;
 
 	return val;
 }
@@ -2432,8 +2618,13 @@ static void assign_local_storage(struct symbol_private *priv,
 		case STOR_SYM:
 			emit_copy(priv->addr, new, sym);
 			break;
-		case STOR_REG:
 		case STOR_VALUE:
+			if (sym && sym->bit_size > 32) {
+				emit_copy(priv->addr, new, sym);
+				break;
+			}
+			/* fall through */
+		case STOR_REG:
 		case STOR_LABEL:
 			emit_move(new, priv->addr, sym, NULL);
 			break;
@@ -3099,8 +3290,13 @@ static struct storage *x86_assignment(struct expression *expr)
 		break;
 
 	/* copy, one or zero operands are memory */
-	case STOR_REG:
 	case STOR_VALUE:
+		if (expr->left->ctype && expr->left->ctype->bit_size > 32) {
+			emit_copy(addr, val, expr->left->ctype);
+			break;
+		}
+		/* fall through */
+	case STOR_REG:
 	case STOR_LABEL:
 		emit_move(val, addr, expr->left->ctype, NULL);
 		break;
