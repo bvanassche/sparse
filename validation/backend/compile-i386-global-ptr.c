@@ -23,6 +23,11 @@ void *gp_bi32 = (void *)(unsigned long)(unsigned _BitInt(32))(unsigned long)&gx;
 extern int ext_def;
 int *gp_ext_def = &ext_def;
 int ext_def = 7;
+char *ps_str = "hello";
+char **pps_str = &ps_str;
+extern char *fwd_s;
+void *p_fwd_s = &fwd_s;
+char *fwd_s = "world";
 
 /* Must NOT emit .long relocations (narrowing/FP casts or non-emitted targets) */
 int *gp_narrow16 = (int *)(unsigned short)(unsigned long)&gx;
@@ -123,6 +128,12 @@ int use_long_local_ptr(void)
  * check-output-contains: ^gp_bi32:
  * check-output-contains: ^gp_ext_def:
  * check-output-contains: \\.long[[:space:]]*ext_def$
+ * check-output-contains: ^ps_str:
+ * check-output-contains: ^pps_str:
+ * check-output-contains: \\.long[[:space:]]*ps_str$
+ * check-output-contains: ^p_fwd_s:
+ * check-output-contains: \\.long[[:space:]]*fwd_s$
+ * check-output-contains: ^fwd_s:
  * check-output-excludes: ^gp_narrow16:
  * check-output-excludes: ^gp_narrow8:
  * check-output-excludes: ^gp_bi17:

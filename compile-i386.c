@@ -537,12 +537,31 @@ static bool has_earlier_tentative_def(struct symbol *sym)
 	return false;
 }
 
+static bool is_rodata_string_sym(struct symbol *sym)
+{
+	if (!sym || !sym->string || !sym->initializer ||
+	    sym->initializer->type != EXPR_STRING ||
+	    !sym->initializer->string || !sym->initializer->string->length)
+		return false;
+	if (sym->initializer->wide) {
+		struct symbol *base = sym->ctype.base_type;
+		struct symbol *elem = base ? base->ctype.base_type : NULL;
+		unsigned int elem_bytes = (elem && elem->bit_size > 0) ?
+			bits_to_bytes(elem->bit_size) : 0;
+
+		return elem_bytes == 2 || elem_bytes == 4;
+	}
+	return true;
+}
+
 static bool is_emitted_global_target(struct symbol *sym,
 				     struct symbol **visiting, int depth)
 {
 	struct symbol *base;
 	int i;
 
+	if (is_rodata_string_sym(sym))
+		return true;
 	if (!sym || !sym->ident || sym->string)
 		return false;
 	if (!sym->initializer) {
@@ -1283,6 +1302,51 @@ static void emit_global_noinit(const char *name, unsigned long modifiers,
 	textbuf_push(&unit_post_text, s);
 }
 
+static int emit_unit_rodata_string(struct symbol *sym)
+{
+	struct symbol_private *priv;
+	struct string *str;
+	char buf[128];
+	int label;
+
+	if (sym->aux) {
+		priv = sym->aux;
+		if (priv->addr && priv->addr->sym_label)
+			return priv->addr->sym_label;
+	}
+
+	label = new_label();
+	stor_sym_init(sym);
+	priv = sym->aux;
+	priv->addr->sym_label = label;
+
+	str = sym->initializer->string;
+	textbuf_push(&unit_post_text, "\t.section\t.rodata\n");
+	if (sym->initializer->wide) {
+		struct symbol *base = sym->ctype.base_type;
+		struct symbol *elem = base ? base->ctype.base_type : NULL;
+		unsigned int elem_bytes = (elem && elem->bit_size > 0) ?
+			bits_to_bytes(elem->bit_size) : 4;
+		const char *dir = elem_bytes == 2 ? ".short" : ".long";
+		unsigned int i;
+
+		snprintf(buf, sizeof(buf), "\t.align %u\n.L%d:\n",
+			 elem_bytes, label);
+		textbuf_push(&unit_post_text, buf);
+		for (i = 0; i < str->length; i++) {
+			snprintf(buf, sizeof(buf), "\t%s\t%u\n", dir,
+				 (unsigned char)str->data[i]);
+			textbuf_push(&unit_post_text, buf);
+		}
+	} else {
+		snprintf(buf, sizeof(buf), ".L%d:\n\t.string\t", label);
+		textbuf_push(&unit_post_text, buf);
+		textbuf_push(&unit_post_text, show_string(str));
+		textbuf_push(&unit_post_text, "\n");
+	}
+	return label;
+}
+
 static int emit_local_static_scalar(struct symbol *sym)
 {
 	struct symbol *base;
@@ -1328,6 +1392,9 @@ static int emit_local_static_scalar(struct symbol *sym)
 				   sym->bit_size / 8);
 		return 1;
 	}
+
+	if (is_addr && is_rodata_string_sym(target))
+		emit_unit_rodata_string(target);
 
 	textbuf_push(&unit_post_text, "\t.data\n");
 	if (sym->ctype.alignment) {
@@ -2123,6 +2190,11 @@ static struct storage *emit_symbol_expr_init(struct symbol *sym)
 
 	priv = sym->aux;
 	if (priv == NULL) {
+		if (is_rodata_string_sym(sym)) {
+			emit_unit_rodata_string(sym);
+			priv = sym->aux;
+			return priv->addr;
+		}
 		if (is_unit_symbol(sym)) {
 			stor_sym_init(sym);
 			priv = sym->aux;
@@ -2359,8 +2431,16 @@ static void x86_symbol(struct symbol *sym)
 			} else if (type->type == SYM_PTR &&
 				   resolve_global_sym_addr_sym(sym, sym->initializer,
 							       &target, &off)) {
-				const char *tname = show_ident(target->ident);
+				char tbuf[32];
+				const char *tname;
 
+				if (is_rodata_string_sym(target)) {
+					int lbl = emit_unit_rodata_string(target);
+					snprintf(tbuf, sizeof(tbuf), ".L%d", lbl);
+					tname = tbuf;
+				} else {
+					tname = show_ident(target->ident);
+				}
 				emit_object_pre(show_ident(sym->ident),
 						sym->ctype.modifiers,
 					        sym->ctype.alignment,
