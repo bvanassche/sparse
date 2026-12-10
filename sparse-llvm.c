@@ -132,48 +132,131 @@ static LLVMTypeRef sym_array_type(struct symbol *sym)
 	return LLVMArrayType(elem_type, nr);
 }
 
-static LLVMTypeRef sym_struct_type(struct symbol *sym)
+static const struct sym_visit_frame *struct_fill_stack;
+
+/* Structs whose LLVM type was created without a body. */
+static struct symbol_list *opaque_structs;
+
+static bool struct_has_bitfield_rec(struct symbol *base,
+				    const struct sym_visit_frame *active);
+
+static bool type_has_bitfield(struct symbol *sym,
+			      const struct sym_visit_frame *active)
+{
+	while (sym && (sym->type == SYM_NODE || sym->type == SYM_ARRAY))
+		sym = sym->ctype.base_type;
+	if (!sym)
+		return false;
+	if (sym->type == SYM_BITFIELD)
+		return true;
+	if (sym->type == SYM_STRUCT)
+		return struct_has_bitfield_rec(sym, active);
+	return false;
+}
+
+static bool struct_has_bitfield_rec(struct symbol *base,
+				    const struct sym_visit_frame *active)
+{
+	struct sym_visit_frame frame = { .sym = base, .prev = active };
+	struct symbol *member;
+
+	/* Do not recurse forever into a struct that contains itself. */
+	if (sym_visit_active(active, base))
+		return false;
+	FOR_EACH_PTR(base->symbol_list, member) {
+		if (type_has_bitfield(member, &frame))
+			return true;
+	} END_FOR_EACH_PTR(member);
+	return false;
+}
+
+static bool struct_has_bitfield(struct symbol *base)
+{
+	return struct_has_bitfield_rec(base, NULL);
+}
+
+static void sym_struct_set_body(struct symbol *sym, LLVMTypeRef ret)
 {
 	unsigned n_memb = symbol_list_size(sym->symbol_list);
-	LLVMTypeRef *elem_types = calloc(n_memb, sizeof(LLVMTypeRef));
+	LLVMTypeRef *elem_types;
+	struct sym_visit_frame frame = {
+		.sym = sym, .prev = struct_fill_stack
+	};
 	struct symbol *member;
-	char buffer[256];
-	LLVMTypeRef ret;
 	unsigned nr = 0;
 
-	snprintf(buffer, sizeof(buffer), "struct.%s", sym->ident ? sym->ident->name : "anno");
+	/*
+	 * Give structs with bitfields (including nested bitfield structs) an
+	 * opaque byte-array body of the size computed by sparse instead of
+	 * member types, since the LLVM integer types of bitfields, e.g. i3 or
+	 * i0 for a zero-width bitfield, do not reflect the layout computed by
+	 * sparse. Members are accessed through the byte offsets computed by
+	 * sparse.
+	 */
+	if (struct_has_bitfield(sym)) {
+		unsigned size = sym->bit_size > 0 ?
+			bits_to_bytes(sym->bit_size) : 0;
+		LLVMTypeRef bytes;
+
+		bytes = LLVMArrayType(LLVMInt8TypeInContext(context), size);
+		LLVMStructSetBody(ret, &bytes, 1, 0 /* packed? */);
+		return;
+	}
+
+	elem_types = n_memb ? calloc(n_memb, sizeof(LLVMTypeRef)) : NULL;
+	struct_fill_stack = &frame;
+	FOR_EACH_PTR(sym->symbol_list, member) {
+		LLVMTypeRef member_type = symbol_type(member);
+
+		elem_types[nr++] = member_type;
+	} END_FOR_EACH_PTR(member);
+	struct_fill_stack = frame.prev;
+
+	LLVMStructSetBody(ret, elem_types, nr, 0 /* packed? */);
+	free(elem_types);
+}
+
+static void sym_union_set_body(struct symbol *sym, LLVMTypeRef ret)
+{
+	unsigned union_size;
+	LLVMTypeRef elements;
+
+	/*
+	 * There's no union support in the LLVM API so we treat unions as
+	 * named structs containing a byte array of the union's size.
+	 */
+	union_size = sym->bit_size > 0 ? bits_to_bytes(sym->bit_size) : 0;
+	elements = LLVMArrayType(LLVMInt8TypeInContext(context), union_size);
+	LLVMStructSetBody(ret, &elements, 1, 0 /* packed? */);
+}
+
+static void sym_aggregate_set_body(struct symbol *sym, LLVMTypeRef ret)
+{
+	if (sym->type == SYM_UNION)
+		sym_union_set_body(sym, ret);
+	else
+		sym_struct_set_body(sym, ret);
+}
+
+static LLVMTypeRef sym_aggregate_type(struct symbol *sym)
+{
+	const char *prefix = sym->type == SYM_UNION ? "union" : "struct";
+	char buffer[256];
+	LLVMTypeRef ret;
+
+	snprintf(buffer, sizeof(buffer), "%s.%s", prefix,
+		 sym->ident ? sym->ident->name : "anno");
 	ret = LLVMStructCreateNamed(context, buffer);
 	/* set ->aux to avoid recursion */
 	sym->aux = ret;
 
-	FOR_EACH_PTR(sym->symbol_list, member) {
-		LLVMTypeRef member_type;
+	if (!sym->defined) {
+		add_symbol(&opaque_structs, sym);
+		return ret;
+	}
 
-		member_type = symbol_type(member);
-
-		elem_types[nr++] = member_type; 
-	} END_FOR_EACH_PTR(member);
-
-	LLVMStructSetBody(ret, elem_types, nr, 0 /* packed? */); 
-	free(elem_types);
+	sym_aggregate_set_body(sym, ret);
 	return ret;
-}
-
-static LLVMTypeRef sym_union_type(struct symbol *sym)
-{
-	LLVMTypeRef elements;
-	unsigned union_size;
-
-	/*
-	 * There's no union support in the LLVM API so we treat unions as
-	 * opaque structs. The downside is that we lose type information on the
-	 * members but as LLVM doesn't care, neither do we.
-	 */
-	union_size = sym->bit_size / 8;
-
-	elements = LLVMArrayType(LLVMInt8TypeInContext(context), union_size);
-
-	return LLVMStructTypeInContext(context, &elements, 1, 0 /* packed? */);
 }
 
 static LLVMTypeRef sym_ptr_type(struct symbol *sym)
@@ -240,12 +323,88 @@ static LLVMTypeRef sym_basetype_type(struct symbol *sym)
 	return ret;
 }
 
+static LLVMTypeRef cached_symbol_type(struct symbol *sym)
+{
+	if ((sym->type == SYM_STRUCT || sym->type == SYM_UNION) &&
+	    sym->defined && LLVMIsOpaqueStruct(sym->aux) &&
+	    !sym_visit_active(struct_fill_stack, sym)) {
+		if (!sym->examined)
+			examine_symbol_type(sym);
+		sym_aggregate_set_body(sym, sym->aux);
+	}
+	return sym->aux;
+}
+
+/*
+ * Give the still opaque struct or union type @type a body: its completed
+ * layout if the tag has been defined in the meantime and an empty body
+ * otherwise.
+ */
+static void complete_opaque_struct(LLVMTypeRef type)
+{
+	struct symbol *sym, *def = NULL;
+
+	while (LLVMGetTypeKind(type) == LLVMArrayTypeKind)
+		type = LLVMGetElementType(type);
+	if (LLVMGetTypeKind(type) != LLVMStructTypeKind ||
+	    !LLVMIsOpaqueStruct(type))
+		return;
+	FOR_EACH_PTR(opaque_structs, sym) {
+		if (sym->aux == type && sym->defined) {
+			def = sym;
+			break;
+		}
+	} END_FOR_EACH_PTR(sym);
+	if (def) {
+		if (!def->examined)
+			examine_symbol_type(def);
+		sym_aggregate_set_body(def, type);
+	} else {
+		LLVMStructSetBody(type, NULL, 0, 0 /* packed? */);
+	}
+}
+
+/*
+ * Forward-declared structs are kept opaque so that a later definition, e.g.
+ * in a translation unit after an -include preamble, can still complete
+ * them. LLVM however requires sized, first-class types for function
+ * parameters and return values and for the value type of global variable
+ * definitions. Complete the opaque struct types used in such a way once
+ * all translation units have been compiled. Opaque types only used through
+ * pointers or by external global declarations are left alone.
+ */
+static void complete_by_value_structs(LLVMModuleRef module)
+{
+	LLVMValueRef fn, global;
+
+	for (fn = LLVMGetFirstFunction(module); fn;
+	     fn = LLVMGetNextFunction(fn)) {
+		LLVMTypeRef fn_type = LLVMGlobalGetValueType(fn);
+		unsigned int i, n = LLVMCountParamTypes(fn_type);
+		LLVMTypeRef *params;
+
+		complete_opaque_struct(LLVMGetReturnType(fn_type));
+		if (!n)
+			continue;
+		params = calloc(n, sizeof(*params));
+		LLVMGetParamTypes(fn_type, params);
+		for (i = 0; i < n; i++)
+			complete_opaque_struct(params[i]);
+		free(params);
+	}
+	for (global = LLVMGetFirstGlobal(module); global;
+	     global = LLVMGetNextGlobal(global)) {
+		if (LLVMGetInitializer(global))
+			complete_opaque_struct(LLVMGlobalGetValueType(global));
+	}
+}
+
 static LLVMTypeRef symbol_type(struct symbol *sym)
 {
 	LLVMTypeRef ret = NULL;
 
 	if (sym->type != SYM_NODE && sym->aux)
-		return sym->aux;
+		return cached_symbol_type(sym);
 	if (!sym->examined)
 		examine_symbol_type(sym);
 
@@ -258,7 +417,7 @@ static LLVMTypeRef symbol_type(struct symbol *sym)
 			if (!sym)
 				return NULL;
 			if (sym->type != SYM_NODE && sym->aux)
-				return sym->aux;
+				return cached_symbol_type(sym);
 			if (!sym->examined)
 				examine_symbol_type(sym);
 		}
@@ -267,10 +426,16 @@ static LLVMTypeRef symbol_type(struct symbol *sym)
 	}
 
 	if (sym->aux)
-		return sym->aux;
+		return cached_symbol_type(sym);
 
 	switch (sym->type) {
 	case SYM_BITFIELD:
+		/* LLVM does not support zero-width integer types. */
+		if (sym->bit_size == 0) {
+			ret = LLVMArrayType(LLVMInt8TypeInContext(context), 0);
+			break;
+		}
+		/* fall through */
 	case SYM_FOULED:
 		ret = LLVMIntTypeInContext(context, sym->bit_size);
 		break;
@@ -290,10 +455,8 @@ static LLVMTypeRef symbol_type(struct symbol *sym)
 		ret = sym_ptr_type(sym);
 		break;
 	case SYM_UNION:
-		ret = sym_union_type(sym);
-		break;
 	case SYM_STRUCT:
-		ret = sym_struct_type(sym);
+		ret = sym_aggregate_type(sym);
 		break;
 	case SYM_ARRAY:
 		ret = sym_array_type(sym);
@@ -1879,45 +2042,6 @@ static bool is_llvm_fp_type(LLVMTypeRef type)
 		return false;
 	}
 }
-
-static bool struct_has_bitfield_rec(struct symbol *base,
-				    const struct sym_visit_frame *active);
-
-static bool type_has_bitfield(struct symbol *sym,
-			      const struct sym_visit_frame *active)
-{
-	while (sym && (sym->type == SYM_NODE || sym->type == SYM_ARRAY))
-		sym = sym->ctype.base_type;
-	if (!sym)
-		return false;
-	if (sym->type == SYM_BITFIELD)
-		return true;
-	if (sym->type == SYM_STRUCT)
-		return struct_has_bitfield_rec(sym, active);
-	return false;
-}
-
-static bool struct_has_bitfield_rec(struct symbol *base,
-				    const struct sym_visit_frame *active)
-{
-	struct sym_visit_frame frame = { .sym = base, .prev = active };
-	struct symbol *member;
-
-	/* Do not recurse forever into a struct that contains itself. */
-	if (sym_visit_active(active, base))
-		return false;
-	FOR_EACH_PTR(base->symbol_list, member) {
-		if (type_has_bitfield(member, &frame))
-			return true;
-	} END_FOR_EACH_PTR(member);
-	return false;
-}
-
-static bool struct_has_bitfield(struct symbol *base)
-{
-	return struct_has_bitfield_rec(base, NULL);
-}
-
 /*
  * Whether @sym (directly or through by-value members and array elements)
  * contains a struct or union that contains itself. Such invalid types
@@ -3274,6 +3398,7 @@ int main(int argc, char **argv)
 		compile(module, symlist);
 	} END_FOR_EACH_PTR(file);
 
+	complete_by_value_structs(module);
 	LLVMVerifyModule(module, LLVMPrintMessageAction, NULL);
 
 	LLVMWriteBitcodeToFD(module, STDOUT_FILENO, 0, 0);
@@ -3282,6 +3407,7 @@ out:
 	free_ptr_list(&preamble_local_statics);
 	free_ptr_list(&tu_static_fn_vals);
 	free_ptr_list(&static_fn_vals);
+	free_ptr_list(&opaque_structs);
 	LLVMDisposeModule(module);
 	LLVMContextDispose(context);
 

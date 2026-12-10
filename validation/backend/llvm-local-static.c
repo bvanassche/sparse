@@ -76,7 +76,7 @@ int get_blk_ssa(void)
  * check-output-excludes: @counter\\.
  * check-output-contains: @init_val = private global i32 10,
  * check-output-contains: @tls_v = private thread_local global i32 0,
- * check-output-contains: @fb_u\\.static = private global { \\[8 x i8\\] } zeroinitializer
+ * check-output-contains: @fb_u\\.static = private global %union\\.u_fb zeroinitializer
  * check-output-contains: @fb_u = global i32 42,
  * check-output-contains: @loc_coll\\.static = private global i32 0,
  * check-output-contains: @loc_coll = global i32 43,
