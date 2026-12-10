@@ -15,6 +15,7 @@
 #include <string.h>
 #include <assert.h>
 
+#include "bits.h"
 #include "scope.h"
 #include "symbol.h"
 #include "expression.h"
@@ -1077,6 +1078,23 @@ static LLVMValueRef constant_value(unsigned long long val, LLVMTypeRef dtype)
 	return result;
 }
 
+static unsigned long long extend_const_value(unsigned long long val,
+					     struct symbol *ctype)
+{
+	struct symbol *base = ctype;
+	int width;
+
+	while (base && (base->type == SYM_NODE || base->type == SYM_RESTRICT))
+		base = base->ctype.base_type;
+	if (!base)
+		return val;
+	width = effective_int_width(base);
+	if (width > 0 && width < 64 && width < base->bit_size)
+		return (unsigned long long)bits_extend((long long)val, width,
+						       is_signed_type(base));
+	return val;
+}
+
 static LLVMValueRef val_to_value(unsigned long long val, struct symbol *ctype)
 {
 	LLVMValueRef result;
@@ -1084,7 +1102,7 @@ static LLVMValueRef val_to_value(unsigned long long val, struct symbol *ctype)
 
 	assert(ctype);
 	dtype = symbol_type(ctype);
-	result = constant_value(val, dtype);
+	result = constant_value(extend_const_value(val, ctype), dtype);
 	if (result)
 		return result;
 	sparse_error(ctype->pos, "no value possible for %s", show_typename(ctype));
@@ -1136,6 +1154,39 @@ static inline bool is_llvm_int_type(struct symbol *type)
 	return is_int_type(type) || is_restricted_type(type) || is_fouled_type(type);
 }
 
+static struct symbol *strip_int_type_nodes(struct symbol *type)
+{
+	while (type && (type->type == SYM_NODE || type->type == SYM_RESTRICT))
+		type = type->ctype.base_type;
+	return type;
+}
+
+static LLVMValueRef normalize_bitint_value(struct function *fn,
+					   struct symbol *type,
+					   LLVMValueRef val)
+{
+	struct symbol *base = strip_int_type_nodes(type);
+	LLVMTypeRef vtype = LLVMTypeOf(val);
+	LLVMTypeRef narrow;
+	LLVMValueRef t;
+	unsigned int bits;
+	int width;
+
+	if (!base || !is_bitint_type(base))
+		return val;
+	if (LLVMGetTypeKind(vtype) != LLVMIntegerTypeKind)
+		return val;
+	bits = LLVMGetIntTypeWidth(vtype);
+	width = effective_int_width(base);
+	if (width <= 0 || (unsigned int)width >= bits)
+		return val;
+	narrow = LLVMIntTypeInContext(context, width);
+	t = LLVMBuildTrunc(fn->builder, val, narrow, "");
+	if (is_signed_type(base))
+		return LLVMBuildSExt(fn->builder, t, vtype, "");
+	return LLVMBuildZExt(fn->builder, t, vtype, "");
+}
+
 static LLVMValueRef value_to_ivalue(struct function *fn, struct symbol *ctype, LLVMValueRef val)
 {
 	const char *name = LLVMGetValueName(val);
@@ -1145,8 +1196,9 @@ static LLVMValueRef value_to_ivalue(struct function *fn, struct symbol *ctype, L
 		LLVMTypeRef dtype = LLVMIntTypeInContext(context, bits_in_pointer);
 		val = LLVMBuildPtrToInt(fn->builder, val, dtype, name);
 	}
-	if (ctype && is_llvm_int_type(ctype)) {
+	if (ctype && is_llvm_int_type(ctype) && LLVMTypeOf(val) != dtype) {
 		val = LLVMBuildIntCast(fn->builder, val, dtype, name);
+		val = normalize_bitint_value(fn, ctype, val);
 	}
 	return val;
 }
@@ -1363,6 +1415,7 @@ static void output_op_binary(struct function *fn, struct instruction *insn)
 	}
 
 	target = adjust_type(fn, insn->type, target);
+	target = normalize_bitint_value(fn, insn->type, target);
 	insn->target->priv = target;
 }
 
@@ -1373,7 +1426,9 @@ static void output_op_compare(struct function *fn, struct instruction *insn)
 
 	lhs = pseudo_to_value(fn, insn->itype, insn->src1);
 	if (insn->src2->type == PSEUDO_VAL)
-		rhs = constant_value(insn->src2->value, LLVMTypeOf(lhs));
+		rhs = constant_value(extend_const_value(insn->src2->value,
+							insn->itype),
+				     LLVMTypeOf(lhs));
 	else
 		rhs = pseudo_to_value(fn, insn->itype, insn->src2);
 	if (!rhs)
@@ -1712,6 +1767,7 @@ static void output_op_cast(struct function *fn, struct instruction *insn, LLVMOp
 	}
 
 	target = LLVMBuildCast(fn->builder, op, src, dtype, target_name);
+	target = normalize_bitint_value(fn, insn->type, target);
 	insn->target->priv = target;
 }
 
@@ -1865,6 +1921,7 @@ static void output_insn(struct function *fn, struct instruction *insn)
 
 		target = LLVMBuildNot(fn->builder, src, target_name);
 
+		target = normalize_bitint_value(fn, insn->type, target);
 		insn->target->priv = target;
 		break;
 	}
@@ -1877,10 +1934,12 @@ static void output_insn(struct function *fn, struct instruction *insn)
 
 		pseudo_name(insn->target, target_name);
 
-		if (insn->opcode == OP_FNEG)
+		if (insn->opcode == OP_FNEG) {
 			target = LLVMBuildFNeg(fn->builder, src, target_name);
-		else
+		} else {
 			target = LLVMBuildNeg(fn->builder, src, target_name);
+			target = normalize_bitint_value(fn, insn->type, target);
+		}
 
 		insn->target->priv = target;
 		break;
@@ -2778,7 +2837,8 @@ static LLVMValueRef expr_to_const_val(LLVMModuleRef module, struct symbol *sym,
 			};
 			return LLVMConstIntOfArbitraryPrecision(dtype, 2, words);
 		}
-		return constant_value(initializer->value, dtype);
+		return constant_value(extend_const_value(initializer->value, sym),
+				      dtype);
 	case EXPR_FVALUE:
 		if (!is_llvm_fp_type(dtype)) {
 			warning(initializer->pos, "can't initialize type: %s", show_typename(sym));
