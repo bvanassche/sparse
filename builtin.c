@@ -638,9 +638,24 @@ static struct symbol *make_atomic_ptr_type(struct position pos,
 	return ptr;
 }
 
+static bool is_atomic_ptr_arith_op(const struct ident *id)
+{
+	if (!id)
+		return false;
+	return !strcmp(id->name, "__atomic_fetch_add") ||
+	       !strcmp(id->name, "__atomic_fetch_sub") ||
+	       !strcmp(id->name, "__atomic_add_fetch") ||
+	       !strcmp(id->name, "__atomic_sub_fetch") ||
+	       !strcmp(id->name, "__sync_fetch_and_add") ||
+	       !strcmp(id->name, "__sync_fetch_and_sub") ||
+	       !strcmp(id->name, "__sync_add_and_fetch") ||
+	       !strcmp(id->name, "__sync_sub_and_fetch");
+}
+
 static int eval_atomic_common(struct expression *expr)
 {
 	struct symbol *fntype = expr->fn->ctype->ctype.base_type;
+	bool ptr_arith = is_atomic_ptr_arith_op(expr->fn->ctype->ident);
 	struct symbol_list *types = NULL;
 	struct symbol *ctype = NULL;
 	struct symbol *valtype = NULL;
@@ -689,7 +704,11 @@ static int eval_atomic_common(struct expression *expr)
 		} else if (!t) {
 			break;
 		} else if (is_dynamic_type(t)) {
-			t = valtype;
+			if (n == 2 && ptr_arith && ctype->type == SYM_PTR &&
+			    arg->ctype && is_int_type(arg->ctype))
+				t = ssize_t_ctype;
+			else
+				t = valtype;
 		} else if (t == &ptr_ctype || t->ctype.base_type == &ptr_ctype) {
 			t = make_atomic_ptr_type(arg->pos, ctype,
 						 aptr->ctype.modifiers & MOD_NOCAST, NULL);
