@@ -701,6 +701,56 @@ static const char cclass[257] = {
 	['"' + 1] = Quote,
 };
 
+static int peek_look_char(stream_t *s)
+{
+	if (s->pushed_char != -2) {
+		int c = s->pushed_char;
+
+		s->pushed_char = -2;
+		return c;
+	}
+	while (s->offset < s->size) {
+		int c = s->buffer[s->offset++];
+
+		if (c == '\r')
+			continue;
+		if (c == '\\' && s->offset < s->size) {
+			if (s->buffer[s->offset] == '\n') {
+				s->offset++;
+				continue;
+			}
+			if (s->buffer[s->offset] == '\r' &&
+			    s->offset + 1 < s->size &&
+			    s->buffer[s->offset + 1] == '\n') {
+				s->offset += 2;
+				continue;
+			}
+		}
+		return c;
+	}
+	return EOF;
+}
+
+static bool pre_c23_digit_sep_ok(const stream_t *stream, int after, bool is_hex)
+{
+	stream_t look = *stream;
+	int c;
+
+	if (!(cclass[after + 1] & (is_hex ? Hex : Digit)))
+		return false;
+	(void)peek_look_char(&look);
+	for (;;) {
+		while ((c = peek_look_char(&look)) != EOF &&
+		       (cclass[c + 1] & (Digit | Letter)))
+			;
+		if (c != '\'')
+			return true;
+		c = peek_look_char(&look);
+		if (c == EOF || !(cclass[c + 1] & (Digit | Letter)))
+			return false;
+	}
+}
+
 /*
  * pp-number:
  *	digit
@@ -718,6 +768,7 @@ static int get_one_number(int c, int next, stream_t *stream)
 	struct token *token;
 	static char buffer[4095];
 	char *p = buffer, *buffer_end = buffer + sizeof (buffer);
+	bool seen_hex_exp = false;
 
 	*p++ = c;
 	for (;;) {
@@ -725,7 +776,18 @@ static int get_one_number(int c, int next, stream_t *stream)
 		if (!(class & (Dot | Digit | Letter))) {
 			if (next == '\'') {
 				int after = peekchar(stream);
-				if (cclass[after + 1] & (Digit | Letter)) {
+				bool is_hex = !seen_hex_exp &&
+					      p - buffer >= 2 &&
+					      buffer[0] == '0' &&
+					      (buffer[1] == 'x' ||
+					       buffer[1] == 'X');
+				bool allow = (standard >= STANDARD_C23) ?
+					     (cclass[after + 1] &
+					      (Digit | Letter)) != 0 :
+					     pre_c23_digit_sep_ok(stream, after,
+								  is_hex);
+
+				if (allow) {
 					if (p != buffer_end)
 						*p++ = next;
 					next = nextchar(stream);
@@ -734,6 +796,9 @@ static int get_one_number(int c, int next, stream_t *stream)
 			}
 			break;
 		}
+		/* Hex float exponents after p/P have decimal digits only. */
+		if (next == 'p' || next == 'P')
+			seen_hex_exp = true;
 		if (p != buffer_end)
 			*p++ = next;
 		next = nextchar(stream);
