@@ -206,6 +206,7 @@ struct symbol {
 			int bitint_width;
 			int init_cost;
 			unsigned int explicit_alignment;
+			unsigned int typedef_alignment;
 			unsigned int examined_gen;
 			unsigned int frozen_tu_gen;
 			unsigned int bit_offset : 8;

@@ -1396,6 +1396,14 @@ static struct token *typeof_specifier_helper(struct token *token, struct symbol 
 			ctx->ctype.base_type = sym->ctype.base_type;
 			apply_ctype(token->pos, &ctx->ctype, &sym->ctype);
 		}
+		{
+			unsigned int td_align = sym->packed ?
+				sym->explicit_alignment :
+				(sym->explicit_alignment > sym->typedef_alignment ?
+				 sym->explicit_alignment : sym->typedef_alignment);
+			if (td_align > ctx->typedef_alignment)
+				ctx->typedef_alignment = td_align;
+		}
 	} else {
 		struct symbol *typeof_sym = alloc_symbol(token->pos, qual? SYM_TYPEOF : SYM_TYPEOF_UNQUAL);
 		parse_uneval_depth++;
@@ -2444,6 +2452,7 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 	struct ctype *ctype = &ctx->ctype;
 	struct token *next;
 	struct ident **p = ctx->ident;
+	unsigned int elem_td_align = ctx->typedef_alignment;
 	unsigned long inner_f_mods = 0;
 	bool nested_fn = false;
 
@@ -2463,17 +2472,24 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 				ctx->transparent_union = attr.transparent_union;
 			if (attr.designated_init)
 				ctx->designated_init = attr.designated_init;
+			if (attr.explicit_alignment > ctx->explicit_alignment)
+				ctx->explicit_alignment = attr.explicit_alignment;
+			if (attr.has_aligned) {
+				ctx->has_aligned = 1;
+				ctx->typedef_mods &= ~MOD_ALIGNED;
+			}
 			if (attr.ctype.alignment > ctx->ctype.alignment)
 				ctx->ctype.alignment = attr.ctype.alignment;
 			attr.ctype.modifiers &= ~MOD_DECLARE;
 			apply_ctype(token->pos, &ctx->ctype, &attr.ctype);
+			if (ctx->packed)
+				ctx->ctype.alignment = ctx->explicit_alignment ? : 1;
 		}
 	} else if (match_op(token, '(') &&
 	    is_nested(token, &next, ctx->prefer_abstract)) {
 		struct symbol *base_type = ctype->base_type;
 		struct ctype *last_fn_parent = NULL;
 		struct symbol *last_added = NULL;
-		unsigned int saved_td_align = ctx->typedef_alignment;
 		unsigned long saved_f_mods = ctx->f_modifiers;
 		unsigned long saved_inner_f = ctx->inner_f_modifiers;
 		unsigned long local_inner_f = 0;
@@ -2500,7 +2516,6 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 				saw_ptr = true;
 			ctype = &last_added->ctype;
 		}
-		ctx->typedef_alignment = saved_td_align;
 		if (match_op(token, '('))
 			inner_f_mods = local_inner_f;
 		else if (last_added && last_added->type == SYM_FN && last_fn_parent)
@@ -2566,8 +2581,8 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 		if (match_c23_attribute(token))
 			token = handle_attributes(token, ctx);
 	}
-	if (saw_array && ctx->typedef_alignment > ctype->alignment)
-		ctype->alignment = ctx->typedef_alignment;
+	if (saw_array && elem_td_align > ctype->alignment)
+		ctype->alignment = elem_td_align;
 	return token;
 }
 
@@ -2706,6 +2721,7 @@ static struct token *declaration_list(struct token *token, struct symbol_list **
 			sparse_error(decl->pos, "cleanup attribute may only be applied to local variables");
 		decl->packed = ctx.packed;
 		decl->explicit_alignment = ctx.explicit_alignment;
+		decl->typedef_alignment = ctx.typedef_alignment;
 		apply_fn_ptr_modifiers(decl, ctx.f_modifiers);
 		decl->endpos = token->pos;
 		if (ctx.has_auto) {
@@ -2772,6 +2788,7 @@ static struct token *parameter_declaration(struct token *token, struct symbol *s
 	sym->ctype.modifiers |= decl_modifiers(&ctx);
 	sym->packed = ctx.packed;
 	sym->explicit_alignment = ctx.explicit_alignment;
+	sym->typedef_alignment = ctx.typedef_alignment;
 	apply_fn_ptr_modifiers(sym, ctx.f_modifiers);
 	sym->endpos = token->pos;
 	sym->forced_arg = ctx.forced;
@@ -2847,6 +2864,7 @@ struct token *typename(struct token *token, struct symbol **p, int *forced)
 	sym->packed = ctx.packed;
 	sym->c23_auto = ctx.autotype && ctx.has_auto;
 	sym->explicit_alignment = ctx.explicit_alignment;
+	sym->typedef_alignment = ctx.typedef_alignment;
 	sym->endpos = token->pos;
 	if (ctx.storage_class == MOD_USERTYPE)
 		sym->explicit_typedef = 1;
@@ -3939,6 +3957,9 @@ match:
 		promote_k_r_types(type);
 
 		arg->ctype = type->ctype;
+		arg->packed = type->packed;
+		arg->explicit_alignment = type->explicit_alignment;
+		arg->typedef_alignment = type->typedef_alignment;
 	} END_FOR_EACH_PTR(arg);
 
 	FOR_EACH_PTR(argtypes, arg) {
@@ -4059,6 +4080,7 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 	decl->packed = ctx.packed;
 	decl->c23_auto = ctx.autotype && ctx.has_auto;
 	decl->explicit_alignment = ctx.explicit_alignment;
+	decl->typedef_alignment = ctx.typedef_alignment;
 	apply_fn_ptr_modifiers(decl, ctx.f_modifiers);
 	decl->endpos = token->pos;
 
@@ -4352,6 +4374,7 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 		decl->packed = ctx.packed;
 		decl->c23_auto = ctx.autotype && ctx.has_auto;
 		decl->explicit_alignment = ctx.explicit_alignment;
+		decl->typedef_alignment = ctx.typedef_alignment;
 		apply_fn_ptr_modifiers(decl, ctx.f_modifiers);
 		decl->endpos = token->pos;
 		if (!ident) {
