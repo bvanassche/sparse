@@ -743,15 +743,15 @@ static void note_preamble_fn_use(struct symbol *sym)
  * unit has its own instance of the static objects and functions of the
  * -include preamble.
  */
-static const char *sym_asm_name(struct symbol *sym)
+static char *sym_asm_name(struct symbol *sym)
 {
 	const char *name = show_ident(sym->ident);
 
 	note_preamble_fn_use(sym);
 	if (!multi_unit || !unit_nr || !sym->ident ||
 	    !has_internal_linkage(sym))
-		return xstrdup(name);
-	return xasprintf("%s.%d", name, unit_nr);
+		return xmalloc_printf("%s", name);
+	return xmalloc_printf("%s.%d", name, unit_nr);
 }
 
 static bool is_scalar_init_cast_type(struct symbol *ctype)
@@ -1586,63 +1586,59 @@ static void stor_sym_init(struct symbol *sym)
 	add_ptr_list(&unit_syms, sym);
 }
 
-static const char *stor_op_name(struct storage *s)
+/*
+ * Return the assembler operand name of @s. The caller must free the returned
+ * string.
+ */
+static char *stor_op_name(struct storage *s)
 {
-	static char name[256];
+	const char *pfx;
 
 	if (!s)
-		return "";
+		return xmalloc_printf("%s", "");
 
+	pfx = s->flags & STOR_LABEL_VAL ? "$" : "";
 	switch (s->type) {
 	case STOR_PSEUDO:
-		snprintf(name, sizeof(name), "%s",
-			 pretty_offset((int) pseudo_offset(s) + s->byte_offset));
-		break;
+		return xmalloc_printf("%s",
+			pretty_offset((int) pseudo_offset(s) + s->byte_offset));
 	case STOR_ARG:
-		snprintf(name, sizeof(name), "%s",
-			 pretty_offset((int) arg_offset(s) + s->byte_offset));
-		break;
+		return xmalloc_printf("%s",
+			pretty_offset((int) arg_offset(s) + s->byte_offset));
 	case STOR_SYM: {
-		char lbl[32];
-		const char *sname;
+		char *name, *res;
 
 		if (s->sym_label) {
-			snprintf(lbl, sizeof(lbl), ".L%d", s->sym_label);
-			sname = lbl;
-		} else {
-			sname = sym_asm_name(s->sym);
+			if (s->byte_offset)
+				return xmalloc_printf("%s.L%d+%d", pfx,
+						     s->sym_label,
+						     s->byte_offset);
+			return xmalloc_printf("%s.L%d", pfx, s->sym_label);
 		}
+		name = sym_asm_name(s->sym);
 		if (s->byte_offset)
-			snprintf(name, sizeof(name), "%s%s+%d",
-				 s->flags & STOR_LABEL_VAL ? "$" : "",
-				 sname, s->byte_offset);
+			res = xmalloc_printf("%s%s+%d", pfx, name,
+					    s->byte_offset);
 		else
-			snprintf(name, sizeof(name), "%s%s",
-				 s->flags & STOR_LABEL_VAL ? "$" : "",
-				 sname);
-		break;
+			res = xmalloc_printf("%s%s", pfx, name);
+		free(name);
+		return res;
 	}
 	case STOR_REG:
-		snprintf(name, sizeof(name), "%s", s->reg->name);
-		break;
+		return xmalloc_printf("%s", s->reg->name);
 	case STOR_VALUE:
-		snprintf(name, sizeof(name), "$%lld", s->value);
-		break;
+		return xmalloc_printf("$%lld", s->value);
 	case STOR_LABEL:
-		snprintf(name, sizeof(name), "%s.L%d", s->flags & STOR_LABEL_VAL ? "$" : "",
-			s->label);
-		break;
+		return xmalloc_printf("%s.L%d", pfx, s->label);
 	case STOR_LABELSYM: {
 		char lbl[48];
 
 		labelsym_name(lbl, sizeof(lbl), s->labelsym);
-		snprintf(name, sizeof(name), "%s%s",
-			 s->flags & STOR_LABEL_VAL ? "$" : "", lbl);
-		break;
+		return xmalloc_printf("%s%s", pfx, lbl);
 	}
 	}
 
-	return name;
+	return xmalloc_printf("%s", "");
 }
 
 static struct atom *new_atom(enum atom_type type)
@@ -1820,16 +1816,16 @@ static void insn(const char *insn, struct storage *op1, struct storage *op2,
 static void emit_comment(const char *fmt, ...)
 {
 	struct function *f = current_func;
-	static char tmpbuf[100] = "\t# ";
 	va_list args;
-	int i;
+	char *text, *buf;
 
 	va_start(args, fmt);
-	i = vsnprintf(tmpbuf+3, sizeof(tmpbuf)-4, fmt, args);
+	text = xmalloc_vprintf(fmt, args);
 	va_end(args);
-	tmpbuf[i+3] = '\n';
-	tmpbuf[i+4] = '\0';
-	push_text_atom(f, tmpbuf);
+	buf = xmalloc_printf("\t# %s\n", text);
+	free(text);
+	push_text_atom(f, buf);
+	free(buf);
 }
 
 static void flush_reg_cache(void)
@@ -1934,32 +1930,31 @@ static void emit_section(const char *s)
 
 static void emit_insn_atom(struct function *f, struct atom *atom)
 {
-	char s[512];
 	char comment[128];
-	struct storage *op1 = atom->op1;
-	struct storage *op2 = atom->op2;
+	char *s, *name1, *name2;
 
 	if (atom->comment[0])
 		snprintf(comment, sizeof(comment), "\t\t# %s", atom->comment);
 	else
 		comment[0] = 0;
 
-	if (atom->op2) {
-		char tmp[256];
-		snprintf(tmp, sizeof(tmp), "%s", stor_op_name(op1));
-		snprintf(s, sizeof(s), "\t%s\t%s, %s%s\n",
-			atom->insn, tmp, stor_op_name(op2), comment);
-	} else if (atom->op1)
-		snprintf(s, sizeof(s), "\t%s\t%s%s%s\n",
-			atom->insn, stor_op_name(op1),
-			comment[0] ? "\t" : "", comment);
+	name1 = stor_op_name(atom->op1);
+	name2 = stor_op_name(atom->op2);
+	if (atom->op2)
+		s = xmalloc_printf("\t%s\t%s, %s%s\n", atom->insn, name1,
+				  name2, comment);
+	else if (atom->op1)
+		s = xmalloc_printf("\t%s\t%s%s%s\n", atom->insn, name1,
+				  comment[0] ? "\t" : "", comment);
 	else
-		snprintf(s, sizeof(s), "\t%s\t%s%s\n",
-			atom->insn,
-			comment[0] ? "\t\t" : "", comment);
+		s = xmalloc_printf("\t%s\t%s%s\n", atom->insn,
+				  comment[0] ? "\t\t" : "", comment);
+	free(name1);
+	free(name2);
 
 	if (write(STDOUT_FILENO, s, strlen(s)) < 0)
 		die("can't write to stdout");
+	free(s);
 }
 
 static void emit_atom_list(struct function *f)
@@ -2137,7 +2132,7 @@ static void emit_func_pre(struct symbol *sym)
 /* function epilogue */
 static void emit_func_post(struct symbol *sym)
 {
-	const char *name = sym_asm_name(sym);
+	char *name = sym_asm_name(sym);
 	struct function *f = current_func;
 	int stack_size = f->stack_size;
 
@@ -2186,6 +2181,7 @@ static void emit_func_post(struct symbol *sym)
 
 	/* function footer */
 	printf("\t.size\t%s, .-%s\n", name, name);
+	free(name);
 
 	func_cleanup(f);
 	current_func = NULL;
@@ -2259,7 +2255,7 @@ static void emit_rodata_string_to(int label, struct string *str,
 	emit_data_str(to_post, "\n");
 }
 
-static const char *addr_target_label(struct symbol *target)
+static char *addr_target_label(struct symbol *target)
 {
 	struct symbol_private *tpriv = target->aux;
 
@@ -2267,20 +2263,21 @@ static const char *addr_target_label(struct symbol *target)
 		char buf[64];
 
 		labelsym_name(buf, sizeof(buf), target);
-		return xasprintf("%s", buf);
+		return xmalloc_printf("%s", buf);
 	}
 	if (tpriv && tpriv->addr && tpriv->addr->sym_label)
-		return xasprintf(".L%d", tpriv->addr->sym_label);
+		return xmalloc_printf(".L%d", tpriv->addr->sym_label);
 	return sym_asm_name(target);
 }
 
 static void emit_addr_reloc(bool to_post, struct symbol *target, long long off)
 {
 	char obuf[32];
-	const char *tname = addr_target_label(target);
+	char *tname = addr_target_label(target);
 
 	emit_data_str(to_post, "\t.long\t");
 	emit_data_str(to_post, tname);
+	free(tname);
 	if (off)
 		snprintf(obuf, sizeof(obuf), "%+lld\n", off);
 	else
@@ -2356,7 +2353,7 @@ static void emit_global_noinit(const char *name, unsigned long modifiers,
 			       unsigned long alignment, unsigned int byte_size)
 {
 	struct common_sym *c;
-	char s[256];
+	char *s;
 
 	if (!(modifiers & MOD_STATIC)) {
 		c = find_common_sym(name);
@@ -2366,13 +2363,16 @@ static void emit_global_noinit(const char *name, unsigned long modifiers,
 			c->alignment = alignment;
 		return;
 	}
-	snprintf(s, sizeof(s), "\t.local\t%s\n", name);
+	s = xmalloc_printf("\t.local\t%s\n", name);
 	textbuf_push(&unit_post_text, s);
+	free(s);
 	if (alignment)
-		snprintf(s, sizeof(s), "\t.comm\t%s,%d,%lu\n", name, byte_size, alignment);
+		s = xmalloc_printf("\t.comm\t%s,%u,%lu\n", name, byte_size,
+				  alignment);
 	else
-		snprintf(s, sizeof(s), "\t.comm\t%s,%d\n", name, byte_size);
+		s = xmalloc_printf("\t.comm\t%s,%u\n", name, byte_size);
 	textbuf_push(&unit_post_text, s);
+	free(s);
 }
 
 static int emit_unit_rodata_string(struct symbol *sym)
@@ -3428,9 +3428,13 @@ static void emit_static_compound_literal(struct symbol *sym)
 
 static void emit_array(struct symbol *sym)
 {
+	char *name;
+
 	assert(sym->ctype.base_type != NULL);
+	name = sym_asm_name(sym);
 	stor_sym_init(sym);
-	emit_array_data(sym, false, sym_asm_name(sym));
+	emit_array_data(sym, false, name);
+	free(name);
 }
 
 void emit_one_symbol(struct symbol *sym)
@@ -3703,9 +3707,10 @@ static void emit_scalar_noinit(struct symbol *sym)
 	int best_bit_size = find_tu_best_extent(sym, &best_align);
 	unsigned int byte_size = best_bit_size > 0 ?
 				 bits_to_bytes(best_bit_size) : 0;
+	char *name = sym_asm_name(sym);
 
-	emit_global_noinit(sym_asm_name(sym), sym->ctype.modifiers,
-			   best_align, byte_size);
+	emit_global_noinit(name, sym->ctype.modifiers, best_align, byte_size);
+	free(name);
 	stor_sym_init(sym);
 }
 
@@ -3727,8 +3732,13 @@ static void emit_array_noinit(struct symbol *sym)
 			    bits_to_bytes(elem->bit_size) : 0;
 	}
 
-	emit_global_noinit(sym_asm_name(sym),
-			   sym->ctype.modifiers, best_align, byte_size);
+	{
+		char *name = sym_asm_name(sym);
+
+		emit_global_noinit(name, sym->ctype.modifiers, best_align,
+				   byte_size);
+		free(name);
+	}
 	stor_sym_init(sym);
 }
 
@@ -6323,6 +6333,17 @@ static void emit_used_preamble_fns(void)
 	} while (next || translation_unit_used_list);
 }
 
+static void emit_sym_object_pre(struct symbol *sym)
+{
+	char *name = sym_asm_name(sym);
+	unsigned int byte_size = sym->bit_size > 0 ?
+				 bits_to_bytes(sym->bit_size) : 0;
+
+	emit_object_pre(name, sym->ctype.modifiers, sym->ctype.alignment,
+			byte_size);
+	free(name);
+}
+
 static void x86_symbol(struct symbol *sym)
 {
 	struct symbol *type;
@@ -6364,17 +6385,11 @@ static void x86_symbol(struct symbol *sym)
 			long long off;
 
 			if (is_float_init_type(sym)) {
-				emit_object_pre(sym_asm_name(sym),
-						sym->ctype.modifiers,
-						sym->ctype.alignment,
-						sym->bit_size / 8);
+				emit_sym_object_pre(sym);
 				emit_float_to(sym->initializer, sym, false);
 				stor_sym_init(sym);
 			} else if (resolve_scalar_init_expr(sym->initializer)) {
-				emit_object_pre(sym_asm_name(sym),
-						sym->ctype.modifiers,
-						sym->ctype.alignment,
-						sym->bit_size / 8);
+				emit_sym_object_pre(sym);
 				emit_scalar(sym->initializer, sym->bit_size, sym);
 				stor_sym_init(sym);
 			} else if (is_sym_addr_init_type(sym) &&
@@ -6384,10 +6399,7 @@ static void x86_symbol(struct symbol *sym)
 					emit_unit_rodata_string(target);
 				else if (is_static_compound_literal(target))
 					emit_static_compound_literal(target);
-				emit_object_pre(sym_asm_name(sym),
-						sym->ctype.modifiers,
-						sym->ctype.alignment,
-						sym->bit_size / 8);
+				emit_sym_object_pre(sym);
 				emit_addr_reloc(false, target, off);
 				stor_sym_init(sym);
 			} else {
