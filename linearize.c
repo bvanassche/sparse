@@ -2944,6 +2944,113 @@ static void handle_union_switch_zero(struct entrypoint *ep,
 				     zero_nested, rep, total_stores);
 }
 
+static bool expr_needs_post_union_record(const struct expression *expr,
+					 bool zero_nested)
+{
+	while (expr) {
+		if (expr->type == EXPR_INITIALIZER)
+			return true;
+		if (expr->type != EXPR_POS)
+			return false;
+		if (zero_nested && expr->init_expr &&
+		    expr->init_expr->type != EXPR_INITIALIZER &&
+		    expr->init_expr->type != EXPR_POS &&
+		    expr->ctype && expr->ctype->bit_size > 0 &&
+		    is_aggregate_type(expr->ctype))
+			return true;
+		expr = expr->init_expr;
+	}
+	return false;
+}
+
+static void record_init_final_unions_rec(struct lin_union_set *set,
+					 struct expression *expr,
+					 const struct lin_union_box *cur_box,
+					 unsigned int base_depth,
+					 bool zero_nested)
+{
+	if (!expr)
+		return;
+	if (expr->type == EXPR_INITIALIZER) {
+		unsigned int inner_depth = base_depth;
+		struct expression *sub;
+		bool sub_seen = false;
+
+		if (expr->init_union_steps)
+			inner_depth = apply_union_steps_lin(NULL, set, expr,
+							    expr->init_union_steps,
+							    cur_box, base_depth,
+							    NULL, zero_nested,
+							    NULL, 0);
+		if (zero_nested && expr->ctype && expr->ctype->bit_size > 0) {
+			struct lin_union_box zbox;
+			if (lin_box_copy(&zbox, cur_box)) {
+				zbox.base += expr->init_base_offset;
+				lin_union_set_drop_span(set, &zbox,
+							bits_to_bytes(expr->ctype->bit_size),
+							inner_depth);
+				lin_box_free(&zbox);
+			}
+		}
+		FOR_EACH_PTR(expr->expr_list, sub) {
+			bool sub_zn = expr->init_unsorted && sub_seen;
+			record_init_final_unions_rec(set, sub, cur_box,
+						     inner_depth, sub_zn);
+			sub_seen = true;
+		} END_FOR_EACH_PTR(sub);
+		return;
+	}
+	if (expr->type == EXPR_POS) {
+		struct lin_union_box next_box;
+		unsigned int next_depth = base_depth;
+		struct expression *init_expr = expr->init_expr;
+
+		if (expr->pos_union_steps)
+			next_depth = apply_union_steps_lin(NULL, set, expr,
+							   expr->pos_union_steps,
+							   cur_box, base_depth,
+							   NULL, zero_nested,
+							   NULL, 0);
+		if (!lin_box_copy(&next_box, cur_box))
+			return;
+		next_box.base += expr->init_offset;
+		if (expr->init_nr > 1 && expr->ctype &&
+		    expr->ctype->bit_size > 0) {
+			unsigned int stride = bits_to_bytes(expr->ctype->bit_size);
+
+			if (stride > 0 &&
+			    !lin_box_append_dim(&next_box, expr->init_nr, stride)) {
+				lin_box_free(&next_box);
+				return;
+			}
+		}
+		if (zero_nested && init_expr &&
+		    init_expr->type != EXPR_INITIALIZER &&
+		    init_expr->type != EXPR_POS &&
+		    expr->ctype && expr->ctype->bit_size > 0 &&
+		    is_aggregate_type(expr->ctype)) {
+			lin_union_set_drop_span(set, &next_box,
+						bits_to_bytes(expr->ctype->bit_size),
+						next_depth);
+		}
+		if (init_expr &&
+		    (init_expr->type == EXPR_POS ||
+		     init_expr->type == EXPR_INITIALIZER))
+			record_init_final_unions_rec(set, init_expr, &next_box,
+						     next_depth, zero_nested);
+		lin_box_free(&next_box);
+	}
+}
+
+static void record_init_final_unions(struct lin_union_set *set,
+				     struct expression *expr,
+				     bool zero_nested)
+{
+	struct lin_union_box root_box = { 0 };
+
+	record_init_final_unions_rec(set, expr, &root_box, 0, zero_nested);
+}
+
 static pseudo_t linearize_initializer(struct entrypoint *ep,
 				      struct expression *initializer,
 				      struct access_data *ad, bool zero_nested,
@@ -2975,6 +3082,9 @@ static pseudo_t linearize_initializer(struct entrypoint *ep,
 							 zn, rep, total_stores);
 			linearize_initializer(ep, expr, ad, zn, rep,
 					      total_stores);
+			if (initializer->init_unsorted &&
+			    expr_needs_post_union_record(expr, zn))
+				record_init_final_unions(&unions, expr, zn);
 			seen = true;
 		} END_FOR_EACH_PTR(expr);
 		lin_union_set_free(&unions);
