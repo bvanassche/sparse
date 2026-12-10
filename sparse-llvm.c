@@ -27,6 +27,7 @@ struct function {
 	LLVMBuilderRef			builder;
 	LLVMValueRef			fn;
 	LLVMModuleRef			module;
+	struct position			pos;	/* of the current instruction */
 };
 
 static LLVMContextRef context;
@@ -1155,8 +1156,22 @@ static LLVMValueRef pseudo_to_value(struct function *fn, struct symbol *ctype, p
 		result = pseudo->priv;
 		break;
 	case PSEUDO_VOID:
-		result = NULL;
-		break;
+		/*
+		 * Invalid code (e.g. an argument whose type cannot be
+		 * converted to the parameter type) may leave VOID as an
+		 * instruction operand. Use undef for it, like for
+		 * PSEUDO_UNDEF, instead of returning NULL.
+		 */
+		if (!ctype || is_void_type(ctype)) {
+			/*
+			 * The frontend does not reject all uses of a void
+			 * expression, e.g. '!f()' with f() returning void.
+			 */
+			sparse_error(fn->pos, "invalid use of void expression");
+			result = LLVMGetUndef(LLVMInt32TypeInContext(context));
+			break;
+		}
+		/* fall through */
 	case PSEUDO_UNDEF: {
 		LLVMTypeRef dtype = symbol_type(ctype);
 		if (LLVMGetTypeKind(dtype) == LLVMFunctionTypeKind)
@@ -1266,7 +1281,7 @@ static LLVMValueRef pseudo_to_rvalue(struct function *fn, struct symbol *ctype, 
 	LLVMTypeRef dtype = symbol_type(ctype);
 	char name[MAX_PSEUDO_NAME];
 
-	if (LLVMTypeOf(val) == dtype)
+	if (LLVMTypeOf(val) == dtype || !ctype || is_void_type(ctype))
 		return val;
 	if (is_llvm_int_type(ctype) || is_llvm_ptr_type(ctype))
 		return adjust_type(fn, ctype, val);
@@ -1456,7 +1471,7 @@ static void output_op_compare(struct function *fn, struct instruction *insn)
 	else
 		rhs = pseudo_to_value(fn, insn->itype, insn->src2);
 	if (!rhs)
-		rhs = LLVMGetUndef(symbol_type(insn->type));
+		rhs = LLVMGetUndef(LLVMTypeOf(lhs));
 
 	pseudo_name(insn->target, target_name);
 
@@ -1501,11 +1516,22 @@ static void output_op_compare(struct function *fn, struct instruction *insn)
 static void output_op_ret(struct function *fn, struct instruction *insn)
 {
 	pseudo_t pseudo = insn->src;
+	LLVMTypeRef rtype;
 
 	if (pseudo && pseudo != VOID) {
 		LLVMValueRef result = get_operand(fn, insn->type, pseudo);
 		LLVMBuildRet(fn->builder, result);
-	} else
+		return;
+	}
+	/*
+	 * A missing or VOID return value in a function that returns a
+	 * value (invalid code) must still yield a value of the return
+	 * type, otherwise the generated IR does not verify.
+	 */
+	rtype = LLVMGetReturnType(LLVMGlobalGetValueType(fn->fn));
+	if (LLVMGetTypeKind(rtype) != LLVMVoidTypeKind)
+		LLVMBuildRet(fn->builder, LLVMGetUndef(rtype));
+	else
 		LLVMBuildRetVoid(fn->builder);
 }
 
@@ -1698,7 +1724,13 @@ static void output_op_call(struct function *fn, struct instruction *insn)
 	i = 0;
 	FOR_EACH_PTR(insn->arguments, arg) {
 		NEXT_PTR_LIST(ctype);	// the remaining ones are the arguments' type
-		args[i] = pseudo_to_rvalue(fn, ctype, arg);
+		if (!ctype || is_void_type(ctype)) {
+			/* E.g. a void expression passed to a variadic function. */
+			sparse_error(insn->pos, "argument %d has void type", i + 1);
+			args[i] = LLVMGetUndef(LLVMInt32TypeInContext(context));
+		} else {
+			args[i] = pseudo_to_rvalue(fn, ctype, arg);
+		}
 		if (poly)
 			arg_types[i] = LLVMTypeOf(args[i]);
 		i++;
@@ -1893,6 +1925,7 @@ static void output_op_setfval(struct function *fn, struct instruction *insn)
 
 static void output_insn(struct function *fn, struct instruction *insn)
 {
+	fn->pos = insn->pos;
 	switch (insn->opcode) {
 	case OP_RET:
 		output_op_ret(fn, insn);
@@ -1974,34 +2007,45 @@ static void output_insn(struct function *fn, struct instruction *insn)
 	case OP_SLICE:
 		assert(0);
 		break;
-	case OP_NOT: {
+	case OP_NOT:
+	case OP_NEG: {
 		LLVMValueRef src, target;
 		char target_name[64];
 
-		src = pseudo_to_value(fn, insn->type, insn->src);
+		src = get_ioperand(fn, insn->type, insn->src);
+		if (LLVMGetTypeKind(LLVMTypeOf(src)) != LLVMIntegerTypeKind)
+			src = LLVMGetUndef(LLVMInt32TypeInContext(context));
 
 		pseudo_name(insn->target, target_name);
 
-		target = LLVMBuildNot(fn->builder, src, target_name);
+		if (insn->opcode == OP_NOT)
+			target = LLVMBuildNot(fn->builder, src, target_name);
+		else
+			target = LLVMBuildNeg(fn->builder, src, target_name);
 
 		target = normalize_bitint_value(fn, insn->type, target);
 		insn->target->priv = target;
 		break;
 	}
-	case OP_FNEG:
-	case OP_NEG: {
+	case OP_FNEG: {
 		LLVMValueRef src, target;
 		char target_name[64];
 
-		src = pseudo_to_value(fn, insn->type, insn->src);
-
+		src = get_operand(fn, insn->type, insn->src);
 		pseudo_name(insn->target, target_name);
 
-		if (insn->opcode == OP_FNEG) {
-			target = LLVMBuildFNeg(fn->builder, src, target_name);
+		if (LLVMGetTypeKind(LLVMTypeOf(src)) != LLVMHalfTypeKind &&
+		    LLVMGetTypeKind(LLVMTypeOf(src)) != LLVMFloatTypeKind &&
+		    LLVMGetTypeKind(LLVMTypeOf(src)) != LLVMDoubleTypeKind &&
+		    LLVMGetTypeKind(LLVMTypeOf(src)) != LLVMX86_FP80TypeKind &&
+		    LLVMGetTypeKind(LLVMTypeOf(src)) != LLVMFP128TypeKind &&
+		    LLVMGetTypeKind(LLVMTypeOf(src)) != LLVMPPC_FP128TypeKind) {
+			LLVMTypeRef dtype = insn->type && is_float_type(insn->type) ?
+					    symbol_type(insn->type) :
+					    LLVMDoubleTypeInContext(context);
+			target = LLVMGetUndef(dtype);
 		} else {
-			target = LLVMBuildNeg(fn->builder, src, target_name);
-			target = normalize_bitint_value(fn, insn->type, target);
+			target = LLVMBuildFNeg(fn->builder, src, target_name);
 		}
 
 		insn->target->priv = target;
