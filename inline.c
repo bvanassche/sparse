@@ -23,8 +23,10 @@
  * THE SOFTWARE.
  */
 
+#include <stdint.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "lib.h"
 #include "allocate.h"
@@ -160,6 +162,650 @@ static bool is_fn_local_tag(struct symbol *type)
 			return s == current_copy_fn_scope;
 	}
 	return false;
+}
+
+static bool is_unreplaced_local_decl(const struct symbol *s)
+{
+	return (s->ctype.modifiers &
+		(MOD_STATIC | MOD_EXTERN | MOD_TOPLEVEL | MOD_INLINE)) ||
+	       (s->ctype.base_type && s->ctype.base_type->type == SYM_FN);
+}
+
+static void pin_local_tags(struct symbol *type, int depth,
+			   struct sym_visit_set *visited);
+static void pin_local_tags_stmt(struct statement *stmt, int depth,
+				struct sym_visit_set *visited);
+
+static void pin_local_tags_expr(struct expression *expr, int depth,
+				struct sym_visit_set *visited)
+{
+	if (!expr || depth > 64)
+		return;
+	pin_local_tags(expr->ctype, depth + 1, visited);
+	switch (expr->type) {
+	case EXPR_SYMBOL:
+		if (expr->symbol) {
+			pin_local_tags(expr->symbol, depth + 1, visited);
+			if (expr->symbol->ctype.base_type == &autotype_ctype ||
+			    expr->symbol->c23_auto)
+				pin_local_tags_expr(expr->symbol->initializer,
+						    depth + 1, visited);
+		}
+		break;
+	case EXPR_TYPE:
+		pin_local_tags(expr->symbol, depth + 1, visited);
+		break;
+	case EXPR_CAST:
+	case EXPR_FORCE_CAST:
+	case EXPR_IMPLIED_CAST:
+	case EXPR_SIZEOF:
+	case EXPR_ALIGNOF:
+	case EXPR_PTRSIZEOF:
+		pin_local_tags(expr->cast_type, depth + 1, visited);
+		pin_local_tags_expr(expr->cast_expression, depth + 1, visited);
+		break;
+	case EXPR_GENERIC: {
+		struct type_expression *map;
+		pin_local_tags_expr(expr->control, depth + 1, visited);
+		pin_local_tags_expr(expr->def, depth + 1, visited);
+		for (map = expr->map; map; map = map->next) {
+			pin_local_tags(map->type, depth + 1, visited);
+			pin_local_tags_expr(map->expr, depth + 1, visited);
+		}
+		break;
+	}
+	case EXPR_OFFSETOF:
+		pin_local_tags(expr->in, depth + 1, visited);
+		pin_local_tags_expr(expr->down, depth + 1, visited);
+		if (expr->op == '[')
+			pin_local_tags_expr(expr->index, depth + 1, visited);
+		break;
+	case EXPR_HAS_ATTRIBUTE:
+		pin_local_tags(expr->has_attr_sym, depth + 1, visited);
+		pin_local_tags_expr(expr->has_attr_expr, depth + 1, visited);
+		break;
+	case EXPR_PREOP:
+	case EXPR_POSTOP:
+		pin_local_tags_expr(expr->unop, depth + 1, visited);
+		break;
+	case EXPR_DEREF:
+		pin_local_tags_expr(expr->deref, depth + 1, visited);
+		break;
+	case EXPR_SLICE:
+		pin_local_tags_expr(expr->base, depth + 1, visited);
+		break;
+	case EXPR_BINOP:
+	case EXPR_COMMA:
+	case EXPR_COMPARE:
+	case EXPR_LOGICAL:
+	case EXPR_ASSIGNMENT:
+		pin_local_tags_expr(expr->left, depth + 1, visited);
+		pin_local_tags_expr(expr->right, depth + 1, visited);
+		break;
+	case EXPR_CONDITIONAL:
+	case EXPR_SELECT:
+		pin_local_tags_expr(expr->conditional, depth + 1, visited);
+		pin_local_tags_expr(expr->cond_true, depth + 1, visited);
+		pin_local_tags_expr(expr->cond_false, depth + 1, visited);
+		break;
+	case EXPR_CALL: {
+		struct expression *arg;
+		pin_local_tags_expr(expr->fn, depth + 1, visited);
+		FOR_EACH_PTR(expr->args, arg) {
+			pin_local_tags_expr(arg, depth + 1, visited);
+		} END_FOR_EACH_PTR(arg);
+		FOR_EACH_PTR(expr->raw_args, arg) {
+			pin_local_tags_expr(arg, depth + 1, visited);
+		} END_FOR_EACH_PTR(arg);
+		break;
+	}
+	case EXPR_INITIALIZER: {
+		struct expression *entry;
+		FOR_EACH_PTR(expr->expr_list, entry) {
+			pin_local_tags_expr(entry, depth + 1, visited);
+		} END_FOR_EACH_PTR(entry);
+		break;
+	}
+	case EXPR_POS:
+		pin_local_tags_expr(expr->init_expr, depth + 1, visited);
+		break;
+	case EXPR_IDENTIFIER:
+		pin_local_tags_expr(expr->ident_expression, depth + 1, visited);
+		break;
+	case EXPR_INDEX:
+		pin_local_tags_expr(expr->idx_expression, depth + 1, visited);
+		break;
+	case EXPR_STATEMENT:
+		pin_local_tags_stmt(expr->statement, depth + 1, visited);
+		break;
+	default:
+		break;
+	}
+}
+
+static void pin_local_tags_stmt(struct statement *stmt, int depth,
+				struct sym_visit_set *visited)
+{
+	if (!stmt || depth > 64)
+		return;
+	switch (stmt->type) {
+	case STMT_COMPOUND: {
+		struct statement *s;
+		pin_local_tags_stmt(stmt->args, depth + 1, visited);
+		FOR_EACH_PTR(stmt->stmts, s) {
+			pin_local_tags_stmt(s, depth + 1, visited);
+		} END_FOR_EACH_PTR(s);
+		break;
+	}
+	case STMT_DECLARATION: {
+		struct symbol *s;
+		FOR_EACH_PTR(stmt->declaration, s) {
+			pin_local_tags(s, depth + 1, visited);
+			pin_local_tags_expr(s->initializer, depth + 1, visited);
+			pin_local_tags_expr(s->cleanup, depth + 1, visited);
+		} END_FOR_EACH_PTR(s);
+		break;
+	}
+	case STMT_ITERATOR: {
+		struct symbol *s;
+		FOR_EACH_PTR(stmt->iterator_syms, s) {
+			pin_local_tags(s, depth + 1, visited);
+			pin_local_tags_expr(s->initializer, depth + 1, visited);
+			pin_local_tags_expr(s->cleanup, depth + 1, visited);
+		} END_FOR_EACH_PTR(s);
+		pin_local_tags_stmt(stmt->iterator_pre_statement, depth + 1, visited);
+		pin_local_tags_expr(stmt->iterator_pre_condition, depth + 1, visited);
+		pin_local_tags_stmt(stmt->iterator_statement, depth + 1, visited);
+		pin_local_tags_stmt(stmt->iterator_post_statement, depth + 1, visited);
+		pin_local_tags_expr(stmt->iterator_post_condition, depth + 1, visited);
+		break;
+	}
+	case STMT_IF:
+		pin_local_tags_expr(stmt->if_conditional, depth + 1, visited);
+		pin_local_tags_stmt(stmt->if_true, depth + 1, visited);
+		pin_local_tags_stmt(stmt->if_false, depth + 1, visited);
+		break;
+	case STMT_SWITCH:
+		pin_local_tags_expr(stmt->switch_expression, depth + 1, visited);
+		pin_local_tags_stmt(stmt->switch_statement, depth + 1, visited);
+		break;
+	case STMT_CASE:
+		pin_local_tags_expr(stmt->case_expression, depth + 1, visited);
+		pin_local_tags_expr(stmt->case_to, depth + 1, visited);
+		pin_local_tags_stmt(stmt->case_statement, depth + 1, visited);
+		break;
+	case STMT_LABEL:
+		pin_local_tags_stmt(stmt->label_statement, depth + 1, visited);
+		break;
+	case STMT_EXPRESSION:
+		pin_local_tags_expr(stmt->expression, depth + 1, visited);
+		break;
+	case STMT_CONTEXT:
+		pin_local_tags_expr(stmt->expression, depth + 1, visited);
+		pin_local_tags_expr(stmt->context, depth + 1, visited);
+		break;
+	case STMT_RANGE:
+		pin_local_tags_expr(stmt->range_expression, depth + 1, visited);
+		pin_local_tags_expr(stmt->range_low, depth + 1, visited);
+		pin_local_tags_expr(stmt->range_high, depth + 1, visited);
+		break;
+	case STMT_RETURN:
+		pin_local_tags_expr(stmt->ret_value, depth + 1, visited);
+		break;
+	case STMT_GOTO:
+		pin_local_tags_expr(stmt->goto_expression, depth + 1, visited);
+		break;
+	case STMT_ASM: {
+		struct asm_operand *op;
+		FOR_EACH_PTR(stmt->asm_inputs, op) {
+			pin_local_tags_expr(op->expr, depth + 1, visited);
+		} END_FOR_EACH_PTR(op);
+		FOR_EACH_PTR(stmt->asm_outputs, op) {
+			pin_local_tags_expr(op->expr, depth + 1, visited);
+		} END_FOR_EACH_PTR(op);
+		break;
+	}
+	default:
+		break;
+	}
+}
+
+static void pin_local_tags(struct symbol *type, int depth,
+			   struct sym_visit_set *visited)
+{
+	struct symbol *m;
+
+	if (!type || depth > 64)
+		return;
+	switch (type->type) {
+	case SYM_NODE:
+		if (!sym_visit_insert(visited, type))
+			return;
+		pin_local_tags(type->ctype.base_type, depth + 1, visited);
+		pin_local_tags(type->decayed_array, depth + 1, visited);
+		if (type->ctype.base_type == &autotype_ctype || type->c23_auto)
+			pin_local_tags_expr(type->initializer, depth + 1, visited);
+		if (is_fn_local_tag(type) && type->ctype.base_type &&
+		    type->ctype.base_type->type == SYM_FN) {
+			pin_local_tags_stmt(type->ctype.base_type->stmt,
+					    depth + 1, visited);
+			pin_local_tags_stmt(type->ctype.base_type->inline_stmt,
+					    depth + 1, visited);
+		}
+		break;
+	case SYM_PTR:
+	case SYM_BITFIELD:
+	case SYM_FOULED:
+		pin_local_tags(type->ctype.base_type, depth + 1, visited);
+		break;
+	case SYM_RESTRICT:
+		if (is_fn_local_tag(type) && !type->replace) {
+			type->replace = type;
+			add_symbol(&current_copied_types, type);
+		}
+		pin_local_tags(type->ctype.base_type, depth + 1, visited);
+		break;
+	case SYM_ARRAY:
+		pin_local_tags(type->ctype.base_type, depth + 1, visited);
+		pin_local_tags_expr(type->array_size, depth + 1, visited);
+		break;
+	case SYM_TYPEOF:
+	case SYM_TYPEOF_UNQUAL:
+		if (!sym_visit_insert(visited, type))
+			return;
+		pin_local_tags(type->ctype.base_type, depth + 1, visited);
+		pin_local_tags_expr(type->initializer, depth + 1, visited);
+		break;
+	case SYM_FN:
+		if (!sym_visit_insert(visited, type))
+			return;
+		pin_local_tags(type->ctype.base_type, depth + 1, visited);
+		FOR_EACH_PTR(type->arguments, m) {
+			pin_local_tags(m, depth + 1, visited);
+		} END_FOR_EACH_PTR(m);
+		break;
+	case SYM_STRUCT:
+	case SYM_UNION:
+		if (is_fn_local_tag(type) && !type->replace) {
+			type->replace = type;
+			add_symbol(&current_copied_types, type);
+			FOR_EACH_PTR(type->symbol_list, m) {
+				pin_local_tags(m, depth + 1, visited);
+			} END_FOR_EACH_PTR(m);
+		}
+		break;
+	default:
+		break;
+	}
+}
+
+static void pin_unreplaced_in_stmt(struct statement *stmt, int depth,
+				   struct sym_visit_set *scan_visited,
+				   struct sym_visit_set *pin_visited);
+static void pin_unreplaced_in_expr(struct expression *expr, int depth,
+				   struct sym_visit_set *scan_visited,
+				   struct sym_visit_set *pin_visited);
+
+static void pin_unreplaced_in_type(struct symbol *type, int depth,
+				   struct sym_visit_set *scan_visited,
+				   struct sym_visit_set *pin_visited)
+{
+	struct symbol *m;
+
+	if (!type || depth > 64)
+		return;
+	if (!sym_visit_insert(scan_visited, type))
+		return;
+	switch (type->type) {
+	case SYM_NODE:
+		pin_unreplaced_in_type(type->ctype.base_type, depth + 1,
+				       scan_visited, pin_visited);
+		pin_unreplaced_in_type(type->decayed_array, depth + 1,
+				       scan_visited, pin_visited);
+		break;
+	case SYM_PTR:
+	case SYM_BITFIELD:
+	case SYM_RESTRICT:
+	case SYM_FOULED:
+		pin_unreplaced_in_type(type->ctype.base_type, depth + 1,
+				       scan_visited, pin_visited);
+		break;
+	case SYM_ARRAY:
+		pin_unreplaced_in_type(type->ctype.base_type, depth + 1,
+				       scan_visited, pin_visited);
+		pin_unreplaced_in_expr(type->array_size, depth + 1,
+				       scan_visited, pin_visited);
+		break;
+	case SYM_TYPEOF:
+	case SYM_TYPEOF_UNQUAL:
+		pin_unreplaced_in_type(type->ctype.base_type, depth + 1,
+				       scan_visited, pin_visited);
+		pin_unreplaced_in_expr(type->initializer, depth + 1,
+				       scan_visited, pin_visited);
+		break;
+	case SYM_FN:
+		pin_unreplaced_in_type(type->ctype.base_type, depth + 1,
+				       scan_visited, pin_visited);
+		FOR_EACH_PTR(type->arguments, m) {
+			pin_unreplaced_in_type(m, depth + 1, scan_visited,
+					       pin_visited);
+		} END_FOR_EACH_PTR(m);
+		break;
+	case SYM_STRUCT:
+	case SYM_UNION:
+		if (is_fn_local_tag(type)) {
+			FOR_EACH_PTR(type->symbol_list, m) {
+				pin_unreplaced_in_type(m, depth + 1,
+						       scan_visited,
+						       pin_visited);
+			} END_FOR_EACH_PTR(m);
+		}
+		break;
+	default:
+		break;
+	}
+}
+
+static void pin_unreplaced_in_expr(struct expression *expr, int depth,
+				   struct sym_visit_set *scan_visited,
+				   struct sym_visit_set *pin_visited)
+{
+	if (!expr || depth > 64)
+		return;
+	switch (expr->type) {
+	case EXPR_SYMBOL:
+		if (expr->symbol &&
+		    ((is_unreplaced_local_decl(expr->symbol) &&
+		      is_fn_local_tag(expr->symbol)) ||
+		     (!expr->symbol->ident && expr->symbol->initializer &&
+		      (expr->symbol->ctype.modifiers &
+		       (MOD_STATIC | MOD_EXTERN | MOD_TOPLEVEL))))) {
+			pin_local_tags(expr->symbol, 0, pin_visited);
+			pin_local_tags_expr(expr->symbol->initializer, 0, pin_visited);
+		}
+		break;
+	case EXPR_TYPE:
+		pin_unreplaced_in_type(expr->symbol, depth + 1, scan_visited,
+				       pin_visited);
+		break;
+	case EXPR_STATEMENT:
+		pin_unreplaced_in_stmt(expr->statement, depth + 1, scan_visited,
+				       pin_visited);
+		break;
+	case EXPR_PREOP:
+	case EXPR_POSTOP:
+		pin_unreplaced_in_expr(expr->unop, depth + 1, scan_visited,
+				       pin_visited);
+		break;
+	case EXPR_DEREF:
+		pin_unreplaced_in_expr(expr->deref, depth + 1, scan_visited,
+				       pin_visited);
+		break;
+	case EXPR_SLICE:
+		pin_unreplaced_in_expr(expr->base, depth + 1, scan_visited,
+				       pin_visited);
+		break;
+	case EXPR_BINOP:
+	case EXPR_COMMA:
+	case EXPR_COMPARE:
+	case EXPR_LOGICAL:
+	case EXPR_ASSIGNMENT:
+		pin_unreplaced_in_expr(expr->left, depth + 1, scan_visited,
+				       pin_visited);
+		pin_unreplaced_in_expr(expr->right, depth + 1, scan_visited,
+				       pin_visited);
+		break;
+	case EXPR_CAST:
+	case EXPR_FORCE_CAST:
+	case EXPR_IMPLIED_CAST:
+	case EXPR_SIZEOF:
+	case EXPR_ALIGNOF:
+	case EXPR_PTRSIZEOF:
+		pin_unreplaced_in_type(expr->cast_type, depth + 1, scan_visited,
+				       pin_visited);
+		pin_unreplaced_in_expr(expr->cast_expression, depth + 1,
+				       scan_visited, pin_visited);
+		break;
+	case EXPR_CONDITIONAL:
+	case EXPR_SELECT:
+		pin_unreplaced_in_expr(expr->conditional, depth + 1,
+				       scan_visited, pin_visited);
+		pin_unreplaced_in_expr(expr->cond_true, depth + 1, scan_visited,
+				       pin_visited);
+		pin_unreplaced_in_expr(expr->cond_false, depth + 1,
+				       scan_visited, pin_visited);
+		break;
+	case EXPR_GENERIC: {
+		struct type_expression *map;
+		pin_unreplaced_in_expr(expr->control, depth + 1, scan_visited,
+				       pin_visited);
+		pin_unreplaced_in_expr(expr->def, depth + 1, scan_visited,
+				       pin_visited);
+		for (map = expr->map; map; map = map->next) {
+			pin_unreplaced_in_type(map->type, depth + 1,
+					       scan_visited, pin_visited);
+			pin_unreplaced_in_expr(map->expr, depth + 1,
+					       scan_visited, pin_visited);
+		}
+		break;
+	}
+	case EXPR_OFFSETOF:
+		pin_unreplaced_in_type(expr->in, depth + 1, scan_visited,
+				       pin_visited);
+		pin_unreplaced_in_expr(expr->down, depth + 1, scan_visited,
+				       pin_visited);
+		if (expr->op == '[')
+			pin_unreplaced_in_expr(expr->index, depth + 1,
+					       scan_visited, pin_visited);
+		break;
+	case EXPR_HAS_ATTRIBUTE:
+		pin_unreplaced_in_type(expr->has_attr_sym, depth + 1,
+				       scan_visited, pin_visited);
+		pin_unreplaced_in_expr(expr->has_attr_expr, depth + 1,
+				       scan_visited, pin_visited);
+		break;
+	case EXPR_CALL: {
+		struct expression *arg;
+		pin_unreplaced_in_expr(expr->fn, depth + 1, scan_visited,
+				       pin_visited);
+		FOR_EACH_PTR(expr->args, arg) {
+			pin_unreplaced_in_expr(arg, depth + 1, scan_visited,
+					       pin_visited);
+		} END_FOR_EACH_PTR(arg);
+		FOR_EACH_PTR(expr->raw_args, arg) {
+			pin_unreplaced_in_expr(arg, depth + 1, scan_visited,
+					       pin_visited);
+		} END_FOR_EACH_PTR(arg);
+		break;
+	}
+	case EXPR_INITIALIZER: {
+		struct expression *entry;
+		FOR_EACH_PTR(expr->expr_list, entry) {
+			pin_unreplaced_in_expr(entry, depth + 1, scan_visited,
+					       pin_visited);
+		} END_FOR_EACH_PTR(entry);
+		break;
+	}
+	case EXPR_POS:
+		pin_unreplaced_in_expr(expr->init_expr, depth + 1, scan_visited,
+				       pin_visited);
+		break;
+	case EXPR_IDENTIFIER:
+		pin_unreplaced_in_expr(expr->ident_expression, depth + 1,
+				       scan_visited, pin_visited);
+		break;
+	case EXPR_INDEX:
+		pin_unreplaced_in_expr(expr->idx_expression, depth + 1,
+				       scan_visited, pin_visited);
+		break;
+	default:
+		break;
+	}
+}
+
+static void pin_unreplaced_in_stmt(struct statement *stmt, int depth,
+				   struct sym_visit_set *scan_visited,
+				   struct sym_visit_set *pin_visited)
+{
+	if (!stmt || depth > 64)
+		return;
+	switch (stmt->type) {
+	case STMT_COMPOUND: {
+		struct statement *s;
+		pin_unreplaced_in_stmt(stmt->args, depth + 1, scan_visited,
+				       pin_visited);
+		FOR_EACH_PTR(stmt->stmts, s) {
+			pin_unreplaced_in_stmt(s, depth + 1, scan_visited,
+					       pin_visited);
+		} END_FOR_EACH_PTR(s);
+		break;
+	}
+	case STMT_DECLARATION: {
+		struct symbol *s;
+		FOR_EACH_PTR(stmt->declaration, s) {
+			if (is_unreplaced_local_decl(s)) {
+				pin_local_tags(s, 0, pin_visited);
+				pin_local_tags_expr(s->initializer, 0, pin_visited);
+			} else {
+				pin_unreplaced_in_type(s->ctype.base_type,
+						       depth + 1, scan_visited,
+						       pin_visited);
+				pin_unreplaced_in_expr(s->initializer,
+						       depth + 1, scan_visited,
+						       pin_visited);
+				pin_unreplaced_in_expr(s->cleanup, depth + 1,
+						       scan_visited,
+						       pin_visited);
+			}
+		} END_FOR_EACH_PTR(s);
+		break;
+	}
+	case STMT_ITERATOR: {
+		struct symbol *s;
+		FOR_EACH_PTR(stmt->iterator_syms, s) {
+			if (is_unreplaced_local_decl(s)) {
+				pin_local_tags(s, 0, pin_visited);
+				pin_local_tags_expr(s->initializer, 0, pin_visited);
+			} else {
+				pin_unreplaced_in_type(s->ctype.base_type,
+						       depth + 1, scan_visited,
+						       pin_visited);
+				pin_unreplaced_in_expr(s->initializer,
+						       depth + 1, scan_visited,
+						       pin_visited);
+				pin_unreplaced_in_expr(s->cleanup, depth + 1,
+						       scan_visited,
+						       pin_visited);
+			}
+		} END_FOR_EACH_PTR(s);
+		pin_unreplaced_in_stmt(stmt->iterator_pre_statement, depth + 1,
+				       scan_visited, pin_visited);
+		pin_unreplaced_in_expr(stmt->iterator_pre_condition, depth + 1,
+				       scan_visited, pin_visited);
+		pin_unreplaced_in_stmt(stmt->iterator_statement, depth + 1,
+				       scan_visited, pin_visited);
+		pin_unreplaced_in_stmt(stmt->iterator_post_statement, depth + 1,
+				       scan_visited, pin_visited);
+		pin_unreplaced_in_expr(stmt->iterator_post_condition, depth + 1,
+				       scan_visited, pin_visited);
+		break;
+	}
+	case STMT_IF:
+		pin_unreplaced_in_expr(stmt->if_conditional, depth + 1,
+				       scan_visited, pin_visited);
+		pin_unreplaced_in_stmt(stmt->if_true, depth + 1, scan_visited,
+				       pin_visited);
+		pin_unreplaced_in_stmt(stmt->if_false, depth + 1, scan_visited,
+				       pin_visited);
+		break;
+	case STMT_SWITCH:
+		pin_unreplaced_in_expr(stmt->switch_expression, depth + 1,
+				       scan_visited, pin_visited);
+		pin_unreplaced_in_stmt(stmt->switch_statement, depth + 1,
+				       scan_visited, pin_visited);
+		break;
+	case STMT_CASE:
+		pin_unreplaced_in_expr(stmt->case_expression, depth + 1,
+				       scan_visited, pin_visited);
+		pin_unreplaced_in_expr(stmt->case_to, depth + 1, scan_visited,
+				       pin_visited);
+		pin_unreplaced_in_stmt(stmt->case_statement, depth + 1,
+				       scan_visited, pin_visited);
+		break;
+	case STMT_LABEL:
+		pin_unreplaced_in_stmt(stmt->label_statement, depth + 1,
+				       scan_visited, pin_visited);
+		break;
+	case STMT_EXPRESSION:
+		pin_unreplaced_in_expr(stmt->expression, depth + 1,
+				       scan_visited, pin_visited);
+		break;
+	case STMT_CONTEXT:
+		pin_unreplaced_in_expr(stmt->expression, depth + 1,
+				       scan_visited, pin_visited);
+		pin_unreplaced_in_expr(stmt->context, depth + 1, scan_visited,
+				       pin_visited);
+		break;
+	case STMT_RANGE:
+		pin_unreplaced_in_expr(stmt->range_expression, depth + 1,
+				       scan_visited, pin_visited);
+		pin_unreplaced_in_expr(stmt->range_low, depth + 1, scan_visited,
+				       pin_visited);
+		pin_unreplaced_in_expr(stmt->range_high, depth + 1,
+				       scan_visited, pin_visited);
+		break;
+	case STMT_RETURN:
+		pin_unreplaced_in_expr(stmt->ret_value, depth + 1, scan_visited,
+				       pin_visited);
+		break;
+	case STMT_GOTO:
+		pin_unreplaced_in_expr(stmt->goto_expression, depth + 1,
+				       scan_visited, pin_visited);
+		break;
+	case STMT_ASM: {
+		struct asm_operand *op;
+		FOR_EACH_PTR(stmt->asm_inputs, op) {
+			pin_unreplaced_in_expr(op->expr, depth + 1,
+					       scan_visited, pin_visited);
+		} END_FOR_EACH_PTR(op);
+		FOR_EACH_PTR(stmt->asm_outputs, op) {
+			pin_unreplaced_in_expr(op->expr, depth + 1,
+					       scan_visited, pin_visited);
+		} END_FOR_EACH_PTR(op);
+		break;
+	}
+	default:
+		break;
+	}
+}
+
+static void pin_unreplaced_local_tags(struct symbol *outer_sym,
+				      struct symbol *outer_fn)
+{
+	struct sym_visit_set visited;
+	struct sym_visit_set scan_visited;
+	struct symbol *s;
+
+	if (!current_copy_fn_scope)
+		return;
+	sym_visit_init(&visited);
+	sym_visit_init(&scan_visited);
+	sym_visit_insert(&visited, outer_sym);
+	sym_visit_insert(&visited, outer_fn);
+	sym_visit_insert(&scan_visited, outer_sym);
+	sym_visit_insert(&scan_visited, outer_fn);
+	FOR_EACH_PTR(outer_sym->inline_symbol_list, s) {
+		if (is_unreplaced_local_decl(s)) {
+			pin_local_tags(s, 0, &visited);
+			pin_local_tags_expr(s->initializer, 0, &visited);
+		} else {
+			pin_unreplaced_in_type(s->ctype.base_type, 0,
+					       &scan_visited, &visited);
+		}
+	} END_FOR_EACH_PTR(s);
+	pin_unreplaced_in_stmt(outer_fn->inline_stmt, 0, &scan_visited, &visited);
+	sym_visit_free(&scan_visited);
+	sym_visit_free(&visited);
 }
 
 static struct symbol *copy_decayed_array_type(struct symbol *old_decayed)
@@ -1413,6 +2059,7 @@ int inline_function(struct expression *expr, struct symbol *sym)
 		current_copy_fn_scope = fn->inline_stmt->ret ?
 					fn->inline_stmt->ret->scope : NULL;
 		current_copied_types = NULL;
+		pin_unreplaced_local_tags(sym, fn);
 
 		FOR_EACH_PTR(arg_decl, name) {
 			struct symbol *old_base = name->ctype.base_type;
@@ -1467,6 +2114,7 @@ void uninline(struct symbol *sym)
 	current_copy_fn_scope = fn->inline_stmt->ret ?
 				fn->inline_stmt->ret->scope : NULL;
 	current_copied_types = NULL;
+	pin_unreplaced_local_tags(sym, fn);
 	fn->stmt = alloc_statement(fn->pos, STMT_COMPOUND);
 	copy_statement(fn->inline_stmt, fn->stmt);
 	unset_replace_list(current_copied_types);
