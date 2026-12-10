@@ -500,7 +500,7 @@ int cmp_neg_bi(void)
  * check-output-contains: ^while_narrow_not_uc:
  * check-output-contains: ^dowhile_narrow_not_uc:
  * check-output-contains: ^while_narrow_then_full:
- * check-output-pattern(3): movl[[:space:]]*(%esp), %eax[[:space:]]*# return
+ * check-output-pattern(5): movl[[:space:]]*(%esp), %eax[[:space:]]*# return
  * check-output-contains: ^div_not_ubi8:
  * check-output-contains: ^div_cast_bi8_right:
  * check-output-contains: ^store_i128_pos_u64:

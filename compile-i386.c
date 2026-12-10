@@ -152,6 +152,7 @@ struct storage {
 
 enum {
 	STOR_LABEL_VAL	= (1 << 0),
+	STOR_SYM_SLOT	= (1 << 1),
 };
 
 struct symbol_private {
@@ -3060,6 +3061,30 @@ static struct storage *emit_select_expr(struct expression *expr)
 	return new;
 }
 
+static int needs_local_slot(struct symbol *sym, struct expression *expr,
+			    struct storage *new)
+{
+	struct symbol *btype = sym->ctype.base_type;
+	bool is_array = btype && btype->type == SYM_ARRAY;
+	bool is_sym_load = expr && expr->type == EXPR_PREOP && expr->op == '*' &&
+			   expr->unop && expr->unop->type == EXPR_SYMBOL;
+
+	if (!new || is_array)
+		return 0;
+	if ((new->type == STOR_VALUE || new->type == STOR_LABEL ||
+	     (new->type == STOR_SYM && (new->flags & STOR_LABEL_VAL))) &&
+	    (sym->ctype.modifiers & (MOD_ASSIGNED | MOD_ADDRESSABLE)))
+		return 1;
+	if (new->type == STOR_ARG)
+		return 1;
+	if (new->type == STOR_SYM && !(new->flags & STOR_LABEL_VAL))
+		return 1;
+	if (new->type == STOR_PSEUDO &&
+	    (is_sym_load || (new->flags & STOR_SYM_SLOT)))
+		return 1;
+	return 0;
+}
+
 static void assign_local_storage(struct symbol_private *priv,
 				 struct storage *new, struct symbol *sym)
 {
@@ -3070,8 +3095,13 @@ static void assign_local_storage(struct symbol_private *priv,
 		switch (new->type) {
 		case STOR_PSEUDO:
 		case STOR_ARG:
-		case STOR_SYM:
 			emit_copy(priv->addr, new, sym);
+			break;
+		case STOR_SYM:
+			if (new->flags & STOR_LABEL_VAL)
+				emit_move(new, priv->addr, sym, NULL);
+			else
+				emit_copy(priv->addr, new, sym);
 			break;
 		case STOR_VALUE:
 			if (sym && sym->bit_size > 32) {
@@ -3131,10 +3161,21 @@ static struct storage *emit_symbol_expr_init(struct symbol *sym)
 				new->pseudo, new->pseudo * 4);
 			priv->addr = new;
 		} else {
-			assign_local_storage(priv, x86_expression(expr), sym);
+			struct storage *new = x86_expression(expr);
+
+			if (!priv->addr && needs_local_slot(sym, expr, new)) {
+				priv->addr = stack_alloc(store_alloc_bytes(sym->bit_size) ?: 4);
+				priv->addr->ctype = sym;
+			}
+			assign_local_storage(priv, new, sym);
+			if (priv->addr && priv->addr->type == STOR_PSEUDO) {
+				priv->addr->flags |= STOR_SYM_SLOT;
+				priv->addr->ctype = sym;
+			}
 		}
 	} else if (!priv->addr) {
 		priv->addr = stack_alloc(store_alloc_bytes(sym->bit_size) ?: 4);
+		priv->addr->flags |= STOR_SYM_SLOT;
 		priv->addr->ctype = sym;
 	}
 
@@ -4382,14 +4423,22 @@ static void x86_symbol_init(struct symbol *sym)
 		add_ptr_list(&current_func->sym_list, sym);
 	}
 
-	if (expr)
+	if (expr) {
 		new = x86_expression(expr);
-	else {
+		if (!priv->addr && needs_local_slot(sym, expr, new)) {
+			priv->addr = stack_alloc(store_alloc_bytes(sym->bit_size) ?: 4);
+			priv->addr->ctype = sym;
+		}
+	} else {
 		new = stack_alloc(sym->bit_size >= 0 ? store_alloc_bytes(sym->bit_size) : 0);
 		new->ctype = sym;
 	}
 
 	assign_local_storage(priv, new, sym);
+	if (priv->addr && priv->addr->type == STOR_PSEUDO) {
+		priv->addr->flags |= STOR_SYM_SLOT;
+		priv->addr->ctype = sym;
+	}
 }
 
 static struct storage *x86_label_expr(struct expression *expr)
