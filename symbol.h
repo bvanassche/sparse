@@ -722,4 +722,15 @@ static inline void combine_address_space(struct position pos,
 	}
 }
 
+static inline bool is_aggregate_type(struct symbol *ctype)
+{
+	if (!ctype)
+		return false;
+	if (ctype->type == SYM_NODE)
+		ctype = ctype->ctype.base_type;
+	return ctype && (ctype->type == SYM_STRUCT ||
+			 ctype->type == SYM_UNION ||
+			 ctype->type == SYM_ARRAY);
+}
+
 #endif /* SYMBOL_H */
