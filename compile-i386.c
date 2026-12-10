@@ -58,6 +58,7 @@
 #include "compile.h"
 #include "bitmap.h"
 #include "bits.h"
+#include "utils.h"
 
 struct textbuf {
 	unsigned int	len;	/* does NOT include terminating null */
@@ -1006,6 +1007,117 @@ static bool is_func_name_sym(struct symbol *sym)
 			 priv->addr->sym_label);
 }
 
+/*
+ * Compound literals outside a function body and C23 compound literals with
+ * the static storage class have static storage duration but no declaration
+ * of their own. Emit their data on demand under a local label when a static
+ * initializer takes their address.
+ */
+static bool is_compound_literal_sym(struct symbol *sym)
+{
+	if (!sym || sym->ident || sym->string || !sym->initializer)
+		return false;
+	return (sym->ctype.modifiers & (MOD_TOPLEVEL | MOD_STATIC)) &&
+	       !(sym->ctype.modifiers & (MOD_EXTERN | MOD_TLS));
+}
+
+/*
+ * Do not emit a compound literal if function code already bound it to
+ * other storage than a static data label.
+ */
+static bool is_static_compound_literal(struct symbol *sym)
+{
+	struct symbol_private *priv;
+
+	if (!is_compound_literal_sym(sym))
+		return false;
+	priv = sym->aux;
+	return !priv || (priv->addr && priv->addr->type == STOR_SYM &&
+			 priv->addr->sym_label);
+}
+
+static bool is_static_scalar_size(int bit_size)
+{
+	return bit_size > 0 &&
+	       (bit_size <= 8 || bit_size == 16 || bit_size == 32 ||
+		bit_size == 64 || bit_size == 96 || bit_size == 128);
+}
+
+/*
+ * Whether emit_static_compound_literal() can emit the static compound
+ * literal @sym.
+ */
+static bool is_emitted_compound_literal(struct symbol *sym,
+					struct symbol **visiting, int depth)
+{
+	struct symbol *base = sym->ctype.base_type;
+	struct symbol *target;
+	unsigned long long uoff = 0, v_hi = 0;
+	long long ll = 0;
+	int i;
+
+	if (!base)
+		return false;
+	switch (base->type) {
+	case SYM_ARRAY:
+		return sym->bit_size >= 0;
+	case SYM_STRUCT:
+	case SYM_UNION:
+		return sym->bit_size > 0;
+	case SYM_BASETYPE:
+	case SYM_ENUM:
+	case SYM_RESTRICT:
+	case SYM_FOULED:
+	case SYM_PTR:
+		break;
+	default:
+		return false;
+	}
+	if (!is_static_scalar_size(sym->bit_size))
+		return false;
+	if (is_sym_addr_init_type(sym)) {
+		for (i = 0; i < depth; i++) {
+			if (visiting[i] == sym)
+				return false;
+		}
+		if (depth >= 32)
+			return false;
+		visiting[depth] = sym;
+		if (resolve_global_sym_addr_u(sym->initializer, &target, &uoff,
+					      visiting, depth + 1))
+			return true;
+	}
+	return eval_scalar_init_val(sym->initializer, &ll, &v_hi, 0);
+}
+
+/*
+ * Warn if the static initializer @expr takes the address of a static compound
+ * literal that is_emitted_compound_literal() rejects, e.g. because it has a
+ * floating-point type, instead of silently not emitting it.
+ */
+static void warn_compound_literal_init(struct expression *expr)
+{
+	while (expr) {
+		if (expr->type == EXPR_CAST || expr->type == EXPR_FORCE_CAST ||
+		    expr->type == EXPR_IMPLIED_CAST) {
+			expr = expr->cast_expression;
+		} else if (expr->type == EXPR_PREOP && expr->op == '(') {
+			expr = expr->unop;
+		} else if (expr->type == EXPR_BINOP &&
+			   (expr->op == '+' || expr->op == '-')) {
+			if (expr->right && expr->right->type == EXPR_SYMBOL)
+				expr = expr->right;
+			else
+				expr = expr->left;
+		} else {
+			break;
+		}
+	}
+	if (expr && expr->type == EXPR_SYMBOL &&
+	    is_compound_literal_sym(expr->symbol))
+		warning(expr->pos, "compound literal initializer not implemented");
+}
+
 static bool is_emitted_global_target(struct symbol *sym,
 				     struct symbol **visiting, int depth)
 {
@@ -1014,6 +1126,8 @@ static bool is_emitted_global_target(struct symbol *sym,
 
 	if (is_rodata_string_sym(sym) || is_func_name_sym(sym))
 		return true;
+	if (is_static_compound_literal(sym))
+		return is_emitted_compound_literal(sym, visiting, depth);
 	if (!sym || !sym->ident || sym->string)
 		return false;
 	if (!sym->initializer) {
@@ -1916,6 +2030,8 @@ static int emit_unit_rodata_string(struct symbol *sym)
 	return label;
 }
 
+static void emit_static_compound_literal(struct symbol *sym);
+
 static int emit_local_static_scalar(struct symbol *sym)
 {
 	struct symbol *base;
@@ -1928,20 +2044,18 @@ static int emit_local_static_scalar(struct symbol *sym)
 	unsigned int byte_size;
 	int label;
 
-	if (!sym || !sym->ident || sym->string)
+	if (!sym || sym->string)
 		return 0;
-	if (!(sym->ctype.modifiers & MOD_STATIC) ||
-	    (sym->ctype.modifiers & (MOD_TOPLEVEL | MOD_EXTERN)))
+	if (!is_compound_literal_sym(sym) &&
+	    (!sym->ident || !(sym->ctype.modifiers & MOD_STATIC) ||
+	     (sym->ctype.modifiers & (MOD_TOPLEVEL | MOD_EXTERN))))
 		return 0;
 	base = sym->ctype.base_type;
 	if (!base || (base->type != SYM_BASETYPE && base->type != SYM_ENUM &&
 		      base->type != SYM_RESTRICT && base->type != SYM_FOULED &&
 		      base->type != SYM_PTR))
 		return 0;
-	if (sym->bit_size <= 0 ||
-	    (sym->bit_size > 8 && sym->bit_size != 16 &&
-	     sym->bit_size != 32 && sym->bit_size != 64 &&
-	     sym->bit_size != 96 && sym->bit_size != 128))
+	if (!is_static_scalar_size(sym->bit_size))
 		return 0;
 	if (sym->initializer) {
 		if (is_sym_addr_init_type(sym) &&
@@ -1952,6 +2066,8 @@ static int emit_local_static_scalar(struct symbol *sym)
 						&ll, &v_hi, 0)) {
 			apply_scalar_cast_step(sym, &ll, &v_hi);
 		} else {
+			if (!sym->aux)
+				warn_compound_literal_init(sym->initializer);
 			return 0;
 		}
 	}
@@ -1974,6 +2090,8 @@ static int emit_local_static_scalar(struct symbol *sym)
 	if (is_addr && (is_rodata_string_sym(target) ||
 			is_func_name_sym(target)))
 		emit_unit_rodata_string(target);
+	else if (is_addr && is_static_compound_literal(target))
+		emit_static_compound_literal(target);
 
 	textbuf_push(&unit_post_text, "\t.data\n");
 	if (sym->ctype.alignment) {
@@ -2261,8 +2379,10 @@ static void array_init_add_value(struct array_init *ai, struct expression *val,
 	if (!resolve_scalar_init_expr(val) &&
 	    (!allow_addr ||
 	     !resolve_global_sym_addr_sym(ai->sym, val, &span.addr_sym,
-					  &span.addr_off)))
+					  &span.addr_off))) {
+		warn_compound_literal_init(val);
 		return;
+	}
 	if (stride == bytes) {
 		span.start = lo;
 		span.end = lo + cnt * bytes;
@@ -2418,7 +2538,8 @@ static void emit_array_data(struct symbol *sym, bool to_post, const char *name)
 		}
 	}
 
-	elem_type = array_leaf_elem_type(base_type);
+	elem_type = base_type->type == SYM_ARRAY ?
+		    array_leaf_elem_type(base_type) : base_type;
 	if (elem_type && elem_type->bit_size > 0) {
 		elem_bits = elem_type->bit_size;
 	} else if (elem_type == base_type->ctype.base_type) {
@@ -2459,6 +2580,8 @@ static void emit_array_data(struct symbol *sym, bool to_post, const char *name)
 		if (target && (is_rodata_string_sym(target) ||
 			       is_func_name_sym(target)))
 			emit_unit_rodata_string(target);
+		else if (target && is_static_compound_literal(target))
+			emit_static_compound_literal(target);
 	}
 
 	emit_array_object_header(sym, to_post, name, total_bytes);
@@ -2509,12 +2632,17 @@ static int emit_local_static_array(struct symbol *sym)
 
 	if (!sym || sym->string)
 		return 0;
-	if (!(sym->ctype.modifiers & MOD_STATIC) ||
-	    (sym->ctype.modifiers & (MOD_TOPLEVEL | MOD_EXTERN)))
-		return 0;
 	base = sym->ctype.base_type;
-	if (!base || base->type != SYM_ARRAY)
+	if (is_compound_literal_sym(sym)) {
+		if (!base || (base->type != SYM_ARRAY &&
+			      base->type != SYM_STRUCT &&
+			      base->type != SYM_UNION))
+			return 0;
+	} else if (!(sym->ctype.modifiers & MOD_STATIC) ||
+		   (sym->ctype.modifiers & (MOD_TOPLEVEL | MOD_EXTERN)) ||
+		   !base || base->type != SYM_ARRAY) {
 		return 0;
+	}
 	if (sym->bit_size < 0)
 		return 0;
 	if (sym->aux)
@@ -2536,11 +2664,17 @@ static int emit_local_static_array(struct symbol *sym)
 	return 1;
 }
 
+static void emit_static_compound_literal(struct symbol *sym)
+{
+	if (!emit_local_static_scalar(sym))
+		emit_local_static_array(sym);
+}
+
 static void emit_array(struct symbol *sym)
 {
 	assert(sym->ctype.base_type != NULL);
 	stor_sym_init(sym);
-	emit_array_data(sym, false, show_ident(sym->ident));
+	emit_array_data(sym, false, xstrdup(show_ident(sym->ident)));
 }
 
 void emit_one_symbol(struct symbol *sym)
@@ -5431,6 +5565,10 @@ static void x86_symbol(struct symbol *sym)
 					int lbl = emit_unit_rodata_string(target);
 					snprintf(tbuf, sizeof(tbuf), ".L%d", lbl);
 					tname = tbuf;
+				} else if (is_static_compound_literal(target)) {
+					emit_static_compound_literal(target);
+					tname = addr_target_label(target, tbuf,
+								  sizeof(tbuf));
 				} else {
 					tname = show_ident(target->ident);
 				}
@@ -5443,6 +5581,8 @@ static void x86_symbol(struct symbol *sym)
 				else
 					printf("\t.long\t%s\n", tname);
 				stor_sym_init(sym);
+			} else {
+				warn_compound_literal_init(sym->initializer);
 			}
 		} else {
 			struct symbol *def = find_tu_global_def(sym);
