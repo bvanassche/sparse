@@ -791,11 +791,17 @@ static struct symbol_op strlen_op = {
  * Builtin functions
  */
 static struct symbol size_t_alias;
+static struct symbol uint32_alias;
+static struct symbol uint64_alias;
 
 static struct symbol *get_ctype(struct symbol *sym)
 {
 	if (sym == &size_t_alias)
 		return size_t_ctype;
+	if (sym == &uint32_alias)
+		return uint32_ctype;
+	if (sym == &uint64_alias)
+		return uint64_ctype;
 	return sym;
 }
 
@@ -832,13 +838,15 @@ void declare_builtins(int stream, const struct builtin_fn tbl[])
 
 static const struct builtin_fn builtins_common[] = {
 #define size_t_ctype	&size_t_alias
+#define uint32_t_ctype	&uint32_alias
+#define uint64_t_ctype	&uint64_alias
 #define va_list_ctype	&ptr_ctype
 #define vol_ptr		&volatile_ptr_ctype
 #define cv_ptr		&const_volatile_ptr_ctype
 	{ "__atomic_add_fetch", NULL, 0, { vol_ptr, &dyntype, &int_ctype }, .op = &atomic_op },
 	{ "__atomic_always_lock_free", &bool_ctype, 0, { size_t_ctype, cv_ptr }},
 	{ "__atomic_and_fetch", NULL, 0, { vol_ptr, &dyntype, &int_ctype }, .op = &atomic_op },
-	{ "__atomic_clear", &void_ctype, 0, { &volatile_bool_ptr_ctype, &int_ctype }},
+	{ "__atomic_clear", &void_ctype, 0, { vol_ptr, &int_ctype }},
 	{ "__atomic_compare_exchange", &bool_ctype, 0, { vol_ptr, &ptr_ctype, &const_ptr_ctype, &bool_ctype, &int_ctype, &int_ctype }, .op = &atomic_op },
 	{ "__atomic_compare_exchange_n", &bool_ctype, 0, { vol_ptr, &ptr_ctype, &dyntype, &bool_ctype, &int_ctype, &int_ctype }, .op = &atomic_op },
 	{ "__atomic_exchange", &void_ctype, 0, { vol_ptr, &const_ptr_ctype, &ptr_ctype, &int_ctype }, .op = &atomic_op },
@@ -876,20 +884,20 @@ static const struct builtin_fn builtins_common[] = {
 	{ "__builtin_bcmp", &int_ctype , 0, { &const_ptr_ctype, &const_ptr_ctype, size_t_ctype }},
 	{ "__builtin_bcopy", &void_ctype, 0, { &const_ptr_ctype, &ptr_ctype, size_t_ctype }},
 	{ "__builtin_bswap16", &ushort_ctype, 0, { &ushort_ctype }, .op = &bswap_op },
-	{ "__builtin_bswap32", &uint_ctype, 0, { &uint_ctype }, .op = &bswap_op },
-	{ "__builtin_bswap64", &ullong_ctype, 0, { &ullong_ctype }, .op = &bswap_op },
+	{ "__builtin_bswap32", uint32_t_ctype, 0, { uint32_t_ctype }, .op = &bswap_op },
+	{ "__builtin_bswap64", uint64_t_ctype, 0, { uint64_t_ctype }, .op = &bswap_op },
 	{ "__builtin_bzero", &void_ctype, 0, { &ptr_ctype, size_t_ctype }},
 	{ "__builtin_calloc", &ptr_ctype, 0, { size_t_ctype, size_t_ctype }},
 	{ "__builtin_counted_by_ref", &ptr_ctype, 1, .op = &counted_by_ref_op },
 	{ "__builtin_clrsb", &int_ctype, 0, { &int_ctype }, .op = &clrsb_op },
 	{ "__builtin_clrsbl", &int_ctype, 0, { &long_ctype }, .op = &clrsb_op },
 	{ "__builtin_clrsbll", &int_ctype, 0, { &llong_ctype }, .op = &clrsb_op },
-	{ "__builtin_clz", &int_ctype, 0, { &int_ctype }, .op = &clz_op },
-	{ "__builtin_clzl", &int_ctype, 0, { &long_ctype }, .op = &clz_op },
-	{ "__builtin_clzll", &int_ctype, 0, { &llong_ctype }, .op = &clz_op },
-	{ "__builtin_ctz", &int_ctype, 0, { &int_ctype }, .op = &ctz_op },
-	{ "__builtin_ctzl", &int_ctype, 0, { &long_ctype }, .op = &ctz_op },
-	{ "__builtin_ctzll", &int_ctype, 0, { &llong_ctype }, .op = &ctz_op },
+	{ "__builtin_clz", &int_ctype, 0, { &uint_ctype }, .op = &clz_op },
+	{ "__builtin_clzl", &int_ctype, 0, { &ulong_ctype }, .op = &clz_op },
+	{ "__builtin_clzll", &int_ctype, 0, { &ullong_ctype }, .op = &clz_op },
+	{ "__builtin_ctz", &int_ctype, 0, { &uint_ctype }, .op = &ctz_op },
+	{ "__builtin_ctzl", &int_ctype, 0, { &ulong_ctype }, .op = &ctz_op },
+	{ "__builtin_ctzll", &int_ctype, 0, { &ullong_ctype }, .op = &ctz_op },
 	{ "__builtin_dynamic_object_size", size_t_ctype, 0, { &const_ptr_ctype, &int_ctype }, .op = &object_size_op},
 	{ "__builtin_exit", &void_ctype, 0, { &int_ctype }, .mods = MOD_NORETURN },
 	{ "__builtin_extract_return_addr", &ptr_ctype, 0, { &ptr_ctype }},
@@ -962,8 +970,8 @@ static const struct builtin_fn builtins_common[] = {
 	{ "__builtin_ssub_overflow", &bool_ctype, 0, { &int_ctype, &int_ctype, &int_ptr_ctype }},
 	{ "__builtin_ssubl_overflow", &bool_ctype, 0, { &long_ctype, &long_ctype, &long_ptr_ctype }},
 	{ "__builtin_ssubll_overflow", &bool_ctype, 0, { &llong_ctype, &llong_ctype, &llong_ptr_ctype }},
-	{ "__builtin_stpcpy", &string_ctype, 0, { &const_string_ctype, &const_string_ctype }},
-	{ "__builtin_stpncpy", &string_ctype, 0, { &const_string_ctype, &const_string_ctype, size_t_ctype }},
+	{ "__builtin_stpcpy", &string_ctype, 0, { &string_ctype, &const_string_ctype }},
+	{ "__builtin_stpncpy", &string_ctype, 0, { &string_ctype, &const_string_ctype, size_t_ctype }},
 	{ "__builtin_strcasecmp", &int_ctype, 0, { &const_string_ctype, &const_string_ctype }},
 	{ "__builtin_strcasestr", &string_ctype, 0, { &const_string_ctype, &const_string_ctype }},
 	{ "__builtin_strcat", &string_ctype, 0, { &string_ctype, &const_string_ctype }},
@@ -998,7 +1006,7 @@ static const struct builtin_fn builtins_common[] = {
 	{ "__builtin_usubl_overflow", &bool_ctype, 0, { &ulong_ctype, &ulong_ctype, &ulong_ptr_ctype }},
 	{ "__builtin_usubll_overflow", &bool_ctype, 0, { &ullong_ctype, &ullong_ctype, &ullong_ptr_ctype }},
 	{ "__builtin_c23_va_start", &void_ctype, 1, .op = &va_start_op },
-	{ "__builtin_va_arg_pack_len", size_t_ctype, 0 },
+	{ "__builtin_va_arg_pack_len", &int_ctype, 0 },
 	{ "__builtin_va_start", &void_ctype, 1, .op = &va_start_op },
 	{ "__builtin_vprintf", &int_ctype, 0, { &const_string_ctype, va_list_ctype }},
 	{ "__builtin_vsnprintf", &int_ctype, 0, { &string_ctype, size_t_ctype, &const_string_ctype, va_list_ctype }},
@@ -1032,7 +1040,7 @@ static const struct builtin_fn builtins_common[] = {
 	{ "__sync_nand_and_fetch", NULL, 1, { vol_ptr, &dyntype }, .op = &atomic_op },
 	{ "__sync_or_and_fetch", NULL, 1, { vol_ptr, &dyntype }, .op = &atomic_op },
 	{ "__sync_sub_and_fetch", NULL, 1, { vol_ptr, &dyntype }, .op = &atomic_op },
-	{ "__sync_synchronize", &void_ctype, 1 },
+	{ "__sync_synchronize", &void_ctype, 0 },
 	{ "__sync_val_compare_and_swap", NULL, 1, { vol_ptr, &dyntype, &dyntype }, .op = &atomic_op },
 	{ "__sync_xor_and_fetch", NULL, 1, { vol_ptr, &dyntype }, .op = &atomic_op },
 

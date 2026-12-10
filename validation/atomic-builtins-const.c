@@ -61,7 +61,7 @@ atomic-builtins-const.c:18:37: warning: incorrect type in argument 1 (different 
 atomic-builtins-const.c:18:37:    expected void volatile *
 atomic-builtins-const.c:18:37:    got bool const *cflag
 atomic-builtins-const.c:19:24: warning: incorrect type in argument 1 (different modifiers)
-atomic-builtins-const.c:19:24:    expected bool volatile *
+atomic-builtins-const.c:19:24:    expected void volatile *
 atomic-builtins-const.c:19:24:    got bool const *cflag
  * check-error-end
  */
