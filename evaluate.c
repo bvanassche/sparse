@@ -1467,9 +1467,9 @@ static const char *unprototyped_difference(struct symbol *t1, struct symbol *t2)
 }
 
 /*
- * Promote K&R 'float' and narrow enumeration parameter types for function-type
- * compatibility (C11 6.7.6.3p15 & 6.5.2.2p6) without mutating the parameter's
- * declared type inside the function body (C11 6.9.1p7/p10).
+ * Promote K&R 'float' and narrow integer parameter types for function-type
+ * compatibility (C11 6.7.6.3p15 & 6.5.2.2p6) without mutating the
+ * parameter's declared type inside the function body (C11 6.9.1p7/p10).
  */
 static void promote_kr_arg(struct ctype *c)
 {
@@ -1483,23 +1483,24 @@ static void promote_kr_arg(struct ctype *c)
 			as = t->ctype.as;
 		t = t->ctype.base_type;
 	}
+	/* Enumerations narrower than 'int' are promoted too. */
+	if (t && t->type == SYM_ENUM) {
+		t = t->ctype.base_type;
+		while (t && t->type == SYM_NODE)
+			t = t->ctype.base_type;
+	}
 	if (t == &float_ctype) {
 		c->modifiers |= mod;
 		c->as = as;
 		c->base_type = &double_ctype;
-	} else if (t && t->type == SYM_ENUM) {
-		t = t->ctype.base_type;
-		while (t && t->type == SYM_NODE)
-			t = t->ctype.base_type;
-		if (t == &bool_ctype ||
-		    (t && t->ctype.base_type == &int_type &&
-		     !(t->ctype.modifiers & MOD_BITINT) &&
-		     t->bit_size > 0 && t->bit_size < bits_in_int)) {
-			c->modifiers &= ~MOD_SIGNEDNESS;
-			c->modifiers |= mod & ~MOD_SIGNEDNESS;
-			c->as = as;
-			c->base_type = &int_ctype;
-		}
+	} else if (t == &bool_ctype ||
+		   (t && t->ctype.base_type == &int_type &&
+		    !(t->ctype.modifiers & MOD_BITINT) &&
+		    t->bit_size > 0 && t->bit_size < bits_in_int)) {
+		c->modifiers &= ~MOD_SIGNEDNESS;
+		c->modifiers |= mod & ~MOD_SIGNEDNESS;
+		c->as = as;
+		c->base_type = &int_ctype;
 	}
 }
 
