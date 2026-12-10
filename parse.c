@@ -800,18 +800,7 @@ struct symbol *label_symbol(struct token *token, int used)
 
 static struct symbol *canonical_enum_underlying_type(struct symbol *sym)
 {
-	sym = cbase_type(sym);
-	if (sym == &sshort_ctype)
-		return &short_ctype;
-	if (sym == &sint_ctype)
-		return &int_ctype;
-	if (sym == &slong_ctype)
-		return &long_ctype;
-	if (sym == &sllong_ctype)
-		return &llong_ctype;
-	if (sym == &sint128_ctype)
-		return &int128_ctype;
-	return sym;
+	return canonical_int_type(cbase_type(sym));
 }
 
 static bool has_enum_type_specifier(struct token *token)

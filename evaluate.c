@@ -968,6 +968,36 @@ static struct symbol *restricted_binop_type(int op,
 	return ctype;
 }
 
+static struct symbol *unrestricted_type(struct symbol *type)
+{
+	int depth = 0;
+
+	while (type && depth++ < 64) {
+		switch (type->type) {
+		case SYM_FOULED:
+		case SYM_RESTRICT:
+		case SYM_NODE:
+		case SYM_ENUM:
+			type = type->ctype.base_type;
+			continue;
+		case SYM_TYPEOF:
+		case SYM_TYPEOF_UNQUAL: {
+			struct symbol *next = examine_symbol_type(type);
+
+			if (!next || next == type ||
+			    next->type == SYM_TYPEOF ||
+			    next->type == SYM_TYPEOF_UNQUAL)
+				return &bad_ctype;
+			type = next;
+			continue;
+		}
+		default:
+			return type;
+		}
+	}
+	return type ? &bad_ctype : NULL;
+}
+
 static inline void unrestrict(struct expression *expr,
 			      int class, struct symbol **ctype)
 {
@@ -976,7 +1006,7 @@ static inline void unrestrict(struct expression *expr,
 			*ctype = unfoul(*ctype);
 		warning(expr->pos, "%s degrades to integer",
 			show_typename(*ctype));
-		*ctype = (*ctype)->ctype.base_type; /* get to arithmetic type */
+		*ctype = unrestricted_type(*ctype); /* get to arithmetic type */
 	}
 }
 
@@ -1658,10 +1688,37 @@ static struct symbol *evaluate_compare(struct expression *expr)
 
 	/* number on number */
 	if (lclass & rclass & TYPE_NUM) {
+		struct symbol *ltarget, *rtarget;
+
 		ctype = usual_conversions(expr->op, expr->left, expr->right,
 					  lclass, rclass, ltype, rtype);
-		expr->left = cast_to(expr->left, ctype);
-		expr->right = cast_to(expr->right, ctype);
+		ltarget = rtarget = ctype;
+		if (ctype->type == SYM_RESTRICT || ctype->type == SYM_FOULED) {
+			struct symbol *lb = unrestricted_type(ltype);
+			struct symbol *rb = unrestricted_type(rtype);
+
+			if (lb && lb->type == SYM_BITFIELD)
+				lb = unrestricted_type(integer_promotion(lb));
+			if (rb && rb->type == SYM_BITFIELD)
+				rb = unrestricted_type(integer_promotion(rb));
+			if (lb && rb) {
+				struct symbol *utype = bigger_int_type(lb, rb);
+
+				if (ctype->type == SYM_RESTRICT &&
+				    canonical_int_type(utype) ==
+				    canonical_int_type(unrestricted_type(ctype))) {
+					if (ltype != ctype)
+						ltarget = utype;
+					if (rtype != ctype)
+						rtarget = utype;
+				} else {
+					ltarget = rtarget = utype;
+				}
+				ctype = utype;
+			}
+		}
+		expr->left = cast_to(expr->left, ltarget);
+		expr->right = cast_to(expr->right, rtarget);
 		if (ctype->ctype.modifiers & MOD_UNSIGNED)
 			expr->op = modify_for_unsigned(expr->op);
 		goto OK;

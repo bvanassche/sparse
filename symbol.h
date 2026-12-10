@@ -614,6 +614,21 @@ static inline int is_type_type(struct symbol *type)
 	return type == &type_ctype;
 }
 
+static inline struct symbol *canonical_int_type(struct symbol *sym)
+{
+	if (sym == &sshort_ctype)
+		return &short_ctype;
+	if (sym == &sint_ctype)
+		return &int_ctype;
+	if (sym == &slong_ctype)
+		return &long_ctype;
+	if (sym == &sllong_ctype)
+		return &llong_ctype;
+	if (sym == &sint128_ctype)
+		return &int128_ctype;
+	return sym;
+}
+
 static inline int is_ptr_type(struct symbol *type)
 {
 	if (type->type == SYM_NODE)
