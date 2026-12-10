@@ -1330,14 +1330,15 @@ static int expand_symbol_call(struct expression *expr, int cost)
 		if (inline_function(expr, def)) {
 			struct symbol *fn = def->ctype.base_type;
 			struct symbol *curr = current_fn;
+			unsigned int saved_expanding = fn->expanding;
 
+			fn->expanding = 1;
 			current_fn = def;
 			evaluate_statement(expr->statement);
 			current_fn = curr;
 
-			fn->expanding = 1;
 			cost = expand_expression(expr);
-			fn->expanding = 0;
+			fn->expanding = saved_expanding;
 			return cost;
 		}
 	}
@@ -1754,8 +1755,12 @@ int expand_symbol(struct symbol *sym)
 	expand_expression(sym->cleanup);
 	/* expand the body of the symbol */
 	if (base_type->type == SYM_FN) {
-		if (base_type->stmt)
+		if (base_type->stmt) {
+			unsigned int saved_expanding = base_type->expanding;
+			base_type->expanding = 1;
 			expand_statement(base_type->stmt);
+			base_type->expanding = saved_expanding;
+		}
 	}
 	return retval;
 }

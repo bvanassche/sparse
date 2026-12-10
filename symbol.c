@@ -778,7 +778,15 @@ struct symbol *examine_symbol_type(struct symbol * sym)
 	sym->examined = 1;
 
 	switch (sym->type) {
-	case SYM_FN:
+	case SYM_FN: {
+		unsigned int saved_expanding = sym->expanding;
+		struct symbol *res;
+
+		sym->expanding = 1;
+		res = examine_node_type(sym);
+		sym->expanding = saved_expanding;
+		return res;
+	}
 	case SYM_NODE:
 		return examine_node_type(sym);
 	case SYM_ARRAY:

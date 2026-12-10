@@ -884,41 +884,57 @@ const char *type_difference(struct ctype *c1, struct ctype *c2,
 
 			if (t1->variadic != t2->variadic)
 				return "incompatible variadic arguments";
-			examine_fn_arguments(t1);
-			examine_fn_arguments(t2);
-			PREPARE_PTR_LIST(t1->arguments, arg1);
-			PREPARE_PTR_LIST(t2->arguments, arg2);
-			i = 1;
-			for (;;) {
-				const char *diffstr;
-				if (!arg1 && !arg2)
-					break;
-				if (!arg1 || !arg2)
-					return "different argument counts";
-				diffstr = type_difference(&arg1->ctype,
-							  &arg2->ctype,
-							  MOD_IGN, MOD_IGN);
-				if (diffstr) {
-					static char argdiff[200];
-					char buf[sizeof(argdiff)];
+			{
+				unsigned int saved_exp1 = t1->expanding;
+				unsigned int saved_exp2 = t2->expanding;
+				const char *fn_diff = NULL;
 
-					/*
-					 * @diffstr points at @argdiff if a
-					 * nested function type differs. Hence
-					 * the intermediate buffer.
-					 */
-					snprintf(buf, sizeof(buf),
-						 "incompatible argument %d (%s)",
-						 i, diffstr);
-					strcpy(argdiff, buf);
-					return argdiff;
+				t1->expanding = 1;
+				t2->expanding = 1;
+				examine_fn_arguments(t1);
+				examine_fn_arguments(t2);
+				PREPARE_PTR_LIST(t1->arguments, arg1);
+				PREPARE_PTR_LIST(t2->arguments, arg2);
+				i = 1;
+				for (;;) {
+					const char *diffstr;
+
+					if (!arg1 && !arg2)
+						break;
+					if (!arg1 || !arg2) {
+						fn_diff = "different argument counts";
+						break;
+					}
+					diffstr = type_difference(&arg1->ctype,
+								  &arg2->ctype,
+								  MOD_IGN, MOD_IGN);
+					if (diffstr) {
+						static char argdiff[200];
+						char buf[sizeof(argdiff)];
+
+						/*
+						 * @diffstr points at @argdiff if a
+						 * nested function type differs. Hence
+						 * the intermediate buffer.
+						 */
+						snprintf(buf, sizeof(buf),
+							 "incompatible argument %d (%s)",
+							 i, diffstr);
+						strcpy(argdiff, buf);
+						fn_diff = argdiff;
+						break;
+					}
+					NEXT_PTR_LIST(arg1);
+					NEXT_PTR_LIST(arg2);
+					i++;
 				}
-				NEXT_PTR_LIST(arg1);
-				NEXT_PTR_LIST(arg2);
-				i++;
+				FINISH_PTR_LIST(arg2);
+				FINISH_PTR_LIST(arg1);
+				t2->expanding = saved_exp2;
+				t1->expanding = saved_exp1;
+				if (fn_diff)
+					return fn_diff;
 			}
-			FINISH_PTR_LIST(arg2);
-			FINISH_PTR_LIST(arg1);
 			break;
 		}
 		case SYM_BASETYPE:
@@ -1951,8 +1967,10 @@ static struct symbol *evaluate_assignment(struct expression *expr)
 
 static void examine_fn_arguments(struct symbol *fn)
 {
+	unsigned int saved_expanding = fn->expanding;
 	struct symbol *s;
 
+	fn->expanding = 1;
 	FOR_EACH_PTR(fn->arguments, s) {
 		struct symbol *arg = evaluate_symbol(s);
 		/* Array/function arguments silently degenerate into pointers */
@@ -1982,6 +2000,7 @@ static void examine_fn_arguments(struct symbol *fn)
 			}
 		}
 	} END_FOR_EACH_PTR(s);
+	fn->expanding = saved_expanding;
 }
 
 static struct symbol *convert_to_as_mod(struct symbol *sym, struct ident *as, int mod)
@@ -4362,13 +4381,17 @@ static struct symbol *evaluate_symbol(struct symbol *sym)
 		if (sym->definition && sym->definition != sym)
 			return evaluate_symbol(sym->definition);
 
+		unsigned int saved_expanding = base_type->expanding;
+
 		current_fn = sym;
 
+		base_type->expanding = 1;
 		examine_fn_arguments(base_type);
 		if (!base_type->stmt && base_type->inline_stmt && sym->definition)
 			uninline(sym);
 		if (base_type->stmt)
 			evaluate_statement(base_type->stmt);
+		base_type->expanding = saved_expanding;
 
 		current_fn = curr;
 	}
