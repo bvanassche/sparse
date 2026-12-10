@@ -1,8 +1,10 @@
 /*
- * Parse-time probes of uneval_decl locals (auto / constexpr) must evaluate on
- * cloned probe ASTs so the live AST stays unlowered until live evaluation runs
- * against the final tag layout.
+ * Parse-time probes of uneval_decl locals (auto / constexpr) and deferred
+ * typeof(VLA) bounds must evaluate on cloned probe ASTs so the live AST stays
+ * unlowered until live evaluation runs against the final tag layout.
  */
+int read_e_vla(void *p, __SIZE_TYPE__ off);
+
 int test_generic_auto(void)
 {
 	enum e1 : unsigned char;
@@ -89,12 +91,23 @@ int test_generic_auto_member(int m)
 	return r;
 }
 
+__SIZE_TYPE__ test_vla_elem_grew(int n, int m)
+{
+	enum e6 : unsigned char;
+	struct box6 { char pad; enum e6 e; };
+	typedef __typeof__(struct box6[read_e_vla(&((struct box6){ .pad = 1, .e = (enum e6)m }), 0) + n]) vla_t;
+	vla_t a;
+	enum e6 : unsigned char { E6 = 1 } __attribute__((aligned(16)));
+	return sizeof(a);
+}
+
 /*
  * check-name: reexam-uneval-stale-pos
  * check-command: test-linearize -std=gnu23 -Wno-decl -Wno-vla $file
  *
  * check-output-ignore
  * check-output-pattern(4): store\\.8 *\\$2 -> 16\\[<anon
+ * check-output-contains: store\\.8 *%r[0-9][0-9]* -> 16\\[<anon
  * check-output-contains: ret\\.32 *\\$2$
  * check-output-excludes: store\\.8 .* -> 1\\[<anon
  * check-output-excludes: ret\\.32 *\\$0$

@@ -770,9 +770,10 @@ static struct symbol * examine_array_type(struct symbol *sym)
 		return sym;
 
 	if (array_size) {
+		static int array_probe_depth;
 		unsigned int saved_vla_sizing = sym->vla_sizing;
 
-		if (saved_vla_sizing) {
+		if (saved_vla_sizing || array_probe_depth >= 16) {
 			bit_size = -1;
 			valid_size = false;
 			goto done_size;
@@ -780,26 +781,89 @@ static struct symbol * examine_array_type(struct symbol *sym)
 		sym->vla_sizing = 1;
 		if (sym->array_size_vla) {
 			bit_size = -1;
+		} else if (array_size->type != EXPR_VALUE &&
+			   (unevaluated_expr_depth || parse_uneval_depth)) {
+			struct expression *probe;
+			int saved_error = has_error;
+			unsigned long count;
+
+			array_probe_depth++;
+			probe = clone_probe_expr(array_size);
+			if (!probe) {
+				array_probe_depth--;
+				bit_size = -1;
+				valid_size = false;
+			} else {
+				has_error &= ~ERROR_CURR_PHASE;
+				unevaluated_expr_depth++;
+				count = get_expression_value_conservative(probe);
+				unevaluated_expr_depth--;
+				array_probe_depth--;
+				if (has_error & ERROR_CURR_PHASE)
+					valid_size = false;
+				has_error |= saved_error;
+				if (base_type->bit_size >= 0)
+					bit_size = array_element_offset(base_type->bit_size, count);
+				if (valid_type(probe->ctype) &&
+				    !is_int_type(probe->ctype) &&
+				    !is_restricted_type(probe->ctype) &&
+				    !is_fouled_type(probe->ctype)) {
+					sparse_error(probe->pos,
+						     "size of array has non-integer type");
+					bit_size = 0;
+					valid_size = false;
+				} else if (probe->type != EXPR_VALUE) {
+					if (Wvla)
+						warning(probe->pos, "Variable length array is used.");
+					bit_size = -1;
+					if (valid_size && valid_type(probe->ctype))
+						sym->array_size_vla = 1;
+					else
+						valid_size = false;
+				} else if (expr_has_reexam_type(array_size)) {
+					if (valid_size)
+						sym->needs_reexam = 1;
+				} else {
+					array_size->type = EXPR_VALUE;
+					array_size->ctype = probe->ctype;
+					array_size->flags = probe->flags;
+					array_size->value = probe->value;
+					array_size->value_hi = probe->value_hi;
+					array_size->value_neg = probe->value_neg;
+					array_size->taint = probe->taint;
+				}
+			}
 		} else {
-			unsigned long count = get_expression_value_silent(array_size);
+			struct expression *eval_expr = array_size;
+			bool reexam_expr = expr_has_reexam_type(array_size);
+			unsigned long count;
+
+			if (reexam_expr && array_size->type != EXPR_VALUE) {
+				struct expression *probe = clone_probe_expr(array_size);
+				if (probe)
+					eval_expr = probe;
+			}
+			count = get_expression_value_silent(eval_expr);
 			if (base_type->bit_size >= 0)
 				bit_size = array_element_offset(base_type->bit_size, count);
-			if (valid_type(array_size->ctype) &&
-			    !is_int_type(array_size->ctype) &&
-			    !is_restricted_type(array_size->ctype) &&
-			    !is_fouled_type(array_size->ctype)) {
-				sparse_error(array_size->pos,
+			if (valid_type(eval_expr->ctype) &&
+			    !is_int_type(eval_expr->ctype) &&
+			    !is_restricted_type(eval_expr->ctype) &&
+			    !is_fouled_type(eval_expr->ctype)) {
+				sparse_error(eval_expr->pos,
 					     "size of array has non-integer type");
 				bit_size = 0;
 				valid_size = false;
-			} else if (array_size->type != EXPR_VALUE) {
+			} else if (eval_expr->type != EXPR_VALUE) {
 				if (Wvla)
-					warning(array_size->pos, "Variable length array is used.");
+					warning(eval_expr->pos, "Variable length array is used.");
 				bit_size = -1;
-				if (valid_type(array_size->ctype))
+				if (valid_type(eval_expr->ctype))
 					sym->array_size_vla = 1;
 				else
 					valid_size = false;
+			} else if (reexam_expr && valid_size) {
+				sym->needs_reexam = 1;
 			}
 		}
 		sym->vla_sizing = saved_vla_sizing;
@@ -821,7 +885,9 @@ done_size:
 		valid_size = false;
 	}
 	sym->bit_size = bit_size;
-	if (valid_size && needs_reexamination(base_type))
+	if (valid_size &&
+	    (needs_reexamination(base_type) ||
+	     (array_size && expr_has_reexam_type(array_size))))
 		sym->needs_reexam = 1;
 	return sym;
 }

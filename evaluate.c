@@ -5768,9 +5768,19 @@ static struct symbol *evaluate_generic_selection(struct expression *expr)
 			struct symbol *arr = base;
 			unevaluated_expr_depth++;
 			while (arr && arr->type == SYM_ARRAY) {
-				if (arr->array_size) {
-					get_expression_value_silent(arr->array_size);
-					if (arr->array_size->type != EXPR_VALUE) {
+				if (arr->array_size_vla) {
+					is_vla = true;
+					break;
+				}
+				if (arr->array_size && arr->array_size->type != EXPR_VALUE) {
+					struct expression *probe = clone_probe_expr(arr->array_size);
+
+					if (!probe) {
+						is_vla = true;
+						break;
+					}
+					get_expression_value_conservative(probe);
+					if (probe->type != EXPR_VALUE) {
 						is_vla = true;
 						break;
 					}

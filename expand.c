@@ -3144,6 +3144,22 @@ long long get_expression_value_silent(struct expression *expr)
 	return __get_expression_value(expr, 2);
 }
 
+/*
+ * Like get_expression_value_silent() but expand @expr in conservative mode
+ * such that the initializers of the symbols referenced by @expr are not
+ * modified.
+ */
+long long get_expression_value_conservative(struct expression *expr)
+{
+	const int saved = conservative;
+	long long value;
+
+	conservative = 1;
+	value = __get_expression_value(expr, 2);
+	conservative = saved;
+	return value;
+}
+
 int expr_truth_value(struct expression *expr)
 {
 	const int saved = conservative;

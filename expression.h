@@ -311,6 +311,7 @@ int expr_truth_value(struct expression *expr);
 long long get_expression_value(struct expression *);
 long long const_expression_value(struct expression *);
 long long get_expression_value_silent(struct expression *expr);
+long long get_expression_value_conservative(struct expression *expr);
 
 /* Expression parsing */
 struct token *parse_expression(struct token *token, struct expression **tree);
