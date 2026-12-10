@@ -2325,6 +2325,7 @@ static void emit_preamble_static_fns(LLVMModuleRef module)
 			if (!fn || LLVMCountBasicBlocks(fn) > 0 ||
 			    !LLVMGetFirstUse(fn))
 				continue;
+			start_symbol_expansion();
 			if (base->inline_stmt) {
 				reuninline_preamble_symbol(sym);
 				expand_symbol(sym);
@@ -2356,6 +2357,7 @@ static int compile(LLVMModuleRef module, struct symbol_list *list)
 		struct entrypoint *ep;
 		struct symbol *tail = last_ptr_list((struct ptr_list *)list);
 
+		start_symbol_expansion();
 		expand_symbol(sym);
 		if (last_ptr_list((struct ptr_list *)list) != tail) {
 			struct symbol *s;

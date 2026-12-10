@@ -52,6 +52,7 @@ static void clean_up_symbols(struct symbol_list *list)
 	FOR_EACH_PTR(list, sym) {
 		struct entrypoint *ep;
 
+		start_symbol_expansion();
 		expand_symbol(sym);
 		ep = linearize_symbol(sym);
 		if (ep && defer_preamble_static_fn(ep)) {
@@ -82,6 +83,7 @@ static void show_deferred_preamble_fns(void)
 		FOR_EACH_PTR(fns, sym) {
 			struct entrypoint *ep;
 
+			start_symbol_expansion();
 			reuninline_preamble_symbol(sym);
 			expand_symbol(sym);
 			ep = linearize_symbol(sym);

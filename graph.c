@@ -181,6 +181,7 @@ int main(int argc, char **argv)
 		concat_symbol_list(fsyms, &all_syms);
 
 		FOR_EACH_PTR(fsyms, sym) {
+			start_symbol_expansion();
 			expand_symbol(sym);
 			linearize_symbol(sym);
 		} END_FOR_EACH_PTR(sym);

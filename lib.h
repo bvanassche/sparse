@@ -114,6 +114,16 @@ extern void expression_error(struct expression *, const char *, ...) FORMAT_ATTR
 #define	ERROR_PREV_PHASE	(1 << 1)
 extern int has_error;
 
+/*
+ * An error reported while expanding or linearizing a symbol only suppresses
+ * the warnings for that symbol. The tools call this before expanding and
+ * linearizing each symbol of a translation unit.
+ */
+static inline void start_symbol_expansion(void)
+{
+	has_error &= ~ERROR_CURR_PHASE;
+}
+
 
 enum phase {
 	PASS__PARSE,

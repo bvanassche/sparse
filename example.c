@@ -1935,6 +1935,7 @@ static int compile(struct symbol_list *list)
 	struct symbol *sym;
 	FOR_EACH_PTR(list, sym) {
 		struct entrypoint *ep;
+		start_symbol_expansion();
 		expand_symbol(sym);
 		ep = linearize_symbol(sym);
 		if (ep)

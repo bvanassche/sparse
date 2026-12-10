@@ -58,6 +58,7 @@ static void emit_symbol_list(struct symbol_list *list)
 	struct symbol *sym;
 
 	FOR_EACH_PTR(list, sym) {
+		start_symbol_expansion();
 		expand_symbol(sym);
 		emit_symbol(sym);
 	} END_FOR_EACH_PTR(sym);
