@@ -836,6 +836,30 @@ static const char *unprototyped_difference(struct symbol *t1, struct symbol *t2)
 	}
 }
 
+/*
+ * Promote K&R 'float' parameter types to 'double' for function-type
+ * compatibility (C11 6.7.6.3p15 & 6.5.2.2p6) without mutating the
+ * parameter's declared type inside the function body (C11 6.9.1p7/p10).
+ */
+static void promote_kr_float(struct ctype *c)
+{
+	struct symbol *t = c->base_type;
+	unsigned long mod = 0;
+	struct ident *as = c->as;
+
+	while (t && t->type == SYM_NODE) {
+		mod |= t->ctype.modifiers;
+		if (t->ctype.as)
+			as = t->ctype.as;
+		t = t->ctype.base_type;
+	}
+	if (t == &float_ctype) {
+		c->modifiers |= mod;
+		c->as = as;
+		c->base_type = &double_ctype;
+	}
+}
+
 const char *type_difference(struct ctype *c1, struct ctype *c2,
 	unsigned long mod1, unsigned long mod2)
 {
@@ -966,6 +990,7 @@ const char *type_difference(struct ctype *c1, struct ctype *c2,
 				i = 1;
 				for (;;) {
 					const char *diffstr;
+					struct ctype ac1, ac2;
 
 					if (!arg1 && !arg2)
 						break;
@@ -973,8 +998,13 @@ const char *type_difference(struct ctype *c1, struct ctype *c2,
 						fn_diff = "different argument counts";
 						break;
 					}
-					diffstr = type_difference(&arg1->ctype,
-								  &arg2->ctype,
+					ac1 = arg1->ctype;
+					ac2 = arg2->ctype;
+					if (t1->kr_args)
+						promote_kr_float(&ac1);
+					if (t2->kr_args)
+						promote_kr_float(&ac2);
+					diffstr = type_difference(&ac1, &ac2,
 								  MOD_IGN, MOD_IGN);
 					if (diffstr) {
 						static char argdiff[200];
@@ -2816,7 +2846,8 @@ static struct symbol *evaluate_alignof(struct expression *expr)
 	return size_t_ctype;
 }
 
-int evaluate_arguments(struct symbol_list *argtypes, struct expression_list *head)
+static int evaluate_fn_arguments(struct symbol_list *argtypes,
+				 struct expression_list *head, bool kr_args)
 {
 	struct expression *expr;
 	struct symbol *argtype;
@@ -2851,6 +2882,31 @@ int evaluate_arguments(struct symbol_list *argtypes, struct expression_list *hea
 		} else if (!target->forced_arg){
 			static char where[30];
 			examine_symbol_type(target);
+			if (kr_args && is_kr_float_param(target)) {
+				unsigned long keep = 0;
+				struct ident *as = NULL;
+				struct symbol *cur = target;
+
+				while (cur && cur->type == SYM_NODE) {
+					keep |= cur->ctype.modifiers &
+						(MOD_NOCAST | MOD_NODEREF | MOD_SAFE);
+					if (!as && cur->ctype.as)
+						as = cur->ctype.as;
+					cur = cur->ctype.base_type;
+				}
+				if (keep || as) {
+					struct symbol *wrapped = alloc_symbol(target->pos, SYM_NODE);
+					wrapped->ctype.base_type = &double_ctype;
+					wrapped->ctype.modifiers = keep;
+					wrapped->ctype.as = as;
+					wrapped->bit_size = double_ctype.bit_size;
+					wrapped->ctype.alignment = double_ctype.ctype.alignment;
+					wrapped->examined = 1;
+					target = wrapped;
+				} else {
+					target = &double_ctype;
+				}
+			}
 			sprintf(where, "argument %d", i);
 			compatible_argument_type(expr, target, p, where);
 		}
@@ -2860,6 +2916,11 @@ int evaluate_arguments(struct symbol_list *argtypes, struct expression_list *hea
 	} END_FOR_EACH_PTR(expr);
 	FINISH_PTR_LIST(argtype);
 	return 1;
+}
+
+int evaluate_arguments(struct symbol_list *argtypes, struct expression_list *head)
+{
+	return evaluate_fn_arguments(argtypes, head, false);
 }
 
 static bool collect_member_union_steps(struct symbol *agg,
@@ -4019,7 +4080,7 @@ static struct symbol *evaluate_call(struct expression *expr)
 		if (!sym->op->args(expr))
 			return NULL;
 	} else {
-		if (!evaluate_arguments(ctype->arguments, arglist))
+		if (!evaluate_fn_arguments(ctype->arguments, arglist, ctype->kr_args))
 			return NULL;
 		args = expression_list_size(expr->args);
 		fnargs = symbol_list_size(ctype->arguments);

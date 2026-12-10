@@ -826,6 +826,30 @@ struct expression *copy_cleanup_expression(struct expression *expr)
 	return dup;
 }
 
+/*
+ * Convert a K&R promoted call-site argument back to the parameter's declared
+ * type on inline entry without re-running assignment diagnostics (such as
+ * -Wnocast), since argument checking already ran against the promoted type.
+ */
+static struct expression *cast_kr_inline_arg(struct expression *arg,
+					     struct symbol *target)
+{
+	struct expression *cast;
+
+	if (!arg || !arg->ctype || arg->ctype == &bad_ctype)
+		return arg;
+	if (!target->examined)
+		examine_symbol_type(target);
+	if (!is_kr_float_param(target))
+		return arg;
+	cast = alloc_expression(arg->pos, EXPR_FORCE_CAST);
+	cast->ctype = target;
+	cast->cast_type = target;
+	cast->cast_expression = arg;
+	cast->flags = arg->flags & ~(CEF_CONST_MASK | CEF_ADDR | CEF_CLR_ICE);
+	return cast;
+}
+
 static bool static_def_for_nonstatic_inline(const struct symbol *def)
 {
 	const struct symbol *p, *first = NULL;
@@ -881,12 +905,14 @@ int inline_function(struct expression *expr, struct symbol *sym)
 
 		if (name && name->ident) {
 			clone_local_symbol(a, name);
+			a->evaluated = 0;
 			set_replace(name, a);
 			add_symbol(&fn_symbol_list, a);
 			a->initializer = arg;
 			add_symbol(&arg_decl, a);
 		} else if (name) {
 			clone_symbol_fields(a, name);
+			a->evaluated = 0;
 			a->initializer = arg;
 			add_symbol(&arg_decl, a);
 		} else {
@@ -908,6 +934,11 @@ int inline_function(struct expression *expr, struct symbol *sym)
 
 	if (arg_decl) {
 		struct statement *decl = alloc_statement(expr->pos, STMT_DECLARATION);
+		if (fn->kr_args) {
+			FOR_EACH_PTR(arg_decl, name) {
+				name->initializer = cast_kr_inline_arg(name->initializer, name);
+			} END_FOR_EACH_PTR(name);
+		}
 		decl->declaration = arg_decl;
 		stmt->args = decl;
 	}

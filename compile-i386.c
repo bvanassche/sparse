@@ -1664,12 +1664,15 @@ static void emit_func_pre(struct symbol *sym)
 		}
 
 		FOR_EACH_PTR(base_type->arguments, arg) {
+			struct symbol *slot_type = arg;
 			unsigned int abytes;
 
-			if (arg->bit_size == 0)
+			if (base_type->kr_args && is_kr_float_param(arg))
+				slot_type = &double_ctype;
+			if (slot_type->bit_size == 0)
 				abytes = 0;
-			else if (arg->bit_size > 0)
-				abytes = (bits_to_bytes(arg->bit_size) + 3) & ~3U;
+			else if (slot_type->bit_size > 0)
+				abytes = (bits_to_bytes(slot_type->bit_size) + 3) & ~3U;
 			else
 				abytes = 4;
 			f->argv[i] = arg;

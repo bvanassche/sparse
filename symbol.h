@@ -564,6 +564,13 @@ static inline int is_float_type(struct symbol *type)
 	return type->ctype.base_type == &fp_type;
 }
 
+static inline bool is_kr_float_param(const struct symbol *sym)
+{
+	while (sym && sym->type == SYM_NODE)
+		sym = sym->ctype.base_type;
+	return sym == &float_ctype;
+}
+
 static inline int is_byte_type(struct symbol *type)
 {
 	return type->bit_size == bits_in_char && type->type != SYM_BITFIELD &&

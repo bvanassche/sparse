@@ -3141,10 +3141,14 @@ static pseudo_t linearize_initializer(struct entrypoint *ep,
 static void linearize_argument(struct entrypoint *ep, struct symbol *arg, int nr)
 {
 	struct access_data ad = { NULL, };
+	struct symbol *fntype = ep->name ? ep->name->ctype.base_type : NULL;
+	pseudo_t val = argument_pseudo(ep, nr);
 
+	if (fntype && fntype->kr_args && is_kr_float_param(arg))
+		val = cast_pseudo(ep, val, &double_ctype, arg);
 	ad.type = arg;
 	ad.address = symbol_pseudo(ep, arg);
-	linearize_store_gen(ep, argument_pseudo(ep, nr), &ad);
+	linearize_store_gen(ep, val, &ad);
 }
 
 static pseudo_t linearize_expression(struct entrypoint *ep, struct expression *expr)
