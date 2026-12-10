@@ -2929,9 +2929,11 @@ static struct storage *emit_regular_preop(struct expression *expr)
 		insn(opname, REG_EAX, NULL, NULL);
 		emit_move(REG_EAX, new, expr->unop->ctype, NULL);
 		break;
+	case '&':
+		return NULL;
 	default:
-		assert(0);
-		break;
+		warning(expr->pos, "unhandled preop '%s'", show_special(expr->op));
+		return NULL;
 	}
 
 	return new;
