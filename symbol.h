@@ -220,6 +220,8 @@ struct symbol {
 			unsigned int flex_array_warned : 1;
 			unsigned int array_size_vla : 1;
 			unsigned int vla_sizing : 1;
+			unsigned int array_size_probed : 1;
+			unsigned int array_size_probed_error : 1;
 			unsigned int reexam_visited : 1;
 			unsigned int expanding : 1;
 			unsigned int init_expanded : 2;
@@ -244,6 +246,7 @@ struct symbol {
 			unsigned int has_aligned : 1;
 			int		rank:3;	// arithmetic's rank
 			struct expression *array_size;
+			struct symbol_list *vla_freezes;
 			struct ctype ctype;
 			struct symbol_list *arguments;
 			struct symbol_list *proto_syms;
@@ -439,6 +442,7 @@ extern int show_symbol_expr_init(struct symbol *sym);
 extern void show_type_list(struct symbol *);
 extern void show_symbol_list(struct symbol_list *);
 extern void add_symbol(struct symbol_list **, struct symbol *);
+extern struct symbol_list *dup_symbol_list(struct symbol_list *);
 extern void bind_symbol(struct symbol *, struct ident *, enum namespace);
 extern void bind_symbol_with_scope(struct symbol *, struct ident *, enum namespace, struct scope *);
 

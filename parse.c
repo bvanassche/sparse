@@ -1464,6 +1464,8 @@ static void apply_constexpr_const(struct symbol *sym)
 		struct symbol *copy = alloc_symbol(base->pos, base->type);
 		*copy = *base;
 		copy->ctype.modifiers |= MOD_CONST;
+		if (copy->type == SYM_ARRAY)
+			copy->vla_freezes = dup_symbol_list(base->vla_freezes);
 		ctype->base_type = copy;
 		ctype = &copy->ctype;
 	}

@@ -53,6 +53,8 @@ struct ident bad_address_space = { .len = 6, .name = "bad AS", };
 
 static struct symbol *degenerate(struct expression *expr);
 static struct symbol *evaluate_symbol(struct symbol *sym);
+static struct symbol *evaluate_cast_expr(struct expression *expr,
+					 bool suppress_warn, bool suppress_err);
 static void freeze_or_capture_expr_layout(struct expression *expr, struct symbol *ctype);
 
 static void examine_fn_arguments(struct symbol *fn);
@@ -140,6 +142,7 @@ static struct symbol *merge_composite_type(struct symbol *t1,
 		*res = *t1;
 		res->expanding = 0;
 		res->ctype.base_type = nb;
+		res->vla_freezes = dup_symbol_list(t1->vla_freezes);
 		return res;
 	}
 	case SYM_FN: {
@@ -348,6 +351,7 @@ static struct symbol *unqualify_type(struct symbol *ctype)
 static struct symbol *evaluate_symbol(struct symbol *sym);
 static void freeze_or_capture_symbol(struct symbol *ctype);
 static void refreeze_uneval_expr(struct expression *expr, int depth);
+static void freeze_vm_type_vlas(struct symbol *type, int depth);
 
 static struct symbol *evaluate_symbol_expression(struct expression *expr)
 {
@@ -3081,12 +3085,25 @@ static struct symbol *evaluate_sizeof(struct expression *expr)
 		}
 		size = alloc_expression(expr->pos, EXPR_CAST);
 		size->cast_type = size_t_ctype;
-		size->cast_expression = type->array_size;
-		size_res = evaluate_expression(size);
+		if (unevaluated_expr_depth && type->array_size &&
+		    !type->array_size->vla_evaluated) {
+			size->cast_expression = clone_probe_expr(type->array_size);
+		} else {
+			size->cast_expression = type->array_size;
+			if (!unevaluated_expr_depth && type->array_size)
+				type->array_size->vla_evaluated = 1;
+		}
+		size_res = evaluate_cast_expr(size, type->array_size_probed,
+					      type->array_size_probed_error);
 		type->vla_sizing = 0;
 		if (!size_res || !size->cast_expression ||
 		    !valid_type(size->cast_expression->ctype))
 			goto error;
+		if (!unevaluated_expr_depth) {
+			if (type->vla_freezes)
+				freeze_symbol_list(&type->vla_freezes);
+			freeze_vm_type_vlas(type, 0);
+		}
 		expr->left = size;
 		expr->right = base;
 		expr->type = EXPR_BINOP;
@@ -4052,12 +4069,18 @@ static void freeze_or_capture_expr_layout(struct expression *expr,
 {
 	if (!unevaluated_expr_depth && !parse_uneval_depth)
 		freeze_expr_layout(expr, ctype);
+	else if (vla_freeze_capture_list &&
+		 unevaluated_expr_depth == vla_freeze_capture_depth)
+		add_symbol(vla_freeze_capture_list, ctype);
 }
 
 static void freeze_or_capture_symbol(struct symbol *ctype)
 {
 	if (!unevaluated_expr_depth)
 		freeze_symbol_initializer(ctype);
+	else if (vla_freeze_capture_list &&
+		 unevaluated_expr_depth == vla_freeze_capture_depth)
+		add_symbol(vla_freeze_capture_list, ctype);
 }
 
 static void refreeze_uneval_stmt(struct statement *stmt, int depth);
@@ -4066,7 +4089,9 @@ static void refreeze_uneval_expr(struct expression *expr, int depth)
 {
 	if (!expr || depth > 64)
 		return;
-	if (unevaluated_expr_depth)
+	if (unevaluated_expr_depth &&
+	    (!vla_freeze_capture_list ||
+	     unevaluated_expr_depth != vla_freeze_capture_depth))
 		return;
 
 	switch (expr->type) {
@@ -4432,6 +4457,9 @@ static struct symbol *probe_clone_type(struct probe_sym_map *map,
 	copy->evaluated = 0;
 	copy->init_expanded = 0;
 	copy->array_size_vla = 0;
+	copy->array_size_probed = 0;
+	copy->array_size_probed_error = 0;
+	copy->vla_freezes = NULL;
 	probe_sym_map_add(map, orig, copy);
 	if (orig->type == SYM_ARRAY) {
 		copy->array_size = clone_probe_expr_rec(map, orig->array_size,
@@ -4507,6 +4535,7 @@ static struct symbol *probe_clone_sym(struct probe_sym_map *map,
 		copy->evaluated = 0;
 		copy->init_expanded = 0;
 	}
+	copy->vla_freezes = NULL;
 	probe_sym_map_add(map, orig, copy);
 	if (type_needs_probe_clone(orig->ctype.base_type, 0)) {
 		copy->examined = 0;
@@ -5178,6 +5207,50 @@ struct symbol *clone_probe_symbol(struct symbol *sym)
 	return res;
 }
 
+void freeze_symbol_list(struct symbol_list **list)
+{
+	struct symbol *s;
+
+	FOR_EACH_PTR(*list, s) {
+		if (s->type == SYM_NODE)
+			freeze_symbol_initializer(s);
+		else
+			freeze_aggregate_layout(s, input_stream_tu_gen);
+	} END_FOR_EACH_PTR(s);
+	free_ptr_list(list);
+}
+
+static void freeze_vm_type_vlas(struct symbol *type, int depth)
+{
+	if (!type || depth > 64)
+		return;
+	switch (type->type) {
+	case SYM_NODE:
+	case SYM_PTR:
+		freeze_vm_type_vlas(type->ctype.base_type, depth + 1);
+		break;
+	case SYM_ARRAY:
+		if (type->array_size_vla && type->array_size &&
+		    !type->array_size->vla_evaluated) {
+			type->array_size->vla_evaluated = 1;
+			if (type->array_size_probed)
+				suppress_warnings++;
+			if (type->array_size_probed_error)
+				suppress_errors++;
+			evaluate_expression(type->array_size);
+			if (type->array_size_probed_error)
+				suppress_errors--;
+			if (type->array_size_probed)
+				suppress_warnings--;
+		}
+		if (type->vla_freezes)
+			freeze_symbol_list(&type->vla_freezes);
+		freeze_vm_type_vlas(type->ctype.base_type, depth + 1);
+		break;
+	default:
+		break;
+	}
+}
 
 static void evaluate_initializer(struct symbol *ctype, struct expression **ep)
 {
@@ -5332,7 +5405,8 @@ static struct symbol *evaluate_compound_literal(struct expression *expr, struct 
 	return sym;
 }
 
-static struct symbol *evaluate_cast(struct expression *expr)
+static struct symbol *evaluate_cast_expr(struct expression *expr,
+					 bool suppress_warn, bool suppress_err)
 {
 	struct expression *source = expr->cast_expression;
 	struct symbol *ctype;
@@ -5359,11 +5433,21 @@ static struct symbol *evaluate_cast(struct expression *expr)
 		return evaluate_compound_literal(expr, source);
 
 	ctype = examine_symbol_type(expr->cast_type);
+	if (!unevaluated_expr_depth)
+		freeze_vm_type_vlas(ctype, 0);
 	ctype = unqualify_type(ctype);
 	expr->ctype = ctype;
 	expr->cast_type = ctype;
 
+	if (suppress_warn)
+		suppress_warnings++;
+	if (suppress_err)
+		suppress_errors++;
 	evaluate_expression(source);
+	if (suppress_err)
+		suppress_errors--;
+	if (suppress_warn)
+		suppress_warnings--;
 	degenerate(source);
 
 	tclass = classify_type(ctype, &ttype);
@@ -5511,6 +5595,11 @@ static struct symbol *evaluate_cast(struct expression *expr)
 	}
 out:
 	return ctype;
+}
+
+static struct symbol *evaluate_cast(struct expression *expr)
+{
+	return evaluate_cast_expr(expr, false, false);
 }
 
 /*
@@ -6089,6 +6178,8 @@ static bool has_invalid_constexpr_qualifiers(struct symbol *type)
 }
 
 unsigned int unevaluated_expr_depth;
+unsigned int vla_freeze_capture_depth;
+struct symbol_list **vla_freeze_capture_list;
 
 static struct symbol *evaluate_symbol(struct symbol *sym)
 {
@@ -6112,6 +6203,9 @@ static struct symbol *evaluate_symbol(struct symbol *sym)
 	if (!base_type)
 		return NULL;
 	base_type = inherit_composite_prototype(sym, base_type);
+
+	if (!unevaluated_expr_depth)
+		freeze_vm_type_vlas(base_type, 0);
 
 	if ((sym->ctype.modifiers & MOD_CONSTEXPR) &&
 	    base_type->type != SYM_FN && !(sym->ctype.modifiers & MOD_USERTYPE)) {

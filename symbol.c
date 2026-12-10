@@ -799,8 +799,10 @@ static struct symbol * examine_array_type(struct symbol *sym)
 				count = get_expression_value_conservative(probe);
 				unevaluated_expr_depth--;
 				array_probe_depth--;
-				if (has_error & ERROR_CURR_PHASE)
+				if (has_error & ERROR_CURR_PHASE) {
+					sym->array_size_probed_error = 1;
 					valid_size = false;
+				}
 				has_error |= saved_error;
 				if (base_type->bit_size >= 0)
 					bit_size = array_element_offset(base_type->bit_size, count);
@@ -816,10 +818,12 @@ static struct symbol * examine_array_type(struct symbol *sym)
 					if (Wvla)
 						warning(probe->pos, "Variable length array is used.");
 					bit_size = -1;
-					if (valid_size && valid_type(probe->ctype))
+					if (valid_size && valid_type(probe->ctype)) {
 						sym->array_size_vla = 1;
-					else
+						sym->array_size_probed = 1;
+					} else {
 						valid_size = false;
+					}
 				} else if (expr_has_reexam_type(array_size)) {
 					if (valid_size)
 						sym->needs_reexam = 1;
@@ -834,6 +838,9 @@ static struct symbol * examine_array_type(struct symbol *sym)
 				}
 			}
 		} else {
+			struct symbol_list **saved_list = vla_freeze_capture_list;
+			unsigned int saved_depth = vla_freeze_capture_depth;
+			struct symbol_list *vla_freezes = NULL;
 			struct expression *eval_expr = array_size;
 			bool reexam_expr = expr_has_reexam_type(array_size);
 			unsigned long count;
@@ -843,7 +850,13 @@ static struct symbol * examine_array_type(struct symbol *sym)
 				if (probe)
 					eval_expr = probe;
 			}
+			unevaluated_expr_depth++;
+			vla_freeze_capture_list = &vla_freezes;
+			vla_freeze_capture_depth = unevaluated_expr_depth;
 			count = get_expression_value_silent(eval_expr);
+			vla_freeze_capture_list = saved_list;
+			vla_freeze_capture_depth = saved_depth;
+			unevaluated_expr_depth--;
 			if (base_type->bit_size >= 0)
 				bit_size = array_element_offset(base_type->bit_size, count);
 			if (valid_type(eval_expr->ctype) &&
@@ -854,16 +867,29 @@ static struct symbol * examine_array_type(struct symbol *sym)
 					     "size of array has non-integer type");
 				bit_size = 0;
 				valid_size = false;
+				free_ptr_list(&vla_freezes);
 			} else if (eval_expr->type != EXPR_VALUE) {
 				if (Wvla)
 					warning(eval_expr->pos, "Variable length array is used.");
 				bit_size = -1;
-				if (valid_type(eval_expr->ctype))
+				if (valid_type(eval_expr->ctype)) {
 					sym->array_size_vla = 1;
-				else
+					array_size->vla_evaluated = 1;
+					if (vla_freezes) {
+						concat_ptr_list((struct ptr_list *)vla_freezes,
+								(struct ptr_list **)&sym->vla_freezes);
+						free_ptr_list(&vla_freezes);
+					}
+					if (!unevaluated_expr_depth && sym->vla_freezes)
+						freeze_symbol_list(&sym->vla_freezes);
+				} else {
 					valid_size = false;
-			} else if (reexam_expr && valid_size) {
-				sym->needs_reexam = 1;
+					free_ptr_list(&vla_freezes);
+				}
+			} else {
+				free_ptr_list(&vla_freezes);
+				if (reexam_expr && valid_size)
+					sym->needs_reexam = 1;
 			}
 		}
 		sym->vla_sizing = saved_vla_sizing;
@@ -1316,6 +1342,17 @@ static struct symbol *examine_pointer_type(struct symbol *sym)
 	return sym;
 }
 
+struct symbol_list *dup_symbol_list(struct symbol_list *src)
+{
+	struct symbol_list *dst = NULL;
+	struct symbol *sym;
+
+	FOR_EACH_PTR(src, sym) {
+		add_symbol(&dst, sym);
+	} END_FOR_EACH_PTR(sym);
+	return dst;
+}
+
 struct symbol *strip_array_qualifiers(struct symbol *type)
 {
 	struct symbol *elem, *copy;
@@ -1334,6 +1371,8 @@ struct symbol *strip_array_qualifiers(struct symbol *type)
 	copy->ctype.base_type = elem;
 	copy->ctype.modifiers &= ~MOD_QUALIFIER;
 	copy->ctype.as = NULL;
+	if (copy->type == SYM_ARRAY)
+		copy->vla_freezes = dup_symbol_list(type->vla_freezes);
 	return copy;
 }
 
@@ -1353,6 +1392,8 @@ static struct symbol *strip_kr_fn_type(struct symbol *sym, int depth)
 		res = alloc_symbol(sym->pos, sym->type);
 		*res = *sym;
 		res->ctype.base_type = nb;
+		if (res->type == SYM_ARRAY)
+			res->vla_freezes = dup_symbol_list(sym->vla_freezes);
 		return res;
 	case SYM_FN:
 		if (sym->kr_args) {

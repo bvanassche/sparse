@@ -73,6 +73,7 @@ static void clone_symbol_fields(struct symbol *dst, const struct symbol *src)
 	dst->init_expanded = 0;
 	dst->expanding = 0;
 	dst->init_cost = 0;
+	dst->vla_freezes = NULL;
 }
 
 static void clone_local_symbol(struct symbol *dst, const struct symbol *src)
@@ -98,6 +99,24 @@ static struct symbol *copy_symbol(struct position pos, struct symbol *sym)
 	return sym->replace;
 }
 
+static struct symbol_list *copy_vla_freezes(struct symbol_list *src)
+{
+	struct symbol_list *dst = NULL;
+	struct symbol *sym;
+
+	FOR_EACH_PTR(src, sym) {
+		if (sym->ctype.modifiers &
+		    (MOD_STATIC | MOD_EXTERN | MOD_TOPLEVEL | MOD_INLINE)) {
+			add_symbol(&dst, sym);
+		} else {
+			struct symbol *c = alloc_symbol(sym->pos, sym->type);
+			clone_symbol_fields(c, sym);
+			add_symbol(&dst, c);
+		}
+	} END_FOR_EACH_PTR(sym);
+	return dst;
+}
+
 static struct symbol *copy_type(struct symbol *type)
 {
 	if (!type)
@@ -119,16 +138,20 @@ static struct symbol *copy_type(struct symbol *type)
 		struct symbol *elem = copy_type(type->ctype.base_type);
 		struct expression *size = copy_expression(type->array_size);
 		struct symbol *arr;
-		if (elem == type->ctype.base_type && size == type->array_size && !type->array_size)
+		if (elem == type->ctype.base_type && size == type->array_size &&
+		    !type->array_size && !type->vla_freezes)
 			return type;
 		arr = alloc_symbol(type->pos, SYM_ARRAY);
 		*arr = *type;
 		arr->ctype.base_type = elem;
 		arr->array_size = size;
+		arr->vla_freezes = copy_vla_freezes(type->vla_freezes);
 		if (!copy_allow_unreplaced &&
 		    (type->array_size || elem != type->ctype.base_type)) {
 			arr->examined = 0;
 			arr->array_size_vla = 0;
+			arr->array_size_probed = 0;
+			arr->array_size_probed_error = 0;
 		}
 		return arr;
 	}
