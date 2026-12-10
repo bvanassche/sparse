@@ -7307,7 +7307,8 @@ static struct storage *norm_bool_storage(struct storage *val, struct symbol *cty
 		unsigned int words = (store_alloc_bytes(bits) + 3) / 4;
 		unsigned int top_mask = is_x87_float_type(ctype) ?
 					0x7fffU : 0x7fffffffU;
-		unsigned int w = words - 1;
+		unsigned int w = is_x87_float_type(ctype) && words > 2 ?
+				 2 : words - 1;
 
 		if (words == 1) {
 			emit_move(val, reg_val, &uint_ctype, NULL);
