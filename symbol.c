@@ -909,6 +909,27 @@ void check_declaration(struct symbol *sym)
 		if (next->namespace != sym->namespace)
 			continue;
 		if (sym->scope == next->scope) {
+			if (!(sym->ctype.modifiers & MOD_TOPLEVEL) &&
+			    !next->enum_member &&
+			    get_sym_type(sym) == SYM_FN &&
+			    get_sym_type(next) == SYM_FN) {
+				if (!(sym->ctype.modifiers & MOD_EXTERN) &&
+				    (next->ctype.modifiers & MOD_EXTERN)) {
+					sparse_error(sym->pos,
+						     "static declaration of '%s' follows non-static declaration",
+						     show_ident(sym->ident));
+					info(next->pos, "originally declared here");
+					return;
+				}
+				if ((sym->ctype.modifiers & MOD_EXTERN) &&
+				    !(next->ctype.modifiers & MOD_EXTERN)) {
+					sparse_error(sym->pos,
+						     "non-static declaration of '%s' follows static declaration",
+						     show_ident(sym->ident));
+					info(next->pos, "originally declared here");
+					return;
+				}
+			}
 			sym->same_symbol = next;
 			inherit_declaration(sym, next);
 			return;

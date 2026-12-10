@@ -3746,12 +3746,25 @@ static struct token *parse_function_body(struct token *token, struct symbol *dec
 	function_computed_target_list = NULL;
 	function_computed_goto_list = NULL;
 
-	if ((decl->ctype.modifiers & (MOD_EXTERN|MOD_INLINE)) == MOD_EXTERN) {
-		if (Wexternal_function_has_definition)
-			warning(decl->pos, "function '%s' with external linkage has definition", show_ident(decl->ident));
+	if (decl->ctype.modifiers & MOD_TOPLEVEL) {
+		if ((decl->ctype.modifiers & (MOD_EXTERN|MOD_INLINE)) == MOD_EXTERN) {
+			if (Wexternal_function_has_definition)
+				warning(decl->pos, "function '%s' with external linkage has definition", show_ident(decl->ident));
+		}
+		if (!(decl->ctype.modifiers & MOD_STATIC))
+			decl->ctype.modifiers |= MOD_EXTERN;
+	} else {
+		if (decl->ctype.modifiers & MOD_STATIC) {
+			sparse_error(decl->pos, "invalid storage class for function '%s'",
+				     show_ident(decl->ident));
+			decl->ctype.modifiers &= ~MOD_STATIC;
+		}
+		if (decl->ctype.modifiers & MOD_EXTERN) {
+			sparse_error(decl->pos, "nested function '%s' declared 'extern'",
+				     show_ident(decl->ident));
+			decl->ctype.modifiers &= ~MOD_EXTERN;
+		}
 	}
-	if (!(decl->ctype.modifiers & MOD_STATIC))
-		decl->ctype.modifiers |= MOD_EXTERN;
 
 	stmt = start_function(decl);
 	*p = stmt;
@@ -4044,7 +4057,7 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 			sparse_error(decl->pos,
 				     "identifier list not in function definition");
 
-		if (!(decl->ctype.modifiers & MOD_STATIC))
+		if (!(decl->ctype.modifiers & (MOD_STATIC | MOD_AUTO)))
 			decl->ctype.modifiers |= MOD_EXTERN;
 	} else if (base_type == &void_ctype && !(decl->ctype.modifiers & MOD_EXTERN)) {
 		sparse_error(token->pos, "void declaration");
@@ -4262,7 +4275,7 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 			if (standard >= STANDARD_C23 && base_type->kr_args)
 				sparse_error(decl->pos,
 					     "identifier list not in function definition");
-			if (!(decl->ctype.modifiers & MOD_STATIC))
+			if (!(decl->ctype.modifiers & (MOD_STATIC | MOD_AUTO)))
 				decl->ctype.modifiers |= MOD_EXTERN;
 		}
 	}

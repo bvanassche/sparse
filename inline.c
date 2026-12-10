@@ -58,7 +58,8 @@ static struct symbol *copy_symbol(struct position pos, struct symbol *sym)
 {
 	if (!sym)
 		return sym;
-	if (sym->ctype.modifiers & (MOD_STATIC | MOD_EXTERN | MOD_TOPLEVEL | MOD_INLINE))
+	if ((sym->ctype.modifiers & (MOD_STATIC | MOD_EXTERN | MOD_TOPLEVEL | MOD_INLINE)) ||
+	    (sym->ctype.base_type && sym->ctype.base_type->type == SYM_FN))
 		return sym;
 	if (!sym->replace) {
 		if (!copy_allow_unreplaced)
