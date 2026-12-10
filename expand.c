@@ -1783,6 +1783,22 @@ static struct expression *constant_symbol_value(struct symbol *sym, int offset,
 	value = sym->initializer;
 	if (!value)
 		return NULL;
+	/* Tag definitions may change the value of cached initializers. */
+	if (sym->probe_init_gen != tag_def_gen) {
+		sym->probe_initializer = NULL;
+		sym->probe_init_gen = tag_def_gen;
+	}
+	/*
+	 * Expanding the initializer in place from an unevaluated context would
+	 * freeze its value, e.g. before a tag definition. Probe a clone of the
+	 * initializer instead.
+	 */
+	if (unevaluated_expr_depth && !conservative && sym->init_expanded < 2) {
+		conservative = 1;
+		value = constant_symbol_value(sym, offset, target);
+		conservative = 0;
+		return value;
+	}
 	if (conservative && sym->init_expanded < 2) {
 		if (!sym->probe_initializer) {
 			const int saved_override = silent_override;

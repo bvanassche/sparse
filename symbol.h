@@ -256,6 +256,7 @@ struct symbol {
 			struct statement *inline_stmt;
 			struct symbol_list *inline_symbol_list;
 			struct expression *initializer;
+			unsigned int probe_init_gen;
 			struct expression *probe_initializer;
 			struct symbol *typeof_target;
 			struct expression *cleanup;
@@ -451,6 +452,7 @@ extern void bind_symbol_with_scope(struct symbol *, struct ident *, enum namespa
 extern struct symbol *strip_array_qualifiers(struct symbol *);
 extern struct symbol *examine_symbol_type(struct symbol *);
 extern struct symbol *typeof_unwrap_target(struct symbol *type);
+extern unsigned int tag_def_gen;
 extern void bump_tag_def_gen(void);
 extern void unfreeze_tu_layouts(void);
 extern void freeze_aggregate_layout(struct symbol *sym, unsigned int tu_gen);

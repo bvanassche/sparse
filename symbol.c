@@ -242,7 +242,7 @@ static void examine_anonymous_member(struct symbol *sym)
 	examine_anonymous_member_rec(sym, NULL);
 }
 
-static unsigned int tag_def_gen = 1;
+unsigned int tag_def_gen = 1;
 static bool tu_layout_frozen;
 
 void bump_tag_def_gen(void)
