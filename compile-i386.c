@@ -212,7 +212,6 @@ static void emit_comment(const char * fmt, ...) FORMAT_ATTR(1);
 static void emit_move(struct storage *src, struct storage *dest,
 		      struct symbol *ctype, const char *comment);
 static struct storage *x86_address_gen(struct expression *expr);
-static struct storage *x86_symbol_expr(struct symbol *sym);
 static void x86_symbol(struct symbol *sym);
 static struct storage *x86_statement(struct statement *stmt);
 static struct storage *x86_expression(struct expression *expr);
@@ -2763,13 +2762,6 @@ static void emit_copy(struct storage *dest, struct storage *src,
 	put_reg(reg);
 }
 
-static void emit_store(struct expression *dest_expr, struct storage *dest,
-		       struct storage *src, int bits)
-{
-	/* FIXME: Bitfield store! */
-	printf("\tst.%d\t\tv%d,[v%d]\n", bits, src->pseudo, dest->pseudo);
-}
-
 /*
  * Find the maximum bit size and alignment among all file-scope declarations of
  * @sym in the current translation unit.
@@ -4488,6 +4480,19 @@ static struct storage *emit_select_expr(struct expression *expr)
 	return new;
 }
 
+static void emit_local_init_list(struct symbol_private *priv,
+				 struct symbol *sym);
+
+static bool is_local_init_list(struct symbol *sym, struct expression *expr)
+{
+	if (!expr)
+		return false;
+	if (expr->type == EXPR_INITIALIZER)
+		return true;
+	return !sym->string && sym->ctype.base_type && is_array_type(sym) &&
+	       array_init_string(expr);
+}
+
 static int needs_local_slot(struct symbol *sym, struct expression *expr,
 			    struct storage *new)
 {
@@ -4582,7 +4587,9 @@ static struct storage *emit_symbol_expr_init(struct symbol *sym)
 		sym->aux = priv;
 		add_ptr_list(&current_func->sym_list, sym);
 
-		if (expr == NULL) {
+		if (is_local_init_list(sym, expr)) {
+			emit_local_init_list(priv, sym);
+		} else if (expr == NULL) {
 			struct storage *new = stack_alloc(4);
 			fprintf(stderr, "FIXME! no value for symbol %s.  creating pseudo %d (stack offset %d)\n",
 				show_ident(sym->ident),
@@ -6538,25 +6545,6 @@ static struct storage *x86_assignment(struct expression *expr)
 	return val;
 }
 
-static int x86_initialization(struct symbol *sym, struct expression *expr)
-{
-	struct storage *val, *addr;
-	int bits;
-
-	if (!expr->ctype)
-		return 0;
-
-	bits = expr->ctype->bit_size;
-	val = x86_expression(expr);
-	if (!val)
-		return 0;
-	addr = x86_symbol_expr(sym);
-	// FIXME! The "target" expression is for bitfield store information.
-	// Leave it NULL, which works fine.
-	emit_store(NULL, addr, val, bits);
-	return 0;
-}
-
 static struct storage *x86_access(struct expression *expr)
 {
 	return x86_address_gen(expr);
@@ -6574,22 +6562,6 @@ static struct storage *x86_preop(struct expression *expr)
 	if (expr->op == SPECIAL_INCREMENT || expr->op == SPECIAL_DECREMENT)
 		return emit_inc_dec(expr, 0);
 	return emit_regular_preop(expr);
-}
-
-static struct storage *x86_symbol_expr(struct symbol *sym)
-{
-	struct storage *new = stack_alloc(4);
-
-	if (sym->ctype.modifiers & (MOD_TOPLEVEL | MOD_EXTERN | MOD_STATIC)) {
-		printf("\tmovi.%d\t\tv%d,$%s\n", bits_in_pointer, new->pseudo, show_ident(sym->ident));
-		return new;
-	}
-	if (sym->ctype.modifiers & MOD_ADDRESSABLE) {
-		printf("\taddi.%d\t\tv%d,vFP,$%lld\n", bits_in_pointer, new->pseudo, 0LL);
-		return new;
-	}
-	printf("\taddi.%d\t\tv%d,vFP,$offsetof(%s:%p)\n", bits_in_pointer, new->pseudo, show_ident(sym->ident), sym);
-	return new;
 }
 
 static void x86_symbol_init(struct symbol *sym)
@@ -6616,6 +6588,10 @@ static void x86_symbol_init(struct symbol *sym)
 		add_ptr_list(&current_func->sym_list, sym);
 	}
 
+	if (is_local_init_list(sym, expr)) {
+		emit_local_init_list(priv, sym);
+		return;
+	}
 	if (expr) {
 		new = x86_expression(expr);
 		if (!priv->addr && needs_local_slot(sym, expr, new)) {
@@ -6667,44 +6643,6 @@ static struct storage *x86_statement_expr(struct expression *expr)
 		return frame.ret_slot;
 	}
 	return x86_statement(stmt);
-}
-
-static int x86_position_expr(struct expression *expr, struct symbol *base)
-{
-	struct storage *new = x86_expression(expr->init_expr);
-	struct symbol *ctype = expr->init_expr->ctype;
-
-	if (!new || !ctype)
-		return 0;
-
-	printf("\tinsert v%d at [%d:%d] of %s\n", new->pseudo,
-		expr->init_offset, ctype->bit_offset,
-		show_ident(base->ident));
-	return 0;
-}
-
-static void x86_initializer_expr(struct expression *expr, struct symbol *ctype)
-{
-	struct expression *entry;
-
-	FOR_EACH_PTR(expr->expr_list, entry) {
-		// Nested initializers have their positions already
-		// recursively calculated - just output them too
-		if (entry->type == EXPR_INITIALIZER) {
-			x86_initializer_expr(entry, ctype);
-			continue;
-		}
-
-		// Ignore initializer indexes and identifiers - the
-		// evaluator has taken them into account
-		if (entry->type == EXPR_IDENTIFIER || entry->type == EXPR_INDEX)
-			continue;
-		if (entry->type == EXPR_POS) {
-			x86_position_expr(entry, ctype);
-			continue;
-		}
-		x86_initialization(ctype, entry);
-	} END_FOR_EACH_PTR(entry);
 }
 
 static void emit_load_le32(struct storage *base, int off, unsigned int avail,
@@ -7265,6 +7203,281 @@ static struct storage *emit_bitfield_inc_dec(struct expression *expr, int postop
 	return postop ? old : bitfield_extract_from(tmp, ctype);
 }
 
+/* Store the value val of type ctype at the memory location dst. */
+static void emit_init_store(struct storage *dst, struct storage *val,
+			    struct symbol *ctype)
+{
+	switch (val->type) {
+	case STOR_SYM:
+		if (val->flags & STOR_LABEL_VAL) {
+			emit_move(val, dst, ctype, NULL);
+			break;
+		}
+		/* fall through */
+	case STOR_PSEUDO:
+	case STOR_ARG:
+		emit_copy(dst, val, ctype);
+		break;
+	case STOR_VALUE:
+		if (ctype->bit_size > 32) {
+			emit_copy(dst, val, ctype);
+			break;
+		}
+		/* fall through */
+	case STOR_REG:
+	case STOR_LABEL:
+		emit_move(val, dst, ctype, NULL);
+		break;
+	default:
+		break;
+	}
+}
+
+/* Set bytes [off, off + bytes) of the stack slot slot to zero. */
+static void emit_init_zero(struct storage *slot, unsigned int off,
+			   unsigned int bytes)
+{
+	unsigned int end = off + bytes;
+
+	while (off < end) {
+		unsigned int rem = end - off;
+		struct symbol *ct = rem >= 4 ? &uint_ctype :
+				    rem >= 2 ? &ushort_ctype : &uchar_ctype;
+
+		emit_move(new_val(0), offset_storage(slot, (int)off), ct, NULL);
+		off += bits_to_bytes(ct->bit_size);
+	}
+}
+
+/*
+ * Store the value of the initializer expression expr in the bit-field
+ * ctype at byte offset off of the stack slot slot. Insert the value into
+ * the container like emit_bitfield_assignment() does so that the
+ * neighbouring fields are preserved.
+ */
+static void emit_init_bitfield(struct storage *slot, unsigned int off,
+			       struct expression *expr, struct symbol *ctype)
+{
+	unsigned int nbytes = bitfield_container_bytes(ctype);
+	unsigned int nwords = ((unsigned int)ctype->bit_size + 31) / 32;
+	struct expression *right = strip_implied_cast(expr, ctype);
+	struct symbol *vtype = right->ctype;
+	struct storage *val, *ptr, *tmp;
+
+	val = x86_expression(right);
+	if (!val || !vtype)
+		return;
+	ptr = stack_alloc(4);
+	ptr->ctype = &ptr_ctype;
+	clear_reg_cache(REG_EAX->reg);
+	insn("leal", offset_storage(slot, (int)off), REG_EAX, NULL);
+	emit_move(REG_EAX, ptr, &ptr_ctype, NULL);
+	tmp = bitfield_container_load(ptr, nbytes);
+	if (is_bool_type(ctype)) {
+		val = norm_bool_storage(val, vtype);
+		vtype = &bool_ctype;
+	}
+	val = bitfield_widen(val, vtype, nwords);
+	bitfield_insert(tmp, ctype, val, (int)(nwords * 32));
+	bitfield_container_copy(ptr, tmp, nbytes, true);
+}
+
+/*
+ * Store the elements of the string literal str in the character array of
+ * type ctype at byte offset off of the stack slot slot, and zero the
+ * elements after the string.
+ */
+static void emit_init_string(struct storage *slot, unsigned int off,
+			     struct string *str, struct symbol *ctype)
+{
+	struct symbol *chr = array_leaf_elem_type(ctype);
+	unsigned int bytes = bits_to_bytes(ctype->bit_size);
+	unsigned int elem_bytes, i;
+
+	if (!chr || chr->bit_size <= 0)
+		return;
+	elem_bytes = bits_to_bytes(chr->bit_size);
+	for (i = 0; (i + 1) * elem_bytes <= bytes; i++) {
+		unsigned char c = i < (unsigned int)str->length ?
+				  str->data[i] : 0;
+		int pos = (int)(off + i * elem_bytes);
+		struct storage *dst = offset_storage(slot, pos);
+
+		emit_move(new_val(c), dst, chr, NULL);
+	}
+}
+
+/* Store the initializer value expr of type ctype at offset off of slot. */
+static void emit_init_value(struct storage *slot, unsigned int off,
+			    struct expression *expr, struct symbol *ctype)
+{
+	struct storage *val;
+	struct string *str;
+
+	if (!ctype)
+		ctype = expr->ctype;
+	if (!ctype || ctype->bit_size <= 0)
+		return;
+	if (is_bitfield_type(ctype)) {
+		if (ctype->bit_size <= 128)
+			emit_init_bitfield(slot, off, expr, ctype);
+		return;
+	}
+	if (is_array_type(ctype)) {
+		str = array_init_string(expr);
+		if (str) {
+			emit_init_string(slot, off, str, ctype);
+			return;
+		}
+	}
+	val = x86_expression(expr);
+	if (val)
+		emit_init_store(offset_storage(slot, (int)off), val, ctype);
+}
+
+/* The member of a union of an automatic object that was initialized last. */
+struct init_union {
+	unsigned int off;
+	struct symbol *union_type;
+	struct symbol *member;
+};
+
+struct init_ctx {
+	struct storage *slot;
+	struct init_union *unions;
+	unsigned int nr;
+	unsigned int cap;
+};
+
+/*
+ * Track the union members that the designators of an initializer entry
+ * select. If an entry selects another member of a union than an earlier
+ * entry, zero the union first so that no bytes of the earlier member
+ * remain, and forget the members of the unions nested in it, as
+ * linearize_initializer() and expand.c do.
+ */
+static void emit_init_union_steps(struct init_ctx *ctx, unsigned int off,
+				  const struct init_union_step *step)
+{
+	for (; step; step = step->next) {
+		unsigned int u_off = off + step->offset;
+		unsigned int u_bytes, i, j, out;
+		struct init_union *u;
+
+		if (!step->union_type || step->union_type->bit_size <= 0)
+			continue;
+		u_bytes = bits_to_bytes(step->union_type->bit_size);
+		for (i = 0; i < ctx->nr; i++) {
+			u = &ctx->unions[i];
+			if (u->off == u_off &&
+			    u->union_type == step->union_type)
+				break;
+		}
+		if (i == ctx->nr) {
+			if (ctx->nr >= ctx->cap) {
+				unsigned int cap = ctx->cap ? ctx->cap * 2 : 8;
+
+				u = realloc(ctx->unions, cap * sizeof(*u));
+				if (!u)
+					die("OOM in emit_init_union_steps");
+				ctx->unions = u;
+				ctx->cap = cap;
+			}
+			u = &ctx->unions[ctx->nr++];
+			u->off = u_off;
+			u->union_type = step->union_type;
+			u->member = step->member;
+			continue;
+		}
+		if (ctx->unions[i].member == step->member)
+			continue;
+		ctx->unions[i].member = step->member;
+		emit_init_zero(ctx->slot, u_off, u_bytes);
+		for (j = out = i + 1; j < ctx->nr; j++) {
+			u = &ctx->unions[j];
+			if (u->off >= u_off &&
+			    u->off + bits_to_bytes(u->union_type->bit_size) <=
+			    u_off + u_bytes)
+				continue;
+			ctx->unions[out++] = *u;
+		}
+		ctx->nr = out;
+	}
+}
+
+/*
+ * Emit the stores of the initializer expr of a sub-object of type ctype at
+ * byte offset off of the stack slot of ctx. The entries of an initializer
+ * list carry offsets relative to the sub-object that contains the list.
+ * Process the entries in order so that later designators override earlier
+ * ones and zero a sub-object first if a later initializer list replaces
+ * it, as linearize_initializer() does.
+ */
+static void emit_init_expr(struct init_ctx *ctx, unsigned int off,
+			   struct expression *expr, struct symbol *ctype,
+			   bool zero_nested)
+{
+	struct expression *entry;
+	unsigned int nr, stride, i;
+	bool seen = false;
+
+	if (!expr)
+		return;
+	switch (expr->type) {
+	case EXPR_INITIALIZER:
+		emit_init_union_steps(ctx, off, expr->init_union_steps);
+		if (zero_nested && expr->ctype && expr->ctype->bit_size > 0)
+			emit_init_zero(ctx->slot, off + expr->init_base_offset,
+				       bits_to_bytes(expr->ctype->bit_size));
+		FOR_EACH_PTR(expr->expr_list, entry) {
+			emit_init_expr(ctx, off, entry, NULL,
+				       expr->init_unsorted && seen);
+			seen = true;
+		} END_FOR_EACH_PTR(entry);
+		break;
+	case EXPR_POS:
+		emit_init_union_steps(ctx, off, expr->pos_union_steps);
+		nr = expr->init_nr ? expr->init_nr : 1;
+		stride = expr->ctype && expr->ctype->bit_size > 0 ?
+			 bits_to_bytes(expr->ctype->bit_size) : 0;
+		for (i = 0; i < nr; i++)
+			emit_init_expr(ctx, off + expr->init_offset +
+				       i * stride, expr->init_expr,
+				       expr->ctype, zero_nested);
+		break;
+	case EXPR_IDENTIFIER:
+	case EXPR_INDEX:
+		break;
+	default:
+		emit_init_value(ctx->slot, off, expr, ctype);
+		break;
+	}
+}
+
+/*
+ * Initialize the automatic object sym from its initializer list: give it a
+ * stack slot, zero the slot [6.7.9.21] and store the values of the list.
+ */
+static void emit_local_init_list(struct symbol_private *priv,
+				 struct symbol *sym)
+{
+	unsigned int bytes = store_alloc_bytes(sym->bit_size);
+	struct init_ctx ctx = { NULL, };
+
+	if (!priv->addr) {
+		priv->addr = stack_alloc(bytes ?: 4);
+		priv->addr->flags |= STOR_SYM_SLOT;
+		priv->addr->ctype = sym;
+	}
+	if (priv->addr->type != STOR_PSEUDO)
+		return;
+	ctx.slot = priv->addr;
+	emit_init_zero(ctx.slot, 0, bytes);
+	emit_init_expr(&ctx, 0, sym->initializer, sym, false);
+	free(ctx.unions);
+	invalidate_reg_cache();
+}
+
 /*
  * Print out an expression. Return the pseudo that contains the
  * variable.
@@ -7321,7 +7534,7 @@ static struct storage *x86_expression(struct expression *expr)
 	case EXPR_STRING:
 		return emit_string_expr(expr);
 	case EXPR_INITIALIZER:
-		x86_initializer_expr(expr, expr->ctype);
+		warning(expr->pos, "unexpected initializer list");
 		return NULL;
 	case EXPR_SELECT:
 		return emit_select_expr(expr);
