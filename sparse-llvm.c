@@ -88,13 +88,19 @@ static LLVMTypeRef sym_array_type(struct symbol *sym)
 {
 	LLVMTypeRef elem_type;
 	struct symbol *base_type;
+	unsigned int nr = 0;
 
 	base_type = sym->ctype.base_type;
 	elem_type = symbol_type(base_type);
 	if (!elem_type)
 		return NULL;
 
-	return LLVMArrayType(elem_type, base_type->bit_size > 0 ? sym->bit_size / base_type->bit_size : 0);
+	if (sym->bit_size > 0 && base_type->bit_size > 0) {
+		unsigned int elem_bits = bytes_to_bits(bits_to_bytes(base_type->bit_size));
+		if (elem_bits)
+			nr = sym->bit_size / elem_bits;
+	}
+	return LLVMArrayType(elem_type, nr);
 }
 
 static LLVMTypeRef sym_struct_type(struct symbol *sym)
