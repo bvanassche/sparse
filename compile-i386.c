@@ -3094,17 +3094,66 @@ static struct storage *emit_divide(struct expression *expr, struct storage *left
 
 static struct storage *select_half_64(struct storage *s, int hi);
 static void emit_norm_128_bitint(struct storage *addr, struct symbol *ctype);
+static int emit_conditional_test(struct expression *cond_expr,
+				 struct storage *val);
+
+static struct storage *emit_logical_expr(struct expression *expr)
+{
+	struct storage *res = stack_alloc(4);
+	struct storage *left, *right;
+	int lbl_short, lbl_done;
+	struct storage *lbl_st;
+
+	res->ctype = expr->ctype;
+	if (expr->op == SPECIAL_LOGICAL_AND) {
+		emit_move(new_val(0), res, &int_ctype, NULL);
+		left = x86_expression(expr->left);
+		lbl_short = emit_conditional_test(expr->left, left);
+		right = x86_expression(expr->right);
+		lbl_done = emit_conditional_test(expr->right, right);
+		emit_move(new_val(1), res, &int_ctype, NULL);
+		emit_label(lbl_short, NULL);
+		emit_label(lbl_done, NULL);
+	} else {
+		int lbl_eval_rhs;
+
+		emit_move(new_val(1), res, &int_ctype, NULL);
+		left = x86_expression(expr->left);
+		lbl_eval_rhs = emit_conditional_test(expr->left, left);
+		lbl_done = new_label();
+		lbl_st = new_storage(STOR_LABEL);
+		lbl_st->label = lbl_done;
+		insn("jmp", lbl_st, NULL, NULL);
+
+		emit_label(lbl_eval_rhs, NULL);
+		right = x86_expression(expr->right);
+		lbl_short = emit_conditional_test(expr->right, right);
+		lbl_st = new_storage(STOR_LABEL);
+		lbl_st->label = lbl_done;
+		insn("jmp", lbl_st, NULL, NULL);
+
+		emit_label(lbl_short, NULL);
+		emit_move(new_val(0), res, &int_ctype, NULL);
+		emit_label(lbl_done, NULL);
+	}
+	return res;
+}
 
 static struct storage *emit_binop(struct expression *expr)
 {
-	struct storage *left = x86_expression(expr->left);
-	struct storage *right = x86_expression(expr->right);
+	struct storage *left, *right;
 	struct storage *new;
 	struct storage *dest, *src;
 	const char *opname = NULL;
 	const char *suffix = NULL;
 	char opstr[16];
 	int is_signed;
+
+	if (expr->op == SPECIAL_LOGICAL_AND || expr->op == SPECIAL_LOGICAL_OR)
+		return emit_logical_expr(expr);
+
+	left = x86_expression(expr->left);
+	right = x86_expression(expr->right);
 
 	if (!left || !right)
 		return NULL;
@@ -3406,14 +3455,6 @@ static struct storage *emit_binop(struct expression *expr)
 		break;
 	case '*':
 		opname = "imul";
-		break;
-	case SPECIAL_LOGICAL_AND:
-		warning(expr->pos, "bogus bitwise and for logical op (should use '2*setne + and' or something)");
-		opname = "and";
-		break;
-	case SPECIAL_LOGICAL_OR:
-		warning(expr->pos, "bogus bitwise or for logical op (should use 'or + setne' or something)");
-		opname = "or";
 		break;
 	default:
 		error_die(expr->pos, "unhandled binop '%s'\n", show_special(expr->op));
@@ -6162,8 +6203,9 @@ static struct storage *x86_expression(struct expression *expr)
 		return emit_compare(expr);
 	case EXPR_BINOP:
 	case EXPR_COMMA:
-	case EXPR_LOGICAL:
 		return emit_binop(expr);
+	case EXPR_LOGICAL:
+		return emit_logical_expr(expr);
 	case EXPR_PREOP:
 		return x86_preop(expr);
 	case EXPR_POSTOP:
