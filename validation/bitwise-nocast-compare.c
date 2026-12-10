@@ -83,6 +83,25 @@ int cmp_signed_128_ok(nocast_s128 d)
 }
 #endif
 
+#define __force __attribute__((force))
+
+int cmp_signed_ordered_ok(void)
+{
+	int r = 0;
+
+	r += ((nocast_si32)0 < 0);
+	r += (0 < (nocast_si32)0);
+	r += (((__force nocast_si32)-1) < 0);
+	r += (0 > ((__force nocast_si32)-1));
+	r += ((nocast_sl)0 < 0L);
+	r += ((nocast_sll)0 < 0LL);
+	r += ((nocast_sbe32)0 < (signed int)0);
+#ifdef __SIZEOF_INT128__
+	r += ((nocast_s128)0 < (__int128)0);
+#endif
+	return r;
+}
+
 /*
  * check-name: bitwise-nocast-compare
  * check-command: sparse -std=gnu23 -Wbitwise -Wno-decl $file
