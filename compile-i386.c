@@ -4410,12 +4410,38 @@ static struct storage *x86_address_gen(struct expression *expr)
 	emit_move(addr, REG_EAX, NULL, "begin deref ..");
 
 	/* FIXME: operand size */
-	strcpy(s, "\tmovl\t(%eax), %ecx\n");
-	push_text_atom(f, s);
+	clear_reg_cache(REG_ECX->reg);
+	if (expr->ctype && expr->ctype->bit_size >= 64 &&
+	    (expr->ctype->bit_size % 32) == 0 && expr->ctype->bit_size <= 128) {
+		unsigned int nbytes = store_alloc_bytes(expr->ctype->bit_size);
+		unsigned int off;
 
-	new = stack_alloc(4);
-	new->ctype = expr->ctype;
-	emit_move(REG_ECX, new, NULL, ".... end deref");
+		new = stack_alloc(nbytes);
+		new->ctype = expr->ctype;
+		for (off = 0; off < nbytes; off += 4) {
+			const char *comment = NULL;
+
+			if (off == 0) {
+				strcpy(s, "\tmovl\t(%eax), %ecx\n");
+				comment = ".... end deref low";
+			} else {
+				sprintf(s, "\tmovl\t%u(%%eax), %%ecx\n", off);
+				if (off + 4 >= nbytes)
+					comment = ".... end deref high";
+			}
+			push_text_atom(f, s);
+			clear_reg_cache(REG_ECX->reg);
+			emit_move(REG_ECX, offset_storage(new, off),
+				  &uint_ctype, comment);
+		}
+	} else {
+		strcpy(s, "\tmovl\t(%eax), %ecx\n");
+		push_text_atom(f, s);
+
+		new = stack_alloc(4);
+		new->ctype = expr->ctype;
+		emit_move(REG_ECX, new, NULL, ".... end deref");
+	}
 
 	return new;
 }
