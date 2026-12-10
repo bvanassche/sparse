@@ -210,6 +210,7 @@ struct symbol {
 			unsigned int examined_gen;
 			unsigned int frozen_tu_gen;
 			unsigned int replayed_gen;
+			unsigned int call_replayed_gen;
 			unsigned int bit_offset : 8;
 			unsigned int bogus_linear : 1;
 			unsigned int variadic : 1;
@@ -258,6 +259,7 @@ struct symbol {
 			struct statement *inline_stmt;
 			struct symbol_list *inline_symbol_list;
 			struct symbol_list *accessed_syms;
+			struct symbol_list *called_syms;
 			struct symbol_list *type_accessed_syms;
 			struct expression *initializer;
 			unsigned int probe_init_gen;
@@ -403,12 +405,18 @@ struct access_frame {
 };
 
 extern void record_access_frames(struct symbol *sym);
+extern void record_call_frames(struct symbol *sym);
 extern void push_eval_access_frame(struct access_frame *frame,
 				   const struct symbol *sym);
 extern void pop_eval_access_frame(struct access_frame *frame,
 				  struct symbol *sym);
+extern void push_eval_call_frame(struct access_frame *frame,
+				 const struct symbol *sym);
+extern void pop_eval_call_frame(struct access_frame *frame,
+				struct symbol *sym);
 struct access_frame_state {
 	struct access_frame eval;
+	struct access_frame call;
 	struct access_frame type;
 };
 

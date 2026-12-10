@@ -1366,6 +1366,8 @@ static void output_fn(LLVMModuleRef module, struct entrypoint *ep)
 	int i;
 
 	function.fn = get_sym_value(module, sym);
+	if (LLVMCountBasicBlocks(function.fn) > 0)
+		return;
 	nr_args = symbol_list_size(base_type->arguments);
 	if (LLVMCountBasicBlocks(function.fn) == 0) {
 		LLVMTypeRef fntype = symbol_type(sym);

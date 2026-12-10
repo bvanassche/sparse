@@ -407,6 +407,9 @@ static struct symbol *evaluate_symbol_expression(struct expression *expr)
 	base_type = inherit_composite_prototype(sym, base_type);
 	if (base_type->type == SYM_STRUCT || base_type->type == SYM_UNION)
 		freeze_or_capture_expr_layout(expr, base_type);
+	if ((sym->ctype.modifiers & (MOD_STATIC | MOD_TOPLEVEL | MOD_INLINE)) ==
+	    (MOD_STATIC | MOD_TOPLEVEL) && in_preamble(sym))
+		record_access_frames(sym);
 
 	addr = alloc_expression(expr->pos, EXPR_SYMBOL);
 	addr->symbol = sym;
@@ -5642,6 +5645,10 @@ static struct symbol *evaluate_call(struct expression *expr)
 	}
 
 	examine_fn_arguments(ctype);
+	if (sym->type == SYM_NODE && fn->type == EXPR_PREOP &&
+	    (sym->ctype.modifiers & MOD_INLINE) &&
+	    !unevaluated_expr_depth)
+		record_call_frames(sym);
         if (sym->type == SYM_NODE && fn->type == EXPR_PREOP &&
 	    sym->op && sym->op->args) {
 		if (!sym->op->args(expr))
@@ -6193,9 +6200,169 @@ static struct symbol *evaluate_symbol_isolated(struct symbol *def)
 	return ret;
 }
 
+static void replay_called_symbol(struct symbol *sym)
+{
+	struct symbol *def, *s;
+
+	if (!sym || !(sym->ctype.modifiers & MOD_INLINE))
+		return;
+	if (deferring_duplicate_checks) {
+		record_call_frames(sym);
+		return;
+	}
+	if (sym->call_replayed_gen == input_stream_tu_gen)
+		return;
+	sym->call_replayed_gen = input_stream_tu_gen;
+
+	def = sym->definition;
+	if (def && !in_earlier_translation_unit(def)) {
+		if (!in_preamble(def))
+			return;
+		if (def != sym) {
+			FOR_EACH_PTR(def->accessed_syms, s) {
+				access_symbol(s);
+			} END_FOR_EACH_PTR(s);
+			FOR_EACH_PTR(def->called_syms, s) {
+				replay_called_symbol(s);
+			} END_FOR_EACH_PTR(s);
+		}
+	}
+	FOR_EACH_PTR(sym->accessed_syms, s) {
+		access_symbol(s);
+	} END_FOR_EACH_PTR(s);
+	FOR_EACH_PTR(sym->called_syms, s) {
+		replay_called_symbol(s);
+	} END_FOR_EACH_PTR(s);
+}
+
+static bool sym_in_list(struct symbol_list *list, struct symbol *sym)
+{
+	struct symbol *s;
+
+	FOR_EACH_PTR(list, s) {
+		if (s == sym)
+			return true;
+	} END_FOR_EACH_PTR(s);
+	return false;
+}
+
+static bool has_non_preamble_callee(struct symbol *sym,
+				    struct symbol_list **visited, int depth)
+{
+	struct symbol *s;
+
+	if (!sym || depth > 64)
+		return false;
+	FOR_EACH_PTR(sym->called_syms, s) {
+		struct symbol *def;
+
+		if (!s || !(s->ctype.modifiers & MOD_INLINE))
+			continue;
+		def = s->definition;
+		if (!def || !in_preamble(def))
+			return true;
+		if (sym_in_list(*visited, def))
+			continue;
+		add_symbol(visited, def);
+		if (has_non_preamble_callee(s, visited, depth + 1) ||
+		    (def != s &&
+		     has_non_preamble_callee(def, visited, depth + 1)))
+			return true;
+	} END_FOR_EACH_PTR(s);
+	FOR_EACH_PTR(sym->accessed_syms, s) {
+		struct symbol *def;
+
+		if (!s)
+			continue;
+		def = s->definition;
+		if (s->ctype.modifiers & MOD_STATIC) {
+			if (def && !in_preamble(def))
+				return true;
+			if (in_preamble(s) && s->ident) {
+				struct symbol *p;
+
+				for (p = s->ident->symbols; p; p = p->next_id) {
+					struct symbol *q;
+
+					if (p->namespace != NS_SYMBOL ||
+					    in_preamble(p) ||
+					    in_earlier_translation_unit(p))
+						continue;
+					for (q = p->same_symbol; q; q = q->same_symbol) {
+						if (q == s)
+							return true;
+					}
+				}
+			}
+		}
+		if (!(s->ctype.modifiers & MOD_INLINE))
+			continue;
+		if (!def || !in_preamble(def))
+			continue;
+		if (sym_in_list(*visited, def))
+			continue;
+		add_symbol(visited, def);
+		if (has_non_preamble_callee(s, visited, depth + 1) ||
+		    (def != s &&
+		     has_non_preamble_callee(def, visited, depth + 1)))
+			return true;
+	} END_FOR_EACH_PTR(s);
+	return false;
+}
+
+static struct symbol *preamble_inline_reuninline_target(struct symbol *sym)
+{
+	struct symbol *def, *target, *base_type;
+	struct symbol_list *visited = NULL;
+	bool needs;
+
+	if (!sym || !in_preamble(sym) || !sym->evaluated)
+		return NULL;
+	def = sym->definition;
+	target = (def && in_preamble(def)) ? def : sym;
+	base_type = target->ctype.base_type;
+	if (!base_type || base_type->type != SYM_FN || !base_type->inline_stmt)
+		return NULL;
+	add_symbol(&visited, target);
+	needs = has_non_preamble_callee(sym, &visited, 0) ||
+		(target != sym &&
+		 has_non_preamble_callee(target, &visited, 0));
+	free_ptr_list(&visited);
+	return needs ? target : NULL;
+}
+
+static void reuninline_preamble_symbol(struct symbol *sym)
+{
+	struct access_frame_state saved;
+	struct symbol *base_type, *curr;
+	unsigned int saved_expanding;
+
+	examine_symbol_type(sym);
+	base_type = get_base_type(sym);
+	if (!base_type || base_type->type != SYM_FN || !base_type->inline_stmt)
+		return;
+
+	isolate_access_frames(&saved);
+
+	curr = current_fn;
+	saved_expanding = base_type->expanding;
+	current_fn = sym;
+	base_type->expanding = 1;
+	base_type->stmt = NULL;
+	sym->bogus_linear = 0;
+	examine_fn_arguments(base_type);
+	uninline(sym);
+	if (base_type->stmt)
+		evaluate_statement(base_type->stmt);
+	base_type->expanding = saved_expanding;
+	current_fn = curr;
+
+	restore_access_frames(&saved);
+}
+
 static struct symbol *evaluate_symbol(struct symbol *sym)
 {
-	struct access_frame frame;
+	struct access_frame frame, call_frame;
 	struct symbol *base_type;
 
 	if (!sym)
@@ -6213,8 +6380,15 @@ static struct symbol *evaluate_symbol(struct symbol *sym)
 			FOR_EACH_PTR(sym->accessed_syms, s) {
 				access_symbol(s);
 			} END_FOR_EACH_PTR(s);
+			if (in_preamble(sym)) {
+				FOR_EACH_PTR(sym->called_syms, s) {
+					replay_called_symbol(s);
+				} END_FOR_EACH_PTR(s);
+			}
 			if (sym->definition && sym->definition != sym &&
 			    !in_earlier_translation_unit(sym->definition)) {
+				bool did_expand = false;
+
 				if (!sym->definition->evaluated) {
 					base_type = get_base_type(sym);
 					if (base_type &&
@@ -6226,6 +6400,7 @@ static struct symbol *evaluate_symbol(struct symbol *sym)
 							isolate_access_frames(&saved);
 							expand_symbol(sym->definition);
 							restore_access_frames(&saved);
+							did_expand = true;
 						}
 					}
 				}
@@ -6236,10 +6411,18 @@ static struct symbol *evaluate_symbol(struct symbol *sym)
 					FOR_EACH_PTR(sym->definition->accessed_syms, s) {
 						access_symbol(s);
 					} END_FOR_EACH_PTR(s);
+					if (!did_expand) {
+						FOR_EACH_PTR(sym->definition->called_syms, s) {
+							replay_called_symbol(s);
+						} END_FOR_EACH_PTR(s);
+					}
 					restore_access_frames(&saved);
 				} else {
 					FOR_EACH_PTR(sym->definition->accessed_syms, s) {
 						access_symbol(s);
+					} END_FOR_EACH_PTR(s);
+					FOR_EACH_PTR(sym->definition->called_syms, s) {
+						replay_called_symbol(s);
 					} END_FOR_EACH_PTR(s);
 				}
 			}
@@ -6249,16 +6432,21 @@ static struct symbol *evaluate_symbol(struct symbol *sym)
 			FOR_EACH_PTR(sym->accessed_syms, s) {
 				record_access_frames(s);
 			} END_FOR_EACH_PTR(s);
+			FOR_EACH_PTR(sym->called_syms, s) {
+				record_call_frames(s);
+			} END_FOR_EACH_PTR(s);
 		}
 		return sym;
 	}
 	sym->evaluated = 1;
 
 	push_eval_access_frame(&frame, sym);
+	push_eval_call_frame(&call_frame, sym);
 
 	sym = examine_symbol_type(sym);
 	base_type = get_base_type(sym);
 	if (!base_type) {
+		pop_eval_call_frame(&call_frame, sym);
 		pop_eval_access_frame(&frame, sym);
 		return NULL;
 	}
@@ -6307,6 +6495,7 @@ static struct symbol *evaluate_symbol(struct symbol *sym)
 		struct symbol *curr = current_fn;
 
 		if (sym->definition && sym->definition != sym) {
+			pop_eval_call_frame(&call_frame, sym);
 			pop_eval_access_frame(&frame, sym);
 			if (in_earlier_translation_unit(sym->definition))
 				return base_type;
@@ -6328,6 +6517,7 @@ static struct symbol *evaluate_symbol(struct symbol *sym)
 		current_fn = curr;
 	}
 
+	pop_eval_call_frame(&call_frame, sym);
 	pop_eval_access_frame(&frame, sym);
 	return base_type;
 }
@@ -6347,6 +6537,7 @@ void evaluate_replayed_symbols(void)
 {
 	struct symbol_list *saved_used;
 	struct symbol_list *pending = NULL;
+	struct symbol_list *reuninlined = NULL;
 
 	if (!translation_unit_replayed_list)
 		return;
@@ -6363,8 +6554,20 @@ void evaluate_replayed_symbols(void)
 		translation_unit_used_list = NULL;
 
 		FOR_EACH_PTR(replayed, sym) {
+			struct symbol *reuninline;
+
 			has_error &= ~ERROR_CURR_PHASE;
-			evaluate_symbol(sym);
+			reuninline = preamble_inline_reuninline_target(sym);
+			if (reuninline) {
+				if (!sym_in_list(reuninlined, reuninline)) {
+					add_symbol(&reuninlined, reuninline);
+					reuninline_preamble_symbol(reuninline);
+					if (!sym_in_list(saved_used, reuninline))
+						add_symbol(&saved_used, reuninline);
+				}
+			} else {
+				evaluate_symbol(sym);
+			}
 		} END_FOR_EACH_PTR(sym);
 		free_ptr_list(&replayed);
 
@@ -6377,11 +6580,13 @@ void evaluate_replayed_symbols(void)
 
 		added = translation_unit_used_list;
 		FOR_EACH_PTR(added, sym) {
-			add_symbol(&saved_used, sym);
+			if (!sym_in_list(saved_used, sym))
+				add_symbol(&saved_used, sym);
 			add_symbol(&pending, sym);
 		} END_FOR_EACH_PTR(sym);
 		free_ptr_list(&added);
 	}
+	free_ptr_list(&reuninlined);
 	translation_unit_used_list = saved_used;
 }
 

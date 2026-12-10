@@ -2109,6 +2109,8 @@ static int expand_symbol_call(struct expression *expr, int cost)
 			struct access_frame_state saved;
 			int ok;
 
+			if (in_preamble(ctype))
+				record_call_frames(ctype);
 			isolate_access_frames(&saved);
 			ok = inline_function(expr, def);
 			if (ok) {
@@ -2128,12 +2130,13 @@ static int expand_symbol_call(struct expression *expr, int cost)
 			if (ok)
 				return cost;
 		} else if (inline_function(expr, def)) {
-			struct access_frame eval_frame;
+			struct access_frame eval_frame, call_frame;
 			struct symbol *fn = def->ctype.base_type;
 			struct symbol *curr = current_fn;
 			unsigned int saved_expanding = fn->expanding;
 
 			push_eval_access_frame(&eval_frame, def);
+			push_eval_call_frame(&call_frame, def);
 			fn->expanding = 1;
 			current_fn = def;
 			evaluate_statement(expr->statement);
@@ -2141,6 +2144,7 @@ static int expand_symbol_call(struct expression *expr, int cost)
 
 			cost = expand_expression(expr);
 			fn->expanding = saved_expanding;
+			pop_eval_call_frame(&call_frame, def);
 			pop_eval_access_frame(&eval_frame, def);
 			return cost;
 		}

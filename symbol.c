@@ -53,6 +53,7 @@ struct access_tracker {
 
 static struct access_tracker type_access_tracker;
 static struct access_tracker eval_access_tracker;
+static struct access_tracker eval_call_tracker;
 
 static void add_unique_symbol(struct symbol_list **list, struct symbol *sym)
 {
@@ -111,6 +112,12 @@ void record_access_frames(struct symbol *sym)
 		add_unique_symbol(&eval_access_tracker.syms, sym);
 }
 
+void record_call_frames(struct symbol *sym)
+{
+	if (eval_call_tracker.depth)
+		add_unique_symbol(&eval_call_tracker.syms, sym);
+}
+
 void push_eval_access_frame(struct access_frame *frame,
 			    const struct symbol *sym)
 {
@@ -120,6 +127,17 @@ void push_eval_access_frame(struct access_frame *frame,
 void pop_eval_access_frame(struct access_frame *frame, struct symbol *sym)
 {
 	pop_access_frame(&eval_access_tracker, frame, &sym->accessed_syms);
+}
+
+void push_eval_call_frame(struct access_frame *frame,
+			  const struct symbol *sym)
+{
+	push_access_frame(&eval_call_tracker, frame, sym, true);
+}
+
+void pop_eval_call_frame(struct access_frame *frame, struct symbol *sym)
+{
+	pop_access_frame(&eval_call_tracker, frame, &sym->called_syms);
 }
 
 static void isolate_tracker(struct access_tracker *tracker,
@@ -141,12 +159,14 @@ static void restore_tracker(struct access_tracker *tracker,
 void isolate_access_frames(struct access_frame_state *state)
 {
 	isolate_tracker(&eval_access_tracker, &state->eval);
+	isolate_tracker(&eval_call_tracker, &state->call);
 	isolate_tracker(&type_access_tracker, &state->type);
 }
 
 void restore_access_frames(const struct access_frame_state *state)
 {
 	restore_tracker(&type_access_tracker, &state->type);
+	restore_tracker(&eval_call_tracker, &state->call);
 	restore_tracker(&eval_access_tracker, &state->eval);
 }
 
@@ -156,6 +176,8 @@ void restore_access_frames(const struct access_frame_state *state)
 void access_symbol(struct symbol *sym)
 {
 	if (sym->ctype.modifiers & MOD_INLINE) {
+		struct symbol *def;
+
 		record_access_frames(sym);
 		if (!sym->accessed) {
 			add_symbol(&translation_unit_used_list, sym);
@@ -166,6 +188,27 @@ void access_symbol(struct symbol *sym)
 			   in_preamble(sym)) {
 			sym->replayed_gen = input_stream_tu_gen;
 			add_symbol(&translation_unit_replayed_list, sym);
+		}
+		def = sym->definition;
+		if (def && def != sym &&
+		    !in_earlier_translation_unit(def) &&
+		    (def->ctype.modifiers & MOD_STATIC) &&
+		    (def->ctype.modifiers & MOD_INLINE))
+			access_symbol(def);
+	} else if ((sym->ctype.modifiers & (MOD_STATIC | MOD_TOPLEVEL)) ==
+		   (MOD_STATIC | MOD_TOPLEVEL)) {
+		if (in_preamble(sym))
+			record_access_frames(sym);
+		if (sym->ctype.base_type &&
+		    sym->ctype.base_type->type == SYM_FN &&
+		    !sym->ctype.base_type->stmt) {
+			struct symbol *def = sym->definition;
+
+			if (def && def != sym &&
+			    !in_earlier_translation_unit(def) &&
+			    (def->ctype.modifiers & MOD_STATIC) &&
+			    (def->ctype.modifiers & MOD_INLINE))
+				access_symbol(def);
 		}
 	}
 }

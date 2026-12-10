@@ -22,7 +22,6 @@ static inline int inl1(int a)
 /*
  * check-name: inline-definition
  * check-command: test-linearize -Wno-decl $file
- * check-known-to-fail
  *
  * check-output-ignore
  * check-output-contains: inl0:

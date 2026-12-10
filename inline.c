@@ -82,6 +82,8 @@ static void clone_symbol_fields(struct symbol *dst, const struct symbol *src)
 	dst->init_cost = 0;
 	dst->vla_freezes = NULL;
 	dst->accessed_syms = NULL;
+	dst->called_syms = NULL;
+	dst->call_replayed_gen = 0;
 	dst->type_accessed_syms = NULL;
 	dst->replace = NULL;
 }
@@ -154,6 +156,8 @@ static struct symbol *copy_type(struct symbol *type)
 		n = alloc_symbol(type->pos, SYM_NODE);
 		*n = *type;
 		n->accessed_syms = NULL;
+		n->called_syms = NULL;
+		n->call_replayed_gen = 0;
 		n->ctype.base_type = base;
 		n->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
 		if (!copy_allow_unreplaced && base &&
@@ -171,6 +175,8 @@ static struct symbol *copy_type(struct symbol *type)
 		arr = alloc_symbol(type->pos, SYM_ARRAY);
 		*arr = *type;
 		arr->accessed_syms = NULL;
+		arr->called_syms = NULL;
+		arr->call_replayed_gen = 0;
 		arr->ctype.base_type = elem;
 		arr->array_size = size;
 		arr->vla_freezes = copy_vla_freezes(type->vla_freezes);
@@ -192,6 +198,8 @@ static struct symbol *copy_type(struct symbol *type)
 		ptr = alloc_symbol(type->pos, SYM_PTR);
 		*ptr = *type;
 		ptr->accessed_syms = NULL;
+		ptr->called_syms = NULL;
+		ptr->call_replayed_gen = 0;
 		ptr->ctype.base_type = base;
 		ptr->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
 		if (!copy_allow_unreplaced && base && !base->examined)
@@ -206,6 +214,8 @@ static struct symbol *copy_type(struct symbol *type)
 		bf = alloc_symbol(type->pos, SYM_BITFIELD);
 		*bf = *type;
 		bf->accessed_syms = NULL;
+		bf->called_syms = NULL;
+		bf->call_replayed_gen = 0;
 		bf->ctype.base_type = base;
 		bf->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
 		if (!copy_allow_unreplaced)
@@ -330,6 +340,8 @@ static struct symbol *copy_type(struct symbol *type)
 		t = alloc_symbol(type->pos, type->type);
 		*t = *type;
 		t->accessed_syms = NULL;
+		t->called_syms = NULL;
+		t->call_replayed_gen = 0;
 		t->initializer = init;
 		t->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
 		if (!copy_allow_unreplaced)
@@ -1260,6 +1272,7 @@ void uninline(struct symbol *sym)
 
 	sym->symbol_list = create_symbol_list(sym->inline_symbol_list);
 	FOR_EACH_PTR(arg_list, p) {
+		p->pseudo = NULL;
 		p->replace = p;
 	} END_FOR_EACH_PTR(p);
 	current_copy_fn_scope = fn->inline_stmt->ret ?
