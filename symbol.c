@@ -1881,39 +1881,7 @@ static void inherit_declaration(struct symbol *sym, struct symbol *prev)
 		sym->explicit_alignment = prev->explicit_alignment;
 }
 
-static bool in_declaration_chain(struct symbol *head, struct symbol *target)
-{
-	struct symbol *p;
-
-	for (p = head; p; p = p->same_symbol)
-		if (p == target)
-			return true;
-	return false;
-}
-
-static void set_visible_same(struct symbol *sym)
-{
-	struct symbol *next;
-
-	if (sym->namespace != NS_SYMBOL || !sym->same_symbol)
-		return;
-	for (next = sym->next_id; next; next = next->next_id) {
-		if (next->namespace != NS_SYMBOL &&
-		    next->namespace != NS_TYPEDEF)
-			continue;
-		if (in_earlier_translation_unit(next))
-			continue;
-		if (next->namespace == NS_SYMBOL &&
-		    (in_declaration_chain(sym->same_symbol, next) ||
-		     (next->same_symbol &&
-		      in_declaration_chain(sym->same_symbol,
-					   next->same_symbol))))
-			sym->visible_same = next;
-		return;
-	}
-}
-
-void check_declaration(struct symbol *sym)
+static void link_declaration(struct symbol *sym)
 {
 	int warned = 0;
 	bool shadowed = false;
@@ -1951,7 +1919,7 @@ void check_declaration(struct symbol *sym)
 			}
 			sym->same_symbol = next;
 			inherit_declaration(sym, next);
-			break;
+			return;
 		}
 		if (in_earlier_translation_unit(next))
 			continue;
@@ -1964,7 +1932,7 @@ void check_declaration(struct symbol *sym)
 			    (next->ctype.modifiers & (MOD_TOPLEVEL|MOD_STATIC)) == MOD_TOPLEVEL) {
 				sym->same_symbol = next;
 				inherit_declaration(sym, next);
-				break;
+				return;
 			}
 			if (!shadowed && sym->namespace == NS_SYMBOL &&
 			    !(sym->ctype.modifiers & MOD_TOPLEVEL) &&
@@ -1974,7 +1942,7 @@ void check_declaration(struct symbol *sym)
 				sym->ctype.modifiers |= MOD_STATIC;
 				sym->same_symbol = next;
 				inherit_declaration(sym, next);
-				break;
+				return;
 			}
 		}
 		if (next->enum_member ||
@@ -1989,6 +1957,33 @@ void check_declaration(struct symbol *sym)
 		warning(sym->pos, "symbol '%s' shadows an earlier one", show_ident(sym->ident));
 		info(next->pos, "originally declared here");
 	}
+}
+
+static void set_visible_same(struct symbol *sym)
+{
+	struct symbol *next;
+
+	if (sym->namespace != NS_SYMBOL || !sym->same_symbol)
+		return;
+	for (next = sym->next_id; next; next = next->next_id) {
+		if (next->namespace != NS_SYMBOL &&
+		    next->namespace != NS_TYPEDEF)
+			continue;
+		if (in_earlier_translation_unit(next))
+			continue;
+		if (next->namespace == NS_SYMBOL &&
+		    (in_decl_chain(sym->same_symbol, next) ||
+		     (next->same_symbol &&
+		      in_decl_chain(sym->same_symbol,
+				    next->same_symbol))))
+			sym->visible_same = next;
+		return;
+	}
+}
+
+void check_declaration(struct symbol *sym)
+{
+	link_declaration(sym);
 	set_visible_same(sym);
 }
 
