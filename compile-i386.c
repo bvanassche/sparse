@@ -1201,7 +1201,8 @@ static bool is_emitted_global_target(struct symbol *sym,
 	base = sym->ctype.base_type;
 	if (!base)
 		return false;
-	if (base->type == SYM_FN || base->type == SYM_ARRAY)
+	if (base->type == SYM_FN || base->type == SYM_ARRAY ||
+	    base->type == SYM_STRUCT || base->type == SYM_UNION)
 		return true;
 	if (base->type != SYM_BASETYPE && base->type != SYM_PTR &&
 	    base->type != SYM_ENUM && base->type != SYM_RESTRICT &&
@@ -2293,22 +2294,76 @@ static void array_spans_apply(struct array_span **spans, unsigned int *nr,
 	*cap = next_cap;
 }
 
+/*
+ * Remove or clip the parts of earlier spans that overlap [@lo, @hi), so
+ * that the cleared range is emitted as zeroes unless overwritten later.
+ */
+static void array_spans_clear(struct array_span **spans, unsigned int *nr,
+			      unsigned int *cap, unsigned int lo,
+			      unsigned int hi)
+{
+	struct array_span *next = NULL;
+	unsigned int next_nr = 0, next_cap = 0;
+	unsigned int i;
+
+	if (lo >= hi || !*nr)
+		return;
+	for (i = 0; i < *nr; i++) {
+		struct array_span s = (*spans)[i];
+
+		if (s.end <= lo || s.start >= hi) {
+			array_spans_push(&next, &next_nr, &next_cap, &s,
+					 s.start, s.end);
+			continue;
+		}
+		if (s.start < lo)
+			array_spans_push(&next, &next_nr, &next_cap, &s,
+					 s.start, lo);
+		if (s.end > hi)
+			array_spans_push(&next, &next_nr, &next_cap, &s,
+					 hi, s.end);
+	}
+	free(*spans);
+	*spans = next;
+	*nr = next_nr;
+	*cap = next_cap;
+}
+
+/* The member of a union of a static object that was initialized last. */
+struct array_init_union {
+	unsigned int off;
+	struct symbol *union_type;
+	struct symbol *member;
+	unsigned int depth;
+};
+
 struct array_init {
 	struct symbol *sym;
 	struct array_span *spans;
 	unsigned int nr;
 	unsigned int cap;
+	struct array_init_union *unions;
+	unsigned int nr_unions;
+	unsigned int cap_unions;
 	struct symbol *elem_type;
 	unsigned int elem_bytes;
 	unsigned int total_bytes;
 	bool allow_addr;
+	bool warned_flex;
 };
 
 /* Clamp @span to the array size and add it to @ai. */
 static void array_init_add(struct array_init *ai, struct array_span *span)
 {
-	if (ai->total_bytes && span->end > ai->total_bytes)
+	if (ai->total_bytes && span->end > ai->total_bytes) {
+		if (is_agg_ctype(ai->sym->ctype.base_type) && span->expr &&
+		    !ai->warned_flex) {
+			warning(span->expr->pos,
+				"flexible array member initializer not implemented");
+			ai->warned_flex = true;
+		}
 		span->end = ai->total_bytes;
+	}
 	if (span->start < span->end)
 		array_spans_apply(&ai->spans, &ai->nr, &ai->cap, span);
 }
@@ -2324,6 +2379,94 @@ static struct string *array_init_string(struct expression *expr)
 	return expr->type == EXPR_STRING ? expr->string : NULL;
 }
 
+/* Clear spans in [@start, @end) so the overwritten bytes emit as zeroes. */
+static void array_init_clear(struct array_init *ai, unsigned int start,
+			     unsigned int end)
+{
+	if (start >= end)
+		return;
+	array_spans_clear(&ai->spans, &ai->nr, &ai->cap, start, end);
+}
+
+/*
+ * Drop active union records at nesting depth >= @min_depth that lie inside
+ * [@start, @end).
+ */
+static void array_init_drop_unions(struct array_init *ai, unsigned int start,
+				   unsigned int end, unsigned int min_depth)
+{
+	unsigned int i, out = 0;
+
+	for (i = 0; i < ai->nr_unions; i++) {
+		struct array_init_union *u = &ai->unions[i];
+		unsigned int u_bytes = bits_to_bytes(u->union_type->bit_size);
+
+		if (u->depth >= min_depth && u->off >= start &&
+		    u->off + u_bytes <= end)
+			continue;
+		ai->unions[out++] = *u;
+	}
+	ai->nr_unions = out;
+}
+
+/*
+ * Track the union members that the designators of an initializer entry
+ * select. If an entry selects another member of a union than an earlier
+ * entry, clear the union bytes so that no stale bytes of the earlier member
+ * remain, and drop records of nested unions within it. Return the nesting
+ * depth below @steps.
+ */
+static unsigned int array_init_union_steps(struct array_init *ai,
+					   unsigned int off,
+					   const struct init_union_step *steps,
+					   unsigned int depth)
+{
+	const struct init_union_step *step;
+
+	for (step = steps; step; step = step->next) {
+		unsigned int u_off = off + step->offset;
+		unsigned int u_bytes, i;
+		struct array_init_union *u;
+
+		if (!step->union_type || step->union_type->bit_size <= 0)
+			continue;
+		u_bytes = bits_to_bytes(step->union_type->bit_size);
+		for (i = 0; i < ai->nr_unions; i++) {
+			u = &ai->unions[i];
+			if (u->off == u_off &&
+			    u->union_type == step->union_type)
+				break;
+		}
+		if (i == ai->nr_unions) {
+			if (ai->nr_unions >= ai->cap_unions) {
+				unsigned int cap = ai->cap_unions ?
+						   ai->cap_unions * 2 : 8;
+
+				u = realloc(ai->unions, cap * sizeof(*u));
+				if (!u)
+					die("OOM in emit_array");
+				ai->unions = u;
+				ai->cap_unions = cap;
+			}
+			u = &ai->unions[ai->nr_unions++];
+			u->off = u_off;
+			u->union_type = step->union_type;
+			u->member = step->member;
+			u->depth = depth;
+		} else if (ai->unions[i].member != step->member) {
+			ai->unions[i].member = step->member;
+			ai->unions[i].depth = depth;
+			array_init_clear(ai, u_off, u_off + u_bytes);
+			array_init_drop_unions(ai, u_off, u_off + u_bytes,
+					       depth + 1);
+		}
+		depth++;
+	}
+	return depth;
+}
+
+static struct expression *compound_literal_init(struct expression *expr);
+
 /*
  * Add the spans for the initializer value @val of @cnt elements of type @type
  * that are @stride bytes apart and that start at byte offset @lo. Recurse
@@ -2337,7 +2480,8 @@ static struct string *array_init_string(struct expression *expr)
  */
 static void array_init_add_value(struct array_init *ai, struct expression *val,
 				 struct symbol *type, unsigned int lo,
-				 unsigned int cnt, unsigned int stride)
+				 unsigned int cnt, unsigned int stride,
+				 unsigned int depth, bool zero_nested)
 {
 	struct array_span span = { .expr = val };
 	struct symbol *leaf = ai->elem_type;
@@ -2350,21 +2494,52 @@ static void array_init_add_value(struct array_init *ai, struct expression *val,
 	if (val->type == EXPR_POS) {
 		struct expression *sub = val->init_expr;
 
-		for (i = 0; i < cnt; i++)
+		for (i = 0; i < cnt; i++) {
+			unsigned int base = lo + i * stride;
+			unsigned int inner_depth =
+				array_init_union_steps(ai, base,
+						       val->pos_union_steps,
+						       depth);
+
 			array_init_add_value(ai, sub, val->ctype,
-					     lo + i * stride + val->init_offset,
+					     base + val->init_offset,
 					     val->init_nr ? val->init_nr : 1,
 					     array_pos_stride(val,
-							      ai->elem_bytes));
+							      ai->elem_bytes),
+					     inner_depth, zero_nested);
+		}
 		return;
 	}
+	if (is_agg_ctype(type ? type : leaf))
+		val = compound_literal_init(val);
 	if (val->type == EXPR_INITIALIZER) {
 		struct expression *entry;
 
 		for (i = 0; i < cnt; i++) {
+			unsigned int base = lo + i * stride;
+			unsigned int inner_depth =
+				array_init_union_steps(ai, base,
+						       val->init_union_steps,
+						       depth);
+			bool sub_seen = false;
+
+			if (zero_nested && val->ctype &&
+			    val->ctype->bit_size > 0) {
+				unsigned int z_start = base +
+						       val->init_base_offset;
+				unsigned int z_end = z_start +
+					bits_to_bytes(val->ctype->bit_size);
+
+				array_init_clear(ai, z_start, z_end);
+				array_init_drop_unions(ai, z_start, z_end,
+						       inner_depth);
+			}
 			FOR_EACH_PTR(val->expr_list, entry) {
-				array_init_add_value(ai, entry, NULL,
-						     lo + i * stride, 1, 0);
+				array_init_add_value(ai, entry, NULL, base, 1,
+						     0, inner_depth,
+						     val->init_unsorted &&
+						     sub_seen);
+				sub_seen = true;
 			} END_FOR_EACH_PTR(entry);
 		}
 		return;
@@ -2492,6 +2667,27 @@ static void emit_array_object_header(struct symbol *sym, bool to_post,
 	}
 }
 
+/*
+ * Return the initializer list of the compound literal that initializes a
+ * structure or union object, e.g. 'struct s g = (struct s){ 1, 2 };', or
+ * @expr itself otherwise.
+ */
+static struct expression *compound_literal_init(struct expression *expr)
+{
+	struct expression *e = expr;
+	struct symbol *lit;
+
+	if (e->type == EXPR_PREOP && e->op == '*' && e->unop)
+		e = e->unop;
+	if (e->type != EXPR_SYMBOL)
+		return expr;
+	lit = e->symbol;
+	if (!is_compound_literal_sym(lit) || !is_agg_ctype(lit) ||
+	    lit->initializer->type != EXPR_INITIALIZER)
+		return expr;
+	return lit->initializer;
+}
+
 static void emit_array_data(struct symbol *sym, bool to_post, const char *name)
 {
 	struct symbol *base_type = sym->ctype.base_type;
@@ -2501,6 +2697,7 @@ static void emit_array_data(struct symbol *sym, bool to_post, const char *name)
 	struct array_init ai = { .sym = sym };
 	unsigned int elem_bits = 0, elem_bytes = 0, cur_off = 0, seq_off = 0, total_bytes;
 	unsigned int i;
+	bool seen = false;
 	char buf[96];
 
 	assert(base_type != NULL);
@@ -2562,9 +2759,15 @@ static void emit_array_data(struct symbol *sym, bool to_post, const char *name)
 			}
 			return;
 		}
+		expr = compound_literal_init(expr);
 		if (expr->type != EXPR_INITIALIZER) {
 			emit_array_object_header(sym, to_post, name, total_bytes);
 			warning(expr->pos, "unsupported array initializer");
+			if (total_bytes) {
+				snprintf(buf, sizeof(buf), "\t.zero\t%u\n",
+					 total_bytes);
+				emit_data_str(to_post, buf);
+			}
 			return;
 		}
 	}
@@ -2589,21 +2792,28 @@ static void emit_array_data(struct symbol *sym, bool to_post, const char *name)
 
 	if (elem_bytes) {
 		FOR_EACH_PTR(expr->expr_list, entry) {
+			bool zero_nested = expr->init_unsorted && seen;
+
 			if (entry->type == EXPR_POS) {
-				array_init_add_value(&ai, entry, NULL, 0, 1, 0);
+				array_init_add_value(&ai, entry, NULL, 0, 1, 0,
+						     0, zero_nested);
 				seq_off = entry->init_offset +
 					  (entry->init_nr ? entry->init_nr : 1) *
 					  array_pos_stride(entry, elem_bytes);
 			} else if (entry->type == EXPR_INITIALIZER) {
-				array_init_add_value(&ai, entry, NULL, 0, 1, 0);
+				array_init_add_value(&ai, entry, NULL, 0, 1, 0,
+						     0, zero_nested);
 				seq_off += elem_bytes;
 			} else {
 				array_init_add_value(&ai, entry, elem_type,
-						     seq_off, 1, elem_bytes);
+						     seq_off, 1, elem_bytes,
+						     0, zero_nested);
 				seq_off += elem_bytes;
 			}
+			seen = true;
 		} END_FOR_EACH_PTR(entry);
 	}
+	free(ai.unions);
 
 	for (i = 0; i < ai.nr; i++) {
 		struct symbol *target = ai.spans[i].addr_sym;
@@ -5535,12 +5745,6 @@ static void emit_switch_statement(struct statement *stmt)
 	emit_label(switch_end, NULL);
 }
 
-static void x86_struct_member(struct symbol *sym)
-{
-	printf("\t%s:%d:%ld at offset %ld.%d", show_ident(sym->ident), sym->bit_size, sym->ctype.alignment, sym->offset, sym->bit_offset);
-	printf("\n");
-}
-
 static void x86_symbol(struct symbol *sym)
 {
 	struct symbol *type;
@@ -5558,6 +5762,8 @@ static void x86_symbol(struct symbol *sym)
 	switch (type->type) {
 
 	case SYM_ARRAY:
+	case SYM_STRUCT:
+	case SYM_UNION:
 		if (sym->initializer) {
 			emit_array(sym);
 		} else {
@@ -5611,18 +5817,6 @@ static void x86_symbol(struct symbol *sym)
 				stor_sym_init(sym);
 		}
 		break;
-
-	case SYM_STRUCT:
-	case SYM_UNION: {
-		struct symbol *member;
-
-		printf(" {\n");
-		FOR_EACH_PTR(type->symbol_list, member) {
-			x86_struct_member(member);
-		} END_FOR_EACH_PTR(member);
-		printf("}\n");
-		break;
-	}
 
 	case SYM_FN: {
 		struct statement *stmt = type->stmt;
