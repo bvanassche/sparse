@@ -4237,6 +4237,23 @@ long long get_expression_value_conservative(struct expression *expr)
 	return value;
 }
 
+static int expand_conservative(struct expression *expr)
+{
+	const int saved = conservative;
+	const int saved_override = silent_override;
+	const int saved_fold = fold_wide_neg_cast;
+	int cost;
+
+	conservative = 1;
+	silent_override = 1;
+	fold_wide_neg_cast = 1;
+	cost = expand_expression(expr);
+	fold_wide_neg_cast = saved_fold;
+	silent_override = saved_override;
+	conservative = saved;
+	return cost;
+}
+
 int expr_truth_value(struct expression *expr)
 {
 	struct symbol *ctype;
@@ -4249,20 +4266,10 @@ int expr_truth_value(struct expression *expr)
 		return -1;
 
 	if (expr->type != EXPR_VALUE && expr->type != EXPR_FVALUE) {
-		const int saved = conservative;
-		const int saved_override = silent_override;
-		const int saved_fold = fold_wide_neg_cast;
-
 		expr = clone_probe_expr_readonly(expr);
 		if (!expr)
 			return -1;
-		conservative = 1;
-		silent_override = 1;
-		fold_wide_neg_cast = 1;
-		expand_expression(expr);
-		fold_wide_neg_cast = saved_fold;
-		silent_override = saved_override;
-		conservative = saved;
+		expand_conservative(expr);
 	}
 
 redo:
@@ -4281,10 +4288,6 @@ redo:
 
 int is_zero_constant(struct expression *expr)
 {
-	const int saved = conservative;
-	const int saved_override = silent_override;
-	const int saved_fold = fold_wide_neg_cast;
-
 	if (!expr)
 		return 0;
 	if (expr->type == EXPR_VALUE)
@@ -4292,21 +4295,12 @@ int is_zero_constant(struct expression *expr)
 	expr = clone_probe_expr_readonly(expr);
 	if (!expr)
 		return 0;
-	conservative = 1;
-	silent_override = 1;
-	fold_wide_neg_cast = 1;
-	expand_expression(expr);
-	fold_wide_neg_cast = saved_fold;
-	silent_override = saved_override;
-	conservative = saved;
+	expand_conservative(expr);
 	return expr->type == EXPR_VALUE && !expr->value && !expr->value_hi;
 }
 
 void expand_constexpr_initializer(struct expression *expr)
 {
-	const int saved = conservative;
-	const int saved_override = silent_override;
-	const int saved_fold = fold_wide_neg_cast;
 	struct expression *probe;
 
 	if (!expr || expr->type == EXPR_VALUE || expr->type == EXPR_FVALUE)
@@ -4314,26 +4308,11 @@ void expand_constexpr_initializer(struct expression *expr)
 	probe = clone_probe_expr(expr);
 	if (!probe)
 		return;
-	conservative = 1;
-	silent_override = 1;
-	fold_wide_neg_cast = 1;
-	expand_expression(probe);
-	fold_wide_neg_cast = saved_fold;
-	silent_override = saved_override;
-	conservative = saved;
+	expand_conservative(probe);
 	*expr = *probe;
 }
 
 int expand_expression_cost_conservative(struct expression *expr)
 {
-	const int saved = conservative;
-	const int saved_override = silent_override;
-	int cost;
-
-	conservative = 1;
-	silent_override = 1;
-	cost = expand_expression(expr);
-	conservative = saved;
-	silent_override = saved_override;
-	return cost;
+	return expand_conservative(expr);
 }
