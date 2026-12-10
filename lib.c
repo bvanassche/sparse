@@ -423,6 +423,7 @@ static struct symbol_list *sparse_initial(void)
 }
 
 int first_file_stream = INT_MAX, tu_first_stream;
+static struct symbol_list *preamble_syms;
 
 struct symbol_list *sparse_initialize(int argc, char **argv, struct string_list **filelist)
 {
@@ -465,6 +466,7 @@ struct symbol_list *sparse_initialize(int argc, char **argv, struct string_list 
 	if (fdump_ir == 0)
 		fdump_ir = PASS_FINAL;
 
+	free_ptr_list(&preamble_syms);
 	list = NULL;
 	if (filelist) {
 		// Initialize type system
@@ -504,6 +506,7 @@ struct symbol_list *sparse_initialize(int argc, char **argv, struct string_list 
 	 * such that the definitions in that translation unit are visible.
 	 */
 	list = translation_unit_used_list;
+	concat_symbol_list(list, &preamble_syms);
 	run_deferred_duplicate_checks();
 	end_evaluation_phase();
 	return list;
@@ -546,6 +549,86 @@ struct symbol_list * __sparse(char *filename)
 	return res;
 }
 
+/*
+ * Whether the type of the file-scope object @sym, or its element type if it
+ * is an array, is a struct, union or enum type that has not been completed.
+ */
+static bool has_incomplete_tag_type(struct symbol *sym)
+{
+	struct symbol *type = sym->ctype.base_type;
+
+	while (type && (type->type == SYM_NODE || type->type == SYM_ARRAY))
+		type = type->ctype.base_type;
+	if (!type)
+		return false;
+	switch (type->type) {
+	case SYM_STRUCT:
+	case SYM_UNION:
+		return !type->defined;
+	case SYM_ENUM:
+		return !type->defined && !type->fixed_type;
+	default:
+		return false;
+	}
+}
+
+/*
+ * Collect incomplete file-scope tentative definitions from @list into
+ * @incomplete.
+ */
+static void collect_tentative_defs(struct symbol_list *list,
+				   struct symbol_list **incomplete,
+				   bool preamble_only)
+{
+	struct symbol *sym;
+
+	FOR_EACH_PTR(list, sym) {
+		if (sym->type != SYM_NODE || sym->namespace != NS_SYMBOL ||
+		    !toplevel(sym->scope) ||
+		    (preamble_only ? !in_preamble(sym) :
+		     (in_preamble(sym) || in_earlier_translation_unit(sym))) ||
+		    (sym->ctype.modifiers & (MOD_EXTERN | MOD_INLINE)) ||
+		    is_fn_sym(sym) || !has_incomplete_tag_type(sym))
+			continue;
+		add_symbol(incomplete, sym);
+	} END_FOR_EACH_PTR(sym);
+}
+
+/*
+ * A tentative definition of an object is a definition of that object at the
+ * end of the translation unit (C11 6.9.2p2). Hence, its type must have been
+ * completed by then (C11 6.7p7). Report the last tentative definition of
+ * each object whose struct, union or enum type has never been completed,
+ * like GCC does.
+ */
+static void check_tentative_definitions(struct symbol_list *list)
+{
+	struct symbol_list *incomplete = NULL;
+	struct symbol *sym, *other;
+
+	collect_tentative_defs(preamble_syms, &incomplete, true);
+	collect_tentative_defs(list, &incomplete, false);
+
+	FOR_EACH_PTR(incomplete, sym) {
+		bool superseded = false;
+
+		if (sym->initializer)
+			continue;
+		FOR_EACH_PTR(incomplete, other) {
+			if (other != sym &&
+			    in_decl_chain(other->same_symbol, sym)) {
+				superseded = true;
+				break;
+			}
+		} END_FOR_EACH_PTR(other);
+		if (!superseded)
+			sparse_error(sym->pos,
+				     "storage size of '%s' isn't known",
+				     show_ident(sym->ident));
+	} END_FOR_EACH_PTR(sym);
+	free_ptr_list(&incomplete);
+}
+
 struct symbol_list * sparse(char *filename)
 {
 	struct symbol_list *res = __sparse(filename);
@@ -559,6 +642,7 @@ struct symbol_list * sparse(char *filename)
 	run_deferred_duplicate_checks();
 	evaluate_promoted_inline_defs();
 	res = translation_unit_used_list;
+	check_tentative_definitions(res);
 	end_evaluation_phase();
 	late_replay_active = true;
 
