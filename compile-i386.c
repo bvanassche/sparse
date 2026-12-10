@@ -2973,17 +2973,30 @@ static struct storage *emit_binop(struct expression *expr)
 	return new;
 }
 
-static int emit_conditional_test(struct storage *val)
+static int emit_conditional_test(struct expression *cond_expr,
+				 struct storage *val)
 {
+	struct symbol *cond_ctype;
 	struct storage *reg;
 	struct storage *target_val;
 	int target_false;
 
-	/* load result into EAX */
+	/* load result into a 32-bit register */
 	emit_comment("begin if/conditional");
 	if (!val)
 		val = new_val(0);
-	reg = get_reg_value(val, &regclass_32);
+	cond_ctype = (cond_expr && cond_expr->ctype &&
+		      cond_expr->ctype->bit_size > 0 &&
+		      cond_expr->ctype->bit_size <= 32) ?
+		     cond_expr->ctype :
+		     (val->ctype && val->ctype->bit_size > 0 &&
+		      val->ctype->bit_size <= 32 ? val->ctype : NULL);
+	if (cond_ctype && cond_ctype->bit_size <= 16) {
+		reg = get_reg(&regclass_32);
+		emit_move(val, reg, cond_ctype, "reload register");
+	} else {
+		reg = get_reg_value(val, &regclass_32);
+	}
 
 	/* compare result with zero */
 	insn("test", reg, reg, NULL);
@@ -3027,7 +3040,7 @@ static void emit_if_conditional(struct statement *stmt)
 
 	/* emit test portion of conditional */
 	val = x86_expression(stmt->if_conditional);
-	cond_end = emit_conditional_test(val);
+	cond_end = emit_conditional_test(stmt->if_conditional, val);
 
 	/* emit if-true statement */
 	x86_statement(stmt->if_true);
@@ -3307,7 +3320,7 @@ static struct storage *emit_conditional_expr(struct expression *expr)
 
 	/* evaluate conditional */
 	cond = x86_expression(expr->conditional);
-	target_false = emit_conditional_test(cond);
+	target_false = emit_conditional_test(expr->conditional, cond);
 
 	/* handle if-true part of the expression */
 	stot = expr->cond_true ? x86_expression(expr->cond_true) : cond;
