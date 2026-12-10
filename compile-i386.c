@@ -5076,6 +5076,209 @@ static void x86_initializer_expr(struct expression *expr, struct symbol *ctype)
 	} END_FOR_EACH_PTR(entry);
 }
 
+static void emit_load_le32(struct storage *base, int off, unsigned int avail,
+			   struct storage *dst)
+{
+	if (avail >= 4) {
+		emit_move(offset_storage(base, off), dst, &uint_ctype, NULL);
+	} else if (avail == 3) {
+		struct storage *tmp = get_reg(&regclass_32);
+
+		emit_move(offset_storage(base, off + 2), dst, &uchar_ctype, NULL);
+		insn("shll", new_val(16), dst, NULL);
+		clear_reg_cache(dst->reg);
+		emit_move(offset_storage(base, off), tmp, &ushort_ctype, NULL);
+		insn("orl", tmp, dst, NULL);
+		clear_reg_cache(dst->reg);
+		put_reg(tmp);
+	} else if (avail == 2) {
+		emit_move(offset_storage(base, off), dst, &ushort_ctype, NULL);
+	} else if (avail == 1) {
+		emit_move(offset_storage(base, off), dst, &uchar_ctype, NULL);
+	} else {
+		emit_move(new_val(0), dst, &uint_ctype, NULL);
+	}
+}
+
+static struct storage *emit_slice_expr(struct expression *expr)
+{
+	struct storage *base = x86_expression(expr->base);
+	struct symbol *base_ctype = expr->base ? expr->base->ctype : NULL;
+	struct symbol *ctype = expr->ctype;
+	struct symbol *base_ct = ctype;
+	unsigned int bit_off = expr->r_bitpos;
+	unsigned int bit_rem = bit_off % 8;
+	int byte_off = (int)(bit_off / 8);
+	bool is_bf;
+	struct storage *res;
+
+	if (!base || !ctype)
+		return NULL;
+
+	if (base_ct->type == SYM_NODE)
+		base_ct = base_ct->ctype.base_type;
+	is_bf = base_ct && base_ct->type == SYM_BITFIELD;
+
+	if (!is_mem_storage(base)) {
+		unsigned int bbits = (base_ctype && base_ctype->bit_size > 0) ?
+				     (unsigned int)base_ctype->bit_size : 32;
+		struct storage *tmp = stack_alloc(store_alloc_bytes(bbits));
+
+		tmp->ctype = base_ctype;
+		if (bbits > 32)
+			emit_copy(tmp, base, base_ctype);
+		else
+			emit_move(base, tmp, base_ctype, NULL);
+		base = tmp;
+	}
+
+	if (is_bf || bit_rem != 0) {
+		int bf_bits = ctype->bit_size;
+
+		if (bf_bits > 0 && bf_bits <= 32 &&
+		    bit_rem + (unsigned int)bf_bits <= 32) {
+			unsigned int base_bytes = (base_ctype && base_ctype->bit_size > 0) ?
+						  bits_to_bytes(base_ctype->bit_size) : 4;
+			unsigned int avail = (unsigned int)byte_off < base_bytes ?
+					     base_bytes - (unsigned int)byte_off : 0;
+			struct storage *reg = get_reg(&regclass_32);
+
+			res = stack_alloc(4);
+			res->ctype = ctype;
+			emit_load_le32(base, byte_off, avail, reg);
+			if (is_signed_type(ctype)) {
+				unsigned int lsh = 32 - bit_rem - (unsigned int)bf_bits;
+				unsigned int rsh = 32 - (unsigned int)bf_bits;
+
+				if (lsh)
+					insn("shll", new_val(lsh), reg, NULL);
+				if (rsh)
+					insn("sarl", new_val(rsh), reg, NULL);
+			} else {
+				if (bit_rem)
+					insn("shrl", new_val(bit_rem), reg, NULL);
+				if (bf_bits < 32)
+					insn("andl", new_val((1ULL << bf_bits) - 1),
+					     reg, NULL);
+			}
+			clear_reg_cache(reg->reg);
+			emit_move(reg, res, &int_ctype, NULL);
+			put_reg(reg);
+			return res;
+		}
+		if (bf_bits > 0 && bf_bits <= 64 &&
+		    bit_rem + (unsigned int)bf_bits <= 64) {
+			unsigned int base_bytes = (base_ctype && base_ctype->bit_size > 0) ?
+						  bits_to_bytes(base_ctype->bit_size) : 8;
+			unsigned int avail = (unsigned int)byte_off < base_bytes ?
+					     base_bytes - (unsigned int)byte_off : 0;
+			struct storage *eax_edx = get_hardreg(hardreg_storage_table + EAX_EDX, 1);
+
+			res = stack_alloc(bf_bits > 32 ? 8 : 4);
+			res->ctype = ctype;
+			emit_load_le32(base, byte_off, avail, REG_EAX);
+			emit_load_le32(base, byte_off + 4,
+				       avail > 4 ? avail - 4 : 0, REG_EDX);
+			if (bit_rem) {
+				char s[48];
+
+				sprintf(s, "\tshrdl\t$%u, %%edx, %%eax\n", bit_rem);
+				push_text_atom(current_func, s);
+				insn("shrl", new_val(bit_rem), REG_EDX, NULL);
+				clear_reg_cache(REG_EAX->reg);
+				clear_reg_cache(REG_EDX->reg);
+			}
+			if (bf_bits <= 32) {
+				if (is_signed_type(ctype) && bf_bits < 32) {
+					unsigned int sh = 32 - (unsigned int)bf_bits;
+
+					insn("shll", new_val(sh), REG_EAX, NULL);
+					insn("sarl", new_val(sh), REG_EAX, NULL);
+				} else if (!is_signed_type(ctype) && bf_bits < 32) {
+					insn("andl", new_val((1ULL << bf_bits) - 1),
+					     REG_EAX, NULL);
+				}
+				clear_reg_cache(REG_EAX->reg);
+				emit_move(REG_EAX, res, &int_ctype, NULL);
+			} else {
+				if (bf_bits < 64) {
+					unsigned int rem = (unsigned int)bf_bits - 32;
+
+					if (is_signed_type(ctype)) {
+						insn("shll", new_val(32 - rem), REG_EDX, NULL);
+						insn("sarl", new_val(32 - rem), REG_EDX, NULL);
+					} else {
+						insn("andl", new_val((1ULL << rem) - 1),
+						     REG_EDX, NULL);
+					}
+					clear_reg_cache(REG_EDX->reg);
+				}
+				emit_move(REG_EAX, offset_storage(res, 0),
+					  &uint_ctype, NULL);
+				emit_move(REG_EDX, offset_storage(res, 4),
+					  &uint_ctype, NULL);
+			}
+			put_reg(eax_edx);
+			return res;
+		}
+		if ((bf_bits > 64 && bf_bits <= 128) ||
+		    (bf_bits > 0 && bit_rem + (unsigned int)bf_bits > 64)) {
+			/*
+			 * Wide or unaligned bitfield: assemble each result word
+			 * from two adjacent source words, then zero- or
+			 * sign-extend the top result word.
+			 */
+			unsigned int base_bytes = (base_ctype && base_ctype->bit_size > 0) ?
+						  bits_to_bytes(base_ctype->bit_size) : 16;
+			unsigned int nwords = ((unsigned int)bf_bits + 31) / 32;
+			unsigned int top_bits = (unsigned int)bf_bits - (nwords - 1) * 32;
+			struct storage *eax_edx = get_hardreg(hardreg_storage_table + EAX_EDX, 1);
+			unsigned int w;
+
+			res = stack_alloc(nwords * 4);
+			res->ctype = ctype;
+			for (w = 0; w < nwords; w++) {
+				int off = byte_off + (int)(w * 4);
+				unsigned int avail = (unsigned int)off < base_bytes ?
+						     base_bytes - (unsigned int)off : 0;
+
+				emit_load_le32(base, off, avail, REG_EAX);
+				if (bit_rem) {
+					char s[48];
+
+					emit_load_le32(base, off + 4,
+						       avail > 4 ? avail - 4 : 0, REG_EDX);
+					sprintf(s, "\tshrdl\t$%u, %%edx, %%eax\n", bit_rem);
+					push_text_atom(current_func, s);
+					clear_reg_cache(REG_EAX->reg);
+					clear_reg_cache(REG_EDX->reg);
+				}
+				if (w == nwords - 1 && top_bits < 32) {
+					if (is_signed_type(ctype)) {
+						insn("shll", new_val(32 - top_bits), REG_EAX, NULL);
+						insn("sarl", new_val(32 - top_bits), REG_EAX, NULL);
+					} else {
+						insn("andl", new_val((1ULL << top_bits) - 1),
+						     REG_EAX, NULL);
+					}
+					clear_reg_cache(REG_EAX->reg);
+				}
+				emit_move(REG_EAX, offset_storage(res, (int)(w * 4)),
+					  &uint_ctype, NULL);
+			}
+			put_reg(eax_edx);
+			return res;
+		}
+	}
+
+	res = new_storage(base->type);
+	*res = *base;
+	res->reg = NULL;
+	res->ctype = ctype;
+	res->byte_offset += byte_off;
+	return res;
+}
+
 /*
  * Print out an expression. Return the pseudo that contains the
  * variable.
@@ -5101,6 +5304,9 @@ static struct storage *x86_expression(struct expression *expr)
 
 	case EXPR_ASSIGNMENT:
 		return x86_assignment(expr);
+
+	case EXPR_SLICE:
+		return emit_slice_expr(expr);
 
 	case EXPR_COMPARE:
 		return emit_compare(expr);
