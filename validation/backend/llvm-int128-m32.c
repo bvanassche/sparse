@@ -16,5 +16,7 @@ _BitInt(80) add80(_BitInt(80) a, _BitInt(80) b)
  * check-output-ignore
  * check-output-contains: @g80 = global i96 -7, align 4
  * check-output-contains: @gu80 = global i96 1208925819614629174706175, align 4
- * check-output-contains: add i96 %ARG1\\., %ARG2\\.
+ * check-output-contains: trunc i96 %ARG1\\. to i80
+ * check-output-contains: trunc i96 %ARG2\\. to i80
+ * check-output-contains: add i96 %1, %3
  */

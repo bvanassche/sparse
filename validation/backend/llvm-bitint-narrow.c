@@ -32,7 +32,7 @@ _BitInt(7) neg_s7(_BitInt(7) x)
  * check-command: sparse-llvm-dis -std=gnu23 -Wno-decl $file
  *
  * check-output-ignore
- * check-output-pattern(5): trunc i8 .* to i7
- * check-output-pattern(3): sext i7 .* to i8
- * check-output-pattern(2): zext i7 .* to i8
+ * check-output-pattern(11): trunc i8 .* to i7
+ * check-output-pattern(6): sext i7 .* to i8
+ * check-output-pattern(5): zext i7 .* to i8
  */

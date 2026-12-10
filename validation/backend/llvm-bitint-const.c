@@ -44,5 +44,7 @@ int read_all(void)
  * check-output-contains: @g_s48 = private global i64 -1,
  * check-output-contains: @g_s = private global %struct\\.s_bi { i8 -1, i32 -1 },
  * check-output-contains: store i8 -1, \\(i8\\*\\|ptr\\) @g_s7,
- * check-output-contains: icmp eq i8 %ARG1\\., -1
+ * check-output-contains: %0 = trunc i8 %ARG1\\. to i7
+ * check-output-contains: %1 = sext i7 %0 to i8
+ * check-output-contains: icmp eq i8 %1, -1
  */
