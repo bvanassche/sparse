@@ -356,10 +356,33 @@ static LLVMValueRef upgrade_prior_global(LLVMModuleRef module,
 					 LLVMValueRef existing);
 DECLARE_PTR_LIST(llvm_value_list, struct LLVMOpaqueValue);
 static struct llvm_value_list *static_fn_vals;
+/* Non-toplevel static objects (locals, block externs) in the preamble. */
+static struct symbol_list *preamble_local_statics;
+
+static void record_preamble_local_static(struct symbol *sym)
+{
+	struct symbol *base, *s;
+
+	if (!sym || !in_preamble(sym))
+		return;
+	base = sym->type == SYM_NODE ? sym->ctype.base_type : sym;
+	if (base && base->type == SYM_FN)
+		return;
+	if (sym->ident && (!(sym->ctype.modifiers & MOD_STATIC) ||
+			   (sym->ctype.modifiers & MOD_TOPLEVEL)))
+		return;
+	FOR_EACH_PTR(preamble_local_statics, s) {
+		if (s == sym)
+			return;
+	} END_FOR_EACH_PTR(s);
+	add_symbol(&preamble_local_statics, sym);
+}
 
 static void set_global_aux(struct symbol *sym, LLVMValueRef val)
 {
 	sym->aux = val;
+	if (val)
+		record_preamble_local_static(sym);
 }
 
 static void propagate_static_global_aux(struct symbol *sym, LLVMValueRef val)
@@ -1799,7 +1822,7 @@ static LLVMValueRef expr_to_const_val(LLVMModuleRef module, struct symbol *sym,
 		if (!isym->ident) {
 			if (!isym->aux) {
 				expand_symbol(isym);
-				isym->aux = output_data(module, isym);
+				set_global_aux(isym, output_data(module, isym));
 			}
 			return isym->aux;
 		}
@@ -2161,6 +2184,10 @@ static void reset_preamble_static_globals(void)
 			continue;
 		sym->aux = NULL;
 	} END_FOR_EACH_PTR(sym);
+	FOR_EACH_PTR(preamble_local_statics, sym) {
+		sym->aux = NULL;
+	} END_FOR_EACH_PTR(sym);
+	free_ptr_list(&preamble_local_statics);
 }
 
 static void upgrade_scope_extern_globals(LLVMModuleRef module,
@@ -2328,6 +2355,7 @@ int main(int argc, char **argv)
 	LLVMWriteBitcodeToFD(module, STDOUT_FILENO, 0, 0);
 
 out:
+	free_ptr_list(&preamble_local_statics);
 	free_ptr_list(&static_fn_vals);
 	LLVMDisposeModule(module);
 	LLVMContextDispose(context);
