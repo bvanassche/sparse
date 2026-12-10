@@ -167,27 +167,21 @@ static int expand_warning(struct expression *expr, int cost)
 			goto out;
 	} END_FOR_EACH_PTR(arg);
 out:
-	expr->type = EXPR_VALUE;
-	expr->value = 1;
-	expr->taint = 0;
+	expr_set_value(expr, 1);
 	return 0;
 }
 
 /* The arguments are constant if the cost of all of them is zero */
 static int expand_constant_p(struct expression *expr, int cost)
 {
-	expr->type = EXPR_VALUE;
-	expr->value = !cost;
-	expr->taint = 0;
+	expr_set_value(expr, !cost);
 	return 0;
 }
 
 /* The arguments are safe, if their cost is less than SIDE_EFFECTS */
 static int expand_safe_p(struct expression *expr, int cost)
 {
-	expr->type = EXPR_VALUE;
-	expr->value = (cost < SIDE_EFFECTS);
-	expr->taint = 0;
+	expr_set_value(expr, cost < SIDE_EFFECTS);
 	return 0;
 }
 
@@ -228,15 +222,14 @@ static int expand_bswap(struct expression *expr, int cost)
 	arg = first_expression(expr->args);
 	val = get_expression_value_silent(arg);
 	switch (expr->ctype->bit_size) {
-	case 16: expr->value = bswap16(val); break;
-	case 32: expr->value = bswap32(val); break;
-	case 64: expr->value = bswap64(val); break;
+	case 16: val = bswap16(val); break;
+	case 32: val = bswap32(val); break;
+	case 64: val = bswap64(val); break;
 	default: /* impossible error */
 		return SIDE_EFFECTS;
 	}
 
-	expr->type = EXPR_VALUE;
-	expr->taint = 0;
+	expr_set_value(expr, val);
 	return 0;
 }
 
@@ -268,9 +261,7 @@ static int expand_##name(struct expression *expr, int cost)	\
 		return SIDE_EFFECTS;				\
 	}							\
 								\
-	expr->value = val;					\
-	expr->type = EXPR_VALUE;				\
-	expr->taint = 0;					\
+	expr_set_value(expr, val);				\
 	return 0;						\
 }								\
 								\
@@ -315,9 +306,7 @@ static int expand_isdigit(struct expression *expr, int cost)
 	if (cost)
 		return cost;
 
-	expr->value = (val >= '0') && (val <= '9');
-	expr->type = EXPR_VALUE;
-	expr->taint = 0;
+	expr_set_value(expr, (val >= '0') && (val <= '9'));
 	return 0;
 }
 
@@ -630,9 +619,7 @@ static int expand_object_size(struct expression *expr, int cost)
 		val = (off > val) ? 0 : val - off;
 
 	expr->flags |= CEF_SET_ICE;
-	expr->type = EXPR_VALUE;
-	expr->value = val;
-	expr->taint = 0;
+	expr_set_value(expr, val);
 	return 0;
 }
 
@@ -649,9 +636,7 @@ static int evaluate_infer_alloc_token(struct expression *expr)
 static int expand_infer_alloc_token(struct expression *expr, int cost)
 {
 	expr->flags = CEF_SET_ICE;
-	expr->type = EXPR_VALUE;
-	expr->value = 0;
-	expr->taint = 0;
+	expr_set_value(expr, 0);
 	return 0;
 }
 
@@ -742,9 +727,7 @@ static int args_counted_by_ref(struct expression *expr)
 
 static int expand_counted_by_ref(struct expression *expr, int cost)
 {
-	expr->type = EXPR_VALUE;
-	expr->value = 0;
-	expr->taint = 0;
+	expr_set_value(expr, 0);
 	return 0;
 }
 
@@ -776,9 +759,7 @@ static int expand_strlen(struct expression *expr, int cost)
 		return UNSAFE;
 
 	expr->flags |= CEF_SET_ICE;
-	expr->type = EXPR_VALUE;
-	expr->value = strlen(arg->string->data);
-	expr->taint = 0;
+	expr_set_value(expr, strlen(arg->string->data));
 	return 0;
 }
 
