@@ -569,13 +569,21 @@ static struct symbol *base_type(struct symbol *sym)
 		?: &bad_ctype;
 }
 
-static struct symbol *__lookup_member(struct symbol *type, struct ident *name, int *p_addr)
+static struct symbol *__lookup_member_rec(struct symbol *type,
+					  struct ident *name, int *p_addr,
+					  const struct sym_visit_frame *active)
 {
+	struct sym_visit_frame frame;
 	struct symbol *node;
 	int addr = 0;
 
 	if (!type)
 		return NULL;
+	/* Skip cyclic anonymous struct or union members. */
+	if (sym_visit_active(active, type))
+		return NULL;
+	frame.sym = type;
+	frame.prev = active;
 	flush_pending_su(type);
 	FOR_EACH_PTR(type->symbol_list, node)
 		if (!name) {
@@ -583,9 +591,12 @@ static struct symbol *__lookup_member(struct symbol *type, struct ident *name, i
 				return node;
 		}
 		else if (node->ident == NULL) {
-			if (!node->visited)
+			if (!node->visited) {
+				node->kind = 'm';
 				examine_sym_node(node, type->ident ? type : NULL);
-			node = __lookup_member(node->ctype.base_type, name, NULL);
+			}
+			node = __lookup_member_rec(node->ctype.base_type, name,
+						   NULL, &frame);
 			if (node)
 				goto found;
 		}
@@ -599,6 +610,12 @@ found:
 	END_FOR_EACH_PTR(node);
 
 	return NULL;
+}
+
+static struct symbol *__lookup_member(struct symbol *type, struct ident *name,
+				      int *p_addr)
+{
+	return __lookup_member_rec(type, name, p_addr, NULL);
 }
 
 static struct symbol *lookup_member(struct symbol *type, struct ident *name, int *addr)
