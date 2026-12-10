@@ -61,6 +61,7 @@ int main(int argc, char **argv)
 	clean_up_symbols(sparse_initialize(argc, argv, &filelist));
 	if (ptr_list_empty((struct ptr_list *)filelist)) {
 		emit_unit_end();
+		emit_program_end();
 		return 0;
 	}
 	set_multi_unit(ptr_list_size((struct ptr_list *)filelist) > 1);
@@ -76,6 +77,7 @@ int main(int argc, char **argv)
 		clean_up_symbols(list);
 		emit_unit_end();
 	} END_FOR_EACH_PTR(file);
+	emit_program_end();
 
 #if 0
 	// And show the allocation statistics

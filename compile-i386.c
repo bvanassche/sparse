@@ -213,6 +213,20 @@ static const char *current_section;
 static bool multi_unit;
 static int unit_nr;
 
+/*
+ * A tentative definition of an object with external linkage that is not
+ * defined in any of the translation units of a compile invocation.
+ */
+struct common_sym {
+	struct common_sym	*next;
+	char			*name;
+	unsigned int		byte_size;
+	unsigned long		alignment;
+	bool			defined;
+};
+
+static struct common_sym *common_syms, **common_syms_tail = &common_syms;
+
 static void emit_comment(const char * fmt, ...) FORMAT_ATTR(1);
 static void emit_move(struct storage *src, struct storage *dest,
 		      struct symbol *ctype, const char *comment);
@@ -1834,6 +1848,24 @@ void emit_unit_end(void)
 	free_ptr_list(&unit_syms);
 }
 
+void emit_program_end(void)
+{
+	struct common_sym *c, *next;
+
+	for (c = common_syms; c; c = next) {
+		next = c->next;
+		if (!c->defined && c->alignment)
+			printf("\t.comm\t%s,%u,%lu\n", c->name, c->byte_size,
+			       c->alignment);
+		else if (!c->defined)
+			printf("\t.comm\t%s,%u\n", c->name, c->byte_size);
+		free(c->name);
+		free(c);
+	}
+	common_syms = NULL;
+	common_syms_tail = &common_syms;
+}
+
 /* conditionally switch sections */
 static void emit_section(const char *s)
 {
@@ -2085,12 +2117,32 @@ static void emit_func_post(struct symbol *sym)
 	current_func = NULL;
 }
 
+static struct common_sym *find_common_sym(const char *name)
+{
+	struct common_sym *c;
+
+	for (c = common_syms; c; c = c->next)
+		if (strcmp(c->name, name) == 0)
+			return c;
+	c = calloc(1, sizeof(*c));
+	if (!c)
+		die("OOM in find_common_sym");
+	c->name = strdup(name);
+	if (!c->name)
+		die("OOM in find_common_sym");
+	*common_syms_tail = c;
+	common_syms_tail = &c->next;
+	return c;
+}
+
 /* emit object (a.k.a. variable, a.k.a. data) prologue */
 static void emit_object_pre(const char *name, unsigned long modifiers,
 			    unsigned long alignment, unsigned int byte_size)
 {
-	if ((modifiers & MOD_STATIC) == 0)
+	if ((modifiers & MOD_STATIC) == 0) {
+		find_common_sym(name)->defined = true;
 		printf(".globl %s\n", name);
+	}
 	emit_section(".data");
 	if (alignment)
 		printf("\t.align %lu\n", alignment);
@@ -2213,15 +2265,31 @@ static void emit_scalar(struct expression *expr, unsigned int bit_size,
 	emit_scalar_to(expr, bit_size, target_type, false);
 }
 
+/*
+ * The output of all translation units of a compile invocation is written
+ * to a single assembler file and the assembler keeps the size of the first
+ * .comm directive for a symbol and rejects a .comm directive for a symbol
+ * that has already been defined. Hence, like a linker for common symbols,
+ * merge the tentative definitions of an object with external linkage of
+ * all translation units and only emit these from emit_program_end() if no
+ * translation unit defines the object.
+ */
 static void emit_global_noinit(const char *name, unsigned long modifiers,
 			       unsigned long alignment, unsigned int byte_size)
 {
+	struct common_sym *c;
 	char s[256];
 
-	if (modifiers & MOD_STATIC) {
-		snprintf(s, sizeof(s), "\t.local\t%s\n", name);
-		textbuf_push(&unit_post_text, s);
+	if (!(modifiers & MOD_STATIC)) {
+		c = find_common_sym(name);
+		if (byte_size > c->byte_size)
+			c->byte_size = byte_size;
+		if (alignment > c->alignment)
+			c->alignment = alignment;
+		return;
 	}
+	snprintf(s, sizeof(s), "\t.local\t%s\n", name);
+	textbuf_push(&unit_post_text, s);
 	if (alignment)
 		snprintf(s, sizeof(s), "\t.comm\t%s,%d,%lu\n", name, byte_size, alignment);
 	else
