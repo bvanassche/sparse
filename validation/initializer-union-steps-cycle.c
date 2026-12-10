@@ -32,11 +32,4 @@ struct C i = { { 0 }, 1 };
 /*
  * check-name: initializer-union-steps-cycle
  * check-command: sparse -Wno-decl $file
- *
- * check-error-start
-initializer-union-steps-cycle.c:18:16: warning: Initializer entry defined twice
-initializer-union-steps-cycle.c:18:23:   also defined here
-initializer-union-steps-cycle.c:30:16: warning: Initializer entry defined twice
-initializer-union-steps-cycle.c:30:23:   also defined here
- * check-error-end
  */

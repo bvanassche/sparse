@@ -982,19 +982,25 @@ redo:
 
 static struct expression *lookup_initializer_offset(struct expression *value, unsigned int offset, bool recurse)
 {
-	struct expression *entry;
+	struct expression *entry, *found = NULL;
 
 	FOR_EACH_PTR(value->expr_list, entry) {
 		if (entry->type == EXPR_INITIALIZER && recurse) {
 			struct expression *sub = lookup_initializer_offset(entry, offset, recurse);
-			if (sub)
-				return sub;
+			if (sub) {
+				if (!value->init_unsorted)
+					return sub;
+				found = sub;
+			}
 			continue;
 		}
 		if (entry->type != EXPR_POS) {
 			if (offset)
 				continue;
-			return entry;
+			if (!value->init_unsorted)
+				return entry;
+			found = entry;
+			continue;
 		}
 		if (entry->init_nr > 1 && entry->ctype) {
 			int elem_bytes = bits_to_bytes(entry->ctype->bit_size);
@@ -1002,17 +1008,26 @@ static struct expression *lookup_initializer_offset(struct expression *value, un
 				unsigned long long end = (unsigned long long)entry->init_offset +
 							 (unsigned long long)entry->init_nr * elem_bytes;
 				if (offset >= entry->init_offset && offset < end &&
-				    ((offset - entry->init_offset) % elem_bytes) == 0)
-					return entry->init_expr;
+				    ((offset - entry->init_offset) % elem_bytes) == 0) {
+					if (!value->init_unsorted)
+						return entry->init_expr;
+					found = entry->init_expr;
+					continue;
+				}
 			}
 		}
 		if (entry->init_offset < offset)
 			continue;
-		if (entry->init_offset > offset)
-			break;
-		return entry->init_expr;
+		if (entry->init_offset > offset) {
+			if (!value->init_unsorted)
+				break;
+			continue;
+		}
+		if (!value->init_unsorted)
+			return entry->init_expr;
+		found = entry->init_expr;
 	} END_FOR_EACH_PTR(entry);
-	return NULL;
+	return found;
 }
 
 /*
@@ -1507,6 +1522,7 @@ static int expand_pos_expression(struct expression *expr)
 static unsigned long bit_offset(const struct expression *expr)
 {
 	unsigned long offset = 0;
+
 	while (expr->type == EXPR_POS) {
 		offset += bytes_to_bits(expr->init_offset);
 		expr = expr->init_expr;
@@ -1527,51 +1543,419 @@ static unsigned long bit_range(const struct expression *expr)
 	unsigned long size = 0;
 	while (expr->type == EXPR_POS) {
 		unsigned long nr = expr->init_nr;
-		size = expr->ctype->bit_size;
-		range += (nr - 1) * size;
+		size = expr->ctype && expr->ctype->bit_size > 0 ?
+		       expr->ctype->bit_size : 0;
+		if (nr > 1) {
+			size = array_element_offset(size, 1);
+			range += (nr - 1) * size;
+		}
 		expr = expr->init_expr;
 	}
 	range += size;
 	return range;
 }
 
-static int compare_expressions(const void *_a, const void *_b)
-{
-	const struct expression *a = _a;
-	const struct expression *b = _b;
-	unsigned long a_pos = bit_offset(a);
-	unsigned long b_pos = bit_offset(b);
+struct init_entry {
+	struct expression *expr;
+	unsigned long start;
+	unsigned long end;
+	unsigned int idx;
+};
 
-	return (a_pos < b_pos) ? -1 : (a_pos == b_pos) ? 0 : 1;
+static int compare_init_entries(const void *_a, const void *_b)
+{
+	const struct init_entry *a = _a;
+	const struct init_entry *b = _b;
+
+	if (a->start != b->start)
+		return (a->start < b->start) ? -1 : 1;
+	return (a->idx < b->idx) ? -1 : (a->idx > b->idx) ? 1 : 0;
 }
 
-static void sort_expression_list(struct expression_list **list)
+/*
+ * Check the entries of an initializer for overlap and sort them by offset when
+ * they are disjoint.
+ *
+ * Checking overlaps on a sorted copy keeps runtime O(n log n) for out-of-order
+ * initializers and O(n) for already-ordered initializers. When any two entries
+ * overlap, leave expr_list in specification order and set init_unsorted so
+ * that neither constant lookup nor linearization reorders an overriding entry
+ * before the entry it overrides (C11 6.7.9p19), and without deleting entries
+ * before their nested initializers and subexpressions are expanded.
+ */
+#define MAX_INIT_UNION_DIMS 8
+
+struct init_union_dim {
+	unsigned int nr;
+	unsigned int stride;
+};
+
+struct init_union_box {
+	unsigned long long base;
+	unsigned int ndims;
+	struct init_union_dim dims[MAX_INIT_UNION_DIMS];
+};
+
+struct seen_union_item {
+	struct init_union_box box;
+	struct symbol *union_type;
+	struct symbol *member;
+	unsigned int entry_idx;
+};
+
+struct seen_union_set {
+	struct seen_union_item *items;
+	unsigned int nr;
+	unsigned int cap;
+	struct seen_union_item inline_buf[8];
+};
+
+static void seen_union_set_init(struct seen_union_set *set)
 {
-	sort_list((struct ptr_list **)list, compare_expressions);
+	set->items = set->inline_buf;
+	set->nr = 0;
+	set->cap = ARRAY_SIZE(set->inline_buf);
 }
 
-static void verify_nonoverlapping(struct expression_list **list, struct expression *expr)
+static void seen_union_set_free(struct seen_union_set *set)
 {
-	struct expression *a = NULL;
-	unsigned long max = 0;
-	unsigned long whole = expr->ctype->bit_size;
-	struct expression *b;
+	if (set->items != set->inline_buf)
+		free(set->items);
+}
 
-	if (!Woverride_init)
+static void seen_union_set_push(struct seen_union_set *set,
+				const struct init_union_box *box,
+				struct symbol *union_type,
+				struct symbol *member,
+				unsigned int entry_idx)
+{
+	if (set->nr == set->cap) {
+		unsigned int new_cap = set->cap * 2;
+		struct seen_union_item *buf = calloc(new_cap, sizeof(*buf));
+		if (!buf)
+			die("out of memory");
+		memcpy(buf, set->items, set->nr * sizeof(*buf));
+		if (set->items != set->inline_buf)
+			free(set->items);
+		set->items = buf;
+		set->cap = new_cap;
+	}
+	set->items[set->nr].box = *box;
+	set->items[set->nr].union_type = union_type;
+	set->items[set->nr].member = member;
+	set->items[set->nr].entry_idx = entry_idx;
+	set->nr++;
+}
+
+static bool init_union_box_span(const struct init_union_box *b,
+				unsigned long long *span_out,
+				bool *hierarchical)
+{
+	unsigned long long span = 0;
+	int i;
+
+	*hierarchical = true;
+	if (b->ndims > MAX_INIT_UNION_DIMS) {
+		*hierarchical = false;
+		return false;
+	}
+	for (i = (int)b->ndims - 1; i >= 0; i--) {
+		unsigned int nr = b->dims[i].nr;
+		unsigned int stride = b->dims[i].stride;
+		unsigned long long step;
+
+		if (nr < 2 || stride == 0) {
+			*hierarchical = false;
+			return false;
+		}
+		if (i + 1 < (int)b->ndims && stride <= b->dims[i + 1].stride)
+			*hierarchical = false;
+		if (span >= stride)
+			*hierarchical = false;
+		step = (unsigned long long)(nr - 1) * stride;
+		if (step / stride != nr - 1 || step > ~0ULL - span) {
+			*hierarchical = false;
+			return false;
+		}
+		span += step;
+	}
+	if (b->base > ~0ULL - span) {
+		*hierarchical = false;
+		return false;
+	}
+	*span_out = span;
+	return true;
+}
+
+static bool init_union_boxes_intersect_rec(const struct init_union_box *a,
+					   const struct init_union_box *b)
+{
+	unsigned long long a_span, b_span, r;
+	bool a_hier, b_hier;
+	unsigned int sA, sB, S, nA, nB;
+	struct init_union_box a_sub, b_sub;
+	long long q;
+
+	if (!init_union_box_span(a, &a_span, &a_hier) ||
+	    !init_union_box_span(b, &b_span, &b_hier))
+		return true;
+	if (a->base + a_span < b->base || b->base + b_span < a->base)
+		return false;
+	if (a->ndims == 0 && b->ndims == 0)
+		return a->base == b->base;
+	if (!a_hier || !b_hier)
+		return true;
+
+	sA = a->ndims > 0 ? a->dims[0].stride : 0;
+	sB = b->ndims > 0 ? b->dims[0].stride : 0;
+	S = sA >= sB ? sA : sB;
+
+	if (sA == S) {
+		unsigned int d;
+		nA = a->dims[0].nr;
+		a_sub.ndims = a->ndims - 1;
+		for (d = 0; d < a_sub.ndims; d++)
+			a_sub.dims[d] = a->dims[d + 1];
+	} else {
+		nA = 1;
+		a_sub = *a;
+	}
+	a_sub.base = 0;
+
+	if (sB == S) {
+		unsigned int d;
+		nB = b->dims[0].nr;
+		b_sub.ndims = b->ndims - 1;
+		for (d = 0; d < b_sub.ndims; d++)
+			b_sub.dims[d] = b->dims[d + 1];
+	} else {
+		nB = 1;
+		b_sub = *b;
+	}
+	b_sub.base = 0;
+
+	if (!init_union_box_span(&a_sub, &a_span, &a_hier) ||
+	    !init_union_box_span(&b_sub, &b_span, &b_hier) ||
+	    a_span >= S || b_span >= S)
+		return true;
+
+	if (b->base >= a->base) {
+		unsigned long long diff = b->base - a->base;
+		q = (long long)(diff / S);
+		r = diff % S;
+	} else {
+		unsigned long long diff = a->base - b->base;
+		unsigned long long q_abs = (diff + S - 1) / S;
+		q = -(long long)q_abs;
+		r = q_abs * S - diff;
+	}
+
+	{
+		unsigned long long i_lo = q > 0 ? (unsigned long long)q : 0;
+		long long i_hi_b = (long long)nB + q;
+		unsigned long long i_hi = i_hi_b <= 0 ? 0 :
+			((unsigned long long)i_hi_b < nA ?
+			 (unsigned long long)i_hi_b : nA);
+
+		if (i_lo < i_hi) {
+			a_sub.base = 0;
+			b_sub.base = r;
+			if (init_union_boxes_intersect_rec(&a_sub, &b_sub))
+				return true;
+		}
+	}
+
+	if (r > 0) {
+		long long q1 = q + 1;
+		unsigned long long i_lo = q1 > 0 ? (unsigned long long)q1 : 0;
+		long long i_hi_b = (long long)nB + q1;
+		unsigned long long i_hi = i_hi_b <= 0 ? 0 :
+			((unsigned long long)i_hi_b < nA ?
+			 (unsigned long long)i_hi_b : nA);
+
+		if (i_lo < i_hi) {
+			a_sub.base = S - r;
+			b_sub.base = 0;
+			if (init_union_boxes_intersect_rec(&a_sub, &b_sub))
+				return true;
+		}
+	}
+
+	return false;
+}
+
+static bool record_union_step_switch(struct seen_union_set *seen,
+				     const struct init_union_step *steps,
+				     const struct init_union_box *cur_box,
+				     unsigned int entry_idx)
+{
+	for (; steps; steps = steps->next) {
+		struct init_union_box b = *cur_box;
+		unsigned int i;
+
+		if (!steps->union_type)
+			continue;
+		b.base += steps->offset;
+		for (i = 0; i < seen->nr; i++) {
+			if (seen->items[i].entry_idx == entry_idx)
+				continue;
+			if (seen->items[i].union_type != steps->union_type)
+				continue;
+			if (seen->items[i].member == steps->member)
+				continue;
+			if (init_union_boxes_intersect_rec(&seen->items[i].box, &b))
+				return true;
+		}
+		seen_union_set_push(seen, &b, steps->union_type,
+				    steps->member, entry_idx);
+	}
+	return false;
+}
+
+static bool scan_entry_union_switches(struct seen_union_set *seen,
+				      struct expression *e,
+				      const struct init_union_box *cur_box,
+				      unsigned int entry_idx)
+{
+	if (!e)
+		return false;
+	if (e->type == EXPR_INITIALIZER) {
+		struct expression *sub;
+
+		if (e->init_union_steps &&
+		    record_union_step_switch(seen, e->init_union_steps,
+					     cur_box, entry_idx))
+			return true;
+		FOR_EACH_PTR(e->expr_list, sub) {
+			if (scan_entry_union_switches(seen, sub, cur_box,
+						      entry_idx))
+				return true;
+		} END_FOR_EACH_PTR(sub);
+		return false;
+	}
+	if (e->type == EXPR_POS) {
+		struct init_union_box next_box = *cur_box;
+
+		if (e->pos_union_steps &&
+		    record_union_step_switch(seen, e->pos_union_steps,
+					     cur_box, entry_idx))
+			return true;
+		next_box.base += e->init_offset;
+		if (e->init_nr > 1 && e->ctype && e->ctype->bit_size > 0) {
+			unsigned int stride = bits_to_bytes(e->ctype->bit_size);
+
+			if (stride > 0) {
+				if (next_box.ndims >= MAX_INIT_UNION_DIMS)
+					return true;
+				next_box.dims[next_box.ndims].nr = e->init_nr;
+				next_box.dims[next_box.ndims].stride = stride;
+				next_box.ndims++;
+			}
+		}
+		if (e->init_expr &&
+		    (e->init_expr->type == EXPR_POS ||
+		     e->init_expr->type == EXPR_INITIALIZER))
+			return scan_entry_union_switches(seen, e->init_expr,
+							 &next_box, entry_idx);
+	}
+	return false;
+}
+
+static bool has_nested_union_switch(struct expression *init)
+{
+	struct seen_union_set seen;
+	struct init_union_box root_box = { 0 };
+	struct expression *e;
+	unsigned int entry_idx = 0;
+	bool switched = false;
+
+	seen_union_set_init(&seen);
+	FOR_EACH_PTR(init->expr_list, e) {
+		if (scan_entry_union_switches(&seen, e, &root_box, entry_idx)) {
+			switched = true;
+			break;
+		}
+		entry_idx++;
+	} END_FOR_EACH_PTR(e);
+	seen_union_set_free(&seen);
+	return switched;
+}
+
+static void sort_and_verify_initializer(struct expression *init)
+{
+	int n = ptr_list_size((struct ptr_list *)init->expr_list);
+	unsigned long whole = init->ctype ? init->ctype->bit_size : 0;
+	unsigned long max = 0, max_warn = 0;
+	bool ordered = true, has_overlap = false, warned = false;
+	bool multi_union_member = false;
+	struct expression *a = NULL, *e;
+	struct init_entry *arr;
+	int i = 0;
+
+	if (n <= 1)
 		return;
 
-	FOR_EACH_PTR(*list, b) {
+	multi_union_member = has_nested_union_switch(init);
+
+	FOR_EACH_PTR(init->expr_list, e) {
 		unsigned long off, end;
-		if (!b->ctype || !b->ctype->bit_size)
+
+		if (!e->ctype || e->ctype->bit_size <= 0)
 			continue;
-		off = bit_offset(b);
-		if (a && off < max) {
-			warning(a->pos, "Initializer entry defined twice");
-			info(b->pos, "  also defined here");
-			if (!Woverride_init_all)
-				return;
+		off = bit_offset(e);
+		if (off < max) {
+			ordered = false;
+			break;
 		}
-		end = off + bit_range(b);
+		end = off + bit_range(e);
+		if (end > max)
+			max = end;
+	} END_FOR_EACH_PTR(e);
+	if (ordered) {
+		if (multi_union_member)
+			init->init_unsorted = 1;
+		return;
+	}
+
+	arr = calloc(n, sizeof(*arr));
+	if (!arr)
+		return;
+
+	FOR_EACH_PTR(init->expr_list, e) {
+		unsigned long off = bit_offset(e);
+
+		arr[i].expr = e;
+		arr[i].start = off;
+		arr[i].end = off + bit_range(e);
+		arr[i].idx = i;
+		i++;
+	} END_FOR_EACH_PTR(e);
+
+	qsort(arr, n, sizeof(*arr), compare_init_entries);
+
+	max = 0;
+	for (i = 0; i < n; i++) {
+		unsigned long off, end;
+
+		e = arr[i].expr;
+		if (!e->ctype || e->ctype->bit_size <= 0)
+			continue;
+		off = arr[i].start;
+		end = arr[i].end;
+		if (off < max)
+			has_overlap = true;
+		if (end > max)
+			max = end;
+
+		if (!Woverride_init || (warned && !Woverride_init_all))
+			continue;
+		if (a && off < max_warn) {
+			warning(a->pos, "Initializer entry defined twice");
+			info(e->pos, "  also defined here");
+			warned = true;
+			if (!Woverride_init_all)
+				continue;
+		}
 		if (!a && !Woverride_init_whole_range) {
 			// If first entry is the whole range, do not let
 			// any warning about it (this allow to initialize
@@ -1580,11 +1964,22 @@ static void verify_nonoverlapping(struct expression_list **list, struct expressi
 			if (off == 0 && end == whole)
 				continue;
 		}
-		if (end > max) {
-			max = end;
-			a = b;
+		if (end > max_warn) {
+			max_warn = end;
+			a = e;
 		}
-	} END_FOR_EACH_PTR(b);
+	}
+
+	if (has_overlap || multi_union_member) {
+		init->init_unsorted = 1;
+	} else if (!init->init_unsorted) {
+		i = 0;
+		FOR_EACH_PTR(init->expr_list, e) {
+			REPLACE_CURRENT_PTR(e, arr[i++].expr);
+		} END_FOR_EACH_PTR(e);
+	}
+
+	free(arr);
 }
 
 static const char *normalize_attr_name(const char *name)
@@ -1766,8 +2161,7 @@ static int expand_expression(struct expression *expr)
 		return 0;
 
 	case EXPR_INITIALIZER:
-		sort_expression_list(&expr->expr_list);
-		verify_nonoverlapping(&expr->expr_list, expr);
+		sort_and_verify_initializer(expr);
 		return expand_expression_list(expr->expr_list);
 
 	case EXPR_IDENTIFIER:

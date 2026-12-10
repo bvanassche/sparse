@@ -1903,10 +1903,13 @@ static pseudo_t linearize_initializer(struct entrypoint *ep, struct expression *
 		} END_FOR_EACH_PTR(expr);
 		break;
 	}
-	case EXPR_POS:
+	case EXPR_POS: {
+		unsigned int saved = ad->offset;
 		ad->offset = initializer->init_offset;
 		linearize_initializer(ep, initializer->init_expr, ad);
+		ad->offset = saved;
 		break;
+	}
 	default: {
 		pseudo_t value = linearize_expression(ep, initializer);
 		ad->type = initializer->ctype;
