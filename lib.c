@@ -486,6 +486,7 @@ struct symbol_list * sparse_keep_tokens(char *filename)
 	tu_first_stream = input_stream_nr;
 	if (!++input_stream_tu_gen)
 		input_stream_tu_gen = 1;
+	unfreeze_tu_layouts();
 	reset_tu_stream_hashes();
 
 	new_file_scope();

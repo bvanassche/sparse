@@ -54,6 +54,16 @@ _Static_assert(sizeof(enum e_neg) == 1, "e_neg sz");
 _Static_assert((enum e_pos)-1 > 0, "e_pos unsigned");
 _Static_assert((enum e_neg)-1 < 0, "e_neg signed");
 
+enum late_e : unsigned char;
+struct box {
+	enum late_e x;
+};
+enum late_e : unsigned char {
+	LATE_A = 1,
+} __attribute__((aligned(sizeof(struct box) * 16)));
+_Static_assert(_Alignof(enum late_e) == 16, "late_e al");
+_Static_assert(_Alignof(struct box) == 16, "box al");
+_Static_assert(sizeof(struct box) == 16, "box sz");
 
 struct bad_s {
 	int a[];
@@ -76,7 +86,7 @@ int use_bad(void)
  * check-error-start
 reexam-post-attr-packed.c:40:6: warning: Clang and GCC treat 'packed' and 'aligned' attributes on enum types differently
 reexam-post-attr-packed.c:45:6: warning: Clang and GCC treat 'packed' and 'aligned' attributes on enum types differently
-reexam-post-attr-packed.c:59:13: error: flexible array member 'a' is not last
-reexam-post-attr-packed.c:64:13: error: flexible array member 'a' in a union
+reexam-post-attr-packed.c:69:13: error: flexible array member 'a' is not last
+reexam-post-attr-packed.c:74:13: error: flexible array member 'a' in a union
  * check-error-end
  */

@@ -57,6 +57,7 @@ static struct statement * dup_statement(struct statement *stmt)
 static void clone_symbol_fields(struct symbol *dst, const struct symbol *src)
 {
 	*dst = *src;
+	dst->inline_clone = 1;
 	dst->init_expanded = 0;
 	dst->expanding = 0;
 	dst->init_cost = 0;
@@ -113,8 +114,10 @@ static struct symbol *copy_type(struct symbol *type)
 		arr->ctype.base_type = elem;
 		arr->array_size = size;
 		if (!copy_allow_unreplaced &&
-		    (type->array_size || elem != type->ctype.base_type))
+		    (type->array_size || elem != type->ctype.base_type)) {
 			arr->examined = 0;
+			arr->array_size_vla = 0;
+		}
 		return arr;
 	}
 	case SYM_PTR: {
@@ -246,8 +249,7 @@ static struct expression * copy_expression(struct expression *expr)
 			return expr;
 		}
 		if (expr->cast_expression->type == EXPR_INITIALIZER ||
-		    (expr->cast_type && expr->cast_type->ctype.base_type &&
-		     expr->cast_type->ctype.base_type->type == SYM_UNION)) {
+		    cast_may_be_union(expr->cast_type)) {
 			struct expression *cast = expr->cast_expression;
 			struct symbol *sym = copy_type(expr->cast_type);
 			expr = dup_expression(expr);
@@ -468,7 +470,12 @@ static struct statement *copy_one_statement(struct statement *stmt)
 		FOR_EACH_PTR(stmt->declaration, sym) {
 			struct symbol *newsym = copy_symbol(stmt->pos, sym);
 			if (newsym != sym) {
-				newsym->ctype.base_type = copy_type(newsym->ctype.base_type);
+				struct symbol *old_base = newsym->ctype.base_type;
+				struct symbol *new_base = copy_type(old_base);
+				newsym->ctype.base_type = new_base;
+				if (!copy_allow_unreplaced && new_base != old_base &&
+				    new_base && (new_base->bit_size < 0 || !new_base->examined))
+					newsym->examined = 0;
 				newsym->initializer = copy_expression(sym->initializer);
 				newsym->cleanup = copy_expression(sym->cleanup);
 			}
@@ -560,7 +567,12 @@ static struct statement *copy_one_statement(struct statement *stmt)
 		FOR_EACH_PTR(old_syms, sym) {
 			struct symbol *newsym = copy_symbol(stmt->pos, sym);
 			if (newsym != sym) {
-				newsym->ctype.base_type = copy_type(newsym->ctype.base_type);
+				struct symbol *old_base = newsym->ctype.base_type;
+				struct symbol *new_base = copy_type(old_base);
+				newsym->ctype.base_type = new_base;
+				if (!copy_allow_unreplaced && new_base != old_base &&
+				    new_base && (new_base->bit_size < 0 || !new_base->examined))
+					newsym->examined = 0;
 				newsym->initializer = copy_expression(sym->initializer);
 				newsym->cleanup = copy_expression(sym->cleanup);
 			}
@@ -938,7 +950,12 @@ int inline_function(struct expression *expr, struct symbol *sym)
 	FINISH_PTR_LIST(name);
 
 	FOR_EACH_PTR(arg_decl, name) {
-		name->ctype.base_type = copy_type(name->ctype.base_type);
+		struct symbol *old_base = name->ctype.base_type;
+		struct symbol *new_base = copy_type(old_base);
+		name->ctype.base_type = new_base;
+		if (!copy_allow_unreplaced && new_base != old_base &&
+		    new_base && (new_base->bit_size < 0 || !new_base->examined))
+			name->examined = 0;
 	} END_FOR_EACH_PTR(name);
 
 	copy_statement(fn->inline_stmt, stmt);

@@ -53,6 +53,7 @@ struct ident bad_address_space = { .len = 6, .name = "bad AS", };
 
 static struct symbol *degenerate(struct expression *expr);
 static struct symbol *evaluate_symbol(struct symbol *sym);
+static void freeze_expr_layout(struct expression *expr, struct symbol *ctype);
 
 static void examine_fn_arguments(struct symbol *fn);
 
@@ -371,6 +372,8 @@ static struct symbol *evaluate_symbol_expression(struct expression *expr)
 		return NULL;
 	}
 	base_type = inherit_composite_prototype(sym, base_type);
+	if (base_type->type == SYM_STRUCT || base_type->type == SYM_UNION)
+		freeze_expr_layout(expr, base_type);
 
 	addr = alloc_expression(expr->pos, EXPR_SYMBOL);
 	addr->symbol = sym;
@@ -1000,6 +1003,8 @@ static struct symbol *evaluate_ptr_add(struct expression *expr, struct symbol *i
 	}
 
 	/* Get the size of whatever the pointer points to */
+	if (!is_void_type(base))
+		freeze_expr_layout(expr, base);
 	multiply = is_void_type(base) ? 1 : bits_to_bytes(base->bit_size);
 
 	if (ctype == &null_ctype)
@@ -1383,6 +1388,8 @@ static struct symbol *evaluate_ptr_sub(struct expression *expr)
 		return NULL;
 	}
 
+	if (!is_void_type(lbase))
+		freeze_expr_layout(expr, lbase);
 	expr->ctype = ssize_t_ctype;
 	if (lbase->bit_size > bits_in_char) {
 		struct expression *sub = alloc_expression(expr->pos, EXPR_BINOP);
@@ -2580,6 +2587,8 @@ static struct symbol *evaluate_dereference(struct expression *expr)
 		break;
 	}
 
+	if (target && !is_void_type(target))
+		freeze_expr_layout(expr, target);
 	node->bit_size = target->bit_size;
 	node->array_size = target->array_size;
 
@@ -2612,8 +2621,11 @@ static struct symbol *evaluate_postop(struct expression *expr)
 		multiply = 1;
 	} else if (class == TYPE_PTR) {
 		struct symbol *target = examine_pointer_target(ctype);
-		if (!is_function(target))
+		if (!is_function(target)) {
+			if (target && !is_void_type(target))
+				freeze_expr_layout(expr, target);
 			multiply = bits_to_bytes(target->bit_size);
+		}
 	}
 
 	if (multiply) {
@@ -2850,6 +2862,7 @@ static struct symbol *evaluate_member_dereference(struct expression *expr)
 		expression_error(expr, "expected structure or union");
 		return NULL;
 	}
+	freeze_expr_layout(expr, ctype);
 	offset = 0;
 	member = ctype->defined ? find_identifier(ident, ctype->symbol_list, &offset) : NULL;
 	if (!member) {
@@ -3016,6 +3029,7 @@ static struct symbol *evaluate_sizeof(struct expression *expr)
 			if (!evaluate_sizeof(base))
 				goto error;
 		} else {
+			freeze_expr_layout(expr, base_type);
 			base = alloc_expression(expr->pos, EXPR_VALUE);
 			base->value = bits_to_bytes(base_type->bit_size);
 			base->ctype = size_t_ctype;
@@ -3961,6 +3975,26 @@ String:
 	return 1;
 }
 
+static void freeze_symbol_initializer(struct symbol *ctype)
+{
+	unsigned int tu_gen = input_stream_tu_gen;
+
+	if (tu_gen && !ctype->inline_clone &&
+	    ctype->pos.stream < first_file_stream)
+		tu_gen = 0;
+	freeze_aggregate_layout(ctype, tu_gen);
+}
+
+static void freeze_expr_layout(struct expression *expr, struct symbol *ctype)
+{
+	unsigned int tu_gen = input_stream_tu_gen;
+
+	if (tu_gen && !current_fn && expr &&
+	    expr->pos.stream < first_file_stream)
+		tu_gen = 0;
+	freeze_aggregate_layout(ctype, tu_gen);
+}
+
 static void evaluate_initializer(struct symbol *ctype, struct expression **ep)
 {
 	struct symbol *type;
@@ -3972,6 +4006,10 @@ static void evaluate_initializer(struct symbol *ctype, struct expression **ep)
 	}
 	if (!handle_initializer(ep, 0, class, ctype, 0))
 		expression_error(*ep, "invalid initializer");
+	else if ((class & TYPE_COMPOUND) && *ep &&
+		 (*ep)->type == EXPR_INITIALIZER) {
+		freeze_symbol_initializer(ctype);
+	}
 }
 
 static struct symbol *cast_to_bool(struct expression *expr)
@@ -4840,8 +4878,10 @@ static struct symbol *evaluate_symbol(struct symbol *sym)
 
 	if (!sym)
 		return sym;
-	if (sym->evaluated)
+	if (sym->evaluated) {
+		examine_symbol_type(sym);
 		return sym;
+	}
 	sym->evaluated = 1;
 
 	sym = examine_symbol_type(sym);

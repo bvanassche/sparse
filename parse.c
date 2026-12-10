@@ -1031,6 +1031,7 @@ static struct token *struct_union_enum_specifier(enum type type,
 
 	sym->defined = 1;
 	sym->examined = 0;
+	bump_tag_def_gen();
 	sym->endpos = token->pos;
 
 	return token;

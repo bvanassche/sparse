@@ -205,11 +205,19 @@ struct symbol {
 			int bitint_width;
 			int init_cost;
 			unsigned int explicit_alignment;
+			unsigned int examined_gen;
+			unsigned int frozen_tu_gen;
 			unsigned int bit_offset : 8;
 			unsigned int bogus_linear : 1;
 			unsigned int variadic : 1;
 			unsigned int initialized : 1;
 			unsigned int examined : 1;
+			unsigned int needs_reexam : 1;
+			unsigned int layout_frozen : 1;
+			unsigned int inline_clone : 1;
+			unsigned int examined_once : 1;
+			unsigned int flex_array_warned : 1;
+			unsigned int array_size_vla : 1;
 			unsigned int expanding : 1;
 			unsigned int init_expanded : 2;
 			unsigned int evaluated : 1;
@@ -434,6 +442,23 @@ extern void bind_symbol_with_scope(struct symbol *, struct ident *, enum namespa
 extern struct symbol *strip_array_qualifiers(struct symbol *);
 extern struct symbol *examine_symbol_type(struct symbol *);
 extern struct symbol *typeof_unwrap_target(struct symbol *type);
+extern void bump_tag_def_gen(void);
+extern void unfreeze_tu_layouts(void);
+extern void freeze_aggregate_layout(struct symbol *sym, unsigned int tu_gen);
+
+static inline bool cast_may_be_union(struct symbol *sym)
+{
+	struct symbol *base = sym;
+
+	if (!sym || (sym->type != SYM_NODE && sym->type != SYM_TYPEOF &&
+		     sym->type != SYM_TYPEOF_UNQUAL))
+		return false;
+	while (base && base->type == SYM_NODE)
+		base = base->ctype.base_type;
+	return base && (base->type == SYM_UNION ||
+			base->type == SYM_TYPEOF ||
+			base->type == SYM_TYPEOF_UNQUAL);
+}
 extern struct symbol *examine_pointer_target(struct symbol *);
 extern struct symbol *get_enum_base_type(struct range range, int packed);
 extern const char *show_as(struct ident *as);
@@ -728,8 +753,9 @@ static inline void combine_address_space(struct position pos,
 	if (!as)
 		*tas = sas;
 	else if (as != sas) {
+		if (as != &bad_address_space && sas != &bad_address_space)
+			sparse_error(pos, "multiple address spaces given");
 		*tas = &bad_address_space;
-		sparse_error(pos, "multiple address spaces given");
 	}
 }
 

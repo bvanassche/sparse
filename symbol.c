@@ -93,6 +93,7 @@ struct struct_union_info {
 	int align_size;
 	char has_flex_array;
 	bool packed;
+	bool has_error;
 	struct symbol *flex_array;
 };
 
@@ -101,8 +102,10 @@ struct struct_union_info {
  */
 static void lay_out_union(struct symbol *sym, struct struct_union_info *info)
 {
-	if (sym->bit_size < 0 && is_array_type(sym))
+	if (sym->bit_size < 0 && is_array_type(sym)) {
 		sparse_error(sym->pos, "flexible array member '%s' in a union", show_ident(sym->ident));
+		info->has_error = true;
+	}
 
 	if (sym->bit_size > info->bit_size)
 		info->bit_size = sym->bit_size;
@@ -226,6 +229,97 @@ static void examine_anonymous_member(struct symbol *sym)
 	examine_anonymous_member_rec(sym, NULL);
 }
 
+static unsigned int tag_def_gen = 1;
+static bool tu_layout_frozen;
+
+void bump_tag_def_gen(void)
+{
+	if (!++tag_def_gen)
+		tag_def_gen = 1;
+}
+
+void unfreeze_tu_layouts(void)
+{
+	if (!tu_layout_frozen)
+		return;
+	tu_layout_frozen = false;
+	bump_tag_def_gen();
+}
+
+static bool is_layout_frozen(const struct symbol *sym)
+{
+	if (!sym->layout_frozen)
+		return false;
+	return sym->frozen_tu_gen == 0 ||
+	       sym->frozen_tu_gen == input_stream_tu_gen;
+}
+
+static bool mark_layout_frozen(struct symbol *sym, unsigned int tu_gen)
+{
+	if (sym->layout_frozen &&
+	    (sym->frozen_tu_gen == 0 || sym->frozen_tu_gen == tu_gen))
+		return false;
+	sym->layout_frozen = 1;
+	sym->frozen_tu_gen = tu_gen;
+	if (tu_gen)
+		tu_layout_frozen = true;
+	return true;
+}
+
+/*
+ * Once an aggregate's layout has been committed into an evaluated
+ * initializer's EXPR_POS byte offsets, do not retroactively re-lay out that
+ * aggregate (or its directly embedded sub-aggregates) if a referenced tag
+ * later completes with different attributes. Non-preamble freezes are scoped
+ * to @tu_gen so a TU-local initializer does not prevent tag re-examination in
+ * later translation units; @tu_gen == 0 freezes permanently across TUs.
+ */
+void freeze_aggregate_layout(struct symbol *sym, unsigned int tu_gen)
+{
+	struct symbol *member;
+
+	if (!sym)
+		return;
+	switch (sym->type) {
+	case SYM_NODE:
+		if (sym->needs_reexam)
+			mark_layout_frozen(sym, tu_gen);
+		freeze_aggregate_layout(sym->ctype.base_type, tu_gen);
+		break;
+	case SYM_ARRAY:
+		if (!sym->needs_reexam)
+			return;
+		if (!mark_layout_frozen(sym, tu_gen))
+			return;
+		freeze_aggregate_layout(sym->ctype.base_type, tu_gen);
+		break;
+	case SYM_STRUCT:
+	case SYM_UNION:
+		if (!sym->defined || !sym->needs_reexam)
+			return;
+		if (!mark_layout_frozen(sym, tu_gen))
+			return;
+		FOR_EACH_PTR(sym->symbol_list, member) {
+			freeze_aggregate_layout(member, tu_gen);
+		} END_FOR_EACH_PTR(member);
+		break;
+	default:
+		break;
+	}
+}
+
+static bool needs_reexamination(struct symbol *sym)
+{
+	if (!sym)
+		return false;
+	if (!sym->examined || sym->needs_reexam)
+		return true;
+	if (sym->defined)
+		return false;
+	return sym->type == SYM_STRUCT || sym->type == SYM_UNION ||
+	       sym->type == SYM_ENUM;
+}
+
 static struct symbol * examine_struct_union_type(struct symbol *sym, int advance)
 {
 	struct struct_union_info info = {
@@ -237,6 +331,7 @@ static struct symbol * examine_struct_union_type(struct symbol *sym, int advance
 	unsigned long bit_size, bit_align;
 	void (*fn)(struct symbol *, struct struct_union_info *);
 	struct symbol *member;
+	bool unexamined_member = false;
 
 	if (!sym->defined) {
 		sym->bit_size = -1;
@@ -248,10 +343,15 @@ static struct symbol * examine_struct_union_type(struct symbol *sym, int advance
 		if (member->ctype.base_type == &autotype_ctype) {
 			sparse_error(member->pos, "member '%s' has __auto_type", show_ident(member->ident));
 			member->ctype.base_type = &incomplete_ctype;
+			info.has_error = true;
 		}
-		if (info.flex_array)
+		if (info.flex_array) {
 			sparse_error(info.flex_array->pos, "flexible array member '%s' is not last", show_ident(info.flex_array->ident));
+			info.has_error = true;
+		}
 		examine_symbol_type(member);
+		if (needs_reexamination(member))
+			unexamined_member = true;
 		if (!member->ident)
 			examine_anonymous_member(member);
 
@@ -266,8 +366,11 @@ static struct symbol * examine_struct_union_type(struct symbol *sym, int advance
 
 		if (has_flexible_array(member))
 			info.has_flex_array = 1;
-		if (has_flexible_array(member) && Wflexible_array_nested)
+		if (has_flexible_array(member) && Wflexible_array_nested &&
+		    !member->flex_array_warned) {
 			warning(member->pos, "nested flexible array");
+			member->flex_array_warned = 1;
+		}
 		fn(member, &info);
 	} END_FOR_EACH_PTR(member);
 
@@ -281,9 +384,11 @@ static struct symbol * examine_struct_union_type(struct symbol *sym, int advance
 	if (info.flex_array) {
 		info.has_flex_array = 1;
 	}
-	if (info.has_flex_array && (!is_union_type(sym) || Wflexible_array_union))
-		sym->has_flex_array = 1;
+	sym->has_flex_array =
+		info.has_flex_array && (!is_union_type(sym) || Wflexible_array_union);
 	sym->bit_size = bit_size;
+	if (!info.has_error && unexamined_member)
+		sym->needs_reexam = 1;
 	return sym;
 }
 
@@ -374,8 +479,11 @@ static struct symbol *examine_base_type(struct symbol *sym)
 		return base_type;
 	combine_address_space(sym->pos, &sym->ctype.as, base_type->ctype.as);
 	sym->ctype.modifiers |= base_type->ctype.modifiers & MOD_PTRINHERIT;
-	concat_ptr_list((struct ptr_list *)base_type->ctype.contexts,
-			(struct ptr_list **)&sym->ctype.contexts);
+	if (!sym->examined_once) {
+		concat_ptr_list((struct ptr_list *)base_type->ctype.contexts,
+				(struct ptr_list **)&sym->ctype.contexts);
+		sym->examined_once = 1;
+	}
 	if (base_type->type == SYM_NODE) {
 		base_type = base_type->ctype.base_type;
 		sym->ctype.base_type = base_type;
@@ -389,39 +497,56 @@ static struct symbol * examine_array_type(struct symbol *sym)
 	struct symbol *base_type = examine_base_type(sym);
 	unsigned long bit_size = -1, alignment;
 	struct expression *array_size = sym->array_size;
+	bool valid_size = true;
 	int elem_size;
 
 	if (!base_type)
 		return sym;
 
 	if (array_size) {
-		unsigned long count = get_expression_value_silent(array_size);
-		if (base_type->bit_size >= 0)
-			bit_size = array_element_offset(base_type->bit_size, count);
-		if (valid_type(array_size->ctype) &&
-		    !is_int_type(array_size->ctype) &&
-		    !is_restricted_type(array_size->ctype) &&
-		    !is_fouled_type(array_size->ctype)) {
-			sparse_error(array_size->pos,
-				     "size of array has non-integer type");
-			bit_size = 0;
-		} else if (array_size->type != EXPR_VALUE) {
-			if (Wvla)
-				warning(array_size->pos, "Variable length array is used.");
+		if (sym->array_size_vla) {
 			bit_size = -1;
+		} else {
+			unsigned long count = get_expression_value_silent(array_size);
+			if (base_type->bit_size >= 0)
+				bit_size = array_element_offset(base_type->bit_size, count);
+			if (valid_type(array_size->ctype) &&
+			    !is_int_type(array_size->ctype) &&
+			    !is_restricted_type(array_size->ctype) &&
+			    !is_fouled_type(array_size->ctype)) {
+				sparse_error(array_size->pos,
+					     "size of array has non-integer type");
+				bit_size = 0;
+				valid_size = false;
+			} else if (array_size->type != EXPR_VALUE) {
+				if (Wvla)
+					warning(array_size->pos, "Variable length array is used.");
+				bit_size = -1;
+				if (valid_type(array_size->ctype))
+					sym->array_size_vla = 1;
+				else
+					valid_size = false;
+			}
 		}
 	}
-	if (has_flexible_array(base_type) && Wflexible_array_array)
+	if (has_flexible_array(base_type) && Wflexible_array_array &&
+	    !sym->flex_array_warned) {
 		warning(sym->pos, "array of flexible structures");
+		sym->flex_array_warned = 1;
+	}
 	alignment = base_type->ctype.alignment;
 	if (!sym->ctype.alignment || sym->ctype.alignment < alignment)
 		sym->ctype.alignment = alignment;
 	elem_size = bits_to_bytes(base_type->bit_size);
 	if (elem_size > 0 && sym->ctype.alignment &&
-	    (elem_size % sym->ctype.alignment))
+	    (elem_size % sym->ctype.alignment)) {
 		sparse_error(sym->pos,
 			     "size of array element is not a multiple of its alignment");
+		valid_size = false;
+	}
 	sym->bit_size = bit_size;
+	if (valid_size && needs_reexamination(base_type))
+		sym->needs_reexam = 1;
 	return sym;
 }
 
@@ -429,6 +554,7 @@ static struct symbol *examine_bitfield_type(struct symbol *sym)
 {
 	struct symbol *base_type = examine_base_type(sym);
 	unsigned long alignment, modifiers;
+	bool valid = true;
 
 	if (!base_type)
 		return sym;
@@ -436,10 +562,11 @@ static struct symbol *examine_bitfield_type(struct symbol *sym)
 		sparse_error(sym->pos, "bitfield '%s' is wider (%d) than its type (%s)",
 			show_ident(sym->ident), sym->bit_size, show_typename(base_type));
 		sym->bit_size = -1;
+		valid = false;
 	}
 
 	alignment = base_type->ctype.alignment;
-	if (!sym->ctype.alignment)
+	if (!sym->ctype.alignment || sym->ctype.alignment < alignment)
 		sym->ctype.alignment = alignment;
 	modifiers = base_type->ctype.modifiers;
 
@@ -448,6 +575,8 @@ static struct symbol *examine_bitfield_type(struct symbol *sym)
 	    !is_bitint_type(base_type) && funsigned_bitfields)
 		modifiers = (modifiers & ~MOD_SIGNED) | MOD_UNSIGNED;
 	sym->ctype.modifiers |= modifiers & MOD_SIGNEDNESS;
+	if (valid && needs_reexamination(base_type))
+		sym->needs_reexam = 1;
 	return sym;
 }
 
@@ -664,6 +793,7 @@ static struct symbol * examine_node_type(struct symbol *sym)
 	struct symbol *base_type;
 	int bit_size;
 	unsigned long alignment;
+	bool valid_init = true;
 
 	if (typeof_prev)
 		examine_symbol_type(typeof_prev);
@@ -712,18 +842,24 @@ static struct symbol * examine_node_type(struct symbol *sym)
 
 			if (standard >= STANDARD_C23 &&
 			    initializer->type == EXPR_INITIALIZER &&
-			    ptr_list_empty((struct ptr_list *)initializer->expr_list))
+			    ptr_list_empty((struct ptr_list *)initializer->expr_list)) {
 				sparse_error(sym->pos,
 					     "empty initializer for incomplete array");
+				valid_init = false;
+			}
 
 			if (node_type && node_type->bit_size >= 0)
 				bit_size = implicit_array_size(sym, count);
+			else
+				valid_init = false;
 		}
 	}
 	
 	sym->bit_size = bit_size;
 	sym->bitint_width = base_type->bitint_width;
 	sym->rank = base_type->rank;
+	if (valid_init && needs_reexamination(base_type))
+		sym->needs_reexam = 1;
 	return sym;
 }
 
@@ -955,9 +1091,14 @@ struct symbol *examine_symbol_type(struct symbol * sym)
 		return sym;
 
 	/* Already done? */
-	if (sym->examined)
+	if (sym->examined &&
+	    (!sym->needs_reexam || sym->examined_gen == tag_def_gen ||
+	     is_layout_frozen(sym)))
 		return sym;
 	sym->examined = 1;
+	sym->needs_reexam = 0;
+	sym->layout_frozen = 0;
+	sym->examined_gen = tag_def_gen;
 
 	switch (sym->type) {
 	case SYM_FN: {
@@ -1022,6 +1163,8 @@ struct symbol *examine_symbol_type(struct symbol * sym)
 				sym->ctype.modifiers &= ~MOD_SIGNEDNESS;
 				sym->ctype.modifiers |= MOD_SIGNED;
 			}
+			if (needs_reexamination(base))
+				sym->needs_reexam = 1;
 		}
 		return sym;
 	}
