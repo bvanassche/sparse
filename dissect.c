@@ -133,9 +133,16 @@ static struct symbol *report_member(usage_t mode, struct position *pos,
 
 static void flush_pending_su(struct symbol *su);
 
-static void report_implicit(usage_t mode, struct position *pos, struct symbol *type)
+static void report_implicit_rec(usage_t mode, struct position *pos,
+				struct symbol *type,
+				const struct sym_visit_frame *active)
 {
-	if (type->type != SYM_STRUCT && type->type != SYM_UNION)
+	struct sym_visit_frame frame;
+
+	if (!type || (type->type != SYM_STRUCT && type->type != SYM_UNION))
+		return;
+
+	if (sym_visit_active(active, type))
 		return;
 
 	flush_pending_su(type);
@@ -143,8 +150,16 @@ static void report_implicit(usage_t mode, struct position *pos, struct symbol *t
 	if (type->ident != NULL)
 		reporter->r_member(mode, pos, type, NULL);
 
+	frame.sym = type;
+	frame.prev = active;
+
 	DO_LIST(type->symbol_list, mem,
-		report_implicit(mode, pos, base_type(mem)));
+		report_implicit_rec(mode, pos, base_type(mem), &frame));
+}
+
+static void report_implicit(usage_t mode, struct position *pos, struct symbol *type)
+{
+	report_implicit_rec(mode, pos, type, NULL);
 }
 
 static inline struct symbol *expr_symbol(struct expression *expr)
