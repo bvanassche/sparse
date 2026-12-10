@@ -4916,13 +4916,12 @@ static void queue_deferred_typeof_checks(struct symbol *sym)
 }
 
 static void check_declarator_type(struct symbol *decl, struct decl_state *ctx,
-				  struct ident *ident, bool is_typedef,
-				  bool first_decl)
+				  struct ident *ident, bool is_typedef)
 {
 	struct symbol *base_type = decl->ctype.base_type;
 
 	if (is_typedef) {
-		if (first_decl && base_type && !base_type->ident) {
+		if (base_type && !base_type->ident) {
 			switch (base_type->type) {
 			case SYM_STRUCT:
 			case SYM_UNION:
@@ -4942,32 +4941,27 @@ static void check_declarator_type(struct symbol *decl, struct decl_state *ctx,
 		sparse_error(decl->pos, "cleanup attribute may only be applied to local variables");
 		decl->cleanup = NULL;
 	}
-	if (first_decl) {
-		if (ctx->is_constexpr) {
-			sparse_error(
-				decl->pos,
-				"function '%s' cannot be declared constexpr",
-				show_ident(decl->ident));
-		}
-		if (base_type->ctype.base_type == &autotype_ctype) {
-			sparse_error(decl->pos, "'%s()' has %s return type",
-				     show_ident(decl->ident),
-				     ctx->has_auto ? "auto" : "__auto_type");
-			base_type->ctype.base_type = &int_ctype;
-		}
-		if (base_type->ctype.base_type == &incomplete_ctype) {
-			warning(decl->pos, "'%s()' has implicit return type",
-				show_ident(decl->ident));
-			base_type->ctype.base_type = &int_ctype;
-		}
+	if (ctx->is_constexpr)
+		sparse_error(decl->pos,
+			     "function '%s' cannot be declared constexpr",
+			     show_ident(decl->ident));
+	if (base_type->ctype.base_type == &autotype_ctype) {
+		sparse_error(decl->pos, "'%s()' has %s return type",
+			     show_ident(decl->ident),
+			     ctx->has_auto ? "auto" : "__auto_type");
+		base_type->ctype.base_type = &int_ctype;
+	}
+	if (base_type->ctype.base_type == &incomplete_ctype) {
+		warning(decl->pos, "'%s()' has implicit return type",
+			show_ident(decl->ident));
+		base_type->ctype.base_type = &int_ctype;
 	}
 	/* apply attributes placed after the declarator */
 	decl->ctype.modifiers |= ctx->f_modifiers;
 }
 
 static void check_nondef_declarator(struct symbol *decl, struct decl_state *ctx,
-				    struct token *token, bool is_typedef,
-				    bool first_decl)
+				    struct token *token, bool is_typedef)
 {
 	struct symbol *base_type = decl->ctype.base_type;
 
@@ -4984,11 +4978,11 @@ static void check_nondef_declarator(struct symbol *decl, struct decl_state *ctx,
 		if (!(decl->ctype.modifiers & (MOD_STATIC | MOD_AUTO)) &&
 		    !match_op(token, '='))
 			decl->ctype.modifiers |= MOD_EXTERN;
-	} else if (first_decl && !is_typedef && base_type == &void_ctype &&
+	} else if (!is_typedef && base_type == &void_ctype &&
 		   !(decl->ctype.modifiers & MOD_EXTERN)) {
 		sparse_error(token->pos, "void declaration");
 	}
-	if (first_decl && base_type == &incomplete_ctype) {
+	if (base_type == &incomplete_ctype) {
 		warning(decl->pos, "'%s' has implicit type", show_ident(decl->ident));
 		decl->ctype.base_type = &int_ctype;
 	}
@@ -5125,7 +5119,7 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 	if (!delay_bind)
 		bind_symbol(decl, ident, is_typedef ? NS_TYPEDEF: NS_SYMBOL);
 
-	check_declarator_type(decl, &ctx, ident, is_typedef, true);
+	check_declarator_type(decl, &ctx, ident, is_typedef);
 	if (!is_typedef && base_type && base_type->type == SYM_FN) {
 		/* K&R argument declaration? */
 		if (lookup_type(token) || match_op(token, '{')) {
@@ -5162,7 +5156,7 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 			return parse_function_body(token, decl, list);
 		}
 	}
-	check_nondef_declarator(decl, &ctx, token, is_typedef, true);
+	check_nondef_declarator(decl, &ctx, token, is_typedef);
 
 	for (;;) {
 		if (!is_typedef && parse_uneval_depth && !toplevel(block_scope))
@@ -5427,8 +5421,8 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 
 		bind_symbol(decl, ident, is_typedef ? NS_TYPEDEF: NS_SYMBOL);
 
-		check_declarator_type(decl, &ctx, ident, is_typedef, false);
-		check_nondef_declarator(decl, &ctx, token, is_typedef, false);
+		check_declarator_type(decl, &ctx, ident, is_typedef);
+		check_nondef_declarator(decl, &ctx, token, is_typedef);
 	}
 	free_ptr_list(&saved_type_accessed);
 	return expect(token, ';', "at end of declaration");
