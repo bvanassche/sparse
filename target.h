@@ -51,6 +51,8 @@ extern int bits_in_longlong;
 extern int bits_in_longlonglong;
 
 extern int max_int_alignment;
+extern int bitint64_alignment;
+extern int bitint128_alignment;
 
 /*
  * Floating point data types
@@ -90,6 +92,8 @@ struct target {
 
 	unsigned int	bits_in_longdouble;
 	unsigned int	max_fp_alignment;
+	unsigned int	bitint64_alignment;
+	unsigned int	bitint128_alignment;
 
 	const struct target *target_32bit;
 	const struct target *target_x32bit;

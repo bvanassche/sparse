@@ -210,5 +210,5 @@ static unsigned _BitInt(65) get_bitint65(void)
 
 /*
  * check-name: C23 _BitInt(N)
- * check-command: sparse -std=c23 $file
+ * check-command: sparse --arch=x86_64 -std=c23 $file
  */

@@ -65,6 +65,8 @@ const struct target target_i386 = {
 	.wchar = &long_ctype,
 	.bits_in_longdouble = 96,
 	.max_fp_alignment = 4,
+	.bitint64_alignment = 4,
+	.bitint128_alignment = 4,
 
 	.target_64bit = &target_x86_64,
 

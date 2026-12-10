@@ -53,6 +53,8 @@ int bits_in_longlong = 64;
 int bits_in_longlonglong = 128;
 
 int max_int_alignment = 8;
+int bitint64_alignment = 8;
+int bitint128_alignment = 8;
 
 /*
  * Floating point data types
@@ -264,6 +266,10 @@ void target_init(void)
 		bits_in_longdouble = target->bits_in_longdouble;
 	if (target->max_fp_alignment)
 		max_fp_alignment = target->max_fp_alignment;
+	if (target->bitint64_alignment)
+		bitint64_alignment = target->bitint64_alignment;
+	if (target->bitint128_alignment)
+		bitint128_alignment = target->bitint128_alignment;
 
 	if (target->init)
 		target->init(target);

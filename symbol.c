@@ -2547,11 +2547,11 @@ struct symbol *get_bitint_type(int width, int is_signed)
 		sym->rank = 0;
 	} else if (width <= 64) {
 		sym->bit_size = 64;
-		sym->ctype.alignment = 8;
+		sym->ctype.alignment = bitint64_alignment;
 		sym->rank = 2;
 	} else {
 		sym->bit_size = 128;
-		sym->ctype.alignment = 8;
+		sym->ctype.alignment = bitint128_alignment;
 		sym->rank = 3;
 	}
 
