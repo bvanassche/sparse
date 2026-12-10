@@ -3387,31 +3387,148 @@ static struct storage *emit_select_expr(struct expression *expr)
 	struct storage *cond = x86_expression(expr->conditional);
 	struct storage *stot = expr->cond_true ? x86_expression(expr->cond_true) : cond;
 	struct storage *stof = x86_expression(expr->cond_false);
+	struct symbol *cond_ctype;
+	struct regclass *res_class;
 	struct storage *reg_cond, *reg_true, *reg_false;
 	struct storage *new;
 
 	if (!cond || !stot || !stof)
 		return NULL;
 
-	new = stack_alloc(4);
+	new = stack_alloc(expr->ctype ? store_alloc_bytes(expr->ctype->bit_size) : 4);
+	new->ctype = expr->ctype;
+	if (expr->ctype && expr->ctype->bit_size <= 0)
+		return new;
+	res_class = (expr->ctype && expr->ctype->bit_size > 0 &&
+		     expr->ctype->bit_size <= 8) ?
+		    &regclass_32_8 : &regclass_32;
 
 	emit_comment("begin SELECT");
-	reg_cond = get_reg_value(cond, get_regclass(expr->conditional));
-	reg_true = get_reg_value(stot, get_regclass(expr));
-	reg_false = get_reg_value(stof, get_regclass(expr));
+	cond_ctype = (expr->conditional && expr->conditional->ctype &&
+		      expr->conditional->ctype->bit_size > 0 &&
+		      expr->conditional->ctype->bit_size <= 32) ?
+		     expr->conditional->ctype :
+		     (cond->ctype && cond->ctype->bit_size > 0 &&
+		      cond->ctype->bit_size <= 32 ? cond->ctype : NULL);
+	{
+		int cond_bits = (expr->conditional && expr->conditional->ctype &&
+				 expr->conditional->ctype->bit_size > 0) ?
+				expr->conditional->ctype->bit_size :
+				(cond->ctype ? cond->ctype->bit_size : 0);
 
-	/*
-	 * Do the actual select: check the conditional for zero,
-	 * move false over true if zero
-	 */ 
-	insn("test", reg_cond, reg_cond, NULL);
-	insn("cmovz", reg_false, reg_true, NULL);
+		if (cond_bits > 32) {
+			unsigned int nbytes = store_alloc_bytes(cond_bits);
+			unsigned int words = (nbytes + 3) / 4;
+			unsigned int w;
 
-	/* Store it back */
-	emit_move(reg_true, new, expr->ctype, NULL);
-	put_reg(reg_cond);
-	put_reg(reg_true);
-	put_reg(reg_false);
+			reg_cond = get_reg(&regclass_32);
+			emit_move(select_word_32(cond, 0), reg_cond,
+				  &int_ctype, "reload register");
+			for (w = 1; w < words; w++)
+				insn("orl", select_word_32(cond, w),
+				     reg_cond, NULL);
+			clear_reg_cache(reg_cond->reg);
+		} else if (cond_ctype && cond_ctype->bit_size <= 16) {
+			reg_cond = get_reg(&regclass_32);
+			emit_move(cond, reg_cond, cond_ctype, "reload register");
+		} else {
+			reg_cond = get_reg_value(cond, &regclass_32);
+		}
+	}
+	if (expr->ctype && (expr->ctype->bit_size > 32 ||
+			    (is_agg_ctype(expr->ctype) &&
+			     expr->ctype->bit_size != 8 &&
+			     expr->ctype->bit_size != 16 &&
+			     expr->ctype->bit_size != 32))) {
+		unsigned int nbytes = bits_to_bytes(expr->ctype->bit_size);
+		unsigned int off = 0;
+
+		while (off < nbytes) {
+			unsigned int rem = nbytes - off;
+			struct storage *th, *fh, *dst, *store_reg;
+			struct symbol *chunk_ctype;
+			struct regclass *chunk_class;
+			unsigned int step;
+
+			if (rem >= 4) {
+				unsigned int w = off / 4;
+
+				step = 4;
+				th = select_word_32(stot, w);
+				fh = select_word_32(stof, w);
+				chunk_ctype = &int_ctype;
+				chunk_class = &regclass_32;
+			} else if (rem >= 2) {
+				step = 2;
+				th = (is_mem_storage(stot) &&
+				      (stot->type != STOR_PSEUDO ||
+				       (unsigned int)stot->size >= off + 2)) ?
+				     offset_storage(stot, (int)off) : new_val(0);
+				fh = (is_mem_storage(stof) &&
+				      (stof->type != STOR_PSEUDO ||
+				       (unsigned int)stof->size >= off + 2)) ?
+				     offset_storage(stof, (int)off) : new_val(0);
+				chunk_ctype = &ushort_ctype;
+				chunk_class = &regclass_32;
+			} else {
+				step = 1;
+				th = (is_mem_storage(stot) &&
+				      (stot->type != STOR_PSEUDO ||
+				       (unsigned int)stot->size >= off + 1)) ?
+				     offset_storage(stot, (int)off) : new_val(0);
+				fh = (is_mem_storage(stof) &&
+				      (stof->type != STOR_PSEUDO ||
+				       (unsigned int)stof->size >= off + 1)) ?
+				     offset_storage(stof, (int)off) : new_val(0);
+				chunk_ctype = &uchar_ctype;
+				chunk_class = &regclass_32_8;
+			}
+
+			reg_true = get_reg(chunk_class);
+			emit_move(th, reg_true, chunk_ctype, NULL);
+			reg_false = get_reg(&regclass_32);
+			emit_move(fh, reg_false, chunk_ctype, NULL);
+			insn("test", reg_cond, reg_cond, NULL);
+			insn("cmovz", reg_false, reg_true, NULL);
+			clear_reg_cache(reg_true->reg);
+			dst = offset_storage(new, (int)off);
+			if (step == 4)
+				store_reg = reg_true;
+			else if (step == 2)
+				store_reg = word_reg(reg_true);
+			else
+				store_reg = byte_reg(reg_true);
+			emit_move(store_reg, dst, chunk_ctype, NULL);
+			clear_reg_cache(store_reg->reg);
+			put_reg(reg_true);
+			put_reg(reg_false);
+			off += step;
+		}
+		put_reg(reg_cond);
+	} else {
+		reg_true = get_reg_value_typed(stot, res_class,
+					       expr->cond_true ?
+					       expr->cond_true->ctype :
+					       (expr->conditional ?
+						expr->conditional->ctype : NULL));
+		reg_false = get_reg_value_typed(stof, &regclass_32,
+						expr->cond_false ?
+						expr->cond_false->ctype : NULL);
+
+		/*
+		 * Do the actual select: check the conditional for zero,
+		 * move false over true if zero
+		 */
+		insn("test", reg_cond, reg_cond, NULL);
+		insn("cmovz", reg_false, reg_true, NULL);
+		clear_reg_cache(reg_true->reg);
+
+		/* Store it back */
+		emit_move(reg_true, new, expr->ctype, NULL);
+		put_reg(reg_cond);
+		put_reg(reg_true);
+		put_reg(reg_false);
+	}
 	emit_comment("end SELECT");
 	return new;
 }
