@@ -2,7 +2,7 @@
 
 static inline const char *show_mode(unsigned mode)
 {
-	static char str[3];
+	static char str[4];
 
 	if (mode == -1)
 		return "def";
