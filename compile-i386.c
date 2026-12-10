@@ -127,6 +127,7 @@ struct storage {
 		/* STOR_ARG */
 		struct {
 			int idx;
+			int arg_ofs;
 		};
 		/* STOR_SYM */
 		struct {
@@ -481,8 +482,7 @@ static inline unsigned int arg_offset(struct storage *s)
 	if (s->type != STOR_ARG)
 		return 123456;	/* intentionally bogus value */
 
-	/* FIXME: this is wrong wrong wrong */
-	return current_func->stack_size + ((1 + s->idx) * 4);
+	return current_func->stack_size + 4 + s->arg_ofs;
 }
 
 static const char *pretty_offset(int ofs)
@@ -1621,15 +1621,29 @@ static void emit_func_pre(struct symbol *sym)
 	f->ret_target = new_label();
 
 	i = 0;
-	FOR_EACH_PTR(base_type->arguments, arg) {
-		f->argv[i] = arg;
-		arg->aux = &privbase[i];
-		storage_base[i].type = STOR_ARG;
-		storage_base[i].idx = i;
-		storage_base[i].ctype = arg;
-		privbase[i].addr = &storage_base[i];
-		i++;
-	} END_FOR_EACH_PTR(arg);
+	{
+		unsigned int arg_ofs = 0;
+
+		FOR_EACH_PTR(base_type->arguments, arg) {
+			unsigned int abytes;
+
+			if (arg->bit_size == 0)
+				abytes = 0;
+			else if (arg->bit_size > 0)
+				abytes = (bits_to_bytes(arg->bit_size) + 3) & ~3U;
+			else
+				abytes = 4;
+			f->argv[i] = arg;
+			arg->aux = &privbase[i];
+			storage_base[i].type = STOR_ARG;
+			storage_base[i].idx = i;
+			storage_base[i].arg_ofs = arg_ofs;
+			storage_base[i].ctype = arg;
+			privbase[i].addr = &storage_base[i];
+			arg_ofs += abytes;
+			i++;
+		} END_FOR_EACH_PTR(arg);
+	}
 
 	assert(current_func == NULL);
 	current_func = f;
@@ -3054,6 +3068,19 @@ static struct storage *emit_postop(struct expression *expr)
 	return emit_inc_dec(expr, 1);
 }
 
+static void invalidate_reg_cache(void)
+{
+	int i;
+
+	for (i = 0; i < (int)ARRAY_SIZE(reg_info_table); i++) {
+		if (reg_info_table[i].contains) {
+			if (reg_info_table[i].contains->reg == &reg_info_table[i])
+				reg_info_table[i].contains->reg = NULL;
+			reg_info_table[i].contains = NULL;
+		}
+	}
+}
+
 static struct storage *emit_return_stmt(struct statement *stmt)
 {
 	struct function *f = current_func;
@@ -4348,12 +4375,65 @@ static struct storage *x86_statement(struct statement *stmt)
 	return NULL;
 }
 
+static bool is_agg_ctype(struct symbol *ctype)
+{
+	struct symbol *base = ctype;
+
+	while (base && base->type == SYM_NODE)
+		base = base->ctype.base_type;
+	return base && (base->type == SYM_STRUCT || base->type == SYM_UNION);
+}
+
+static struct storage *call_adjust_esp(struct storage *s, int pushed)
+{
+	if (!pushed || !s)
+		return s;
+	if (s->type == STOR_PSEUDO || s->type == STOR_ARG)
+		return offset_storage(s, pushed);
+	return s;
+}
+
+static void emit_push_partial_word(struct storage *s, unsigned int base_off,
+				   unsigned int rem, int pushed,
+				   const char *comment)
+{
+	struct storage *src;
+
+	if (!is_mem_storage(s)) {
+		insn("pushl", new_val(0), NULL, comment);
+		return;
+	}
+	clear_reg_cache(REG_EAX->reg);
+	if (rem == 1) {
+		src = call_adjust_esp(offset_storage(s, (int)base_off), pushed);
+		emit_move(src, REG_EAX, &uchar_ctype, comment);
+		insn("pushl", REG_EAX, NULL, NULL);
+	} else if (rem == 2) {
+		src = call_adjust_esp(offset_storage(s, (int)base_off), pushed);
+		emit_move(src, REG_EAX, &ushort_ctype, comment);
+		insn("pushl", REG_EAX, NULL, NULL);
+	} else {
+		clear_reg_cache(REG_EDX->reg);
+		src = call_adjust_esp(offset_storage(s, (int)(base_off + 2)), pushed);
+		emit_move(src, REG_EAX, &uchar_ctype, comment);
+		insn("shll", new_val(16), REG_EAX, NULL);
+		src = call_adjust_esp(offset_storage(s, (int)base_off), pushed);
+		emit_move(src, REG_EDX, &ushort_ctype, NULL);
+		insn("orl", REG_EDX, REG_EAX, NULL);
+		clear_reg_cache(REG_EAX->reg);
+		insn("pushl", REG_EAX, NULL, NULL);
+	}
+}
+
 static struct storage *x86_call_expression(struct expression *expr)
 {
 	struct function *f = current_func;
 	struct symbol *direct;
 	struct expression *arg, *fn;
-	struct storage *retval, *fncall;
+	struct storage *retval, *fncall = NULL;
+	struct expression **arg_exprs = NULL;
+	struct storage **arg_stors = NULL;
+	int nargs = 0, i;
 	int framesize;
 	char s[64];
 
@@ -4362,28 +4442,22 @@ static struct storage *x86_call_expression(struct expression *expr)
 		return NULL;
 	}
 
-	framesize = 0;
-	FOR_EACH_PTR_REVERSE(expr->args, arg) {
-		struct storage *new = x86_expression(arg);
-		int size = arg->ctype ? arg->ctype->bit_size : 32;
+	FOR_EACH_PTR(expr->args, arg) {
+		nargs++;
+	} END_FOR_EACH_PTR(arg);
 
-		if (!new)
-			new = new_val(0);
+	if (nargs > 0) {
+		arg_exprs = calloc((size_t)nargs, sizeof(*arg_exprs));
+		arg_stors = calloc((size_t)nargs, sizeof(*arg_stors));
+		i = 0;
+		FOR_EACH_PTR(expr->args, arg) {
+			struct storage *st = x86_expression(arg);
 
-		/*
-		 * FIXME: i386 SysV ABI dictates that values
-		 * smaller than 32 bits should be placed onto
-		 * the stack as 32-bit objects.  We should not
-		 * blindly do a 32-bit push on objects smaller
-		 * than 32 bits.
-		 */
-		if (size < 32)
-			size = 32;
-		insn("pushl", new, NULL,
-		     !framesize ? "begin function call" : NULL);
-
-		framesize += bits_to_bytes(size);
-	} END_FOR_EACH_PTR_REVERSE(arg);
+			arg_exprs[i] = arg;
+			arg_stors[i] = st ? st : new_val(0);
+			i++;
+		} END_FOR_EACH_PTR(arg);
+	}
 
 	fn = expr->fn;
 
@@ -4397,13 +4471,96 @@ static struct storage *x86_call_expression(struct expression *expr)
 				direct = sym;
 		}
 	}
+	if (!direct)
+		fncall = x86_expression(fn);
+
+	invalidate_reg_cache();
+	framesize = 0;
+	for (i = nargs - 1; i >= 0; i--) {
+		struct storage *st = arg_stors[i];
+		struct symbol *actype = arg_exprs[i]->ctype;
+		int bit_size = actype ? actype->bit_size : 32;
+		const char *comment = !framesize ? "begin function call" : NULL;
+
+		if (bit_size == 0)
+			continue;
+		if (bit_size < 0)
+			bit_size = 32;
+
+		if (bit_size < 32) {
+			if (is_agg_ctype(actype)) {
+				emit_push_partial_word(st, 0,
+						       bits_to_bytes(bit_size),
+						       framesize, comment);
+			} else {
+				struct storage *src = call_adjust_esp(st, framesize);
+
+				clear_reg_cache(REG_EAX->reg);
+				emit_move(src, REG_EAX, actype, comment);
+				insn("pushl", REG_EAX, NULL, NULL);
+			}
+			framesize += 4;
+		} else if (bit_size == 32) {
+			struct storage *src;
+
+			if (st->type == STOR_VALUE) {
+				int w = actype ? effective_int_width(actype) : 32;
+				int v = (w > 0 && w < 32) ?
+					(int)bits_extend(st->value, w,
+							 is_signed_type(actype)) :
+					(int)st->value;
+				src = new_val(v);
+			} else {
+				src = call_adjust_esp(st, framesize);
+			}
+			insn("pushl", src, NULL, comment);
+			framesize += 4;
+		} else {
+			unsigned int nbytes = bits_to_bytes(bit_size);
+			unsigned int nwords = (nbytes + 3) / 4;
+			int w;
+
+			for (w = (int)nwords - 1; w >= 0; w--) {
+				unsigned int off = (unsigned int)w * 4;
+				const char *wc = !framesize ? "begin function call" : NULL;
+
+				if (off + 4 > nbytes) {
+					emit_push_partial_word(st, off,
+							       nbytes - off,
+							       framesize, wc);
+				} else if (st->type == STOR_VALUE) {
+					insn("pushl", select_word_32(st, (unsigned int)w),
+					     NULL, wc);
+				} else if (is_mem_storage(st)) {
+					struct storage *src;
+
+					if (st->type == STOR_PSEUDO &&
+					    (unsigned int)st->size < off + 4)
+						src = new_val(0);
+					else
+						src = call_adjust_esp(
+							offset_storage(st, (int)off),
+							framesize);
+					insn("pushl", src, NULL, wc);
+				} else {
+					insn("pushl", select_word_32(st, (unsigned int)w),
+					     NULL, wc);
+				}
+				framesize += 4;
+			}
+		}
+	}
+	free(arg_exprs);
+	free(arg_stors);
+
 	if (direct) {
 		struct storage *direct_stor = new_storage(STOR_SYM);
 		direct_stor->sym = direct;
 		insn("call", direct_stor, NULL, NULL);
 	} else {
-		fncall = x86_expression(fn);
-		emit_move(fncall, REG_EAX, fn->ctype, NULL);
+		clear_reg_cache(REG_EAX->reg);
+		emit_move(call_adjust_esp(fncall, framesize), REG_EAX,
+			  fn->ctype, NULL);
 
 		strcpy(s, "\tcall\t*%eax\n");
 		push_text_atom(f, s);
