@@ -2380,15 +2380,32 @@ static unsigned long bit_range(const struct expression *expr)
 		}
 		expr = expr->init_expr;
 	}
+	/* A zero-sized leaf (e.g. an empty struct) does not occupy any bits. */
+	if (!size)
+		return 0;
 	range += size;
 	return range;
 }
+
+struct init_bit_dim {
+	unsigned int nr;
+	unsigned long long stride;
+};
+
+struct init_bit_box {
+	unsigned long long base;
+	unsigned long long len;
+	unsigned int ndims;
+	struct init_bit_dim dims[8];
+};
 
 struct init_entry {
 	struct expression *expr;
 	unsigned long start;
 	unsigned long end;
 	unsigned int idx;
+	bool strided;
+	struct init_bit_box box;
 };
 
 static int compare_init_entries(const void *_a, const void *_b)
@@ -2726,16 +2743,211 @@ static void init_entry_bounds(const struct expression *e,
 	*end = *start + bit_range(e);
 }
 
+static bool build_init_bit_box(const struct expression *e,
+			       unsigned long start, unsigned long end,
+			       struct init_bit_box *box)
+{
+	struct init_bit_dim raw[ARRAY_SIZE(box->dims)];
+	unsigned int nraw = 0;
+	unsigned long long leaf = 0;
+	const struct expression *cur = e;
+
+	box->base = start;
+	box->len = end > start ? end - start : 0;
+	box->ndims = 0;
+
+	if (e->type != EXPR_POS)
+		return false;
+
+	while (cur->type == EXPR_POS) {
+		unsigned long nr = cur->init_nr;
+		unsigned long size = cur->ctype && cur->ctype->bit_size > 0 ?
+				     cur->ctype->bit_size : 0;
+
+		leaf = size;
+		if (nr > 1 && size > 0) {
+			unsigned long long stride = array_element_offset(size, 1);
+
+			if (nraw >= ARRAY_SIZE(box->dims) || stride == 0)
+				return false;
+			leaf = stride;
+			raw[nraw].nr = nr;
+			raw[nraw].stride = stride;
+			nraw++;
+		}
+		cur = cur->init_expr;
+	}
+	if (!nraw || !leaf)
+		return false;
+
+	while (nraw > 0 && leaf == raw[nraw - 1].stride) {
+		unsigned long long nr = raw[nraw - 1].nr;
+
+		if (leaf > ~0ULL / nr)
+			return false;
+		leaf *= nr;
+		nraw--;
+	}
+	if (!nraw)
+		return false;
+
+	box->len = leaf;
+	box->ndims = nraw;
+	memcpy(box->dims, raw, nraw * sizeof(raw[0]));
+	return true;
+}
+
+static bool init_bit_box_total(const struct init_bit_box *b,
+			       unsigned long long *total_out,
+			       bool *hierarchical)
+{
+	unsigned long long span = 0;
+	int i;
+
+	*hierarchical = true;
+	if (!b->len || b->ndims > ARRAY_SIZE(b->dims)) {
+		*hierarchical = false;
+		return false;
+	}
+	for (i = (int)b->ndims - 1; i >= 0; i--) {
+		unsigned int nr = b->dims[i].nr;
+		unsigned long long stride = b->dims[i].stride;
+		unsigned long long step;
+
+		if (nr < 2 || stride == 0) {
+			*hierarchical = false;
+			return false;
+		}
+		if (i + 1 < (int)b->ndims && stride <= b->dims[i + 1].stride)
+			*hierarchical = false;
+		if (b->len > ~0ULL - span || span + b->len > stride)
+			*hierarchical = false;
+		step = (unsigned long long)(nr - 1) * stride;
+		if (step / stride != nr - 1 || step > ~0ULL - span) {
+			*hierarchical = false;
+			return false;
+		}
+		span += step;
+	}
+	if (b->len > ~0ULL - span) {
+		*hierarchical = false;
+		return false;
+	}
+	span += b->len;
+	if (b->base > ~0ULL - span) {
+		*hierarchical = false;
+		return false;
+	}
+	*total_out = span;
+	return true;
+}
+
+static bool init_bit_boxes_intersect(const struct init_bit_box *a,
+				     const struct init_bit_box *b)
+{
+	unsigned long long a_total, b_total, sA, sB, S, r;
+	bool a_hier, b_hier, has0, has1;
+	unsigned int nA, nB;
+	struct init_bit_box a_sub, b_sub;
+
+	if (!a->len || !b->len)
+		return false;
+	if (!init_bit_box_total(a, &a_total, &a_hier) ||
+	    !init_bit_box_total(b, &b_total, &b_hier))
+		return true;
+	if (a->base + a_total <= b->base || b->base + b_total <= a->base)
+		return false;
+	if (a->ndims == 0 && b->ndims == 0)
+		return true;
+	if (!a_hier || !b_hier)
+		return true;
+
+	sA = a->ndims > 0 ? a->dims[0].stride : 0;
+	sB = b->ndims > 0 ? b->dims[0].stride : 0;
+	S = sA >= sB ? sA : sB;
+
+	if (sA == S) {
+		unsigned int d;
+
+		nA = a->dims[0].nr;
+		a_sub.ndims = a->ndims - 1;
+		for (d = 0; d < a_sub.ndims; d++)
+			a_sub.dims[d] = a->dims[d + 1];
+	} else {
+		nA = 1;
+		a_sub = *a;
+	}
+	a_sub.base = 0;
+	a_sub.len = a->len;
+
+	if (sB == S) {
+		unsigned int d;
+
+		nB = b->dims[0].nr;
+		b_sub.ndims = b->ndims - 1;
+		for (d = 0; d < b_sub.ndims; d++)
+			b_sub.dims[d] = b->dims[d + 1];
+	} else {
+		nB = 1;
+		b_sub = *b;
+	}
+	b_sub.base = 0;
+	b_sub.len = b->len;
+
+	if (!init_bit_box_total(&a_sub, &a_total, &a_hier) ||
+	    !init_bit_box_total(&b_sub, &b_total, &b_hier) ||
+	    a_total > S || b_total > S)
+		return true;
+
+	if (b->base >= a->base) {
+		unsigned long long diff = b->base - a->base;
+		unsigned long long q = diff / S;
+
+		r = diff % S;
+		has0 = q < nA;
+		has1 = r > 0 && q + 1 < nA;
+	} else {
+		unsigned long long diff = a->base - b->base;
+		unsigned long long q_abs = (diff + S - 1) / S;
+
+		r = q_abs * S - diff;
+		has0 = q_abs < nB;
+		has1 = r > 0 && q_abs <= nB;
+	}
+
+	if (has0) {
+		a_sub.base = 0;
+		b_sub.base = r;
+		if (init_bit_boxes_intersect(&a_sub, &b_sub))
+			return true;
+	}
+	if (has1) {
+		a_sub.base = S - r;
+		b_sub.base = 0;
+		if (init_bit_boxes_intersect(&a_sub, &b_sub))
+			return true;
+	}
+	return false;
+}
+
 static void sort_and_verify_initializer(struct expression *init)
 {
 	int n = ptr_list_size((struct ptr_list *)init->expr_list);
 	unsigned long whole = init->ctype ? init->ctype->bit_size : 0;
+	/*
+	 * The entries of an array initializer that has been flattened into
+	 * its enclosing object have offsets relative to that object.
+	 */
+	unsigned long base = init->ctype && is_array_type(init->ctype) ?
+			     bytes_to_bits(init->init_base_offset) : 0;
 	unsigned long max = 0, max_warn = 0;
 	bool already_sorted = init->init_sorted != 0;
 	bool ordered = true, has_overlap = false, warned = false;
-	bool multi_union_member = false;
+	bool multi_union_member = false, has_strided = false;
 	struct expression *a = NULL, *e;
 	struct init_entry *arr;
+	int *active = NULL;
+	int n_active = 0;
 	int i = 0;
 
 	if (n <= 1)
@@ -2752,6 +2964,8 @@ static void sort_and_verify_initializer(struct expression *init)
 		if (!e->ctype || e->ctype->bit_size <= 0)
 			continue;
 		init_entry_bounds(e, &off, &end);
+		if (off == end)
+			continue;
 		if (off < max) {
 			ordered = false;
 			break;
@@ -2767,7 +2981,7 @@ static void sort_and_verify_initializer(struct expression *init)
 
 	arr = calloc(n, sizeof(*arr));
 	if (!arr)
-		return;
+		die("out of memory");
 
 	FOR_EACH_PTR(init->expr_list, e) {
 		unsigned long off, end;
@@ -2777,10 +2991,22 @@ static void sort_and_verify_initializer(struct expression *init)
 		arr[i].start = off;
 		arr[i].end = end;
 		arr[i].idx = i;
+		if (e->ctype && e->ctype->bit_size > 0 && off < end) {
+			arr[i].strided = build_init_bit_box(e, off, end,
+							    &arr[i].box);
+			if (arr[i].strided)
+				has_strided = true;
+		}
 		i++;
 	} END_FOR_EACH_PTR(e);
 
 	qsort(arr, n, sizeof(*arr), compare_init_entries);
+
+	if (has_strided && !silent_override && Woverride_init) {
+		active = malloc((size_t)n * sizeof(*active));
+		if (!active)
+			die("out of memory");
+	}
 
 	max = 0;
 	for (i = 0; i < n; i++) {
@@ -2791,6 +3017,8 @@ static void sort_and_verify_initializer(struct expression *init)
 			continue;
 		off = arr[i].start;
 		end = arr[i].end;
+		if (off == end)
+			continue;
 		if (off < max)
 			has_overlap = true;
 		if (end > max)
@@ -2799,6 +3027,36 @@ static void sort_and_verify_initializer(struct expression *init)
 		if (silent_override || !Woverride_init ||
 		    (warned && !Woverride_init_all))
 			continue;
+		if (has_strided && active) {
+			int k, w = 0;
+			bool matched = false;
+
+			for (k = 0; k < n_active; k++) {
+				int j = active[k];
+
+				if (arr[j].end <= off)
+					continue;
+				active[w++] = j;
+				if (!matched &&
+				    init_bit_boxes_intersect(&arr[j].box,
+							     &arr[i].box)) {
+					warning(arr[j].expr->pos,
+						"Initializer entry defined twice");
+					info(e->pos, "  also defined here");
+					warned = true;
+					matched = true;
+				}
+			}
+			n_active = w;
+			if (!a && !Woverride_init_whole_range &&
+			    !arr[i].strided && off == base &&
+			    end == base + whole) {
+				continue;
+			}
+			active[n_active++] = i;
+			a = e;
+			continue;
+		}
 		if (a && off < max_warn) {
 			warning(a->pos, "Initializer entry defined twice");
 			info(e->pos, "  also defined here");
@@ -2811,7 +3069,7 @@ static void sort_and_verify_initializer(struct expression *init)
 			// any warning about it (this allow to initialize
 			// an array with some default value and then override
 			// some specific entries).
-			if (off == 0 && end == whole)
+			if (off == base && end == base + whole)
 				continue;
 		}
 		if (end > max_warn) {
@@ -2831,6 +3089,7 @@ static void sort_and_verify_initializer(struct expression *init)
 		}
 	}
 
+	free(active);
 	free(arr);
 }
 
