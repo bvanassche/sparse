@@ -3064,6 +3064,40 @@ static struct storage *emit_inc_dec(struct expression *expr, int postop)
 		addr->reg->contains = NULL;
 	addr->reg = NULL;
 
+	if (is_bool_type(expr->ctype)) {
+		if (expr->op == SPECIAL_INCREMENT)
+			emit_move(new_val(1), addr, &bool_ctype, NULL);
+		else
+			insn("xorb", new_val(1), addr, NULL);
+		if (indir_ptr)
+			emit_indir_store(indir_ptr, addr, expr->ctype);
+		return retval;
+	}
+
+	if (is_ptr_type(expr->ctype)) {
+		struct symbol *pt = expr->ctype->type == SYM_NODE ?
+				    expr->ctype->ctype.base_type : expr->ctype;
+		struct symbol *elem = pt ? pt->ctype.base_type : NULL;
+		int step = (elem && elem->bit_size > 0) ?
+			   bits_to_bytes(elem->bit_size) : 1;
+
+		if (step > 1) {
+			const char *op0 = expr->op == SPECIAL_INCREMENT ? "addl" : "subl";
+			const char *op1 = expr->op == SPECIAL_INCREMENT ? "adcl" : "sbbl";
+
+			if (expr->ctype->bit_size >= 64 && is_mem_storage(addr) &&
+			    (addr->type != STOR_PSEUDO || addr->size >= 8)) {
+				insn(op0, new_val(step), offset_storage(addr, 0), NULL);
+				insn(op1, new_val(0), offset_storage(addr, 4), NULL);
+			} else {
+				insn(op0, new_val(step), addr, NULL);
+			}
+			if (indir_ptr)
+				emit_indir_store(indir_ptr, addr, expr->ctype);
+			return retval;
+		}
+	}
+
 	if (expr->ctype->bit_size >= 64 && is_mem_storage(addr)) {
 		unsigned int words = expr->ctype->bit_size / 32;
 		unsigned int max_words = addr->type == STOR_PSEUDO ?
