@@ -2182,6 +2182,41 @@ struct symbol *current_tu_definition(struct symbol *sym)
 	return def;
 }
 
+/*
+ * Whether @sym is an extern_def definition or a -include preamble definition
+ * that a non-preamble redeclaration in the current translation unit promoted
+ * to an external definition.
+ */
+bool is_current_tu_promoted_extern_def(const struct symbol *sym)
+{
+	struct symbol *p;
+
+	if (!sym)
+		return false;
+	if (sym->extern_def)
+		return true;
+	if (!in_preamble(sym) || !sym->ident)
+		return false;
+	for (p = sym->ident->symbols; p; p = p->next_id) {
+		if (p->namespace != NS_SYMBOL)
+			continue;
+		if (p->extern_def && p->definition == sym &&
+		    !in_preamble(p) && !in_earlier_translation_unit(p))
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Whether @sym is an inline-only non-static function definition in the current
+ * translation unit (so no out-of-line external definition may be emitted).
+ */
+bool is_inline_only_in_current_tu(struct symbol *sym)
+{
+	return is_inline_only_def(sym) &&
+	       !is_current_tu_promoted_extern_def(sym);
+}
+
 static void inherit_static(struct symbol *sym)
 {
 	struct symbol *prev;

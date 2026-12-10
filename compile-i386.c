@@ -5073,7 +5073,7 @@ static void x86_symbol(struct symbol *sym)
 
 	case SYM_FN: {
 		struct statement *stmt = type->stmt;
-		if (stmt) {
+		if (stmt && !is_inline_only_in_current_tu(sym)) {
 			emit_func_pre(sym);
 			x86_statement(stmt);
 			emit_func_post(sym);

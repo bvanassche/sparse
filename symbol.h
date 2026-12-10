@@ -778,6 +778,9 @@ static inline bool is_inline_only_def(struct symbol *sym)
 	       !is_gnu_inline_extern_def(sym);
 }
 
+extern bool is_current_tu_promoted_extern_def(const struct symbol *sym);
+extern bool is_inline_only_in_current_tu(struct symbol *sym);
+
 static inline int has_flexible_array(struct symbol *type)
 {
 	if (type->type == SYM_NODE)
