@@ -52,11 +52,10 @@ static LLVMTypeRef func_return_type(struct symbol *sym)
 // Return the type corresponding to the SYM_FN.
 static LLVMTypeRef func_full_type(struct symbol *type)
 {
-	if (type->type == SYM_NODE) {
-		struct symbol *btype = type->ctype.base_type;
-		if (btype->type == SYM_PTR)
-			type = btype->ctype.base_type;
-	}
+	if (type->type == SYM_NODE)
+		type = type->ctype.base_type;
+	if (type->type == SYM_PTR)
+		type = type->ctype.base_type;
 	return symbol_type(type);
 }
 #endif
