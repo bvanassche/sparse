@@ -30,6 +30,7 @@
 #include "allocate.h"
 #include "token.h"
 #include "parse.h"
+#include "scope.h"
 #include "symbol.h"
 #include "expression.h"
 #include "evaluate.h"
@@ -50,6 +51,8 @@ static void remap_cloned_same_symbol(struct symbol *newsym)
 static struct statement *copy_one_statement(struct statement *stmt);
 static struct expression *copy_expression(struct expression *expr);
 static bool copy_allow_unreplaced;
+static struct scope *current_copy_fn_scope;
+static struct symbol_list *current_copied_types;
 static void set_replace(struct symbol *old, struct symbol *new);
 static void unset_replace_list(struct symbol_list *list);
 static void collect_stmt_local_symbols(struct statement *stmt, struct symbol_list **list);
@@ -122,6 +125,19 @@ static struct symbol_list *copy_vla_freezes(struct symbol_list *src)
 	return dst;
 }
 
+static bool is_fn_local_tag(struct symbol *type)
+{
+	struct scope *s;
+
+	if (!current_copy_fn_scope || !type || !type->scope)
+		return false;
+	for (s = type->scope; s && s != s->next; s = s->next) {
+		if (s->is_func_scope)
+			return s == current_copy_fn_scope;
+	}
+	return false;
+}
+
 static struct symbol *copy_type(struct symbol *type)
 {
 	if (!type)
@@ -184,6 +200,53 @@ static struct symbol *copy_type(struct symbol *type)
 		if (!copy_allow_unreplaced)
 			bf->examined = 0;
 		return bf;
+	}
+	case SYM_STRUCT:
+	case SYM_UNION: {
+		struct symbol *ns, *m, *last = NULL;
+		if (copy_allow_unreplaced || !type->defined ||
+		    !type->symbol_list || !is_fn_local_tag(type))
+			return type;
+		if (type->replace)
+			return type->replace;
+		ns = alloc_symbol(type->pos, type->type);
+		clone_symbol_fields(ns, type);
+		ns->symbol_list = NULL;
+		ns->bit_size = 0;
+		ns->ctype.alignment = type->packed ?
+				      (type->explicit_alignment ? : 1) :
+				      type->explicit_alignment;
+		ns->examined = 0;
+		ns->examined_once = 0;
+		ns->needs_reexam = 0;
+		ns->layout_frozen = 0;
+		ns->flex_array_warned = 0;
+		set_replace(type, ns);
+		add_symbol(&current_copied_types, type);
+		FOR_EACH_PTR(type->symbol_list, m) {
+			struct symbol *nm = alloc_symbol(m->pos, m->type);
+			clone_symbol_fields(nm, m);
+			nm->ctype.base_type = copy_type(m->ctype.base_type);
+			nm->bit_size = 0;
+			nm->ctype.alignment = m->packed ?
+					      (m->explicit_alignment ? : 1) :
+					      (m->explicit_alignment > m->typedef_alignment ?
+					       m->explicit_alignment : m->typedef_alignment);
+			nm->examined = 0;
+			nm->examined_once = 0;
+			nm->needs_reexam = 0;
+			nm->offset = 0;
+			nm->next_subobject = NULL;
+			if (type->type == SYM_STRUCT &&
+			    (nm->ident || !nm->ctype.base_type ||
+			     nm->ctype.base_type->type != SYM_BITFIELD)) {
+				if (last)
+					last->next_subobject = nm;
+				last = nm;
+			}
+			add_symbol(&ns->symbol_list, nm);
+		} END_FOR_EACH_PTR(m);
+		return ns;
 	}
 	case SYM_FN: {
 		struct symbol *ret;
@@ -273,6 +336,48 @@ static struct symbol_list *copy_symbol_list(struct symbol_list *src)
 	return dst;
 }
 
+static struct symbol *find_cloned_union_member(struct symbol *orig_union,
+					       struct symbol *new_union,
+					       struct symbol *orig_member)
+{
+	struct symbol *om;
+	int idx = 0;
+
+	if (!orig_member)
+		return NULL;
+	if (!orig_union || !new_union || new_union == orig_union)
+		return orig_member;
+	FOR_EACH_PTR(orig_union->symbol_list, om) {
+		if (om == orig_member) {
+			struct symbol *nm = ptr_list_nth(new_union->symbol_list,
+							 idx);
+			return nm ? : orig_member;
+		}
+		idx++;
+	} END_FOR_EACH_PTR(om);
+	return orig_member;
+}
+
+static struct init_union_step *
+copy_init_union_steps(const struct init_union_step *steps)
+{
+	struct init_union_step *head = NULL, **tail = &head;
+
+	for (; steps; steps = steps->next) {
+		struct init_union_step *copy = __alloc_init_union_step(0);
+		struct symbol *new_union = copy_type(steps->union_type);
+
+		*copy = *steps;
+		copy->union_type = new_union;
+		copy->member = find_cloned_union_member(steps->union_type,
+							new_union,
+							steps->member);
+		copy->next = NULL;
+		*tail = copy;
+		tail = &copy->next;
+	}
+	return head;
+}
 static struct expression * copy_expression(struct expression *expr)
 {
 	if (!expr)
@@ -439,6 +544,8 @@ static struct expression * copy_expression(struct expression *expr)
 		struct expression *entry;
 		expr = dup_expression(expr);
 		expr->expr_list = NULL;
+		expr->init_union_steps =
+			copy_init_union_steps(expr->init_union_steps);
 		FOR_EACH_PTR(list, entry) {
 			add_expression(&expr->expr_list, copy_expression(entry));
 		} END_FOR_EACH_PTR(entry);
@@ -472,6 +579,8 @@ static struct expression * copy_expression(struct expression *expr)
 		struct expression *val = copy_expression(expr->init_expr);
 		expr = dup_expression(expr);
 		expr->init_expr = val;
+		expr->pos_union_steps =
+			copy_init_union_steps(expr->pos_union_steps);
 		break;
 	}
 	case EXPR_OFFSETOF: {
@@ -1081,16 +1190,30 @@ int inline_function(struct expression *expr, struct symbol *sym)
 	} END_FOR_EACH_PTR(arg);
 	FINISH_PTR_LIST(name);
 
-	FOR_EACH_PTR(arg_decl, name) {
-		struct symbol *old_base = name->ctype.base_type;
-		struct symbol *new_base = copy_type(old_base);
-		name->ctype.base_type = new_base;
-		if (!copy_allow_unreplaced && new_base != old_base &&
-		    new_base && (new_base->bit_size < 0 || !new_base->examined))
-			name->examined = 0;
-	} END_FOR_EACH_PTR(name);
+	{
+		struct scope *saved_fn_scope = current_copy_fn_scope;
+		struct symbol_list *saved_copied_types = current_copied_types;
 
-	copy_statement(fn->inline_stmt, stmt);
+		current_copy_fn_scope = fn->inline_stmt->ret ?
+					fn->inline_stmt->ret->scope : NULL;
+		current_copied_types = NULL;
+
+		FOR_EACH_PTR(arg_decl, name) {
+			struct symbol *old_base = name->ctype.base_type;
+			struct symbol *new_base = copy_type(old_base);
+			name->ctype.base_type = new_base;
+			if (!copy_allow_unreplaced && new_base != old_base &&
+			    new_base && (new_base->bit_size < 0 || !new_base->examined))
+				name->examined = 0;
+		} END_FOR_EACH_PTR(name);
+
+		copy_statement(fn->inline_stmt, stmt);
+
+		unset_replace_list(current_copied_types);
+		free_ptr_list(&current_copied_types);
+		current_copied_types = saved_copied_types;
+		current_copy_fn_scope = saved_fn_scope;
+	}
 
 	if (arg_decl) {
 		struct statement *decl = alloc_statement(expr->pos, STMT_DECLARATION);
@@ -1114,14 +1237,23 @@ void uninline(struct symbol *sym)
 {
 	struct symbol *fn = sym->ctype.base_type;
 	struct symbol_list *arg_list = fn->arguments;
+	struct scope *saved_fn_scope = current_copy_fn_scope;
+	struct symbol_list *saved_copied_types = current_copied_types;
 	struct symbol *p;
 
 	sym->symbol_list = create_symbol_list(sym->inline_symbol_list);
 	FOR_EACH_PTR(arg_list, p) {
 		p->replace = p;
 	} END_FOR_EACH_PTR(p);
+	current_copy_fn_scope = fn->inline_stmt->ret ?
+				fn->inline_stmt->ret->scope : NULL;
+	current_copied_types = NULL;
 	fn->stmt = alloc_statement(fn->pos, STMT_COMPOUND);
 	copy_statement(fn->inline_stmt, fn->stmt);
+	unset_replace_list(current_copied_types);
+	free_ptr_list(&current_copied_types);
+	current_copied_types = saved_copied_types;
+	current_copy_fn_scope = saved_fn_scope;
 	unset_replace_list(sym->symbol_list);
 	unset_replace_list(arg_list);
 }

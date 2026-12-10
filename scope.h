@@ -31,6 +31,7 @@ struct scope {
 	struct symbol_list *symbols;	/* List of symbols in this scope */
 	struct scope *next;
 	struct scope *block;		/* Enclosing block_scope for proto scope */
+	unsigned int is_func_scope : 1;
 	unsigned int is_proto_scope : 1;
 };
 

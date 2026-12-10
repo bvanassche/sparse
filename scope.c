@@ -94,6 +94,7 @@ void start_block_scope(void)
 void start_function_scope(void)
 {
 	start_scope(&block_scope);
+	block_scope->is_func_scope = 1;
 	start_scope(&label_scope);
 	function_scope = label_scope;
 }
