@@ -1466,7 +1466,6 @@ static void output_insn(struct function *fn, struct instruction *insn)
 		break;
 	}
 	case OP_CONTEXT:
-		assert(0);
 		break;
 	case OP_RANGE:
 		assert(0);
