@@ -651,18 +651,185 @@ static bool eval_scalar_init_val(struct expression *expr, long long *out_lo,
 		*out_hi = 0;
 		return true;
 	}
-	if (expr->type == EXPR_COMPARE &&
-	    (expr->op == SPECIAL_NOTEQUAL || expr->op == SPECIAL_EQUAL)) {
+	if (expr->type == EXPR_PREOP &&
+	    (expr->op == '+' || expr->op == '-' || expr->op == '~')) {
+		long long vlo;
+		unsigned long long vhi;
+
+		if (expr->ctype && !is_scalar_init_cast_type(expr->ctype))
+			return false;
+		if (!eval_scalar_init_val(expr->unop, &vlo, &vhi, depth + 1))
+			return false;
+		if (expr->op == '+') {
+			*out_lo = vlo;
+			*out_hi = vhi;
+		} else if (expr->op == '-') {
+			unsigned long long ulo = (unsigned long long)vlo;
+			unsigned long long rlo = -ulo;
+
+			*out_lo = (long long)rlo;
+			*out_hi = ~vhi + (rlo == 0 ? 1ULL : 0ULL);
+		} else {
+			*out_lo = (long long)~(unsigned long long)vlo;
+			*out_hi = ~vhi;
+		}
+		if (expr->ctype)
+			apply_scalar_cast_step(expr->ctype, out_lo, out_hi);
+		return true;
+	}
+	if (expr->type == EXPR_BINOP) {
 		long long llo, rlo;
-		unsigned long long lhi, rhi;
+		unsigned long long lhi, rhi, ul, ur;
+
+		if (!expr->ctype || !is_scalar_init_cast_type(expr->ctype))
+			return false;
+		if (!eval_scalar_init_val(expr->left, &llo, &lhi, depth + 1) ||
+		    !eval_scalar_init_val(expr->right, &rlo, &rhi, depth + 1))
+			return false;
+		ul = (unsigned long long)llo;
+		ur = (unsigned long long)rlo;
+		switch (expr->op) {
+		case '+': {
+			unsigned long long lo = ul + ur;
+
+			*out_lo = (long long)lo;
+			*out_hi = lhi + rhi + (lo < ul ? 1ULL : 0ULL);
+			break;
+		}
+		case '-': {
+			unsigned long long lo = ul - ur;
+
+			*out_lo = (long long)lo;
+			*out_hi = lhi - rhi - (ul < ur ? 1ULL : 0ULL);
+			break;
+		}
+		case '*': {
+			unsigned long long a0 = ul & 0xffffffffULL, a1 = ul >> 32;
+			unsigned long long b0 = ur & 0xffffffffULL, b1 = ur >> 32;
+			unsigned long long p00 = a0 * b0;
+			unsigned long long p01 = a0 * b1;
+			unsigned long long p10 = a1 * b0;
+			unsigned long long p11 = a1 * b1;
+			unsigned long long mid = (p00 >> 32) +
+				(p01 & 0xffffffffULL) + (p10 & 0xffffffffULL);
+
+			*out_lo = (long long)((p00 & 0xffffffffULL) | (mid << 32));
+			*out_hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32) +
+				  ul * rhi + lhi * ur;
+			break;
+		}
+		case '&':
+			*out_lo = (long long)(ul & ur);
+			*out_hi = lhi & rhi;
+			break;
+		case '|':
+			*out_lo = (long long)(ul | ur);
+			*out_hi = lhi | rhi;
+			break;
+		case '^':
+			*out_lo = (long long)(ul ^ ur);
+			*out_hi = lhi ^ rhi;
+			break;
+		case SPECIAL_LEFTSHIFT:
+			if (rhi != 0 || ur >= 128)
+				return false;
+			if (ur == 0) {
+				*out_lo = llo;
+				*out_hi = lhi;
+			} else if (ur < 64) {
+				*out_lo = (long long)(ul << ur);
+				*out_hi = (lhi << ur) | (ul >> (64 - ur));
+			} else {
+				*out_lo = 0;
+				*out_hi = ul << (ur - 64);
+			}
+			break;
+		case SPECIAL_RIGHTSHIFT: {
+			int is_signed = is_signed_type(expr->ctype);
+			unsigned long long sign_fill =
+				(is_signed && (lhi & (1ULL << 63))) ? ~0ULL : 0ULL;
+
+			if (rhi != 0 || ur >= 128)
+				return false;
+			if (ur == 0) {
+				*out_lo = llo;
+				*out_hi = lhi;
+			} else if (ur < 64) {
+				*out_lo = (long long)((ul >> ur) | (lhi << (64 - ur)));
+				*out_hi = (lhi >> ur) | (sign_fill << (64 - ur));
+			} else {
+				unsigned int s = (unsigned int)(ur - 64);
+
+				*out_lo = (long long)(s ? ((lhi >> s) |
+					(sign_fill << (64 - s))) : lhi);
+				*out_hi = sign_fill;
+			}
+			break;
+		}
+		default:
+			return false;
+		}
+		apply_scalar_cast_step(expr->ctype, out_lo, out_hi);
+		return true;
+	}
+	if (expr->type == EXPR_COMPARE) {
+		long long llo, rlo;
+		unsigned long long lhi, rhi, ul, ur;
+		int cmp;
 
 		if (!eval_scalar_init_val(expr->left, &llo, &lhi, depth + 1) ||
 		    !eval_scalar_init_val(expr->right, &rlo, &rhi, depth + 1))
 			return false;
-		if (expr->op == SPECIAL_NOTEQUAL)
-			*out_lo = (llo != rlo || lhi != rhi) ? 1 : 0;
-		else
-			*out_lo = (llo == rlo && lhi == rhi) ? 1 : 0;
+		ul = (unsigned long long)llo;
+		ur = (unsigned long long)rlo;
+		switch (expr->op) {
+		case SPECIAL_EQUAL:
+			*out_lo = (ul == ur && lhi == rhi) ? 1 : 0;
+			break;
+		case SPECIAL_NOTEQUAL:
+			*out_lo = (ul != ur || lhi != rhi) ? 1 : 0;
+			break;
+		case '<':
+		case SPECIAL_LTE:
+		case '>':
+		case SPECIAL_GTE:
+			if ((long long)lhi != (long long)rhi)
+				cmp = ((long long)lhi < (long long)rhi) ? -1 : 1;
+			else if (ul != ur)
+				cmp = (ul < ur) ? -1 : 1;
+			else
+				cmp = 0;
+			if (expr->op == '<')
+				*out_lo = cmp < 0;
+			else if (expr->op == SPECIAL_LTE)
+				*out_lo = cmp <= 0;
+			else if (expr->op == '>')
+				*out_lo = cmp > 0;
+			else
+				*out_lo = cmp >= 0;
+			break;
+		case SPECIAL_UNSIGNED_LT:
+		case SPECIAL_UNSIGNED_LTE:
+		case SPECIAL_UNSIGNED_GT:
+		case SPECIAL_UNSIGNED_GTE:
+			if (lhi != rhi)
+				cmp = (lhi < rhi) ? -1 : 1;
+			else if (ul != ur)
+				cmp = (ul < ur) ? -1 : 1;
+			else
+				cmp = 0;
+			if (expr->op == SPECIAL_UNSIGNED_LT)
+				*out_lo = cmp < 0;
+			else if (expr->op == SPECIAL_UNSIGNED_LTE)
+				*out_lo = cmp <= 0;
+			else if (expr->op == SPECIAL_UNSIGNED_GT)
+				*out_lo = cmp > 0;
+			else
+				*out_lo = cmp >= 0;
+			break;
+		default:
+			return false;
+		}
 		*out_hi = 0;
 		return true;
 	}
@@ -1484,7 +1651,8 @@ static void emit_object_pre(const char *name, unsigned long modifiers,
 }
 
 /* emit value (only) for an initializer scalar */
-static void emit_scalar(struct expression *expr, unsigned int bit_size)
+static void emit_scalar(struct expression *expr, unsigned int bit_size,
+			struct symbol *target_type)
 {
 	const char *type;
 	long long ll = 0;
@@ -1492,6 +1660,8 @@ static void emit_scalar(struct expression *expr, unsigned int bit_size)
 	bool ok = eval_scalar_init_val(expr, &ll, &v_hi, 0);
 
 	assert(ok);
+	if (target_type)
+		apply_scalar_cast_step(target_type, &ll, &v_hi);
 
 	if ((int)bit_size <= 0)
 		return;
@@ -1707,9 +1877,9 @@ static void emit_initializer(struct symbol *sym,
 
 		nr = get_expression_value(base_type->array_size);
 		if (nr > 0)
-			emit_scalar(expr, sym->bit_size / nr);
+			emit_scalar(expr, sym->bit_size / nr, base_type->ctype.base_type);
 		else if (base_type->ctype.base_type && base_type->ctype.base_type->bit_size > 0)
-			emit_scalar(expr, base_type->ctype.base_type->bit_size);
+			emit_scalar(expr, base_type->ctype.base_type->bit_size, base_type->ctype.base_type);
 		return;
 	}
 	if (expr->type != EXPR_INITIALIZER)
@@ -2899,7 +3069,7 @@ static void x86_symbol(struct symbol *sym)
 						sym->ctype.modifiers,
 					        sym->ctype.alignment,
 						sym->bit_size / 8);
-				emit_scalar(sym->initializer, sym->bit_size);
+				emit_scalar(sym->initializer, sym->bit_size, sym);
 				stor_sym_init(sym);
 			} else if (is_sym_addr_init_type(sym) &&
 				   resolve_global_sym_addr_sym(sym, sym->initializer,
