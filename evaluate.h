@@ -44,6 +44,8 @@ struct symbol *clone_probe_symbol(struct symbol *sym);
 bool expr_has_call_or_stmt(struct expression *expr, int depth);
 bool bos_arg1_is_uneval(struct expression *arg1);
 bool is_uneval_builtin_call(struct expression *expr);
+void reexamine_uneval_builtin_args(struct expression *expr);
+struct symbol *degenerate(struct expression *expr);
 
 ///
 // evaluate the arguments of a function

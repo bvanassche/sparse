@@ -51,7 +51,6 @@ struct symbol *current_fn;
 
 struct ident bad_address_space = { .len = 6, .name = "bad AS", };
 
-static struct symbol *degenerate(struct expression *expr);
 static struct symbol *evaluate_symbol(struct symbol *sym);
 static struct symbol *evaluate_cast_expr(struct expression *expr,
 					 bool suppress_warn, bool suppress_err);
@@ -4568,6 +4567,25 @@ static void refreeze_uneval_expr(struct expression *expr, int depth)
 			if (!strcmp(name, "__builtin_constant_p") ||
 			    !strcmp(name, "__builtin_safe_p"))
 				break;
+			if (!strcmp(name, "__builtin_object_size") ||
+			    !strcmp(name, "__builtin_dynamic_object_size")) {
+				struct expression *args[2];
+				int n = 0;
+
+				FOR_EACH_PTR(expr->args, arg) {
+					if (n < 2)
+						args[n] = arg;
+					n++;
+				} END_FOR_EACH_PTR(arg);
+				if (n == 2) {
+					refreeze_uneval_expr(args[1], depth + 1);
+					if (bos_arg1_is_uneval(args[1]) &&
+					    !expr_has_call_or_stmt(args[0], 0))
+						break;
+					refreeze_uneval_expr(args[0], depth + 1);
+					break;
+				}
+			}
 		}
 		refreeze_uneval_expr(expr->fn, depth + 1);
 		FOR_EACH_PTR(expr->args, arg) {
@@ -5075,6 +5093,9 @@ static void probe_collect_local_labels_expr(struct probe_sym_map *map,
 		FOR_EACH_PTR(expr->args, arg) {
 			probe_collect_local_labels_expr(map, arg, depth + 1);
 		} END_FOR_EACH_PTR(arg);
+		FOR_EACH_PTR(expr->raw_args, arg) {
+			probe_collect_local_labels_expr(map, arg, depth + 1);
+		} END_FOR_EACH_PTR(arg);
 		break;
 	}
 	case EXPR_INITIALIZER: {
@@ -5357,6 +5378,13 @@ static struct expression *clone_probe_expr_rec(struct probe_sym_map *map,
 			add_expression(&dup->args,
 				       clone_probe_expr_rec(map, arg, depth + 1));
 		} END_FOR_EACH_PTR(arg);
+		if (expr->raw_args) {
+			dup->raw_args = NULL;
+			FOR_EACH_PTR(expr->raw_args, arg) {
+				add_expression(&dup->raw_args,
+					       clone_probe_expr_rec(map, arg, depth + 1));
+			} END_FOR_EACH_PTR(arg);
+		}
 		break;
 	}
 	case EXPR_INITIALIZER: {

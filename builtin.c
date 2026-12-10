@@ -218,14 +218,92 @@ bool expr_has_call_or_stmt(struct expression *expr, int depth)
 	}
 }
 
+static bool expr_list_has_reexam_type(struct expression_list *list)
+{
+	struct expression *arg;
+
+	FOR_EACH_PTR(list, arg) {
+		if (expr_has_reexam_type(arg))
+			return true;
+	} END_FOR_EACH_PTR(arg);
+	return false;
+}
+
+static bool expr_needs_raw_snapshot(struct expression *expr)
+{
+	if (!expr)
+		return false;
+	switch (expr->type) {
+	case EXPR_VALUE:
+	case EXPR_FVALUE:
+	case EXPR_STRING:
+	case EXPR_SYMBOL:
+		return false;
+	default:
+		return true;
+	}
+}
+
+static bool expr_list_needs_raw_snapshot(struct expression_list *list)
+{
+	struct expression *arg;
+
+	FOR_EACH_PTR(list, arg) {
+		if (expr_needs_raw_snapshot(arg))
+			return true;
+	} END_FOR_EACH_PTR(arg);
+	return false;
+}
+
 static int args_unevaluated(struct expression *expr)
 {
 	struct symbol *fntype = expr->fn->ctype->ctype.base_type;
+	struct expression_list *raw_args = NULL;
 	int rc;
+
+	if (expr->raw_args) {
+		if (expr->raw_args_gen != tag_def_gen) {
+			struct expression_list *fresh_args = NULL;
+			struct expression *raw, *fresh;
+
+			FOR_EACH_PTR(expr->raw_args, raw) {
+				fresh = clone_probe_expr(raw);
+				if (!fresh) {
+					free_ptr_list(&fresh_args);
+					break;
+				}
+				add_expression(&fresh_args, fresh);
+			} END_FOR_EACH_PTR(raw);
+			if (fresh_args) {
+				expr->args = fresh_args;
+				expr->raw_args_gen = tag_def_gen;
+			}
+		}
+	} else if (expr_list_needs_raw_snapshot(expr->args)) {
+		struct expression *arg, *clone;
+
+		FOR_EACH_PTR(expr->args, arg) {
+			clone = clone_probe_expr(arg);
+			if (!clone) {
+				free_ptr_list(&raw_args);
+				break;
+			}
+			add_expression(&raw_args, clone);
+		} END_FOR_EACH_PTR(arg);
+	}
 
 	unevaluated_expr_depth++;
 	rc = evaluate_arguments(fntype->arguments, expr->args);
 	unevaluated_expr_depth--;
+
+	if (rc && raw_args &&
+	    (expr_list_has_reexam_type(expr->args) ||
+	     expr_list_has_reexam_type(raw_args))) {
+		expr->raw_args = raw_args;
+		expr->raw_args_gen = tag_def_gen;
+	} else {
+		free_ptr_list(&raw_args);
+	}
 	return rc;
 }
 
@@ -874,19 +952,44 @@ static int args_object_size(struct expression *expr)
 		uneval = true;
 
 	if (uneval) {
+		struct expression *raw0 = NULL;
 		struct symbol *arg0_type;
-		int rc;
 
 		expr->bos_uneval = 1;
+		if (expr->raw_args) {
+			if (expr->raw_args_gen != tag_def_gen) {
+				struct expression *fresh0 = clone_probe_expr(
+					first_expression(expr->raw_args));
+				if (fresh0) {
+					struct expression_list *new_args = NULL;
+
+					add_expression(&new_args, fresh0);
+					add_expression(&new_args, args[1]);
+					expr->args = new_args;
+					args[0] = fresh0;
+					expr->raw_args_gen = tag_def_gen;
+				}
+			}
+		} else if (expr_needs_raw_snapshot(args[0])) {
+			raw0 = clone_probe_expr(args[0]);
+		}
+
 		unevaluated_expr_depth++;
 		arg0_type = evaluate_expression(args[0]);
 		if (!arg0_type) {
 			unevaluated_expr_depth--;
 			return 0;
 		}
-		rc = evaluate_arguments(fntype->arguments, expr->args);
-		unevaluated_expr_depth--;
-		return rc;
+		if (raw0 && (expr_has_reexam_type(args[0]) ||
+			     expr_has_reexam_type(raw0))) {
+			add_expression(&expr->raw_args, raw0);
+			expr->raw_args_gen = tag_def_gen;
+		}
+		{
+			int rc = evaluate_arguments(fntype->arguments, expr->args);
+			unevaluated_expr_depth--;
+			return rc;
+		}
 	}
 
 	return evaluate_arguments(fntype->arguments, expr->args);
@@ -909,6 +1012,73 @@ bool is_uneval_builtin_call(struct expression *expr)
 	if (sym->op == &constant_p_op || sym->op == &safe_p_op)
 		return true;
 	return sym->op == &object_size_op && expr->bos_uneval;
+}
+
+void reexamine_uneval_builtin_args(struct expression *expr)
+{
+	struct symbol *sym, *fntype;
+	struct expression *raw, *fresh;
+	struct expression_list *new_args = NULL;
+
+	if (!expr || expr->type != EXPR_CALL || !expr->raw_args ||
+	    expr->raw_args_gen == tag_def_gen)
+		return;
+	if (!expr->fn || !expr->fn->ctype)
+		return;
+	sym = expr->fn->ctype;
+	fntype = sym->ctype.base_type;
+	if (!fntype)
+		return;
+
+	if (sym->op == &object_size_op) {
+		struct expression *raw0 = first_expression(expr->raw_args);
+		struct expression *arg1 = ptr_list_nth(expr->args, 1);
+
+		int rc;
+
+		fresh = clone_probe_expr(raw0);
+		if (!fresh)
+			return;
+		add_expression(&new_args, fresh);
+		if (arg1)
+			add_expression(&new_args, arg1);
+		suppress_warnings++;
+		suppress_errors++;
+		unevaluated_expr_depth++;
+		/* Convert the replayed arguments like args_object_size() does. */
+		rc = evaluate_arguments(fntype->arguments, new_args);
+		unevaluated_expr_depth--;
+		suppress_errors--;
+		suppress_warnings--;
+		if (!rc) {
+			free_ptr_list(&new_args);
+			return;
+		}
+		expr->args = new_args;
+		expr->raw_args_gen = tag_def_gen;
+		return;
+	}
+
+	FOR_EACH_PTR(expr->raw_args, raw) {
+		fresh = clone_probe_expr(raw);
+		if (!fresh) {
+			free_ptr_list(&new_args);
+			return;
+		}
+		add_expression(&new_args, fresh);
+	} END_FOR_EACH_PTR(raw);
+	suppress_warnings++;
+	suppress_errors++;
+	unevaluated_expr_depth++;
+	if (evaluate_arguments(fntype->arguments, new_args)) {
+		expr->args = new_args;
+		expr->raw_args_gen = tag_def_gen;
+	} else {
+		free_ptr_list(&new_args);
+	}
+	unevaluated_expr_depth--;
+	suppress_errors--;
+	suppress_warnings--;
 }
 
 static int evaluate_infer_alloc_token(struct expression *expr)

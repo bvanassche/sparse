@@ -2241,6 +2241,8 @@ static int expand_call(struct expression *expr)
 	struct expression *fn = expr->fn;
 	bool uneval;
 
+	if (expr->raw_args && expr->raw_args_gen != tag_def_gen)
+		reexamine_uneval_builtin_args(expr);
 	sym = fn->ctype;
 	uneval = is_uneval_builtin_call(expr);
 	if (uneval)

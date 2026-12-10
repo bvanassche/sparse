@@ -50,6 +50,8 @@ static void remap_cloned_same_symbol(struct symbol *newsym)
 
 static struct statement *copy_one_statement(struct statement *stmt);
 static struct expression *copy_expression(struct expression *expr);
+static void collect_expr_local_symbols(struct expression *expr,
+				       struct symbol_list **list);
 static bool copy_allow_unreplaced;
 static struct scope *current_copy_fn_scope;
 static struct symbol_list *current_copied_types;
@@ -639,14 +641,41 @@ static struct expression * copy_expression(struct expression *expr)
 	case EXPR_CALL: {
 		struct expression *fn = copy_expression(expr->fn);
 		struct expression_list *list = expr->args;
+		struct expression_list *raw_list = expr->raw_args;
 		struct expression *arg;
 
 		expr = dup_expression(expr);
 		expr->fn = fn;
 		expr->args = NULL;
-		FOR_EACH_PTR(list, arg) {
-			add_expression(&expr->args, copy_expression(arg));
-		} END_FOR_EACH_PTR(arg);
+		expr->raw_args = NULL;
+		expr->raw_args_gen = 0;
+		if (raw_list && !copy_allow_unreplaced) {
+			struct symbol_list *raw_syms = NULL;
+			struct expression *raw;
+			int nraw = 0, narg = 0;
+
+			expr->ctype = NULL;
+			expr->bos_uneval = 0;
+
+			FOR_EACH_PTR(raw_list, raw) {
+				collect_expr_local_symbols(raw, &raw_syms);
+			} END_FOR_EACH_PTR(raw);
+			FOR_EACH_PTR(raw_list, raw) {
+				add_expression(&expr->args, copy_expression(raw));
+				nraw++;
+			} END_FOR_EACH_PTR(raw);
+			FOR_EACH_PTR(list, arg) {
+				if (narg >= nraw)
+					add_expression(&expr->args, copy_expression(arg));
+				narg++;
+			} END_FOR_EACH_PTR(arg);
+			unset_replace_list(raw_syms);
+			free_ptr_list(&raw_syms);
+		} else {
+			FOR_EACH_PTR(list, arg) {
+				add_expression(&expr->args, copy_expression(arg));
+			} END_FOR_EACH_PTR(arg);
+		}
 		break;
 	}
 
@@ -1016,6 +1045,13 @@ static void collect_expr_local_symbols(struct expression *expr, struct symbol_li
 	if (!expr)
 		return;
 	switch (expr->type) {
+	case EXPR_SYMBOL:
+		if (expr->symbol && !expr->symbol->ident &&
+		    expr->symbol->initializer) {
+			register_local_sym(expr->symbol, list);
+			collect_expr_local_symbols(expr->symbol->initializer, list);
+		}
+		break;
 	case EXPR_STATEMENT:
 		collect_stmt_local_symbols(expr->statement, list);
 		break;
@@ -1054,9 +1090,23 @@ static void collect_expr_local_symbols(struct expression *expr, struct symbol_li
 	case EXPR_CALL: {
 		struct expression *arg;
 		collect_expr_local_symbols(expr->fn, list);
-		FOR_EACH_PTR(expr->args, arg) {
-			collect_expr_local_symbols(arg, list);
-		} END_FOR_EACH_PTR(arg);
+		if (expr->raw_args) {
+			int nraw = 0, narg = 0;
+
+			FOR_EACH_PTR(expr->raw_args, arg) {
+				collect_expr_local_symbols(arg, list);
+				nraw++;
+			} END_FOR_EACH_PTR(arg);
+			FOR_EACH_PTR(expr->args, arg) {
+				if (narg >= nraw)
+					collect_expr_local_symbols(arg, list);
+				narg++;
+			} END_FOR_EACH_PTR(arg);
+		} else {
+			FOR_EACH_PTR(expr->args, arg) {
+				collect_expr_local_symbols(arg, list);
+			} END_FOR_EACH_PTR(arg);
+		}
 		break;
 	}
 	case EXPR_INITIALIZER: {

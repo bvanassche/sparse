@@ -240,6 +240,8 @@ struct expression {
 		struct /* call_expr */ {
 			struct expression *fn;
 			struct expression_list *args;
+			struct expression_list *raw_args;
+			unsigned int raw_args_gen;
 			bool bos_uneval;
 		};
 		// EXPR_LABEL
