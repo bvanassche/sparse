@@ -2665,6 +2665,102 @@ reg_reg_move:
 }
 
 static struct storage *select_word_32(struct storage *s, unsigned int word);
+static void invalidate_reg_cache(void);
+
+static struct storage *emit_compare_wide(struct expression *expr,
+					 struct storage *left,
+					 struct storage *right,
+					 unsigned int cmp_bits)
+{
+	unsigned int nwords = (store_alloc_bytes(cmp_bits) + 3) / 4;
+	struct storage *new = stack_alloc(4);
+	struct storage *reg_res, *reg_tmp;
+
+	new->ctype = expr->ctype;
+	if (expr->op == SPECIAL_EQUAL || expr->op == SPECIAL_NOTEQUAL) {
+		unsigned int w;
+
+		reg_res = get_reg(&regclass_32_8);
+		reg_tmp = get_reg(&regclass_32);
+		for (w = 0; w < nwords; w++) {
+			emit_move(select_word_32(left, w), reg_tmp,
+				  &uint_ctype, NULL);
+			insn("xorl", select_word_32(right, w), reg_tmp, NULL);
+			clear_reg_cache(reg_tmp->reg);
+			if (w == 0) {
+				emit_move(reg_tmp, reg_res, &uint_ctype, NULL);
+			} else {
+				insn("orl", reg_tmp, reg_res, NULL);
+				clear_reg_cache(reg_res->reg);
+			}
+		}
+		put_reg(reg_tmp);
+		insn("testl", reg_res, reg_res, NULL);
+		emit_move(new_val(0), reg_res, &uint_ctype, NULL);
+		insn(expr->op == SPECIAL_EQUAL ? "sete" : "setne",
+		     byte_reg(reg_res), NULL, NULL);
+		clear_reg_cache(reg_res->reg);
+		emit_move(reg_res, new, NULL, "end EXPR_COMPARE");
+		put_reg(reg_res);
+		return new;
+	}
+
+	{
+		const char *hi_set = NULL, *lo_set = NULL;
+		int lbl_done = new_label();
+		int w;
+
+		switch (expr->op) {
+		case '<':		hi_set = "setl";  lo_set = "setb";  break;
+		case '>':		hi_set = "setg";  lo_set = "seta";  break;
+		case SPECIAL_LTE:	hi_set = "setle"; lo_set = "setbe"; break;
+		case SPECIAL_GTE:	hi_set = "setge"; lo_set = "setae"; break;
+		case SPECIAL_UNSIGNED_LT:  hi_set = "setb";  lo_set = "setb";  break;
+		case SPECIAL_UNSIGNED_GT:  hi_set = "seta";  lo_set = "seta";  break;
+		case SPECIAL_UNSIGNED_LTE: hi_set = "setbe"; lo_set = "setbe"; break;
+		case SPECIAL_UNSIGNED_GTE: hi_set = "setae"; lo_set = "setae"; break;
+		default:
+			assert(0);
+			break;
+		}
+
+		reg_res = get_reg(&regclass_32_8);
+		reg_tmp = get_reg(&regclass_32);
+		emit_move(new_val(0), reg_res, &uint_ctype, NULL);
+
+		for (w = (int)nwords - 1; w >= 0; w--) {
+			const char *setop = (w == (int)nwords - 1) ? hi_set : lo_set;
+
+			clear_reg_cache(reg_tmp->reg);
+			emit_move(select_word_32(left, (unsigned int)w),
+				  reg_tmp, &uint_ctype, NULL);
+			insn("cmpl", select_word_32(right, (unsigned int)w),
+			     reg_tmp, NULL);
+			if (w > 0) {
+				int lbl_next = new_label();
+				struct storage *lbl_n = new_storage(STOR_LABEL);
+				struct storage *lbl_d = new_storage(STOR_LABEL);
+
+				lbl_n->label = lbl_next;
+				lbl_d->label = lbl_done;
+				insn("je", lbl_n, NULL, NULL);
+				insn(setop, byte_reg(reg_res), NULL, NULL);
+				insn("jmp", lbl_d, NULL, NULL);
+				emit_label(lbl_next, NULL);
+			} else {
+				insn(setop, byte_reg(reg_res), NULL, NULL);
+			}
+		}
+
+		emit_label(lbl_done, NULL);
+		put_reg(reg_tmp);
+		clear_reg_cache(reg_res->reg);
+		emit_move(reg_res, new, NULL, "end EXPR_COMPARE");
+		put_reg(reg_res);
+		invalidate_reg_cache();
+		return new;
+	}
+}
 
 static struct storage *emit_compare(struct expression *expr)
 {
@@ -2673,13 +2769,18 @@ static struct storage *emit_compare(struct expression *expr)
 	struct storage *reg1, *reg2;
 	struct storage *new, *val;
 	const char *opname = NULL;
+	unsigned int left_bits = expr->left->ctype ? expr->left->ctype->bit_size : 32;
 	unsigned int right_bits = expr->right->ctype ? expr->right->ctype->bit_size : 32;
+	unsigned int cmp_bits = left_bits > right_bits ? left_bits : right_bits;
 
 	if (!left || !right)
 		return NULL;
 
+	if (cmp_bits > 32)
+		return emit_compare_wide(expr, left, right, cmp_bits);
+
 	switch(expr->op) {
-	case '<': 		opname = "setl";	break;
+	case '<':		opname = "setl";	break;
 	case '>':		opname = "setg";	break;
 	case SPECIAL_LTE:
 				opname = "setle";	break;
@@ -2767,7 +2868,6 @@ static struct storage *emit_value(struct expression *expr)
 static struct storage *select_half_64(struct storage *s, int hi);
 static struct storage *select_word_32(struct storage *s, unsigned int word);
 static void emit_norm_hi32_bitint(struct storage *reg, struct symbol *ctype);
-static void invalidate_reg_cache(void);
 
 static void emit_neg64_slot(struct storage *slot)
 {
