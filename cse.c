@@ -19,9 +19,35 @@
 #include "linearize.h"
 #include "flow.h"
 #include "cse.h"
+#include "ieee754.h"
 
 #define INSN_HASH_SIZE 256
 static struct instruction_list *insn_hash_table[INSN_HASH_SIZE];
+
+static unsigned int fval_format_tag(struct symbol *ctype)
+{
+	if (is_binary128_float_type(ctype))
+		return 1;
+	if (is_extended80_float_type(ctype))
+		return 2;
+	if (is_ibm_double_double_type(ctype))
+		return 3;
+	return 0;
+}
+
+static void setfval_128_bits(const struct instruction *insn,
+			     unsigned long long *hi,
+			     unsigned long long *lo)
+{
+	encode_binary128(insn->fvalue, hi, lo);
+}
+
+static unsigned long fold_hash64(unsigned long long v)
+{
+	v ^= v >> 32;
+	v ^= v >> 16;
+	return (unsigned long)v;
+}
 
 static int phi_compare(pseudo_t phi1, pseudo_t phi2)
 {
@@ -89,9 +115,15 @@ void cse_collect(struct instruction *insn)
 		hash += hashval(insn->val);
 		break;
 
-	case OP_SETFVAL:
-		hash += hashval(insn->fvalue);
+	case OP_SETFVAL: {
+		unsigned long long hi, lo;
+
+		hash += fval_format_tag(insn->type);
+		setfval_128_bits(insn, &hi, &lo);
+		hash += fold_hash64(hi);
+		hash += fold_hash64(lo);
 		break;
+	}
 
 	case OP_SEXT: case OP_ZEXT:
 	case OP_TRUNC:
@@ -166,7 +198,6 @@ static int insn_compare(const void *_i1, const void *_i2)
 	const struct instruction *i1 = _i1;
 	const struct instruction *i2 = _i2;
 	int size1, size2;
-	int diff;
 
 	if (i1->opcode != i2->opcode)
 		return i1->opcode < i2->opcode ? -1 : 1;
@@ -230,11 +261,21 @@ static int insn_compare(const void *_i1, const void *_i2)
 			return (uintptr_t)i1->val < (uintptr_t)i2->val ? -1 : 1;
 		break;
 
-	case OP_SETFVAL:
-		diff = memcmp(&i1->fvalue, &i2->fvalue, sizeof(i1->fvalue));
-		if (diff)
-			return diff;
+	case OP_SETFVAL: {
+		unsigned int fmt1 = fval_format_tag(i1->type);
+		unsigned int fmt2 = fval_format_tag(i2->type);
+		unsigned long long hi1, lo1, hi2, lo2;
+
+		if (fmt1 != fmt2)
+			return fmt1 < fmt2 ? -1 : 1;
+		setfval_128_bits(i1, &hi1, &lo1);
+		setfval_128_bits(i2, &hi2, &lo2);
+		if (hi1 != hi2)
+			return hi1 < hi2 ? -1 : 1;
+		if (lo1 != lo2)
+			return lo1 < lo2 ? -1 : 1;
 		break;
+	}
 
 	/* Other */
 	case OP_PHI:
