@@ -275,6 +275,7 @@ static void examine_namespace(struct symbol *sym)
 	case NS_UNDEF:
 	case NS_PREPROCESSOR:
 	case NS_KEYWORD:
+	case NS_BLOCK_EXTERN:
 		break;
 	default:
 		die("Unrecognised namespace type %d",sym->namespace);

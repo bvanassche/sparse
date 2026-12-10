@@ -57,6 +57,24 @@ static struct symbol *evaluate_cast_expr(struct expression *expr,
 					 bool suppress_warn, bool suppress_err);
 static void freeze_or_capture_expr_layout(struct expression *expr, struct symbol *ctype);
 
+static bool decl_in_same_function(const struct symbol *prev,
+				  const struct symbol *sym)
+{
+	struct scope *s;
+
+	if (!prev->scope || !sym->scope)
+		return false;
+	if (toplevel(prev->scope) && toplevel(sym->scope))
+		return true;
+	for (s = sym->scope; s; s = s->next) {
+		if (s == prev->scope)
+			return true;
+		if (s->is_func_scope || s == s->next)
+			break;
+	}
+	return false;
+}
+
 static void examine_fn_arguments(struct symbol *fn);
 
 static bool has_unprototyped_fn(struct symbol *sym, int depth)
@@ -274,6 +292,9 @@ struct symbol *inherit_composite_prototype(struct symbol *sym,
 		unsigned long ignore = 0;
 
 		if (in_earlier_translation_unit(prev))
+			continue;
+		if (type_is_context_dependent(prev) &&
+		    !decl_in_same_function(prev, sym))
 			continue;
 		examine_symbol_type(prev);
 		pbase = get_base_type(prev);
@@ -6493,9 +6514,11 @@ static void __check_duplicates(struct symbol *sym, bool same_tu_only)
 	while ((next = next->same_symbol) != NULL) {
 		unsigned long ignore = 0;
 		const char *typediff;
-		if (same_tu_only &&
-		    (in_earlier_translation_unit(next) ||
-		     type_is_context_dependent(next)))
+		if (same_tu_only && in_earlier_translation_unit(next))
+			continue;
+		if (type_is_context_dependent(next) &&
+		    (same_tu_only ||
+		     (next->ctype.modifiers & (MOD_TOPLEVEL | MOD_EXTERN)) == MOD_EXTERN))
 			continue;
 		if (next->ctype.modifiers & (MOD_TOPLEVEL | MOD_EXTERN))
 			evaluate_symbol(next);
@@ -6508,7 +6531,9 @@ static void __check_duplicates(struct symbol *sym, bool same_tu_only)
 			/* Only warn once */
 			initialized = 0;
 		}
-		declared++;
+		/* A declaration at block scope is not a prior declaration. */
+		if (next->ctype.modifiers & MOD_TOPLEVEL)
+			declared++;
 		/*
 		 * Function attributes like pure, const and noreturn may be
 		 * added by any declaration of a function. Since a declaration

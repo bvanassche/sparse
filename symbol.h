@@ -51,6 +51,7 @@ enum namespace {
 	NS_PREPROCESSOR = 64,
 	NS_UNDEF = 128,
 	NS_KEYWORD = 256,
+	NS_BLOCK_EXTERN = 512,	// See also check_declaration().
 };
 
 enum type {
@@ -168,7 +169,7 @@ struct symbol_op {
 
 struct symbol {
 	enum type type:8;
-	enum namespace namespace:9;
+	unsigned int namespace:10;
 	unsigned char used:1, attr:2, enum_member:1, bound:1, defined:1;
 	struct position pos;		/* Where this symbol was declared */
 	struct position endpos;		/* Where this symbol ends*/
@@ -199,6 +200,9 @@ struct symbol {
 			struct scope *label_scope;
 			struct position label_pos;
 			unsigned long label_modifiers;
+		};
+		struct /* NS_BLOCK_EXTERN */ {
+			struct symbol *block_extern;
 		};
 		struct /* NS_SYMBOL */ {
 			unsigned long	offset;
@@ -541,6 +545,7 @@ extern const char* get_type_name(enum type type);
 extern void debug_symbol(struct symbol *);
 extern void merge_type(struct symbol *sym, struct symbol *base_type);
 extern void check_declaration(struct symbol *sym);
+extern void set_block_extern_definition(struct symbol *decl);
 extern struct symbol *current_tu_definition(struct symbol *sym);
 extern bool should_bind_in_file_scope(struct symbol *decl);
 extern void check_duplicates(struct symbol *sym);

@@ -181,6 +181,7 @@ static void examine_namespace(struct symbol *sym)
 	switch(sym->namespace) {
 	case NS_KEYWORD:
 	case NS_PREPROCESSOR:
+	case NS_BLOCK_EXTERN:
 		return;
 	case NS_LABEL:
 		sym->kind = 'l';

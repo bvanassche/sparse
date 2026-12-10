@@ -52,6 +52,28 @@ void same_block_fn(void)
 	(void)fp_sb_bad;
 }
 
+void enclosing_fn(void)
+{
+	extern double enc_f(double);
+	{
+		extern double enc_f();
+		double (*fp_enc_bad)(int) = enc_f;
+		(void)fp_enc_bad;
+	}
+}
+
+void nested_fn(void)
+{
+	extern double nest_f(double);
+	void inner(void)
+	{
+		extern double nest_f();
+		double (*fp_nest_bad)(int) = nest_f;
+		(void)fp_nest_bad;
+	}
+	inner();
+}
+
 double nsh_f(double);
 void test_non_shadow(void)
 {
@@ -179,12 +201,18 @@ unprototyped-fn-composite.c:24:28:    got double ( * )( ... )
 unprototyped-fn-composite.c:51:36: warning: incorrect type in initializer (incompatible argument 1 (different base types))
 unprototyped-fn-composite.c:51:36:    expected double ( *fp_sb_bad )( ... )
 unprototyped-fn-composite.c:51:36:    got double ( * )( ... )
-unprototyped-fn-composite.c:61:45: warning: incorrect type in initializer (incompatible argument 1 (different base types))
-unprototyped-fn-composite.c:61:45:    expected double ( *fp_nsh_bad )( ... )
-unprototyped-fn-composite.c:61:45:    got double ( * )( ... )
-unprototyped-fn-composite.c:163:44: warning: incorrect type in initializer (incompatible argument 1 (different base types))
-unprototyped-fn-composite.c:163:44:    expected double ( *fp_rp_bad )( ... )
-unprototyped-fn-composite.c:163:44:    got double ( * )( ... )
+unprototyped-fn-composite.c:60:45: warning: incorrect type in initializer (incompatible argument 1 (different base types))
+unprototyped-fn-composite.c:60:45:    expected double ( *fp_enc_bad )( ... )
+unprototyped-fn-composite.c:60:45:    got double ( * )( ... )
+unprototyped-fn-composite.c:71:46: warning: incorrect type in initializer (incompatible argument 1 (different base types))
+unprototyped-fn-composite.c:71:46:    expected double ( *fp_nest_bad )( ... )
+unprototyped-fn-composite.c:71:46:    got double ( * )( ... )
+unprototyped-fn-composite.c:83:45: warning: incorrect type in initializer (incompatible argument 1 (different base types))
+unprototyped-fn-composite.c:83:45:    expected double ( *fp_nsh_bad )( ... )
+unprototyped-fn-composite.c:83:45:    got double ( * )( ... )
+unprototyped-fn-composite.c:185:44: warning: incorrect type in initializer (incompatible argument 1 (different base types))
+unprototyped-fn-composite.c:185:44:    expected double ( *fp_rp_bad )( ... )
+unprototyped-fn-composite.c:185:44:    got double ( * )( ... )
 unprototyped-fn-composite.c:28:5: error: symbol 'incomp_char' redeclared with different type (incompatible argument 1 (default argument promotion)):
 unprototyped-fn-composite.c:28:5:    int extern [addressable] [signed] [toplevel] incomp_char( ... )
 unprototyped-fn-composite.c:27:5: note: previously declared as:

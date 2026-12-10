@@ -4092,6 +4092,7 @@ static struct token *parse_function_body(struct token *token, struct symbol *dec
 	if (!(decl->ctype.modifiers & MOD_INLINE))
 		add_symbol(list, decl);
 	decl->definition = decl;
+	set_block_extern_definition(decl);
 	if (is_gnu_inline_extern_def(decl)) {
 		decl->extern_def = 1;
 	} else if (is_extern_inline(decl)) {

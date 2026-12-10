@@ -18,10 +18,26 @@ int caller(void)
 	return h(1);
 }
 
+static inline int h_cross(int n)
+{
+	int a[__builtin_constant_p(n) ? 4 : 8];
+	extern typeof(a) g_arr;
+	(void)g_arr;
+	return sizeof(a);
+}
+
+int g_arr[4];
+
+int caller_cross(void)
+{
+	return h_cross(1);
+}
+
 /*
  * check-name: extern-redecl-inline-local-bcp
  * check-command: test-linearize -std=gnu11 -Wno-decl $file
  *
  * check-output-ignore
- * check-output-contains: ret\\.32[[:space:]]*\\$16
+ * check-output-pattern(2): ret\\.32[[:space:]]*\\$16
+ * check-output-excludes: \\$32
  */

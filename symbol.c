@@ -1941,10 +1941,72 @@ static void inherit_declaration(struct symbol *sym, struct symbol *prev)
 		sym->explicit_alignment = prev->explicit_alignment;
 }
 
+/*
+ * A declaration with 'extern' at block scope declares an object or a
+ * function with external linkage if no declaration at file scope is
+ * visible. All such declarations and also later declarations at file scope
+ * refer to the same object or function, although a declaration at block
+ * scope is no longer visible after the end of its block. Hence, remember
+ * each such declaration in the NS_BLOCK_EXTERN namespace of the file scope
+ * and chain later declarations to it, such that these are checked against
+ * all earlier block-scope declarations without leaking across translation
+ * units.
+ */
+static void add_block_extern(struct symbol *sym)
+{
+	struct symbol *ext = alloc_symbol(sym->pos, SYM_NODE);
+
+	ext->block_extern = sym;
+	bind_symbol_with_scope(ext, sym->ident, NS_BLOCK_EXTERN, file_scope);
+}
+
+static bool in_same_symbol_chain(struct symbol *head, struct symbol *target)
+{
+	struct symbol *p;
+
+	for (p = head; p; p = p->same_symbol) {
+		if (p == target)
+			return true;
+		if (in_earlier_translation_unit(p))
+			break;
+	}
+	return false;
+}
+
+/*
+ * Find the most recent block-scope extern declaration of @sym->ident that does
+ * not already refer to @sym (e.g. a declaration of a function in the body of
+ * that function, which would make the declaration chain circular and hide
+ * earlier block-scope declarations). When @next is non-NULL, require the
+ * returned declaration to be in the same declaration chain as @next.
+ */
+static struct symbol *find_block_extern(struct symbol *sym, struct symbol *next)
+{
+	struct symbol *ext;
+
+	for (ext = sym->ident->symbols; ext; ext = ext->next_id) {
+		if (ext->namespace != NS_BLOCK_EXTERN)
+			continue;
+		if (in_same_symbol_chain(ext->block_extern, sym))
+			continue;
+		if (!next && (ext->block_extern->ctype.modifiers & MOD_STATIC))
+			continue;
+		if (!next || in_same_symbol_chain(ext->block_extern, next))
+			return ext->block_extern;
+	}
+	return NULL;
+}
 static bool is_external_toplevel(const struct symbol *sym)
 {
 	return (sym->ctype.modifiers & (MOD_TOPLEVEL | MOD_STATIC)) ==
 	       MOD_TOPLEVEL;
+}
+
+static bool is_block_extern(const struct symbol *sym)
+{
+	return sym->namespace == NS_SYMBOL &&
+	       !(sym->ctype.modifiers & MOD_TOPLEVEL) &&
+	       (sym->ctype.modifiers & MOD_EXTERN);
 }
 
 static struct symbol *find_earlier_tu_decl(struct symbol *start,
@@ -1960,6 +2022,43 @@ static struct symbol *find_earlier_tu_decl(struct symbol *start,
 			return p;
 	}
 	return NULL;
+}
+
+static void link_symbol_prev(struct symbol *sym, struct symbol *next,
+			     bool check_block_ext, bool record_block_ext)
+{
+	struct symbol *prev = next;
+	bool add_ext = record_block_ext;
+
+	if (check_block_ext) {
+		struct symbol *ext = find_block_extern(sym, next);
+		if (ext) {
+			prev = ext;
+			if (is_block_extern(sym))
+				add_ext = true;
+		}
+	}
+	sym->same_symbol = prev;
+	inherit_declaration(sym, prev);
+	if (add_ext)
+		add_block_extern(sym);
+}
+
+static void check_block_extern(struct symbol *sym)
+{
+	struct symbol *ext;
+
+	if (sym->namespace != NS_SYMBOL || sym->enum_member)
+		return;
+	if (!is_external_toplevel(sym) && !is_block_extern(sym))
+		return;
+	ext = find_block_extern(sym, NULL);
+	if (ext) {
+		sym->same_symbol = ext;
+		inherit_declaration(sym, ext);
+	}
+	if (is_block_extern(sym))
+		add_block_extern(sym);
 }
 
 /*
@@ -1987,6 +2086,8 @@ static void link_declaration(struct symbol *sym, struct symbol **earlier)
 			continue;
 		}
 		if (sym->scope == next->scope) {
+			bool block_ext, toplevel_ext;
+
 			if (in_earlier_translation_unit(next)) {
 				if (!earlier_tu_same && !next->enum_member)
 					earlier_tu_same = next;
@@ -2027,8 +2128,14 @@ static void link_declaration(struct symbol *sym, struct symbol **earlier)
 					return;
 				}
 			}
-			sym->same_symbol = next;
-			inherit_declaration(sym, next);
+			block_ext = is_block_extern(sym) &&
+				    (next->ctype.modifiers & MOD_EXTERN);
+			if (block_ext && (next->ctype.modifiers & MOD_STATIC))
+				sym->ctype.modifiers |= MOD_STATIC;
+			toplevel_ext = sym->namespace == NS_SYMBOL &&
+				       (sym->ctype.modifiers & MOD_TOPLEVEL);
+			link_symbol_prev(sym, next, block_ext || toplevel_ext,
+					 false);
 			*earlier = earlier_tu_same;
 			return;
 		}
@@ -2045,23 +2152,24 @@ static void link_declaration(struct symbol *sym, struct symbol **earlier)
 		     (sym->namespace == NS_SYMBOL &&
 		      is_external_toplevel(sym)))) {
 			if (!next->enum_member && is_external_toplevel(next)) {
-				sym->same_symbol = next;
-				inherit_declaration(sym, next);
+				bool record = sym->namespace == NS_SYMBOL &&
+					      !(sym->ctype.modifiers & MOD_TOPLEVEL);
+
+				link_symbol_prev(sym, next,
+						 sym->namespace == NS_SYMBOL,
+						 record);
 				if (!earlier_tu_same && sym->scope == global_scope)
 					earlier_tu_same =
 						find_earlier_tu_decl(next->next_id, sym);
 				*earlier = earlier_tu_same;
 				return;
 			}
-			if (!shadowed && sym->namespace == NS_SYMBOL &&
-			    !(sym->ctype.modifiers & MOD_TOPLEVEL) &&
-			    (sym->ctype.modifiers & MOD_EXTERN) &&
+			if (!shadowed && is_block_extern(sym) &&
 			    !next->enum_member &&
 			    (next->ctype.modifiers & (MOD_TOPLEVEL | MOD_STATIC)) ==
 			    (MOD_TOPLEVEL | MOD_STATIC)) {
 				sym->ctype.modifiers |= MOD_STATIC;
-				sym->same_symbol = next;
-				inherit_declaration(sym, next);
+				link_symbol_prev(sym, next, true, true);
 				*earlier = earlier_tu_same;
 				return;
 			}
@@ -2083,8 +2191,7 @@ static void link_declaration(struct symbol *sym, struct symbol **earlier)
 		     (next->explicit_extern &&
 		      !(next->ctype.modifiers & MOD_GNU_INLINE)) :
 		     next->explicit_extern || next->extern_def)) {
-			sym->same_symbol = next;
-			inherit_declaration(sym, next);
+			link_symbol_prev(sym, next, true, false);
 			*earlier = earlier_tu_same;
 			return;
 		}
@@ -2099,8 +2206,7 @@ static void link_declaration(struct symbol *sym, struct symbol **earlier)
 		    !next->enum_member && in_preamble(next) &&
 		    (next->ctype.modifiers & (MOD_TOPLEVEL | MOD_STATIC)) ==
 		    (MOD_TOPLEVEL | MOD_STATIC)) {
-			sym->same_symbol = next;
-			inherit_declaration(sym, next);
+			link_symbol_prev(sym, next, true, false);
 			return;
 		}
 		if (!shadowed && !next->enum_member &&
@@ -2118,6 +2224,8 @@ static void link_declaration(struct symbol *sym, struct symbol **earlier)
 		warning(sym->pos, "symbol '%s' shadows an earlier one", show_ident(sym->ident));
 		info(next->pos, "originally declared here");
 	}
+	if (!file_scope_decl)
+		check_block_extern(sym);
 	*earlier = earlier_tu_same;
 }
 
@@ -2166,7 +2274,7 @@ void check_declaration(struct symbol *sym)
 
 			last->same_symbol = earlier;
 			inherit_declaration(sym, earlier);
-			/* The declarations in between redeclare @earlier too. */
+			/* The block-scope declarations in between redeclare @earlier too. */
 			while (p != last) {
 				p = p->same_symbol;
 				if (!p->definition)
@@ -2175,6 +2283,31 @@ void check_declaration(struct symbol *sym)
 		}
 	}
 	set_visible_same(sym);
+}
+
+/*
+ * A declaration of a function at block scope in the body of that function
+ * has been parsed before the definition of that function was complete. Let
+ * such declarations refer to the definition @decl and inherit any attributes
+ * @decl obtained from earlier declarations.
+ */
+void set_block_extern_definition(struct symbol *decl)
+{
+	struct symbol *ext, *p;
+
+	if (!decl->ident)
+		return;
+	for (ext = decl->ident->symbols; ext; ext = ext->next_id) {
+		if (ext->namespace != NS_BLOCK_EXTERN)
+			continue;
+		if (!in_same_symbol_chain(ext->block_extern, decl))
+			continue;
+		for (p = ext->block_extern; p != decl; p = p->same_symbol) {
+			if (!p->definition)
+				p->definition = decl;
+			inherit_declaration(p, decl);
+		}
+	}
 }
 
 /*
