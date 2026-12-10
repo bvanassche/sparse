@@ -2058,7 +2058,10 @@ static void output_op_call(struct function *fn, struct instruction *insn)
 
 static void output_op_phisrc(struct function *fn, struct instruction *insn)
 {
-	insn->src->priv = get_operand(fn, insn->type, insn->src);
+	struct symbol *ctype = (insn->phi_node && insn->phi_node->type) ?
+			       insn->phi_node->type : insn->type;
+
+	insn->target->priv = get_operand(fn, ctype, insn->src);
 }
 
 static void output_op_phi(struct function *fn, struct instruction *insn)
@@ -2508,7 +2511,7 @@ static void output_fn(LLVMModuleRef module, struct entrypoint *ep)
 
 				phisrc = phi->def;
 				bref = phisrc->bb->priv;
-				vref = phisrc->src->priv;
+				vref = phi->priv;
 				LLVMAddIncoming(insn->target->priv, &vref, &bref, 1);
 			} END_FOR_EACH_PTR(phi);
 		} END_FOR_EACH_PTR(insn);
