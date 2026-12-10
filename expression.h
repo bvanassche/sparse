@@ -311,6 +311,11 @@ int is_zero_constant(struct expression *expr);
 //	* ``0`` or ``1`` depending on the truth value of @expr.
 int expr_truth_value(struct expression *expr);
 
+extern unsigned int context_dependent_exprs;
+extern unsigned int context_dependent_tags;
+extern unsigned int inline_fn_body_depth;
+extern bool type_is_context_dependent(struct symbol *sym);
+
 long long get_expression_value(struct expression *);
 long long const_expression_value(struct expression *);
 long long get_expression_value_silent(struct expression *expr);

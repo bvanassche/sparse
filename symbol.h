@@ -244,6 +244,7 @@ struct symbol {
 			unsigned int has_alignas : 1;
 			unsigned int kr_args : 1;
 			unsigned int no_proto : 1;
+			unsigned int context_dependent : 1;
 			unsigned int underspecified : 1;
 			unsigned int c23_auto : 1;
 			unsigned int has_mode : 1;
@@ -463,6 +464,18 @@ static inline bool sym_visit_active(const struct sym_visit_frame *f,
 	}
 	return false;
 }
+
+/* Open-addressed visited-symbol set for DAG/cycle traversals. */
+struct sym_visit_set {
+	struct symbol **slots;
+	struct symbol *inline_buf[64];
+	unsigned int cap;
+	unsigned int count;
+};
+
+extern void sym_visit_init(struct sym_visit_set *set);
+extern void sym_visit_free(struct sym_visit_set *set);
+extern bool sym_visit_insert(struct sym_visit_set *set, struct symbol *sym);
 
 extern void access_symbol(struct symbol *);
 

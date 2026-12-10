@@ -22,6 +22,7 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
  * THE SOFTWARE.
  */
+#include <stdint.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -2330,4 +2331,66 @@ struct symbol *get_bitint_type(int width, int is_signed)
 
 	bitint_types[u][width] = sym;
 	return sym;
+}
+
+void sym_visit_init(struct sym_visit_set *set)
+{
+	memset(set->inline_buf, 0, sizeof(set->inline_buf));
+	set->slots = set->inline_buf;
+	set->cap = ARRAY_SIZE(set->inline_buf);
+	set->count = 0;
+}
+
+void sym_visit_free(struct sym_visit_set *set)
+{
+	if (set->slots != set->inline_buf)
+		free(set->slots);
+}
+
+static unsigned int sym_visit_hash(const struct symbol *sym)
+{
+	unsigned long long h = (uintptr_t)sym;
+
+	h = (h ^ (h >> 16)) * 0x9e3779b97f4a7c15ULL;
+	return (unsigned int)(h >> 32) ^ (unsigned int)h;
+}
+
+bool sym_visit_insert(struct sym_visit_set *set, struct symbol *sym)
+{
+	unsigned int mask, idx;
+
+	if (!sym)
+		return false;
+	if (set->count * 2 >= set->cap) {
+		unsigned int new_cap = set->cap * 2;
+		struct symbol **new_slots = calloc(new_cap, sizeof(*new_slots));
+		unsigned int i, new_mask = new_cap - 1;
+
+		if (!new_slots)
+			die("out of memory");
+		for (i = 0; i < set->cap; i++) {
+			struct symbol *s = set->slots[i];
+
+			if (!s)
+				continue;
+			idx = sym_visit_hash(s) & new_mask;
+			while (new_slots[idx])
+				idx = (idx + 1) & new_mask;
+			new_slots[idx] = s;
+		}
+		if (set->slots != set->inline_buf)
+			free(set->slots);
+		set->slots = new_slots;
+		set->cap = new_cap;
+	}
+	mask = set->cap - 1;
+	idx = sym_visit_hash(sym) & mask;
+	while (set->slots[idx]) {
+		if (set->slots[idx] == sym)
+			return false;
+		idx = (idx + 1) & mask;
+	}
+	set->slots[idx] = sym;
+	set->count++;
+	return true;
 }

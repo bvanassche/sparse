@@ -74,6 +74,8 @@ struct token *parens_expression(struct token *token, struct expression **expr, c
 		struct statement *stmt = alloc_statement(token->pos, STMT_COMPOUND);
 		*expr = e;
 		e->statement = stmt;
+		if (!toplevel(block_scope) || prototype_scope)
+			context_dependent_exprs++;
 		start_label_scope();
 		token = compound_statement(token->next, stmt);
 		end_label_scope();
@@ -101,6 +103,15 @@ struct token *string_expression(struct token *token, struct expression **expr, c
  * Handle __func__, __FUNCTION__ and __PRETTY_FUNCTION__ token
  * conversion
  */
+/*
+ * Number of expressions parsed so far that cannot be evaluated outside the
+ * context in which these occur: identifiers that could not be resolved and
+ * statement expressions.
+ */
+unsigned int context_dependent_exprs;
+unsigned int context_dependent_tags;
+unsigned int inline_fn_body_depth;
+
 static struct symbol *handle_func(struct token *token)
 {
 	struct ident *ident = token->ident;
@@ -917,6 +928,12 @@ struct token *primary_expression(struct token *token, struct expression **tree)
 		}
 		expr->symbol_name = token->ident;
 		expr->symbol = sym;
+		if (!sym || sym->context_dependent ||
+		    (inline_fn_body_depth && sym->namespace == NS_SYMBOL &&
+		     !sym->enum_member && sym->scope && !toplevel(sym->scope) &&
+		     !sym->scope->is_proto_scope &&
+		     !(sym->ctype.modifiers & (MOD_TOPLEVEL | MOD_STATIC | MOD_EXTERN))))
+			context_dependent_exprs++;
 
 		/*
 		 * A pointer to an lvalue designating a static storage
@@ -1472,6 +1489,189 @@ static struct token *comma_expression(struct token *token, struct expression **t
 struct token *parse_expression(struct token *token, struct expression **tree)
 {
 	return comma_expression(token,tree);
+}
+
+static bool __type_is_context_dependent(struct symbol *sym,
+					struct sym_visit_set *visited);
+
+static bool __expr_is_context_dependent(struct expression *expr,
+					struct sym_visit_set *visited)
+{
+	struct expression *e;
+
+	if (!expr)
+		return false;
+	if (__type_is_context_dependent(expr->ctype, visited))
+		return true;
+
+	switch (expr->type) {
+	case EXPR_SYMBOL:
+		if (!expr->symbol)
+			return true;
+		/* fallthrough */
+	case EXPR_TYPE:
+		return __type_is_context_dependent(expr->symbol, visited);
+	case EXPR_PREOP:
+	case EXPR_POSTOP:
+		return __expr_is_context_dependent(expr->unop, visited);
+	case EXPR_BINOP:
+	case EXPR_COMMA:
+	case EXPR_COMPARE:
+	case EXPR_LOGICAL:
+	case EXPR_ASSIGNMENT:
+		return __expr_is_context_dependent(expr->left, visited) ||
+		       __expr_is_context_dependent(expr->right, visited);
+	case EXPR_DEREF:
+		return __expr_is_context_dependent(expr->deref, visited);
+	case EXPR_SLICE:
+		return __expr_is_context_dependent(expr->base, visited);
+	case EXPR_CAST:
+	case EXPR_FORCE_CAST:
+	case EXPR_IMPLIED_CAST:
+	case EXPR_SIZEOF:
+	case EXPR_ALIGNOF:
+	case EXPR_PTRSIZEOF:
+		return __type_is_context_dependent(expr->cast_type, visited) ||
+		       __expr_is_context_dependent(expr->cast_expression,
+						   visited);
+	case EXPR_CONDITIONAL:
+	case EXPR_SELECT:
+		return __expr_is_context_dependent(expr->conditional,
+						   visited) ||
+		       __expr_is_context_dependent(expr->cond_true, visited) ||
+		       __expr_is_context_dependent(expr->cond_false, visited);
+	case EXPR_CALL:
+		if (__expr_is_context_dependent(expr->fn, visited))
+			return true;
+		FOR_EACH_PTR(expr->args, e) {
+			if (__expr_is_context_dependent(e, visited))
+				return true;
+		} END_FOR_EACH_PTR(e);
+		return false;
+	case EXPR_INITIALIZER:
+		FOR_EACH_PTR(expr->expr_list, e) {
+			if (__expr_is_context_dependent(e, visited))
+				return true;
+		} END_FOR_EACH_PTR(e);
+		return false;
+	case EXPR_IDENTIFIER:
+		return __type_is_context_dependent(expr->field, visited) ||
+		       __expr_is_context_dependent(expr->ident_expression,
+						   visited);
+	case EXPR_INDEX:
+		return __expr_is_context_dependent(expr->idx_expression,
+						   visited);
+	case EXPR_POS:
+		return __expr_is_context_dependent(expr->init_expr, visited);
+	case EXPR_OFFSETOF:
+		return __type_is_context_dependent(expr->in, visited) ||
+		       __expr_is_context_dependent(expr->down, visited) ||
+		       (expr->op == '[' &&
+			__expr_is_context_dependent(expr->index, visited));
+	case EXPR_GENERIC: {
+		struct type_expression *map;
+
+		if (__expr_is_context_dependent(expr->control, visited) ||
+		    __expr_is_context_dependent(expr->def, visited))
+			return true;
+		for (map = expr->map; map; map = map->next) {
+			if (__type_is_context_dependent(map->type, visited) ||
+			    __expr_is_context_dependent(map->expr, visited))
+				return true;
+		}
+		return false;
+	}
+	case EXPR_HAS_ATTRIBUTE:
+		return __type_is_context_dependent(expr->has_attr_sym,
+						   visited) ||
+		       __expr_is_context_dependent(expr->has_attr_expr,
+						   visited);
+	case EXPR_STATEMENT:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static bool __type_is_context_dependent(struct symbol *sym,
+					struct sym_visit_set *visited)
+{
+	struct symbol *s;
+
+	if (!sym)
+		return false;
+	if (sym->context_dependent)
+		return true;
+	if (!sym_visit_insert(visited, sym))
+		return false;
+
+	switch (sym->type) {
+	case SYM_NODE:
+		if ((sym->ctype.base_type == &autotype_ctype ||
+		     (sym->ctype.modifiers & MOD_CONSTEXPR)) &&
+		    __expr_is_context_dependent(sym->initializer, visited))
+			return true;
+		return __type_is_context_dependent(sym->ctype.base_type,
+						   visited);
+	case SYM_ARRAY:
+		if (__expr_is_context_dependent(sym->array_size, visited))
+			return true;
+		return __type_is_context_dependent(sym->ctype.base_type,
+						   visited);
+	case SYM_PTR:
+	case SYM_RESTRICT:
+	case SYM_FOULED:
+	case SYM_BITFIELD:
+	case SYM_ENUM:
+		return __type_is_context_dependent(sym->ctype.base_type,
+						   visited);
+	case SYM_TYPEOF:
+	case SYM_TYPEOF_UNQUAL:
+		return __type_is_context_dependent(sym->ctype.base_type,
+						   visited) ||
+		       __expr_is_context_dependent(sym->initializer, visited);
+	case SYM_FN:
+		if (__type_is_context_dependent(sym->ctype.base_type, visited))
+			return true;
+		FOR_EACH_PTR(sym->arguments, s) {
+			if (__type_is_context_dependent(s, visited))
+				return true;
+		} END_FOR_EACH_PTR(s);
+		return false;
+	case SYM_STRUCT:
+	case SYM_UNION:
+		FOR_EACH_PTR(sym->symbol_list, s) {
+			if (__type_is_context_dependent(s, visited))
+				return true;
+		} END_FOR_EACH_PTR(s);
+		return false;
+	default:
+		return false;
+	}
+}
+
+/*
+ * Whether examining @sym's type would evaluate a context-dependent
+ * expression, including through a struct/union tag completed after @sym
+ * was parsed.
+ */
+bool type_is_context_dependent(struct symbol *sym)
+{
+	struct sym_visit_set visited;
+	bool ret;
+
+	if (!sym)
+		return false;
+	if (sym->context_dependent)
+		return true;
+	if (!context_dependent_tags)
+		return false;
+	sym_visit_init(&visited);
+	ret = __type_is_context_dependent(sym, &visited);
+	sym_visit_free(&visited);
+	if (ret)
+		sym->context_dependent = 1;
+	return ret;
 }
 
 

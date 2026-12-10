@@ -824,6 +824,66 @@ static bool has_enum_type_specifier(struct token *token)
 	return lookup_type(next) != 0;
 }
 
+static struct token *parse_isolated_typename(struct token *token,
+					     struct symbol **sym)
+{
+	unsigned int saved = context_dependent_exprs;
+
+	token = typename(token, sym, NULL);
+	check_typename_storage(*sym);
+	*sym = examine_symbol_type(*sym);
+	context_dependent_exprs = saved;
+	return token;
+}
+
+static struct token *parse_parens_const_value(struct token *token,
+					      const char *where,
+					      long long *val,
+					      bool *has_expr)
+{
+	struct expression *expr = NULL;
+	unsigned int saved = context_dependent_exprs;
+
+	token = parens_expression(token, &expr, where);
+	if (expr)
+		*val = const_expression_value(expr);
+	context_dependent_exprs = saved;
+	if (has_expr)
+		*has_expr = expr != NULL;
+	return token;
+}
+
+static struct token *parse_enum_underlying_type(struct token *token,
+						struct symbol **out)
+{
+	struct symbol *underlying = NULL;
+
+	if (standard < STANDARD_C23 && Wpedantic)
+		warning(token->pos,
+			"ISO C does not support specifying 'enum' underlying types before C23");
+	token = parse_isolated_typename(token->next, &underlying);
+	if (!underlying || !is_int_type(underlying) ||
+	    is_enum_type(underlying) || is_bitint_type(underlying)) {
+		sparse_error(token->pos, "invalid 'enum' underlying type");
+		underlying = &int_ctype;
+	}
+	*out = canonical_enum_underlying_type(underlying);
+	return token;
+}
+
+static void set_enum_fixed_type(struct symbol *sym, struct symbol *underlying)
+{
+	sym->fixed_type = 1;
+	sym->ctype.base_type = underlying;
+	sym->ctype.modifiers |= underlying->ctype.modifiers & MOD_UNSIGNED;
+	if (underlying == &bool_ctype)
+		sym->bit_size = bits_to_bytes(bits_in_bool) * bits_in_char;
+	else
+		sym->bit_size = underlying->bit_size;
+	sym->ctype.alignment = underlying->ctype.alignment;
+	sym->rank = underlying->rank;
+}
+
 static struct token *struct_union_enum_specifier(enum type type,
 	struct token *token, struct decl_state *ctx,
 	struct token *(*parse)(struct token *, struct symbol *))
@@ -857,19 +917,8 @@ static struct token *struct_union_enum_specifier(enum type type,
 		if (type == SYM_ENUM && has_enum_type_specifier(token)) {
 			struct position colon_pos = token->pos;
 			struct symbol *underlying = NULL;
-			if (standard < STANDARD_C23 && Wpedantic)
-				warning(token->pos,
-					"ISO C does not support specifying 'enum' underlying types before C23");
-			token = typename(token->next, &underlying, NULL);
-			check_typename_storage(underlying);
-			underlying = examine_symbol_type(underlying);
-			if (!underlying || !is_int_type(underlying) ||
-			    is_enum_type(underlying) || is_bitint_type(underlying)) {
-				sparse_error(token->pos,
-					     "invalid 'enum' underlying type");
-				underlying = &int_ctype;
-			}
-			underlying = canonical_enum_underlying_type(underlying);
+
+			token = parse_enum_underlying_type(token, &underlying);
 			if (sym->fixed_type) {
 				if (canonical_enum_underlying_type(sym->ctype.base_type) !=
 				    underlying)
@@ -883,18 +932,7 @@ static struct token *struct_union_enum_specifier(enum type type,
 					token->pos,
 					"'enum' declared both with and without fixed underlying type");
 			} else {
-				sym->fixed_type = 1;
-				sym->ctype.base_type = underlying;
-				sym->ctype.modifiers |=
-					(underlying->ctype.modifiers &
-					 MOD_UNSIGNED);
-				if (underlying == &bool_ctype)
-					sym->bit_size = bits_to_bytes(bits_in_bool) * bits_in_char;
-				else
-					sym->bit_size = underlying->bit_size;
-				sym->ctype.alignment =
-					underlying->ctype.alignment;
-				sym->rank = underlying->rank;
+				set_enum_fixed_type(sym, underlying);
 			}
 			token = handle_attributes(token, &attr);
 			sym->packed |= attr.packed;
@@ -911,6 +949,8 @@ static struct token *struct_union_enum_specifier(enum type type,
 		}
 
 		if (!match_op(token, '{')) {
+			if (sym->context_dependent)
+				context_dependent_exprs++;
 			if (attr.designated_init) {
 				if (sym->type == SYM_STRUCT)
 					sym->designated_init = 1;
@@ -943,29 +983,9 @@ static struct token *struct_union_enum_specifier(enum type type,
 		ctx->ctype.base_type = sym;
 		if (type == SYM_ENUM && match_op(token, ':')) {
 			struct symbol *underlying = NULL;
-			if (standard < STANDARD_C23 && Wpedantic)
-				warning(token->pos,
-					"ISO C does not support specifying 'enum' underlying types before C23");
-			token = typename(token->next, &underlying, NULL);
-			check_typename_storage(underlying);
-			underlying = examine_symbol_type(underlying);
-			if (!underlying || !is_int_type(underlying) ||
-			    is_enum_type(underlying) || is_bitint_type(underlying)) {
-				sparse_error(token->pos,
-					     "invalid 'enum' underlying type");
-				underlying = &int_ctype;
-			}
-			underlying = canonical_enum_underlying_type(underlying);
-			sym->fixed_type = 1;
-			sym->ctype.base_type = underlying;
-			sym->ctype.modifiers |=
-				(underlying->ctype.modifiers & MOD_UNSIGNED);
-			if (underlying == &bool_ctype)
-				sym->bit_size = bits_to_bytes(bits_in_bool) * bits_in_char;
-			else
-				sym->bit_size = underlying->bit_size;
-			sym->ctype.alignment = underlying->ctype.alignment;
-			sym->rank = underlying->rank;
+
+			token = parse_enum_underlying_type(token, &underlying);
+			set_enum_fixed_type(sym, underlying);
 			token = handle_attributes(token, &attr);
 			if (!match_op(token, '{')) {
 				sparse_error(
@@ -982,7 +1002,15 @@ static struct token *struct_union_enum_specifier(enum type type,
 
 	sym->packed |= attr.packed;
 	sym->has_aligned |= attr.has_aligned;
-	token = parse(token->next, sym);
+	{
+		unsigned int ctx_exprs = context_dependent_exprs;
+
+		token = parse(token->next, sym);
+		if (ctx_exprs != context_dependent_exprs) {
+			sym->context_dependent = 1;
+			context_dependent_tags++;
+		}
+	}
 	token = expect(token, '}', "at end of specifier");
 	attr.ctype.base_type = sym;
 	token = handle_attributes(token, &attr);
@@ -1172,8 +1200,11 @@ static struct token *parse_enum_declaration(struct token *token, struct symbol *
 		next = handle_attributes(next, &ctx);
 
 		if (match_op(next, '=')) {
+			unsigned int saved = context_dependent_exprs;
+
 			next = constant_expression(next->next, &expr);
 			lastval = get_expression_value(expr);
+			context_dependent_exprs = saved;
 			ctype = &void_ctype;
 			if (expr && expr->ctype)
 				ctype = expr->ctype;
@@ -1493,13 +1524,18 @@ static struct token *bitint_specifier(struct token *token, struct symbol *sym,
 		ctx->bitint_width = -1;
 		return token;
 	}
-	token = conditional_expression(token->next, &expr);
-	if (!expr) {
-		sparse_error(token->pos,
-			     "expected expression for _BitInt width");
-		ctx->bitint_width = -1;
-	} else {
-		ctx->bitint_width = const_expression_value(expr);
+	{
+		unsigned int saved = context_dependent_exprs;
+
+		token = conditional_expression(token->next, &expr);
+		if (!expr) {
+			sparse_error(token->pos,
+				     "expected expression for _BitInt width");
+			ctx->bitint_width = -1;
+		} else {
+			ctx->bitint_width = const_expression_value(expr);
+		}
+		context_dependent_exprs = saved;
 	}
 	token = expect(token, ')', "after _BitInt width");
 	return token;
@@ -1510,10 +1546,14 @@ static struct token *ignore_attribute(struct token *token, struct symbol *attr, 
 	struct expression *expr = NULL;
 	if (match_op(token, '(')) {
 		/* Accept an empty argument list, e.g. __attribute__((nonnull())) */
-		if (match_op(token->next, ')'))
+		if (match_op(token->next, ')')) {
 			token = token->next->next;
-		else
+		} else {
+			unsigned int saved = context_dependent_exprs;
+
 			token = parens_expression(token, &expr, "in attribute");
+			context_dependent_exprs = saved;
+		}
 	}
 	return token;
 }
@@ -1531,13 +1571,10 @@ static struct token *attribute_packed(struct token *token, struct symbol *attr, 
 static struct token *attribute_aligned(struct token *token, struct symbol *attr, struct decl_state *ctx)
 {
 	long long alignment = max_alignment;
-	struct expression *expr = NULL;
 
-	if (match_op(token, '(')) {
-		token = parens_expression(token, &expr, "in attribute");
-		if (expr)
-			alignment = const_expression_value(expr);
-	}
+	if (match_op(token, '('))
+		token = parse_parens_const_value(token, "in attribute",
+						 &alignment, NULL);
 	if (alignment <= 0 || alignment > INT_MAX || (alignment & (alignment - 1))) {
 		warning(token->pos, "I don't like non-power-of-2 alignments");
 		return token;
@@ -1560,12 +1597,15 @@ static struct token *attribute_cleanup(struct token *token, struct symbol *attr,
 	struct expression *expr = NULL;
 
 	if (match_op(token, '(')) {
+		unsigned int saved = context_dependent_exprs;
+
 		token = token->next;
 		if (match_op(token, ')'))
 			sparse_error(token->pos, "an argument is expected for attribute 'cleanup'");
 		else if (token_type(token) != TOKEN_IDENT)
 			sparse_error(token->pos, "argument is not an identifier");
 		token = primary_expression(token, &expr);
+		context_dependent_exprs = saved;
 		if (expr && expr->type == EXPR_SYMBOL && match_op(token, ')'))
 			ctx->cleanup = expr;
 		return expect(token, ')', "after attribute's argument'");
@@ -1755,6 +1795,7 @@ static struct token *attribute_context(struct token *token, struct symbol *attr,
 {
 	struct context *context = alloc_context();
 	struct expression *args[3];
+	unsigned int saved = context_dependent_exprs;
 	int idx = 0;
 
 	token = expect(token, '(', "after context attribute");
@@ -1773,6 +1814,11 @@ static struct token *attribute_context(struct token *token, struct symbol *attr,
 	context->in =  get_expression_value(args[idx++]);
 	context->out = get_expression_value(args[idx++]);
 	add_ptr_list(&ctx->ctype.contexts, context);
+	/*
+	 * The context expression is not evaluated when the type of the
+	 * declared symbol is examined.
+	 */
+	context_dependent_exprs = saved;
 	return token;
 }
 
@@ -1902,17 +1948,19 @@ static struct token *alignas_specifier(struct token *token, struct symbol *sym, 
 	}
 	if (lookup_type(token->next)) {
 		struct symbol *sym = NULL;
-		token = typename(token->next, &sym, NULL);
-		check_typename_storage(sym);
-		sym = examine_symbol_type(sym);
+
+		token = parse_isolated_typename(token->next, &sym);
 		alignment = sym->ctype.alignment;
 		token = expect(token, ')', "after _Alignas(...");
 	} else {
-		struct expression *expr = NULL;
-		token = parens_expression(token, &expr, "after _Alignas");
-		if (!expr)
+		long long val = 0;
+		bool has_expr;
+
+		token = parse_parens_const_value(token, "after _Alignas",
+						 &val, &has_expr);
+		if (!has_expr)
 			return token;
-		alignment = const_expression_value(expr);
+		alignment = val;
 	}
 
 	if (alignment < 0) {
@@ -2058,6 +2106,8 @@ static struct token *declaration_specifiers(struct token *token, struct decl_sta
 					     (MOD_ALIGNED | MOD_WEAK | MOD_NONSTRING);
 			if (s->ctype.alignment > ctx->typedef_alignment)
 				ctx->typedef_alignment = s->ctype.alignment;
+			if (s->context_dependent)
+				context_dependent_exprs++;
 			token = token->next;
 			continue;
 		}
@@ -2619,13 +2669,16 @@ static struct token *handle_bitfield(struct token *token, struct decl_state *ctx
 	struct ctype *ctype = &ctx->ctype;
 	struct expression *expr;
 	struct symbol *bitfield;
+	unsigned int saved = context_dependent_exprs;
 	long long width;
 
 	if (ctype->base_type != &int_type && !is_int_type(ctype->base_type)) {
 		sparse_error(token->pos, "invalid bitfield specifier for type %s.",
 			show_typename(ctype->base_type));
 		// Parse this to recover gracefully.
-		return conditional_expression(token->next, &expr);
+		token = conditional_expression(token->next, &expr);
+		context_dependent_exprs = saved;
+		return token;
 	}
 
 	bitfield = alloc_indirect_symbol(token->pos, ctype, SYM_BITFIELD);
@@ -2634,6 +2687,7 @@ static struct token *handle_bitfield(struct token *token, struct decl_state *ctx
 			show_ident(*ctx->ident));
 	token = conditional_expression(token->next, &expr);
 	width = const_expression_value(expr);
+	context_dependent_exprs = saved;
 	bitfield->bit_size = width;
 
 	if (width < 0 || width > INT_MAX || (*ctx->ident && width == 0)) {
@@ -2685,9 +2739,12 @@ static struct token *declaration_list(struct token *token, struct symbol_list **
 	struct ctype saved;
 	unsigned long mod, saved_f_modifiers;
 	unsigned int saved_explicit_alignment, saved_td_align;
+	unsigned int ctx_exprs = context_dependent_exprs;
+	bool spec_ctx_dep;
 	unsigned char saved_packed;
 
 	token = declaration_specifiers(token, &ctx);
+	spec_ctx_dep = ctx_exprs != context_dependent_exprs;
 	if (ctx.opaque_fixed_enum)
 		sparse_error(ctx.opaque_fixed_enum_pos,
 			     "'enum' underlying type may not be specified here");
@@ -2707,11 +2764,14 @@ static struct token *declaration_list(struct token *token, struct symbol_list **
 		ctx.f_modifiers = saved_f_modifiers;
 		ctx.ident = &decl->ident;
 
+		ctx_exprs = context_dependent_exprs;
 		token = declarator(token, &ctx);
 		if (match_op(token, ':'))
 			token = handle_bitfield(token, &ctx);
 
 		token = handle_attributes(token, &ctx);
+		decl->context_dependent = spec_ctx_dep ||
+					  ctx_exprs != context_dependent_exprs;
 		ctx.ctype.modifiers |= ctx.ident_modifiers;
 		apply_modifiers(token->pos, &ctx);
 
@@ -2774,6 +2834,7 @@ static struct token *struct_declaration_list(struct token *token, struct symbol_
 static struct token *parameter_declaration(struct token *token, struct symbol *sym)
 {
 	struct decl_state ctx = {.prefer_abstract = 1};
+	unsigned int ctx_exprs = context_dependent_exprs;
 
 	token = declaration_specifiers(token, &ctx);
 	if (ctx.opaque_fixed_enum)
@@ -2782,6 +2843,8 @@ static struct token *parameter_declaration(struct token *token, struct symbol *s
 	ctx.ident = &sym->ident;
 	token = declarator(token, &ctx);
 	token = handle_attributes(token, &ctx);
+	if (ctx_exprs != context_dependent_exprs)
+		sym->context_dependent = 1;
 	ctx.ctype.modifiers |= ctx.ident_modifiers;
 	apply_modifiers(token->pos, &ctx);
 	sym->ctype = ctx.ctype;
@@ -2972,6 +3035,7 @@ static struct token *parse_asm_statement(struct token *token, struct statement *
 static struct token *parse_static_assert(struct token *token, struct symbol_list **unused)
 {
 	struct expression *cond = NULL, *message = NULL;
+	unsigned int saved = context_dependent_exprs;
 
 	token = expect(token->next, '(', "after _Static_assert");
 	token = constant_expression(token, &cond);
@@ -2996,6 +3060,7 @@ static struct token *parse_static_assert(struct token *token, struct symbol_list
 		sparse_error(cond->pos, "static assertion failed%s%s", sep, msg);
 	}
 
+	context_dependent_exprs = saved;
 	return token;
 }
 
@@ -3729,15 +3794,20 @@ static struct token *single_initializer(struct expression **ep, struct token *to
 			expect_equal = 1;
 			token = next->next;
 		} else if (match_op(token, '[')) {
-			struct expression *from = NULL, *to = NULL, *expr;
+			struct expression *from = NULL, *to = NULL, *expr = NULL;
+			unsigned int saved = context_dependent_exprs;
+
 			token = constant_expression(token->next, &from);
+			if (from) {
+				if (match_op(token, SPECIAL_ELLIPSIS))
+					token = constant_expression(token->next, &to);
+				expr = index_expression(from, to);
+			}
+			context_dependent_exprs = saved;
 			if (!from) {
 				sparse_error(token->pos, "Expected constant expression");
 				break;
 			}
-			if (match_op(token, SPECIAL_ELLIPSIS))
-				token = constant_expression(token->next, &to);
-			expr = index_expression(from, to);
 			*tail = expr;
 			tail = &expr->idx_expression;
 			token = expect(token, ']', "at end of initializer index");
@@ -3888,7 +3958,11 @@ static struct token *parse_function_body(struct token *token, struct symbol *dec
 			bind_symbol(arg, arg->ident, arg->namespace);
 	} END_FOR_EACH_PTR(arg);
 
+	if (decl->ctype.modifiers & MOD_INLINE)
+		inline_fn_body_depth++;
 	token = statement_list(token->next, &stmt->stmts);
+	if (decl->ctype.modifiers & MOD_INLINE)
+		inline_fn_body_depth--;
 	end_function(decl);
 	current_fn = old_fn;
 	function_scope = old_fn_scope;
@@ -3960,6 +4034,8 @@ match:
 		arg->packed = type->packed;
 		arg->explicit_alignment = type->explicit_alignment;
 		arg->typedef_alignment = type->typedef_alignment;
+		arg->context_dependent |= type->context_dependent;
+		fn->context_dependent |= type->context_dependent;
 	} END_FOR_EACH_PTR(arg);
 
 	FOR_EACH_PTR(argtypes, arg) {
@@ -4028,6 +4104,8 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 	unsigned char saved_packed;
 	int is_typedef;
 	bool delay_bind = false;
+	unsigned int ctx_exprs = context_dependent_exprs;
+	bool spec_ctx_dep;
 
 	/* Top-level inline asm or static assertion? */
 	if (token_type(token) == TOKEN_IDENT) {
@@ -4038,6 +4116,7 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 
 	/* Parse declaration-specifiers, if any */
 	token = declaration_specifiers(token, &ctx);
+	spec_ctx_dep = ctx_exprs != context_dependent_exprs;
 	mod = decl_modifiers(&ctx);
 	decl = alloc_symbol(token->pos, SYM_NODE);
 	/* Just a type declaration? */
@@ -4067,9 +4146,18 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 	saved_f_modifiers = ctx.f_modifiers;
 	saved = ctx.ctype;
 	saved_cleanup = ctx.cleanup;
+	ctx_exprs = context_dependent_exprs;
 	token = declarator(token, &ctx);
 	token = handle_asm_name(token, &ctx);
 	token = handle_attributes(token, &ctx);
+	/*
+	 * Only consider the declaration specifiers and the declarator of
+	 * this symbol here. Other declarators and initializers of the same
+	 * declaration do not affect the type of this symbol, except for
+	 * __auto_type / C23 auto and constexpr initializers handled below.
+	 */
+	decl->context_dependent = spec_ctx_dep ||
+				  ctx_exprs != context_dependent_exprs;
 	ctx.ctype.modifiers |= ctx.ident_modifiers;
 	apply_modifiers(token->pos, &ctx);
 
@@ -4196,11 +4284,16 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 		if (!is_typedef && match_op(token, '=')) {
 			struct token *next = token->next;
 			bool mark_underspec = decl->c23_auto || ctx.is_constexpr;
+			unsigned int init_ctx_exprs = context_dependent_exprs;
 			if (mark_underspec)
 				decl->underspecified = 1;
 			token = initializer(&decl->initializer, next);
 			if (mark_underspec)
 				decl->underspecified = 0;
+			if ((decl->ctype.base_type == &autotype_ctype ||
+			     ctx.is_constexpr) &&
+			    init_ctx_exprs != context_dependent_exprs)
+				decl->context_dependent = 1;
 			if (token == next)
 				sparse_error(token->pos, "expression expected before '%s'", show_token(token));
 		}
@@ -4361,10 +4454,13 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 		ctx.ctype = saved;
 		ctx.cleanup = saved_cleanup;
 		ctx.ident_modifiers = 0;
+		ctx_exprs = context_dependent_exprs;
 		token = handle_attributes(token, &ctx);
 		token = declarator(token, &ctx);
 		token = handle_asm_name(token, &ctx);
 		token = handle_attributes(token, &ctx);
+		decl->context_dependent = spec_ctx_dep ||
+					  ctx_exprs != context_dependent_exprs;
 		ctx.ctype.modifiers |= ctx.ident_modifiers;
 		apply_modifiers(token->pos, &ctx);
 		decl->ctype = ctx.ctype;

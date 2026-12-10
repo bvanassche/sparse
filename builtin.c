@@ -1062,6 +1062,8 @@ static void declare_builtin(int stream, const struct builtin_fn *entry)
 	sym->ctype.modifiers = MOD_TOPLEVEL | entry->mods;
 	sym->builtin = 1;
 	sym->op = entry->op;
+	if (entry->op == &va_start_op)
+		sym->context_dependent = 1;
 
 	fun->ctype.base_type = get_ctype(entry->ret_type);
 	fun->variadic = entry->variadic;
