@@ -2215,7 +2215,7 @@ static struct storage *emit_conditional_expr(struct expression *expr)
 	target_false = emit_conditional_test(cond);
 
 	/* handle if-true part of the expression */
-	stot = x86_expression(expr->cond_true);
+	stot = expr->cond_true ? x86_expression(expr->cond_true) : cond;
 
 	emit_copy(new, stot, expr->ctype);
 
@@ -2235,10 +2235,15 @@ static struct storage *emit_conditional_expr(struct expression *expr)
 static struct storage *emit_select_expr(struct expression *expr)
 {
 	struct storage *cond = x86_expression(expr->conditional);
-	struct storage *stot = x86_expression(expr->cond_true);
+	struct storage *stot = expr->cond_true ? x86_expression(expr->cond_true) : cond;
 	struct storage *stof = x86_expression(expr->cond_false);
 	struct storage *reg_cond, *reg_true, *reg_false;
-	struct storage *new = stack_alloc(4);
+	struct storage *new;
+
+	if (!cond || !stot || !stof)
+		return NULL;
+
+	new = stack_alloc(4);
 
 	emit_comment("begin SELECT");
 	reg_cond = get_reg_value(cond, get_regclass(expr->conditional));
