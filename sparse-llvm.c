@@ -983,6 +983,23 @@ static struct symbol *preamble_static_def(struct symbol *sym)
 	return tentative;
 }
 
+/*
+ * A static compound literal in a preamble inline function and the copy of it
+ * made for the current translation unit when inlining that function denote
+ * the same object. Make @sym use the LLVM global of the other one if that
+ * global has already been created for the current translation unit.
+ */
+static void share_tu_static_cl_global(struct symbol *sym)
+{
+	struct symbol *partner;
+
+	if (sym->aux)
+		return;
+	partner = tu_static_cl_partner(sym);
+	if (partner && partner->aux)
+		set_global_aux(sym, partner->aux);
+}
+
 static LLVMValueRef get_sym_value(LLVMModuleRef module, struct symbol *sym)
 {
 	const char *name = show_ident(sym->ident);
@@ -1021,6 +1038,7 @@ static LLVMValueRef get_sym_value(LLVMModuleRef module, struct symbol *sym)
 	}
 
 	if (!sym->ident && (sym->ctype.modifiers & (MOD_STATIC | MOD_TOPLEVEL | MOD_TLS))) {
+		share_tu_static_cl_global(sym);
 		if (!sym->aux) {
 			LLVMValueRef g;
 
@@ -3839,25 +3857,33 @@ static LLVMValueRef expr_to_const_val(LLVMModuleRef module, struct symbol *sym,
 	case EXPR_SYMBOL: {
 		struct symbol *isym = initializer->symbol;
 		LLVMTypeRef itype = symbol_type(isym);
+		LLVMValueRef res;
 
 		if (!isym->ident) {
+			share_tu_static_cl_global(isym);
 			if (!isym->aux) {
 				expand_symbol(isym);
 				set_global_aux(isym, output_data(module, isym));
 			}
-			return isym->aux;
+			res = isym->aux;
+		} else if (LLVMGetTypeKind(itype) == LLVMFunctionTypeKind) {
+			res = get_fn_value(module, isym, itype);
+		} else if (isym->aux) {
+			res = isym->aux;
+		} else if ((isym->ctype.modifiers & MOD_STATIC) &&
+			   !(isym->ctype.modifiers &
+			     (MOD_TOPLEVEL | MOD_EXTERN))) {
+			res = get_sym_value(module, isym);
+		} else {
+			res = find_prior_global(isym);
+			if (!res)
+				res = output_data(module, isym);
 		}
-		if (LLVMGetTypeKind(itype) == LLVMFunctionTypeKind)
-			return get_fn_value(module, isym, itype);
-		if (isym->aux)
-			return isym->aux;
-		if ((isym->ctype.modifiers & MOD_STATIC) &&
-		    !(isym->ctype.modifiers & (MOD_TOPLEVEL | MOD_EXTERN)))
-			return get_sym_value(module, isym);
-		LLVMValueRef gv = find_prior_global(isym);
-		if (!gv)
-			gv = output_data(module, isym);
-		return gv;
+		if (res && LLVMGetTypeKind(dtype) == LLVMPointerTypeKind &&
+		    LLVMGetTypeKind(LLVMTypeOf(res)) == LLVMPointerTypeKind &&
+		    LLVMTypeOf(res) != dtype)
+			res = LLVMConstBitCast(res, dtype);
+		return res;
 	}
 	case EXPR_PREOP:
 		if (initializer->op == '*' && initializer->unop &&

@@ -2419,6 +2419,26 @@ static int emit_unit_rodata_string(struct symbol *sym)
 
 static void emit_static_compound_literal(struct symbol *sym);
 
+static int share_tu_static_cl_label(struct symbol *sym)
+{
+	struct symbol *partner;
+	struct symbol_private *ppriv, *priv;
+
+	if (sym->aux || !is_compound_literal_sym(sym))
+		return 0;
+	partner = tu_static_cl_partner(sym);
+	if (!partner || !partner->aux)
+		return 0;
+	ppriv = partner->aux;
+	if (!ppriv->addr || ppriv->addr->type != STOR_SYM ||
+	    !ppriv->addr->sym_label)
+		return 0;
+	stor_sym_init(sym);
+	priv = sym->aux;
+	priv->addr->sym_label = ppriv->addr->sym_label;
+	return 1;
+}
+
 static int emit_local_static_scalar(struct symbol *sym)
 {
 	struct symbol *base;
@@ -2465,6 +2485,8 @@ static int emit_local_static_scalar(struct symbol *sym)
 		}
 	}
 	if (sym->aux)
+		return 1;
+	if (share_tu_static_cl_label(sym))
 		return 1;
 
 	byte_size = bits_to_bytes(sym->bit_size);
@@ -3418,6 +3440,8 @@ static int emit_local_static_array(struct symbol *sym)
 	if (sym->bit_size < 0)
 		return 0;
 	if (sym->aux)
+		return 1;
+	if (share_tu_static_cl_label(sym))
 		return 1;
 
 	label = new_label();
