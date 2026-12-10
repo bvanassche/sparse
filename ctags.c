@@ -131,6 +131,7 @@ static void examine_symbol(struct symbol *sym)
 		return;
 
 	add_tag(sym);
+	sym->visited = 1;
 	base = sym->ctype.base_type;
 
 	switch (sym->type) {
