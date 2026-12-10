@@ -1719,6 +1719,44 @@ static void update_prior_globals(struct symbol *sym, LLVMValueRef old_gv,
 	replace_decl_chain_aux(sym, old_gv, new_gv, is_static, set_global_aux);
 }
 
+static bool is_llvm_fp_type(LLVMTypeRef type)
+{
+	switch (LLVMGetTypeKind(type)) {
+	case LLVMHalfTypeKind:
+#if LLVM_VERSION_MAJOR >= 11
+	case LLVMBFloatTypeKind:
+#endif
+	case LLVMFloatTypeKind:
+	case LLVMDoubleTypeKind:
+	case LLVMX86_FP80TypeKind:
+	case LLVMFP128TypeKind:
+	case LLVMPPC_FP128TypeKind:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static bool type_contains_cycle(struct symbol *sym,
+				const struct sym_visit_frame *active)
+{
+	struct sym_visit_frame frame = { .prev = active };
+	struct symbol *member;
+
+	while (sym && (sym->type == SYM_NODE || sym->type == SYM_ARRAY))
+		sym = sym->ctype.base_type;
+	if (!sym || (sym->type != SYM_STRUCT && sym->type != SYM_UNION))
+		return false;
+	if (sym_visit_active(active, sym))
+		return true;
+	frame.sym = sym;
+	FOR_EACH_PTR(sym->symbol_list, member) {
+		if (type_contains_cycle(member, &frame))
+			return true;
+	} END_FOR_EACH_PTR(member);
+	return false;
+}
+
 static void apply_global_attrs(LLVMValueRef data, struct symbol *sym)
 {
 	LLVMSetLinkage(data, data_linkage(sym));
@@ -1749,6 +1787,10 @@ static LLVMValueRef expr_to_const_val(LLVMModuleRef module, struct symbol *sym,
 		}
 		return constant_value(initializer->value, dtype);
 	case EXPR_FVALUE:
+		if (!is_llvm_fp_type(dtype)) {
+			warning(initializer->pos, "can't initialize type: %s", show_typename(sym));
+			return NULL;
+		}
 		return LLVMConstReal(dtype, initializer->fvalue);
 	case EXPR_SYMBOL: {
 		struct symbol *isym = initializer->symbol;
@@ -1777,11 +1819,37 @@ static LLVMValueRef expr_to_const_val(LLVMModuleRef module, struct symbol *sym,
 		const char *s = initializer->string->data;
 		size_t len = initializer->string->length;
 
+		if (LLVMGetTypeKind(dtype) == LLVMArrayTypeKind) {
+			unsigned int arr_len = LLVMGetArrayLength(dtype);
+			if (initializer->wide ||
+			    LLVMGetElementType(dtype) != LLVMInt8TypeInContext(context)) {
+				warning(initializer->pos, "can't initialize type: %s",
+					show_typename(sym));
+				return NULL;
+			}
+			if (arr_len != len) {
+				char *buf = calloc(arr_len ? arr_len : 1, 1);
+				size_t copy = len < arr_len ? len : arr_len;
+				LLVMValueRef res;
+
+				if (copy)
+					memcpy(buf, s, copy);
+				res = const_string(buf, arr_len);
+				free(buf);
+				return res;
+			}
+		}
 		return const_string(s, len);
 	}
 	case EXPR_INITIALIZER: {
+		struct symbol *base = sym->type == SYM_NODE ? sym->ctype.base_type : sym;
+
 		if (ptr_list_empty((struct ptr_list *)initializer->expr_list))
 			return LLVMConstNull(dtype);
+		if (base && type_contains_cycle(base, NULL)) {
+			warning(initializer->pos, "can't initialize type: %s", show_typename(sym));
+			return NULL;
+		}
 		if (is_array_type(sym)) {
 			struct symbol *arr = sym->type == SYM_NODE ? sym->ctype.base_type : sym;
 			struct symbol *elem_sym = arr->ctype.base_type;
@@ -1804,8 +1872,14 @@ static LLVMValueRef expr_to_const_val(LLVMModuleRef module, struct symbol *sym,
 					if (idx < nr) {
 						LLVMValueRef v = expr_to_const_val(module, elem_sym,
 										   entry->init_expr);
-						if (v)
-							vals[idx] = v;
+						if (!v) {
+							free(vals);
+							warning(initializer->pos,
+								"can't initialize type: %s",
+								show_typename(sym));
+							return NULL;
+						}
+						vals[idx] = v;
 					}
 				}
 			} END_FOR_EACH_PTR(entry);
@@ -1999,9 +2073,7 @@ static LLVMValueRef output_data(LLVMModuleRef module, struct symbol *sym)
 			data = LLVMAddGlobal(module, dtype, name);
 		}
 		if (data) {
-			apply_global_attrs(data, sym);
-			if (max_align > LLVMGetAlignment(data))
-				LLVMSetAlignment(data, max_align);
+			apply_global_attrs_align(data, sym, max_align);
 			set_global_aux(sym, data);
 			precreated = true;
 		}
@@ -2030,36 +2102,39 @@ static LLVMValueRef output_data(LLVMModuleRef module, struct symbol *sym)
 		return NULL;
 	}
 
-	if (!precreated) {
+	{
 		LLVMTypeRef vtype = LLVMTypeOf(initial_value);
+		LLVMValueRef old = precreated ? data : existing;
 
-		if (existing) {
-			if (LLVMGlobalGetValueType(existing) == vtype) {
-				data = existing;
-			} else {
-				LLVMValueRef repl;
+		if (old && LLVMGlobalGetValueType(old) == vtype) {
+			data = old;
+			if (!precreated)
+				apply_global_attrs_align(data, sym, max_align);
+		} else if (old) {
+			LLVMValueRef repl;
 
-				LLVMSetValueName(existing, "");
-				data = LLVMAddGlobal(module, vtype, name);
-				repl = LLVMTypeOf(existing) == LLVMTypeOf(data) ?
-				       data : LLVMConstBitCast(data, LLVMTypeOf(existing));
-				LLVMReplaceAllUsesWith(existing, repl);
-				LLVMDeleteGlobal(existing);
-				update_prior_globals(sym, existing, data);
-			}
+			LLVMSetValueName(old, "");
+			data = LLVMAddGlobal(module, vtype, name);
+			apply_global_attrs_align(data, sym, max_align);
+			LLVMSetInitializer(data, initial_value);
+			repl = LLVMTypeOf(old) == LLVMTypeOf(data) ?
+			       data : LLVMConstBitCast(data, LLVMTypeOf(old));
+			LLVMReplaceAllUsesWith(old, repl);
+			LLVMDeleteGlobal(old);
+			update_prior_globals(sym, old, data);
+			initial_value = NULL;
 		} else {
 			data = LLVMAddGlobal(module, vtype, name);
+			apply_global_attrs_align(data, sym, max_align);
 		}
-		apply_global_attrs(data, sym);
-		if (max_align > LLVMGetAlignment(data))
-			LLVMSetAlignment(data, max_align);
 	}
 	if (sym->ident && (sym->ctype.modifiers & (MOD_TOPLEVEL | MOD_STATIC))) {
 		set_global_aux(sym, data);
 		propagate_static_global_aux(sym, data);
 	}
 
-	LLVMSetInitializer(data, initial_value);
+	if (initial_value)
+		LLVMSetInitializer(data, initial_value);
 	return data;
 }
 
