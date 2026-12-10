@@ -424,6 +424,8 @@ struct access_frame {
 
 extern void record_access_frames(struct symbol *sym);
 extern void record_call_frames(struct symbol *sym);
+extern void replay_called_symbol(struct symbol *sym);
+extern void track_preamble_static_access(struct symbol *sym, bool replay);
 extern void push_eval_access_frame(struct access_frame *frame,
 				   const struct symbol *sym);
 extern void pop_eval_access_frame(struct access_frame *frame,

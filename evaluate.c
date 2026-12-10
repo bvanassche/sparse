@@ -428,9 +428,7 @@ static struct symbol *evaluate_symbol_expression(struct expression *expr)
 	base_type = inherit_composite_prototype(sym, base_type);
 	if (base_type->type == SYM_STRUCT || base_type->type == SYM_UNION)
 		freeze_or_capture_expr_layout(expr, base_type);
-	if ((sym->ctype.modifiers & (MOD_STATIC | MOD_TOPLEVEL | MOD_INLINE)) ==
-	    (MOD_STATIC | MOD_TOPLEVEL) && in_preamble(sym))
-		record_access_frames(sym);
+	track_preamble_static_access(sym, !unevaluated_expr_depth);
 
 	addr = alloc_expression(expr->pos, EXPR_SYMBOL);
 	addr->symbol = sym;
@@ -6787,41 +6785,6 @@ static struct symbol *evaluate_symbol_isolated(struct symbol *def)
 	ret = evaluate_symbol(def);
 	restore_access_frames(&saved);
 	return ret;
-}
-
-static void replay_called_symbol(struct symbol *sym)
-{
-	struct symbol *def, *s;
-
-	if (!sym || !(sym->ctype.modifiers & MOD_INLINE))
-		return;
-	if (deferring_duplicate_checks) {
-		record_call_frames(sym);
-		return;
-	}
-	if (sym->call_replayed_gen == input_stream_tu_gen)
-		return;
-	sym->call_replayed_gen = input_stream_tu_gen;
-
-	def = current_tu_definition(sym);
-	if (def && !in_earlier_translation_unit(def)) {
-		if (!in_preamble(def))
-			return;
-		if (def != sym) {
-			FOR_EACH_PTR(def->accessed_syms, s) {
-				access_symbol(s);
-			} END_FOR_EACH_PTR(s);
-			FOR_EACH_PTR(def->called_syms, s) {
-				replay_called_symbol(s);
-			} END_FOR_EACH_PTR(s);
-		}
-	}
-	FOR_EACH_PTR(sym->accessed_syms, s) {
-		access_symbol(s);
-	} END_FOR_EACH_PTR(s);
-	FOR_EACH_PTR(sym->called_syms, s) {
-		replay_called_symbol(s);
-	} END_FOR_EACH_PTR(s);
 }
 
 static bool sym_in_list(struct symbol_list *list, struct symbol *sym)

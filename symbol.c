@@ -171,6 +171,144 @@ void restore_access_frames(const struct access_frame_state *state)
 	restore_tracker(&eval_access_tracker, &state->eval);
 }
 
+static bool is_preamble_non_inline_decl(const struct symbol *sym)
+{
+	unsigned long mods = sym->ctype.modifiers;
+
+	if (mods & MOD_INLINE)
+		return false;
+	return (mods & (MOD_TOPLEVEL | MOD_EXTERN)) ||
+	       (mods & MOD_STATIC);
+}
+
+/*
+ * Find the preamble definition whose recorded accesses should be replayed for
+ * @sym: either a non-inline preamble function body or a preamble object
+ * declaration with an initializer / recorded accesses or direct inline calls.
+ */
+static struct symbol *preamble_static_def(struct symbol *sym)
+{
+	struct symbol *def = current_tu_definition(sym);
+	struct symbol *base, *root, *p, *s, *fallback = NULL;
+
+	if (!def) {
+		for (def = sym; def && !in_preamble(def);
+		     def = def->same_symbol)
+			;
+	}
+	if (!def || !in_preamble(def) || (def->ctype.modifiers & MOD_INLINE))
+		return NULL;
+	base = def->ctype.base_type;
+	if (base && base->type == SYM_FN)
+		return base->stmt ? def : NULL;
+	if (def->initializer)
+		return (def->accessed_syms || def->called_syms) ? def : NULL;
+	if (def->accessed_syms || def->called_syms)
+		fallback = def;
+	root = def;
+	for (p = def->same_symbol; p && in_preamble(p); p = p->same_symbol) {
+		root = p;
+		if (p->initializer)
+			return (p->accessed_syms || p->called_syms) ? p : fallback;
+		if (!fallback && (p->accessed_syms || p->called_syms))
+			fallback = p;
+	}
+	if (def->ident) {
+		for (s = def->ident->symbols; s; s = s->next_id) {
+			if (s->namespace != NS_SYMBOL || s == def ||
+			    !in_preamble(s))
+				continue;
+			for (p = s; p && p != root; p = p->same_symbol)
+				;
+			if (!p)
+				continue;
+			if (s->initializer)
+				return (s->accessed_syms || s->called_syms) ? s : fallback;
+			if (!fallback && (s->accessed_syms || s->called_syms))
+				fallback = s;
+		}
+	}
+	return fallback;
+}
+
+void replay_called_symbol(struct symbol *sym)
+{
+	struct symbol *def, *s;
+
+	if (!sym || !(sym->ctype.modifiers & MOD_INLINE))
+		return;
+	if (deferring_duplicate_checks) {
+		record_call_frames(sym);
+		return;
+	}
+	if (sym->call_replayed_gen == input_stream_tu_gen)
+		return;
+	sym->call_replayed_gen = input_stream_tu_gen;
+
+	def = current_tu_definition(sym);
+	if (def && !in_earlier_translation_unit(def)) {
+		if (!in_preamble(def))
+			return;
+		if (def != sym) {
+			FOR_EACH_PTR(def->accessed_syms, s) {
+				access_symbol(s);
+			} END_FOR_EACH_PTR(s);
+			FOR_EACH_PTR(def->called_syms, s) {
+				replay_called_symbol(s);
+			} END_FOR_EACH_PTR(s);
+		}
+	}
+	FOR_EACH_PTR(sym->accessed_syms, s) {
+		access_symbol(s);
+	} END_FOR_EACH_PTR(s);
+	FOR_EACH_PTR(sym->called_syms, s) {
+		replay_called_symbol(s);
+	} END_FOR_EACH_PTR(s);
+}
+
+/*
+ * A non-inline function or object defined in the -include preamble is
+ * evaluated and expanded only once, before the first translation unit is
+ * parsed. Hence a reference from its body or initializer (directly or via a
+ * preamble inline helper) to a static function defined later in a translation
+ * unit (e.g. as static inline) neither is inlined nor causes the definition to
+ * be accessed. Replay the accesses and direct inline calls recorded for such a
+ * preamble symbol once per translation unit that accesses it.
+ */
+static void replay_preamble_static_fn(struct symbol *sym)
+{
+	struct access_frame_state saved;
+	struct symbol *def, *s;
+
+	if (!input_stream_tu_gen || deferring_duplicate_checks)
+		return;
+	def = preamble_static_def(sym);
+	if (!def)
+		return;
+	if (def->replayed_gen == input_stream_tu_gen)
+		return;
+	def->replayed_gen = input_stream_tu_gen;
+
+	isolate_access_frames(&saved);
+	FOR_EACH_PTR(def->accessed_syms, s) {
+		access_symbol(s);
+	} END_FOR_EACH_PTR(s);
+	FOR_EACH_PTR(def->called_syms, s) {
+		replay_called_symbol(s);
+	} END_FOR_EACH_PTR(s);
+	restore_access_frames(&saved);
+}
+
+void track_preamble_static_access(struct symbol *sym, bool replay)
+{
+	if (!is_preamble_non_inline_decl(sym))
+		return;
+	if (in_preamble(sym))
+		record_access_frames(sym);
+	if (replay)
+		replay_preamble_static_fn(sym);
+}
+
 /*
  * If the symbol is an inline symbol, add it to the list of symbols to parse
  */
@@ -197,14 +335,9 @@ void access_symbol(struct symbol *sym)
 			access_symbol(def);
 	} else {
 		unsigned long mods = sym->ctype.modifiers;
-		bool is_static_decl =
-			(mods & (MOD_STATIC | MOD_TOPLEVEL)) ==
-			(MOD_STATIC | MOD_TOPLEVEL) ||
-			(mods & (MOD_STATIC | MOD_EXTERN)) ==
-			(MOD_STATIC | MOD_EXTERN);
+		bool is_static_decl = is_preamble_non_inline_decl(sym);
 
-		if (is_static_decl && in_preamble(sym))
-			record_access_frames(sym);
+		track_preamble_static_access(sym, true);
 		if ((mods & (MOD_TOPLEVEL | MOD_EXTERN)) &&
 		    sym->ctype.base_type &&
 		    sym->ctype.base_type->type == SYM_FN &&

@@ -123,6 +123,8 @@ static void clean_up_preamble_functions(struct symbol_list *preamble,
 			    is_inline_only_in_current_tu(sym))
 				continue;
 		} else {
+			if (base && base->stmt)
+				track_preamble_static_access(sym, true);
 			if (is_inline_only_in_current_tu(sym))
 				continue;
 		}
@@ -153,6 +155,7 @@ static void clean_up_preamble_objects(struct symbol_list *list,
 		if (!first_unit && !(mod & MOD_STATIC) &&
 		    (sym->initializer || (mod & MOD_EXTERN)))
 			continue;
+		track_preamble_static_access(sym, true);
 		start_symbol_expansion();
 		expand_symbol(sym);
 		emit_tu_symbol(sym, emitted);
