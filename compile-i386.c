@@ -4590,10 +4590,19 @@ static struct storage *emit_symbol_expr_init(struct symbol *sym)
 		if (is_local_init_list(sym, expr)) {
 			emit_local_init_list(priv, sym);
 		} else if (expr == NULL) {
-			struct storage *new = stack_alloc(4);
-			fprintf(stderr, "FIXME! no value for symbol %s.  creating pseudo %d (stack offset %d)\n",
-				show_ident(sym->ident),
-				new->pseudo, new->pseudo * 4);
+			/*
+			 * degenerate() creates anonymous temporaries without
+			 * an initializer, e.g. for make_s().arr[0]. Give them
+			 * a slot that is large enough for the whole object.
+			 */
+			unsigned int bytes = store_alloc_bytes(sym->bit_size);
+			struct storage *new = stack_alloc(bytes ?: 4);
+
+			new->ctype = sym;
+			if (sym->ident)
+				fprintf(stderr, "FIXME! no value for symbol %s.  creating pseudo %d (stack offset %d)\n",
+					show_ident(sym->ident),
+					new->pseudo, new->pseudo * 4);
 			priv->addr = new;
 		} else {
 			struct storage *new = x86_expression(expr);
@@ -7510,8 +7519,10 @@ static struct storage *x86_expression(struct expression *expr)
 	case EXPR_COMPARE:
 		return emit_compare(expr);
 	case EXPR_BINOP:
-	case EXPR_COMMA:
 		return emit_binop(expr);
+	case EXPR_COMMA:
+		x86_expression(expr->left);
+		return x86_expression(expr->right);
 	case EXPR_LOGICAL:
 		return emit_logical_expr(expr);
 	case EXPR_PREOP:
