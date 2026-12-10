@@ -2664,6 +2664,8 @@ reg_reg_move:
 	insn(opbits(opname, bits), src, dest, comment);
 }
 
+static struct storage *select_word_32(struct storage *s, unsigned int word);
+
 static struct storage *emit_compare(struct expression *expr)
 {
 	struct storage *left = x86_expression(expr->left);
@@ -3071,11 +3073,28 @@ static int emit_conditional_test(struct expression *cond_expr,
 		     cond_expr->ctype :
 		     (val->ctype && val->ctype->bit_size > 0 &&
 		      val->ctype->bit_size <= 32 ? val->ctype : NULL);
-	if (cond_ctype && cond_ctype->bit_size <= 16) {
-		reg = get_reg(&regclass_32);
-		emit_move(val, reg, cond_ctype, "reload register");
-	} else {
-		reg = get_reg_value(val, &regclass_32);
+	{
+		int cond_bits = (cond_expr && cond_expr->ctype &&
+				 cond_expr->ctype->bit_size > 0) ?
+				cond_expr->ctype->bit_size :
+				(val->ctype ? val->ctype->bit_size : 0);
+
+		if (cond_bits > 32) {
+			unsigned int words = (store_alloc_bytes(cond_bits) + 3) / 4;
+			unsigned int w;
+
+			reg = get_reg(&regclass_32);
+			emit_move(select_word_32(val, 0), reg, &int_ctype,
+				  "reload register");
+			for (w = 1; w < words; w++)
+				insn("orl", select_word_32(val, w), reg, NULL);
+			clear_reg_cache(reg->reg);
+		} else if (cond_ctype && cond_ctype->bit_size <= 16) {
+			reg = get_reg(&regclass_32);
+			emit_move(val, reg, cond_ctype, "reload register");
+		} else {
+			reg = get_reg_value(val, &regclass_32);
+		}
 	}
 
 	/* compare result with zero */
@@ -4620,13 +4639,14 @@ static void emit_loop(struct statement *stmt)
 
 	x86_symbol_decl(stmt->iterator_syms);
 	x86_statement(pre_statement);
-	if (!post_condition || post_condition->type != EXPR_VALUE || post_condition->value) {
+	if (!post_condition || post_condition->type != EXPR_VALUE ||
+	    post_condition->value || post_condition->value_hi) {
 		loop_top = new_label();
 		emit_label(loop_top, "loop top");
 	}
 	if (pre_condition) {
 		if (pre_condition->type == EXPR_VALUE) {
-			if (!pre_condition->value) {
+			if (!pre_condition->value && !pre_condition->value_hi) {
 				struct storage *lbv;
 				lbv = new_storage(STOR_LABEL);
 				lbv->label = loop_bottom;
@@ -4635,6 +4655,8 @@ static void emit_loop(struct statement *stmt)
 			}
 		} else {
 			struct storage *lbv = new_storage(STOR_LABEL);
+			int cond_bits;
+
 			lbv->label = loop_bottom;
 			have_bottom = 1;
 
@@ -4650,7 +4672,25 @@ static void emit_loop(struct statement *stmt)
 				 val->ctype->bit_size <= 32 ?
 				 val->ctype : NULL);
 
-			emit_move(val, REG_EAX, cond_ctype, "loop pre condition");
+			if (!val)
+				val = new_val(0);
+			cond_bits = (pre_condition->ctype &&
+				     pre_condition->ctype->bit_size > 0) ?
+				    pre_condition->ctype->bit_size :
+				    (val->ctype ? val->ctype->bit_size : 0);
+			if (cond_bits > 32) {
+				unsigned int words = (store_alloc_bytes(cond_bits) + 3) / 4;
+				unsigned int w;
+
+				emit_move(select_word_32(val, 0), REG_EAX,
+					  &int_ctype, "loop pre condition");
+				for (w = 1; w < words; w++)
+					insn("orl", select_word_32(val, w),
+					     REG_EAX, NULL);
+				clear_reg_cache(REG_EAX->reg);
+			} else {
+				emit_move(val, REG_EAX, cond_ctype, "loop pre condition");
+			}
 			insn("test", REG_EAX, REG_EAX, NULL);
 			insn("jz", lbv, NULL, NULL);
 		}
@@ -4664,28 +4704,48 @@ static void emit_loop(struct statement *stmt)
 		lbv->label = loop_top;
 		insn("jmp", lbv, NULL, "go to loop top");
 	} else if (post_condition->type == EXPR_VALUE) {
-		if (post_condition->value) {
+		if (post_condition->value || post_condition->value_hi) {
 			struct storage *lbv = new_storage(STOR_LABEL);
 			lbv->label = loop_top;
 			insn("jmp", lbv, NULL, "go to loop top");
 		}
 	} else {
 		struct storage *lbv = new_storage(STOR_LABEL);
+		int cond_bits;
+
 		lbv->label = loop_top;
 
 		val = x86_expression(post_condition);
 
-			struct symbol *cond_ctype =
-				(post_condition->ctype &&
-				 post_condition->ctype->bit_size > 0 &&
-				 post_condition->ctype->bit_size <= 32) ?
-				post_condition->ctype :
-				(val && val->ctype &&
-				 val->ctype->bit_size > 0 &&
-				 val->ctype->bit_size <= 32 ?
-				 val->ctype : NULL);
+		struct symbol *cond_ctype =
+			(post_condition->ctype &&
+			 post_condition->ctype->bit_size > 0 &&
+			 post_condition->ctype->bit_size <= 32) ?
+			post_condition->ctype :
+			(val && val->ctype &&
+			 val->ctype->bit_size > 0 &&
+			 val->ctype->bit_size <= 32 ?
+			 val->ctype : NULL);
 
+		if (!val)
+			val = new_val(0);
+		cond_bits = (post_condition->ctype &&
+			     post_condition->ctype->bit_size > 0) ?
+			    post_condition->ctype->bit_size :
+			    (val->ctype ? val->ctype->bit_size : 0);
+		if (cond_bits > 32) {
+			unsigned int words = (store_alloc_bytes(cond_bits) + 3) / 4;
+			unsigned int w;
+
+			emit_move(select_word_32(val, 0), REG_EAX,
+				  &int_ctype, "loop post condition");
+			for (w = 1; w < words; w++)
+				insn("orl", select_word_32(val, w),
+				     REG_EAX, NULL);
+			clear_reg_cache(REG_EAX->reg);
+		} else {
 			emit_move(val, REG_EAX, cond_ctype, "loop post condition");
+		}
 		insn("test", REG_EAX, REG_EAX, NULL);
 		insn("jnz", lbv, NULL, NULL);
 	}
