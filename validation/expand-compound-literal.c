@@ -69,12 +69,12 @@ static const struct inner *cl_side_effect_cost(int cond, const struct inner *p)
  * check-output-excludes: select\\.
  *
  * check-error-start
-expand-compound-literal.c:28:28: warning: Initializer entry defined twice
-expand-compound-literal.c:28:41:   also defined here
 expand-compound-literal.c:19:34: warning: Initializer entry defined twice
 expand-compound-literal.c:19:47:   also defined here
 expand-compound-literal.c:24:31: warning: Initializer entry defined twice
 expand-compound-literal.c:24:44:   also defined here
+expand-compound-literal.c:28:28: warning: Initializer entry defined twice
+expand-compound-literal.c:28:41:   also defined here
 expand-compound-literal.c:32:40: warning: division by zero
 expand-compound-literal.c:41:48: warning: division by zero
 expand-compound-literal.c:55:50: warning: division by zero

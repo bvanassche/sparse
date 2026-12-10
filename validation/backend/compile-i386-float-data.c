@@ -80,11 +80,11 @@ float *g(void)
  * check-output-pattern(1): ^[[:space:]]*\\.quad[[:space:]]*0x924d692ca61be758$
  * check-output-pattern(1): ^[[:space:]]*\\.value[[:space:]]*0x414b$
  * check-output-contains: ^[[:space:]]*\\.size[[:space:]]*dz, 8$
+ * check-output-pattern(1): ^[[:space:]]*\\.quad[[:space:]]*0x7ff0000000000000$
  * check-output-pattern(1): ^[[:space:]]*\\.quad[[:space:]]*0x4023000000000000$
  * check-output-pattern(1): ^[[:space:]]*\\.long[[:space:]]*0x40600000$
  *
  * check-error-start
 backend/compile-i386-float-data.c:32:17: warning: division by zero
-backend/compile-i386-float-data.c:32:17: warning: unsupported floating-point initializer
  * check-error-end
  */

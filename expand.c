@@ -33,6 +33,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <math.h>
 
 #include "lib.h"
 #include "allocate.h"
@@ -705,13 +706,28 @@ static int simplify_float_binop(struct expression *expr)
 		default: return 0;
 		}
 	}
+Done:
 	expr->type = EXPR_FVALUE;
 	expr->fvalue = res;
 	return 1;
 Div:
 	if (!conservative)
 		warning(expr->pos, "division by zero");
-	return 0;
+	/*
+	 * IEEE 754 division by zero: x / 0 is an infinity with the sign of
+	 * x XOR the sign of the zero, 0 / 0 is a NaN and a NaN propagates.
+	 * Use the positive quiet NaN like GCC and Clang do instead of the
+	 * host's default NaN, which has its sign bit set on x86.
+	 */
+	if (isnan(l))
+		res = l;
+	else if (l == 0)
+		res = NAN;
+	else if (!signbit(l) != !signbit(r))
+		res = -INFINITY;
+	else
+		res = INFINITY;
+	goto Done;
 }
 
 static int simplify_float_cmp(struct expression *expr, struct symbol *ctype)
