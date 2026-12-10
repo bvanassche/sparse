@@ -1071,7 +1071,9 @@ static LLVMValueRef calc_memop_addr(struct function *fn, struct instruction *ins
 	off = LLVMConstInt(int_type, insn->offset, 0);
 
 	/* convert src to the effective pointer type */
-	src = pseudo_to_value(fn, insn->type, insn->src);
+	src = pseudo_to_value(fn, &ptr_ctype, insn->src);
+	if (LLVMGetTypeKind(LLVMTypeOf(src)) != LLVMPointerTypeKind)
+		src = value_to_pvalue(fn, &ptr_ctype, src);
 	as = LLVMGetPointerAddressSpace(LLVMTypeOf(src));
 	addr_type = LLVMPointerType(insn_symbol_type(insn), as);
 	src = LLVMBuildPointerCast(fn->builder, src, addr_type, LLVMGetValueName(src));
