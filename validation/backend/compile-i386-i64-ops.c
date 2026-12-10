@@ -132,7 +132,7 @@ void dec_s96_wrap(void)
  * check-output-contains: end 64-bit mul
  * check-output-contains: ^div64_fn:
  * check-output-excludes: sarl[[:space:]]*\\$31, %edx
- * check-output-contains: movl[[:space:]]*\\$0, 4(%esp)
+ * check-output-contains: end DIVIDE64
  * check-output-contains: ^inc_u48_wrap:
  * check-output-contains: andl[[:space:]]*\\$65535, %eax
  * check-output-contains: ^inc_u65_wrap:
@@ -144,7 +144,7 @@ void dec_s96_wrap(void)
  * check-output-contains: end function call high
  * check-output-contains: end deref high
  * check-output-pattern(6): addl[[:space:]]*\\$1,
- * check-output-pattern(10): adcl[[:space:]]*\\$0,
+ * check-output-pattern(13): adcl[[:space:]]*\\$0,
  * check-output-pattern(2): subl[[:space:]]*\\$1,
  * check-output-pattern(4): sbbl[[:space:]]*\\$0,
  * check-output-pattern(1): incl[[:space:]]
@@ -152,7 +152,7 @@ void dec_s96_wrap(void)
  * check-output-contains: movl[[:space:]]*\\$305419896, %edx
  * check-output-pattern(2): movl[[:space:]]*\\$4294967295, %edx[[:space:]]*# return high
  * check-output-excludes: movl[[:space:]]*\\$65535, %edx
- * check-output-pattern(8): %eax[[:space:]]*# return low
+ * check-output-pattern(9): %eax[[:space:]]*# return low
  * check-output-pattern(10): %edx[[:space:]]*# return high
  * check-output-excludes: cltd
  * check-output-excludes: incq

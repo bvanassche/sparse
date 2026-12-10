@@ -2767,18 +2767,150 @@ static struct storage *emit_value(struct expression *expr)
 static struct storage *select_half_64(struct storage *s, int hi);
 static struct storage *select_word_32(struct storage *s, unsigned int word);
 static void emit_norm_hi32_bitint(struct storage *reg, struct symbol *ctype);
+static void invalidate_reg_cache(void);
+
+static void emit_neg64_slot(struct storage *slot)
+{
+	insn("negl", offset_storage(slot, 0), NULL, NULL);
+	insn("adcl", new_val(0), offset_storage(slot, 4), NULL);
+	insn("negl", offset_storage(slot, 4), NULL, NULL);
+}
+
+static struct storage *emit_divide_64(struct expression *expr,
+				      struct storage *left,
+				      struct storage *right)
+{
+	int is_signed = expr->ctype && is_signed_type(expr->ctype);
+	struct storage *dvd = stack_alloc(8);
+	struct storage *dvs = stack_alloc(8);
+	struct storage *rem = stack_alloc(8);
+	struct storage *cnt = stack_alloc(4);
+	struct storage *res = stack_alloc(8);
+	struct storage *qsign = NULL, *rsign = NULL;
+	struct storage *eax_edx;
+	int lbl_loop, lbl_skip;
+	struct storage *lbl_st;
+
+	emit_comment("begin DIVIDE64");
+	res->ctype = expr->ctype;
+	eax_edx = get_hardreg(hardreg_storage_table + EAX_EDX, 1);
+
+	emit_move(select_half_64(left, 0), REG_EAX, &uint_ctype, NULL);
+	emit_move(REG_EAX, offset_storage(dvd, 0), &uint_ctype, NULL);
+	emit_move(select_half_64(left, 1), REG_EAX, &uint_ctype, NULL);
+	emit_move(REG_EAX, offset_storage(dvd, 4), &uint_ctype, NULL);
+
+	emit_move(select_half_64(right, 0), REG_EDX, &uint_ctype, NULL);
+	emit_move(REG_EDX, offset_storage(dvs, 0), &uint_ctype, NULL);
+	emit_move(select_half_64(right, 1), REG_EDX, &uint_ctype, NULL);
+	emit_move(REG_EDX, offset_storage(dvs, 4), &uint_ctype, NULL);
+
+	emit_move(new_val(0), offset_storage(rem, 0), &uint_ctype, NULL);
+	emit_move(new_val(0), offset_storage(rem, 4), &uint_ctype, NULL);
+	emit_move(new_val(64), cnt, &uint_ctype, NULL);
+
+	if (is_signed) {
+		int lbl_dvd_pos = new_label();
+		int lbl_dvs_pos = new_label();
+
+		qsign = stack_alloc(4);
+		rsign = stack_alloc(4);
+		emit_move(REG_EAX, rsign, &uint_ctype, NULL);
+		insn("xorl", REG_EDX, REG_EAX, NULL);
+		clear_reg_cache(REG_EAX->reg);
+		emit_move(REG_EAX, qsign, &uint_ctype, NULL);
+
+		emit_move(offset_storage(dvd, 4), REG_EAX, &uint_ctype, NULL);
+		insn("testl", REG_EAX, REG_EAX, NULL);
+		lbl_st = new_storage(STOR_LABEL);
+		lbl_st->label = lbl_dvd_pos;
+		insn("jns", lbl_st, NULL, NULL);
+		emit_neg64_slot(dvd);
+		emit_label(lbl_dvd_pos, NULL);
+
+		emit_move(offset_storage(dvs, 4), REG_EAX, &uint_ctype, NULL);
+		insn("testl", REG_EAX, REG_EAX, NULL);
+		lbl_st = new_storage(STOR_LABEL);
+		lbl_st->label = lbl_dvs_pos;
+		insn("jns", lbl_st, NULL, NULL);
+		emit_neg64_slot(dvs);
+		emit_label(lbl_dvs_pos, NULL);
+	}
+
+	lbl_loop = new_label();
+	lbl_skip = new_label();
+	emit_label(lbl_loop, NULL);
+	insn("shll", new_val(1), offset_storage(dvd, 0), NULL);
+	insn("rcll", new_val(1), offset_storage(dvd, 4), NULL);
+	insn("rcll", new_val(1), offset_storage(rem, 0), NULL);
+	insn("rcll", new_val(1), offset_storage(rem, 4), NULL);
+
+	emit_move(offset_storage(rem, 0), REG_EAX, &uint_ctype, NULL);
+	insn("subl", offset_storage(dvs, 0), REG_EAX, NULL);
+	emit_move(offset_storage(rem, 4), REG_EDX, &uint_ctype, NULL);
+	insn("sbbl", offset_storage(dvs, 4), REG_EDX, NULL);
+	clear_reg_cache(REG_EAX->reg);
+	clear_reg_cache(REG_EDX->reg);
+
+	lbl_st = new_storage(STOR_LABEL);
+	lbl_st->label = lbl_skip;
+	insn("jc", lbl_st, NULL, NULL);
+	emit_move(REG_EAX, offset_storage(rem, 0), &uint_ctype, NULL);
+	emit_move(REG_EDX, offset_storage(rem, 4), &uint_ctype, NULL);
+	insn("orl", new_val(1), offset_storage(dvd, 0), NULL);
+
+	emit_label(lbl_skip, NULL);
+	insn("decl", cnt, NULL, NULL);
+	lbl_st = new_storage(STOR_LABEL);
+	lbl_st->label = lbl_loop;
+	insn("jnz", lbl_st, NULL, NULL);
+
+	{
+		struct storage *src = (expr->op == '%') ? rem : dvd;
+
+		emit_move(offset_storage(src, 0), REG_EAX, &uint_ctype, NULL);
+		emit_move(REG_EAX, offset_storage(res, 0), &uint_ctype, NULL);
+		emit_move(offset_storage(src, 4), REG_EDX, &uint_ctype, NULL);
+		emit_move(REG_EDX, offset_storage(res, 4), &uint_ctype, NULL);
+	}
+
+	if (is_signed) {
+		int lbl_done = new_label();
+		struct storage *sign_slot = (expr->op == '%') ? rsign : qsign;
+
+		emit_move(sign_slot, REG_EAX, &uint_ctype, NULL);
+		insn("testl", REG_EAX, REG_EAX, NULL);
+		lbl_st = new_storage(STOR_LABEL);
+		lbl_st->label = lbl_done;
+		insn("jns", lbl_st, NULL, NULL);
+		emit_neg64_slot(res);
+		emit_label(lbl_done, NULL);
+	}
+
+	if (expr->ctype && effective_int_width(expr->ctype) > 32 &&
+	    effective_int_width(expr->ctype) < 64) {
+		emit_move(offset_storage(res, 4), REG_EAX, &uint_ctype, NULL);
+		emit_norm_hi32_bitint(REG_EAX, expr->ctype);
+		emit_move(REG_EAX, offset_storage(res, 4), &uint_ctype, NULL);
+	}
+
+	put_reg(eax_edx);
+	invalidate_reg_cache();
+	emit_comment("end DIVIDE64");
+	return res;
+}
 
 static struct storage *emit_divide(struct expression *expr, struct storage *left, struct storage *right)
 {
 	struct storage *eax_edx;
 	struct storage *reg, *new;
-	struct storage *val = new_storage(STOR_VALUE);
+	int is_signed;
+
+	if (expr->ctype && expr->ctype->bit_size == 64)
+		return emit_divide_64(expr, left, right);
 
 	emit_comment("begin DIVIDE");
 	eax_edx = get_hardreg(hardreg_storage_table + EAX_EDX, 1);
-
-	/* init EDX to 0 */
-	emit_move(val, REG_EDX, NULL, NULL);
 
 	{
 		unsigned int bytes = expr->ctype && expr->ctype->bit_size > 0 ?
@@ -2787,14 +2919,21 @@ static struct storage *emit_divide(struct expression *expr, struct storage *left
 		new->ctype = expr->ctype;
 	}
 
+	is_signed = expr->ctype && is_signed_type(expr->ctype);
+
 	/* EAX is dividend */
 	emit_move(left, REG_EAX, expr->left ? expr->left->ctype : NULL, NULL);
 
 	reg = get_reg_value_typed(right, &regclass_32,
 				  expr->right ? expr->right->ctype : NULL);
 
-	/* perform binop */
-	insn("div", reg, REG_EAX, NULL);
+	if (is_signed) {
+		insn("cltd", NULL, NULL, NULL);
+		insn("idivl", reg, NULL, NULL);
+	} else {
+		emit_move(new_val(0), REG_EDX, &uint_ctype, NULL);
+		insn("divl", reg, NULL, NULL);
+	}
 	put_reg(reg);
 	clear_reg_cache(REG_EAX->reg);
 	clear_reg_cache(REG_EDX->reg);
@@ -2803,8 +2942,6 @@ static struct storage *emit_divide(struct expression *expr, struct storage *left
 	if (expr->op == '%')
 		reg = REG_EDX;
 	emit_move(reg, new, NULL, NULL);
-	if (expr->ctype && expr->ctype->bit_size == 64)
-		emit_move(new_val(0), offset_storage(new, 4), &int_ctype, NULL);
 
 	put_reg(eax_edx);
 	emit_comment("end DIVIDE");
