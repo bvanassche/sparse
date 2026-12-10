@@ -772,12 +772,14 @@ static inline int is_function(struct symbol *type)
 	return type && type->type == SYM_FN;
 }
 
+extern bool is_function_type_decl(const struct symbol *sym);
+
 static inline int is_extern_inline(struct symbol *sym)
 {
 	return (sym->ctype.modifiers & MOD_EXTERN) &&
 		(sym->ctype.modifiers & MOD_INLINE) &&
 		!(sym->ctype.modifiers & MOD_STATIC) &&
-		is_function(sym->ctype.base_type);
+		is_function_type_decl(sym);
 }
 
 static inline bool is_gnu_inline_extern_def(const struct symbol *sym)
@@ -787,7 +789,7 @@ static inline bool is_gnu_inline_extern_def(const struct symbol *sym)
 		(MOD_TOPLEVEL | MOD_INLINE | MOD_GNU_INLINE) &&
 		!(sym->ctype.modifiers & MOD_STATIC) &&
 		!sym->explicit_extern &&
-		is_function(sym->ctype.base_type);
+		is_function_type_decl(sym);
 }
 
 static inline bool is_inline_only_def(struct symbol *sym)

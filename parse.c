@@ -4424,6 +4424,12 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 
 		if (!(decl->ctype.modifiers & (MOD_STATIC | MOD_AUTO)))
 			decl->ctype.modifiers |= MOD_EXTERN;
+	} else if ((decl->ctype.modifiers & MOD_INLINE) &&
+		   is_function_type_decl(decl)) {
+		/* E.g. 'inline typeof(f) f;' also declares a function. */
+		decl->ctype.modifiers |= ctx.f_modifiers;
+		if (!(decl->ctype.modifiers & (MOD_STATIC | MOD_AUTO)))
+			decl->ctype.modifiers |= MOD_EXTERN;
 	} else if (base_type == &void_ctype && !(decl->ctype.modifiers & MOD_EXTERN)) {
 		sparse_error(token->pos, "void declaration");
 	}
@@ -4672,6 +4678,12 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 			if (standard >= STANDARD_C23 && base_type->kr_args)
 				sparse_error(decl->pos,
 					     "identifier list not in function definition");
+			if (!(decl->ctype.modifiers & (MOD_STATIC | MOD_AUTO)))
+				decl->ctype.modifiers |= MOD_EXTERN;
+		} else if (!is_typedef &&
+			   (decl->ctype.modifiers & MOD_INLINE) &&
+			   is_function_type_decl(decl)) {
+			decl->ctype.modifiers |= ctx.f_modifiers;
 			if (!(decl->ctype.modifiers & (MOD_STATIC | MOD_AUTO)))
 				decl->ctype.modifiers |= MOD_EXTERN;
 		}

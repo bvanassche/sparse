@@ -2219,6 +2219,64 @@ struct symbol *current_tu_definition(struct symbol *sym)
 }
 
 /*
+ * Whether @sym is declared with a function type. Unlike
+ * is_function(sym->ctype.base_type), also recognize typeof() declarators
+ * that have not been examined yet, e.g. 'inline typeof(f) f;', without
+ * examining or evaluating anything: follow typeof() of a symbol or of a
+ * type name and symbol nodes up to a fixed depth.
+ */
+bool is_function_type_decl(const struct symbol *sym)
+{
+	struct symbol *type = sym->ctype.base_type;
+	int derefs = 0;
+	int depth;
+
+	for (depth = 0; type && depth < 64; depth++) {
+		struct expression *expr;
+
+		switch (type->type) {
+		case SYM_FN:
+			return true;
+		case SYM_NODE:
+			type = type->ctype.base_type;
+			break;
+		case SYM_PTR:
+		case SYM_ARRAY:
+			if (!derefs)
+				return false;
+			derefs--;
+			type = type->ctype.base_type;
+			break;
+		case SYM_TYPEOF:
+		case SYM_TYPEOF_UNQUAL:
+			expr = type->initializer;
+			if (!expr)
+				return false;
+			while (expr->type == EXPR_PREOP && expr->unop) {
+				if (expr->op == '(') {
+					expr = expr->unop;
+				} else if (expr->op == '*') {
+					derefs++;
+					expr = expr->unop;
+				} else if (expr->op == '&' && derefs > 0) {
+					derefs--;
+					expr = expr->unop;
+				} else {
+					break;
+				}
+			}
+			if (expr->type != EXPR_SYMBOL && expr->type != EXPR_TYPE)
+				return false;
+			type = expr->symbol;
+			break;
+		default:
+			return false;
+		}
+	}
+	return false;
+}
+
+/*
  * Whether @sym is an extern_def definition or a -include preamble definition
  * that a non-preamble redeclaration in the current translation unit promoted
  * to an external definition.
