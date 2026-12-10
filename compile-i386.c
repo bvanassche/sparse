@@ -3044,32 +3044,35 @@ static struct storage *emit_divide_wide(int op, struct symbol *res_ctype,
 	return res;
 }
 
-static struct storage *emit_divide(struct expression *expr, struct storage *left, struct storage *right)
+static struct storage *emit_divide_values(int op, struct symbol *res_ctype,
+					  struct symbol *lctype,
+					  struct storage *left,
+					  struct symbol *rctype,
+					  struct storage *right)
 {
 	struct storage *eax_edx;
 	struct storage *reg, *new;
 	int is_signed;
 
-	if (expr->ctype && expr->ctype->bit_size >= 64)
-		return emit_divide_wide(expr->op, expr->ctype, left, right);
+	if (res_ctype && res_ctype->bit_size >= 64)
+		return emit_divide_wide(op, res_ctype, left, right);
 
 	emit_comment("begin DIVIDE");
 	eax_edx = get_hardreg(hardreg_storage_table + EAX_EDX, 1);
 
 	{
-		unsigned int bytes = expr->ctype && expr->ctype->bit_size > 0 ?
-				     bits_to_bytes(expr->ctype->bit_size) : 4;
+		unsigned int bytes = res_ctype && res_ctype->bit_size > 0 ?
+				     bits_to_bytes(res_ctype->bit_size) : 4;
 		new = stack_alloc(bytes < 4 ? 4 : bytes);
-		new->ctype = expr->ctype;
+		new->ctype = res_ctype;
 	}
 
-	is_signed = expr->ctype && is_signed_type(expr->ctype);
+	is_signed = res_ctype && is_signed_type(res_ctype);
 
 	/* EAX is dividend */
-	emit_move(left, REG_EAX, expr->left ? expr->left->ctype : NULL, NULL);
+	emit_move(left, REG_EAX, lctype, NULL);
 
-	reg = get_reg_value_typed(right, &regclass_32,
-				  expr->right ? expr->right->ctype : NULL);
+	reg = get_reg_value_typed(right, &regclass_32, rctype);
 
 	if (is_signed) {
 		insn("cltd", NULL, NULL, NULL);
@@ -3083,7 +3086,7 @@ static struct storage *emit_divide(struct expression *expr, struct storage *left
 	clear_reg_cache(REG_EDX->reg);
 
 	reg = REG_EAX;
-	if (expr->op == '%')
+	if (op == '%')
 		reg = REG_EDX;
 	emit_move(reg, new, NULL, NULL);
 
@@ -3139,9 +3142,13 @@ static struct storage *emit_logical_expr(struct expression *expr)
 	return res;
 }
 
-static struct storage *emit_binop(struct expression *expr)
+static struct storage *emit_binop_values(struct position pos, int op,
+					 struct symbol *res_ctype,
+					 struct symbol *lctype,
+					 struct storage *left,
+					 struct symbol *rctype,
+					 struct storage *right)
 {
-	struct storage *left, *right;
 	struct storage *new;
 	struct storage *dest, *src;
 	const char *opname = NULL;
@@ -3149,28 +3156,22 @@ static struct storage *emit_binop(struct expression *expr)
 	char opstr[16];
 	int is_signed;
 
-	if (expr->op == SPECIAL_LOGICAL_AND || expr->op == SPECIAL_LOGICAL_OR)
-		return emit_logical_expr(expr);
-
-	left = x86_expression(expr->left);
-	right = x86_expression(expr->right);
-
 	if (!left || !right)
 		return NULL;
 
 	/* Divides have special register constraints */
-	if ((expr->op == '/') || (expr->op == '%'))
-		return emit_divide(expr, left, right);
+	if ((op == '/') || (op == '%'))
+		return emit_divide_values(op, res_ctype, lctype, left, rctype, right);
 
-	if (expr->op == '*' && expr->ctype && expr->ctype->bit_size > 64) {
-		unsigned int nbytes = store_alloc_bytes(expr->ctype->bit_size);
+	if (op == '*' && res_ctype && res_ctype->bit_size > 64) {
+		unsigned int nbytes = store_alloc_bytes(res_ctype->bit_size);
 		unsigned int nwords = nbytes / 4;
 		struct storage *eax_edx = get_hardreg(hardreg_storage_table + EAX_EDX, 1);
 		struct storage *ecx = get_hardreg(hardreg_storage_table + ECX, 1);
 		unsigned int i, j, c;
 
 		new = stack_alloc(nbytes);
-		new->ctype = expr->ctype;
+		new->ctype = res_ctype;
 		for (i = 0; i < nwords; i++)
 			emit_move(new_val(0), offset_storage(new, (int)(i * 4)),
 				  &uint_ctype, i == 0 ? "begin wide mul" : NULL);
@@ -3210,12 +3211,12 @@ static struct storage *emit_binop(struct expression *expr)
 		put_reg(ecx);
 		put_reg(eax_edx);
 		invalidate_reg_cache();
-		emit_norm_128_bitint(new, expr->ctype);
+		emit_norm_128_bitint(new, res_ctype);
 		emit_comment("end wide mul");
 		return new;
 	}
 
-	if (expr->op == '*' && expr->ctype && expr->ctype->bit_size == 64 &&
+	if (op == '*' && res_ctype && res_ctype->bit_size == 64 &&
 	    left->type != STOR_REG && right->type != STOR_REG) {
 		struct storage *eax_edx = get_hardreg(hardreg_storage_table + EAX_EDX, 1);
 		struct storage *ecx = get_hardreg(hardreg_storage_table + ECX, 1);
@@ -3225,7 +3226,7 @@ static struct storage *emit_binop(struct expression *expr)
 		struct storage *b_hi = select_half_64(right, 1);
 
 		new = stack_alloc(8);
-		new->ctype = expr->ctype;
+		new->ctype = res_ctype;
 		emit_move(a_lo, REG_EAX, &int_ctype, "begin 64-bit mul");
 		emit_move(b_lo, REG_ECX, &int_ctype, NULL);
 		insn("mull", REG_ECX, NULL, NULL);
@@ -3243,23 +3244,23 @@ static struct storage *emit_binop(struct expression *expr)
 		clear_reg_cache(REG_EAX->reg);
 		insn("addl", REG_EAX, REG_ECX, NULL);
 		clear_reg_cache(REG_ECX->reg);
-		emit_norm_hi32_bitint(REG_ECX, expr->ctype);
+		emit_norm_hi32_bitint(REG_ECX, res_ctype);
 		emit_move(REG_ECX, offset_storage(new, 4), &int_ctype, "end 64-bit mul");
 		put_reg(ecx);
 		put_reg(eax_edx);
 		return new;
 	}
 
-	if (expr->ctype && expr->ctype->bit_size > 32 &&
-	    (expr->op == '+' || expr->op == '-' ||
-	     expr->op == '&' || expr->op == '|' || expr->op == '^')) {
+	if (res_ctype && res_ctype->bit_size > 32 &&
+	    (op == '+' || op == '-' ||
+	     op == '&' || op == '|' || op == '^')) {
 		const char *lo_op = NULL, *hi_op = NULL;
-		unsigned int nbytes = store_alloc_bytes(expr->ctype->bit_size);
+		unsigned int nbytes = store_alloc_bytes(res_ctype->bit_size);
 		unsigned int nwords = nbytes / 4;
 		unsigned int w;
 		struct storage *r_w, *r_rhs;
 
-		switch (expr->op) {
+		switch (op) {
 		case '+': lo_op = "addl"; hi_op = "adcl"; break;
 		case '-': lo_op = "subl"; hi_op = "sbbl"; break;
 		case '&': lo_op = "andl"; hi_op = "andl"; break;
@@ -3267,7 +3268,7 @@ static struct storage *emit_binop(struct expression *expr)
 		case '^': lo_op = "xorl"; hi_op = "xorl"; break;
 		}
 		new = stack_alloc(nbytes);
-		new->ctype = expr->ctype;
+		new->ctype = res_ctype;
 
 		for (w = 0; w < nwords; w++) {
 			const char *comment = (w + 1 == nwords) ? "end EXPR_BINOP" : NULL;
@@ -3279,29 +3280,28 @@ static struct storage *emit_binop(struct expression *expr)
 			insn(w == 0 ? lo_op : hi_op, r_rhs, r_w, NULL);
 			clear_reg_cache(r_w->reg);
 			if (nwords == 2 && w == 1)
-				emit_norm_hi32_bitint(r_w, expr->ctype);
+				emit_norm_hi32_bitint(r_w, res_ctype);
 			emit_move(r_w, offset_storage(new, (int)(w * 4)),
 				  &int_ctype, comment);
 			put_reg(r_rhs);
 			put_reg(r_w);
 		}
 		if (nwords > 2)
-			emit_norm_128_bitint(new, expr->ctype);
+			emit_norm_128_bitint(new, res_ctype);
 		return new;
 	}
 
-	is_signed = is_signed_type(expr->ctype);
+	is_signed = res_ctype && is_signed_type(res_ctype);
 
-	if (expr->op == SPECIAL_LEFTSHIFT || expr->op == SPECIAL_RIGHTSHIFT) {
-		if (expr->ctype && expr->ctype->bit_size == 64) {
+	if (op == SPECIAL_LEFTSHIFT || op == SPECIAL_RIGHTSHIFT) {
+		if (res_ctype && res_ctype->bit_size == 64) {
 			struct storage *eax_edx = get_hardreg(hardreg_storage_table + EAX_EDX, 1);
 			struct storage *ecx = get_hardreg(hardreg_storage_table + ECX, 1);
-			struct symbol *rctype = expr->right ? expr->right->ctype : NULL;
 			int lbl_done = new_label();
 			struct storage *lbl_st;
 
 			new = stack_alloc(8);
-			new->ctype = expr->ctype;
+			new->ctype = res_ctype;
 			if (rctype && rctype->bit_size > 32)
 				emit_move(select_word_32(right, 0), REG_ECX,
 					  &uint_ctype, NULL);
@@ -3309,7 +3309,7 @@ static struct storage *emit_binop(struct expression *expr)
 				emit_move(right, REG_ECX, rctype, NULL);
 			emit_move(select_half_64(left, 0), REG_EAX, &uint_ctype, NULL);
 			emit_move(select_half_64(left, 1), REG_EDX, &uint_ctype, NULL);
-			if (expr->op == SPECIAL_LEFTSHIFT) {
+			if (op == SPECIAL_LEFTSHIFT) {
 				push_text_atom(current_func, "\tshldl\t%cl, %eax, %edx\n");
 				insn("shll", byte_reg(REG_ECX), REG_EAX, NULL);
 				clear_reg_cache(REG_EAX->reg);
@@ -3341,7 +3341,7 @@ static struct storage *emit_binop(struct expression *expr)
 			emit_label(lbl_done, NULL);
 			clear_reg_cache(REG_EAX->reg);
 			clear_reg_cache(REG_EDX->reg);
-			emit_norm_hi32_bitint(REG_EDX, expr->ctype);
+			emit_norm_hi32_bitint(REG_EDX, res_ctype);
 			emit_move(REG_EAX, offset_storage(new, 0), &uint_ctype, NULL);
 			emit_move(REG_EDX, offset_storage(new, 4), &uint_ctype,
 				  "end EXPR_BINOP");
@@ -3349,10 +3349,9 @@ static struct storage *emit_binop(struct expression *expr)
 			put_reg(eax_edx);
 			return new;
 		}
-		if (expr->ctype && expr->ctype->bit_size > 64) {
-			unsigned int nbytes = store_alloc_bytes(expr->ctype->bit_size);
+		if (res_ctype && res_ctype->bit_size > 64) {
+			unsigned int nbytes = store_alloc_bytes(res_ctype->bit_size);
 			unsigned int nwords = nbytes / 4;
-			struct symbol *rctype = expr->right ? expr->right->ctype : NULL;
 			struct storage *eax = get_hardreg(hardreg_storage_table + EAX, 1);
 			struct storage *ecx = get_hardreg(hardreg_storage_table + ECX, 1);
 			int lbl_loop = new_label();
@@ -3361,7 +3360,7 @@ static struct storage *emit_binop(struct expression *expr)
 			unsigned int w;
 
 			new = stack_alloc(nbytes);
-			new->ctype = expr->ctype;
+			new->ctype = res_ctype;
 			for (w = 0; w < nwords; w++) {
 				clear_reg_cache(REG_EAX->reg);
 				emit_move(select_word_32(left, w), REG_EAX,
@@ -3379,7 +3378,7 @@ static struct storage *emit_binop(struct expression *expr)
 			lbl_st->label = lbl_done;
 			insn("jle", lbl_st, NULL, NULL);
 			emit_label(lbl_loop, NULL);
-			if (expr->op == SPECIAL_LEFTSHIFT) {
+			if (op == SPECIAL_LEFTSHIFT) {
 				insn("shll", new_val(1), offset_storage(new, 0), NULL);
 				for (w = 1; w < nwords; w++)
 					insn("rcll", new_val(1),
@@ -3401,21 +3400,19 @@ static struct storage *emit_binop(struct expression *expr)
 			put_reg(ecx);
 			put_reg(eax);
 			invalidate_reg_cache();
-			emit_norm_128_bitint(new, expr->ctype);
+			emit_norm_128_bitint(new, res_ctype);
 			return new;
 		}
-		const char *shop = (expr->op == SPECIAL_LEFTSHIFT) ? "shll" :
+		const char *shop = (op == SPECIAL_LEFTSHIFT) ? "shll" :
 				   (is_signed ? "sarl" : "shrl");
-		unsigned int bytes = expr->ctype->bit_size > 0 ?
-				     bits_to_bytes(expr->ctype->bit_size) : 4;
+		unsigned int bytes = res_ctype && res_ctype->bit_size > 0 ?
+				     bits_to_bytes(res_ctype->bit_size) : 4;
 
 		if (right->type == STOR_VALUE) {
-			dest = get_reg_value_typed(left, &regclass_32,
-						   expr->left ? expr->left->ctype : NULL);
+			dest = get_reg_value_typed(left, &regclass_32, lctype);
 			insn(shop, new_val((unsigned int)right->value & 31U), dest, NULL);
 		} else {
 			struct storage *ecx = get_hardreg(hardreg_storage_table + ECX, 1);
-			struct symbol *rctype = expr->right ? expr->right->ctype : NULL;
 
 			if (rctype && rctype->bit_size > 32) {
 				emit_move(select_word_32(right, 0), REG_ECX,
@@ -3424,20 +3421,19 @@ static struct storage *emit_binop(struct expression *expr)
 			} else {
 				emit_move(right, REG_ECX, rctype, NULL);
 			}
-			dest = get_reg_value_typed(left, &regclass_32,
-						   expr->left ? expr->left->ctype : NULL);
+			dest = get_reg_value_typed(left, &regclass_32, lctype);
 			insn(shop, byte_reg(REG_ECX), dest, NULL);
 			put_reg(ecx);
 		}
 		clear_reg_cache(dest->reg);
 		new = stack_alloc(bytes < 4 ? 4 : bytes);
-		new->ctype = expr->ctype;
+		new->ctype = res_ctype;
 		emit_move(dest, new, NULL, "end EXPR_BINOP");
 		put_reg(dest);
 		return new;
 	}
 
-	switch (expr->op) {
+	switch (op) {
 	case '+':
 		opname = "add";
 		break;
@@ -3457,14 +3453,12 @@ static struct storage *emit_binop(struct expression *expr)
 		opname = "imul";
 		break;
 	default:
-		error_die(expr->pos, "unhandled binop '%s'\n", show_special(expr->op));
+		error_die(pos, "unhandled binop '%s'\n", show_special(op));
 		break;
 	}
 
-	dest = get_reg_value_typed(left, &regclass_32,
-				   expr->left ? expr->left->ctype : NULL);
-	src = get_reg_value_typed(right, &regclass_32,
-				  expr->right ? expr->right->ctype : NULL);
+	dest = get_reg_value_typed(left, &regclass_32, lctype);
+	src = get_reg_value_typed(right, &regclass_32, rctype);
 	/* Operands are always loaded into 32-bit registers (&regclass_32). */
 	suffix = "l";
 
@@ -3477,16 +3471,30 @@ static struct storage *emit_binop(struct expression *expr)
 
 	/* store result in new pseudo / stack slot */
 	{
-		unsigned int bytes = expr->ctype->bit_size > 0 ?
-				     bits_to_bytes(expr->ctype->bit_size) : 4;
+		unsigned int bytes = res_ctype && res_ctype->bit_size > 0 ?
+				     bits_to_bytes(res_ctype->bit_size) : 4;
 		new = stack_alloc(bytes < 4 ? 4 : bytes);
-		new->ctype = expr->ctype;
+		new->ctype = res_ctype;
 	}
 	emit_move(dest, new, NULL, "end EXPR_BINOP");
 
 	put_reg(dest);
 
 	return new;
+}
+
+static struct storage *emit_binop(struct expression *expr)
+{
+	struct storage *left, *right;
+
+	if (expr->op == SPECIAL_LOGICAL_AND || expr->op == SPECIAL_LOGICAL_OR)
+		return emit_logical_expr(expr);
+
+	left = x86_expression(expr->left);
+	right = x86_expression(expr->right);
+	return emit_binop_values(expr->pos, expr->op, expr->ctype,
+				 expr->left ? expr->left->ctype : NULL, left,
+				 expr->right ? expr->right->ctype : NULL, right);
 }
 
 static int emit_conditional_test(struct expression *cond_expr,
@@ -5743,10 +5751,236 @@ static struct storage *x86_address_gen(struct expression *expr)
 	return emit_indir_load(addr, expr->ctype);
 }
 
+static int compound_assign_binop(int op)
+{
+	switch (op) {
+	case SPECIAL_ADD_ASSIGN: return '+';
+	case SPECIAL_SUB_ASSIGN: return '-';
+	case SPECIAL_MUL_ASSIGN: return '*';
+	case SPECIAL_DIV_ASSIGN: return '/';
+	case SPECIAL_MOD_ASSIGN: return '%';
+	case SPECIAL_SHL_ASSIGN: return SPECIAL_LEFTSHIFT;
+	case SPECIAL_SHR_ASSIGN: return SPECIAL_RIGHTSHIFT;
+	case SPECIAL_AND_ASSIGN: return '&';
+	case SPECIAL_OR_ASSIGN:  return '|';
+	case SPECIAL_XOR_ASSIGN: return '^';
+	default: return 0;
+	}
+}
+
+static struct storage *widen_for_compound(struct storage *old,
+					  struct symbol *from_ctype,
+					  struct symbol *to_ctype)
+{
+	int from_bits, to_bits, to_width;
+	int from_signed, to_signed;
+
+	if (!old || !from_ctype || !to_ctype)
+		return old;
+	from_bits = from_ctype->bit_size;
+	to_bits = to_ctype->bit_size;
+	to_width = effective_int_width(to_ctype);
+	from_signed = is_signed_type(from_ctype);
+	to_signed = is_signed_type(to_ctype);
+
+	if (to_bits <= 32) {
+		if (from_signed && !to_signed && to_width > 0 && to_width < 32 &&
+		    !is_float_type(to_ctype) && !is_ptr_type(to_ctype)) {
+			struct storage *tmp = stack_alloc(4);
+			struct storage *reg = get_reg(&regclass_32);
+
+			tmp->ctype = to_ctype;
+			if (from_bits > 32)
+				emit_move(select_word_32(old, 0), reg,
+					  &uint_ctype, NULL);
+			else
+				emit_move(old, reg, from_ctype, NULL);
+			insn("andl", new_val((1ULL << to_width) - 1), reg, NULL);
+			clear_reg_cache(reg->reg);
+			emit_move(reg, tmp, &int_ctype, NULL);
+			put_reg(reg);
+			return tmp;
+		}
+		return old;
+	}
+
+	if (to_bits == 64) {
+		if (from_bits <= 32) {
+			struct storage *tmp = stack_alloc(8);
+			struct storage *eax_edx = get_hardreg(hardreg_storage_table + EAX_EDX, 1);
+
+			tmp->ctype = to_ctype;
+			emit_move(old, REG_EAX, from_ctype, NULL);
+			emit_move(REG_EAX, offset_storage(tmp, 0), &int_ctype, NULL);
+			if (from_signed) {
+				insn("cltd", NULL, NULL, NULL);
+				clear_reg_cache(REG_EDX->reg);
+				if (!to_signed)
+					emit_norm_hi32_bitint(REG_EDX, to_ctype);
+				emit_move(REG_EDX, offset_storage(tmp, 4), &int_ctype, NULL);
+			} else {
+				emit_move(new_val(0), offset_storage(tmp, 4), &int_ctype, NULL);
+			}
+			put_reg(eax_edx);
+			return tmp;
+		}
+		if (from_bits == 64 && from_signed && !to_signed &&
+		    to_width > 32 && to_width < 64 && !is_float_type(to_ctype)) {
+			struct storage *tmp = stack_alloc(8);
+			struct storage *reg = get_reg(&regclass_32);
+
+			tmp->ctype = to_ctype;
+			emit_move(select_word_32(old, 0), reg, &uint_ctype, NULL);
+			emit_move(reg, offset_storage(tmp, 0), &uint_ctype, NULL);
+			emit_move(select_word_32(old, 1), reg, &uint_ctype, NULL);
+			emit_norm_hi32_bitint(reg, to_ctype);
+			emit_move(reg, offset_storage(tmp, 4), &uint_ctype, NULL);
+			put_reg(reg);
+			return tmp;
+		}
+		return old;
+	}
+
+	if (to_bits > 64) {
+		if (from_bits < to_bits) {
+			unsigned int nbytes = store_alloc_bytes(to_bits);
+			unsigned int nwords = nbytes / 4;
+			unsigned int from_words = from_bits > 32 ? 2 : 1;
+			struct storage *tmp = stack_alloc(nbytes);
+			struct storage *eax_edx = get_hardreg(hardreg_storage_table + EAX_EDX, 1);
+			unsigned int w;
+
+			tmp->ctype = to_ctype;
+			if (from_words == 1) {
+				emit_move(old, REG_EAX, from_ctype, NULL);
+				emit_move(REG_EAX, offset_storage(tmp, 0), &int_ctype, NULL);
+			} else {
+				emit_move(select_word_32(old, 0), REG_EAX, &int_ctype, NULL);
+				emit_move(REG_EAX, offset_storage(tmp, 0), &int_ctype, NULL);
+				emit_move(select_word_32(old, 1), REG_EAX, &int_ctype, NULL);
+				emit_move(REG_EAX, offset_storage(tmp, 4), &int_ctype, NULL);
+			}
+			if (from_signed) {
+				insn("cltd", NULL, NULL, NULL);
+				clear_reg_cache(REG_EDX->reg);
+				for (w = from_words; w < nwords; w++)
+					emit_move(REG_EDX, offset_storage(tmp, (int)(w * 4)),
+						  &int_ctype, NULL);
+			} else {
+				for (w = from_words; w < nwords; w++)
+					emit_move(new_val(0), offset_storage(tmp, (int)(w * 4)),
+						  &int_ctype, NULL);
+			}
+			put_reg(eax_edx);
+			if (from_signed && !to_signed)
+				emit_norm_128_bitint(tmp, to_ctype);
+			return tmp;
+		}
+		if (from_bits == to_bits && from_signed && !to_signed &&
+		    to_width > 64 && to_width < to_bits && !is_float_type(to_ctype)) {
+			unsigned int nbytes = store_alloc_bytes(to_bits);
+			unsigned int nwords = nbytes / 4;
+			struct storage *tmp = stack_alloc(nbytes);
+			struct storage *reg = get_reg(&regclass_32);
+			unsigned int w;
+
+			tmp->ctype = to_ctype;
+			for (w = 0; w < nwords; w++) {
+				emit_move(select_word_32(old, w), reg, &uint_ctype, NULL);
+				emit_move(reg, offset_storage(tmp, (int)(w * 4)),
+					  &uint_ctype, NULL);
+			}
+			put_reg(reg);
+			emit_norm_128_bitint(tmp, to_ctype);
+			return tmp;
+		}
+		return old;
+	}
+
+	return old;
+}
+
+static struct storage *norm_bool_storage(struct storage *val, struct symbol *ctype)
+{
+	struct storage *res = stack_alloc(4);
+	struct storage *reg_res = get_reg(&regclass_32_8);
+	struct storage *reg_val = get_reg(&regclass_32);
+	int bits = (ctype && ctype->bit_size > 0) ? ctype->bit_size : 32;
+
+	res->ctype = &bool_ctype;
+	emit_move(new_val(0), reg_res, &uint_ctype, NULL);
+	if (bits > 32) {
+		unsigned int words = (store_alloc_bytes(bits) + 3) / 4;
+		unsigned int w;
+
+		emit_move(select_word_32(val, 0), reg_val, &uint_ctype, NULL);
+		for (w = 1; w < words; w++)
+			insn("orl", select_word_32(val, w), reg_val, NULL);
+		clear_reg_cache(reg_val->reg);
+	} else {
+		emit_move(val, reg_val, ctype, NULL);
+	}
+	insn("testl", reg_val, reg_val, NULL);
+	insn("setnz", byte_reg(reg_res), NULL, NULL);
+	clear_reg_cache(reg_res->reg);
+	emit_move(reg_res, res, &int_ctype, NULL);
+	put_reg(reg_val);
+	put_reg(reg_res);
+	return res;
+}
+
+static struct storage *norm_bitint_storage(struct storage *val,
+					   struct symbol *target_ctype,
+					   struct symbol *src_ctype)
+{
+	int width, tbits;
+
+	if (!val || !target_ctype || !is_bitint_type(target_ctype))
+		return val;
+	width = effective_int_width(target_ctype);
+	tbits = target_ctype->bit_size;
+	if (width <= 0 || tbits <= 0 || width >= tbits)
+		return val;
+
+	if (tbits <= 32)
+		return val;
+	if (tbits == 64) {
+		struct storage *res = stack_alloc(8);
+		struct storage *reg = get_reg(&regclass_32);
+
+		res->ctype = target_ctype;
+		emit_move(select_word_32(val, 0), reg, &uint_ctype, NULL);
+		emit_move(reg, offset_storage(res, 0), &uint_ctype, NULL);
+		emit_move(select_word_32(val, 1), reg, &uint_ctype, NULL);
+		emit_norm_hi32_bitint(reg, target_ctype);
+		emit_move(reg, offset_storage(res, 4), &uint_ctype, NULL);
+		put_reg(reg);
+		return res;
+	}
+	{
+		unsigned int nbytes = store_alloc_bytes(tbits);
+		unsigned int nwords = nbytes / 4;
+		struct storage *res = stack_alloc(nbytes);
+		struct storage *reg = get_reg(&regclass_32);
+		unsigned int w;
+
+		res->ctype = target_ctype;
+		for (w = 0; w < nwords; w++) {
+			emit_move(select_word_32(val, w), reg, &uint_ctype, NULL);
+			emit_move(reg, offset_storage(res, (int)(w * 4)),
+				  &uint_ctype, NULL);
+		}
+		put_reg(reg);
+		emit_norm_128_bitint(res, target_ctype);
+		return res;
+	}
+}
+
 static struct storage *x86_assignment(struct expression *expr)
 {
 	struct expression *target = expr->left;
 	struct storage *val, *addr;
+	int bop = compound_assign_binop(expr->op);
 
 	if (!expr->ctype || expr->ctype == &bad_ctype)
 		return NULL;
@@ -5759,12 +5993,57 @@ static struct storage *x86_assignment(struct expression *expr)
 
 		if (!ptr)
 			return val;
+		if (bop) {
+			struct symbol *op_ctype = is_ptr_type(target->ctype) ?
+						  target->ctype : expr->right->ctype;
+			struct symbol *lctype = (target->ctype && op_ctype &&
+						 target->ctype->bit_size < op_ctype->bit_size &&
+						 op_ctype->bit_size <= 32) ?
+						target->ctype : op_ctype;
+			struct storage *old = emit_indir_load(ptr, target->ctype);
+			struct storage *conv = widen_for_compound(old, target->ctype, op_ctype);
+
+			if (conv != old) {
+				old = conv;
+				lctype = op_ctype;
+			}
+			val = emit_binop_values(expr->pos, bop, op_ctype,
+						lctype, old,
+						expr->right->ctype, val);
+			if (!val)
+				return NULL;
+			if (is_bool_type(target->ctype))
+				val = norm_bool_storage(val, op_ctype);
+			else
+				val = norm_bitint_storage(val, target->ctype, op_ctype);
+		}
 		emit_indir_store(ptr, val, target->ctype);
 		return val;
 	}
 	addr = x86_address_gen(target);
 	if (!addr)
 		return val;
+	if (bop) {
+		struct symbol *op_ctype = is_ptr_type(target->ctype) ?
+					  target->ctype : expr->right->ctype;
+		struct symbol *lctype = (target->ctype && op_ctype &&
+					 target->ctype->bit_size < op_ctype->bit_size &&
+					 op_ctype->bit_size <= 32) ?
+					target->ctype : op_ctype;
+		struct storage *old = widen_for_compound(addr, target->ctype, op_ctype);
+
+		if (old != addr)
+			lctype = op_ctype;
+		val = emit_binop_values(expr->pos, bop, op_ctype,
+					lctype, old,
+					expr->right->ctype, val);
+		if (!val)
+			return NULL;
+		if (is_bool_type(target->ctype))
+			val = norm_bool_storage(val, op_ctype);
+		else
+			val = norm_bitint_storage(val, target->ctype, op_ctype);
+	}
 
 	switch (val->type) {
 	/* copy, where both operands are memory */
