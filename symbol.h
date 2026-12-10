@@ -300,6 +300,7 @@ struct symbol {
 			char kind;		/* used by ctags & dissect */
 			unsigned char visited:1;
 			unsigned char inspected:1;
+			unsigned char reported:1;
 		};
 	};
 	pseudo_t pseudo;

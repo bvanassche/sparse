@@ -954,10 +954,14 @@ static inline bool is_typedef(struct symbol *sym)
 
 static inline struct symbol *do_symbol(struct symbol *sym)
 {
-	struct symbol *type = base_type(sym);
+	struct symbol *type;
 	struct symbol *dctx = dissect_ctx;
 	struct statement *stmt;
 
+	if (sym->reported)
+		return base_type(sym);
+	sym->reported = 1;
+	type = base_type(sym);
 	reporter->r_symdef(sym);
 
 	switch (type->type) {
@@ -999,6 +1003,51 @@ static inline bool valid_namespace(enum namespace ns)
 	return (ns == NS_TYPEDEF || ns == NS_MACRO || ns == NS_UNDEF || ns == NS_STRUCT || ns == NS_SYMBOL);
 }
 
+/*
+ * Report a symbol of the file or global scope. Symbols from '-include'
+ * files are bound in the global (builtin) scope, so both scopes need
+ * the same classification of typedefs, macros and struct/union tags.
+ */
+static void do_scope_symbol(struct symbol *sym)
+{
+	if (input_streams[sym->pos.stream].fd == -1 ||
+	    !valid_namespace(sym->namespace))
+		return;
+
+	if (is_typedef(sym)) {
+		if (sym->reported)
+			return;
+		sym->reported = 1;
+		examine_sym_node(sym, NULL);
+		sym->kind = 't';
+		reporter->r_symdef(sym);
+		return;
+	}
+
+	if (is_macro(sym)) {
+		if (sym->reported)
+			return;
+		sym->reported = 1;
+		sym->kind = 'd';
+		reporter->r_symdef(sym);
+		return;
+	}
+
+	if (sym->type == SYM_STRUCT || sym->type == SYM_UNION) {
+		if (!sym->symbol_list || sym->inspected)
+			return;
+		sym->visited = 0;
+		sym->ctype.base_type = sym;
+		examine_sym_node(sym, NULL);
+		return;
+	}
+
+	if (sym->type == SYM_ENUM)
+		return;
+
+	do_symbol(sym);
+}
+
 static void do_file(char *file)
 {
 	struct symbol_list *res = sparse_keep_tokens(file);
@@ -1008,36 +1057,8 @@ static void do_file(char *file)
 		goto end;
 	}
 
-	DO_LIST(file_scope->symbols, sym,
-		if (input_streams[sym->pos.stream].fd != -1 && valid_namespace(sym->namespace)) {
-			if (is_typedef(sym)) {
-				examine_sym_node(sym, NULL);
-				sym->kind = 't';
-				reporter->r_symdef(sym);
-				continue;
-			}
-
-			if (is_macro(sym)) {
-				sym->kind = 'd';
-				reporter->r_symdef(sym);
-				continue;
-			}
-
-			if (sym->type == SYM_STRUCT || sym->type == SYM_UNION) {
-				sym->ctype.base_type = sym;
-				examine_sym_node(sym, NULL);
-				continue;
-			}
-
-			do_symbol(sym);
-		}
-	);
-
-	DO_LIST(global_scope->symbols, sym,
-		if (input_streams[sym->pos.stream].fd != -1 && valid_namespace(sym->namespace)) {
-			do_symbol(sym);
-		}
-	);
+	DO_LIST(file_scope->symbols, sym, do_scope_symbol(sym));
+	DO_LIST(global_scope->symbols, sym, do_scope_symbol(sym));
 
 end:
 	/* Drop the tokens for this file after parsing */
