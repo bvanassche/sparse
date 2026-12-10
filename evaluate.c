@@ -2415,8 +2415,10 @@ static int evaluate_assign_op(struct expression *expr)
 				return 0;
 			}
 			/* allowed assignments unfoul */
-			if (sclass & TYPE_FOULED && unfoul(s) == t)
+			if (sclass & TYPE_FOULED && unfoul(s) == t) {
+				target = t;
 				goto Cast;
+			}
 			if (!restricted_value(expr->right, t)) {
 				target = t;
 				goto Cast;
