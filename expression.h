@@ -170,6 +170,7 @@ struct expression {
 	unsigned zero_init:1;
 	unsigned value_neg:1;
 	unsigned fvalue_b128:1;
+	unsigned fvalue_dd:1;
 	unsigned init_sorted:1;
 	unsigned init_unsorted:1;
 	unsigned sizing:1;
@@ -355,6 +356,7 @@ static inline void expr_set_value(struct expression *expr, unsigned long long va
 	expr->value_hi = 0;
 	expr->value_neg = 0;
 	expr->fvalue_b128 = 0;
+	expr->fvalue_dd = 0;
 	expr->taint = 0;
 }
 
@@ -365,6 +367,7 @@ static inline void expr_set_fvalue(struct expression *expr, long double fval)
 	expr->fvalue_b128_hi = 0;
 	expr->fvalue_b128_lo = 0;
 	expr->fvalue_b128 = 0;
+	expr->fvalue_dd = 0;
 }
 
 static inline void expr_set_fvalue_b128(struct expression *expr,
@@ -377,6 +380,20 @@ static inline void expr_set_fvalue_b128(struct expression *expr,
 	expr->fvalue_b128_hi = hi;
 	expr->fvalue_b128_lo = lo;
 	expr->fvalue_b128 = 1;
+	expr->fvalue_dd = 0;
+}
+
+static inline void expr_set_fvalue_dd(struct expression *expr,
+				      unsigned long long hi,
+				      unsigned long long lo,
+				      long double fval)
+{
+	expr->type = EXPR_FVALUE;
+	expr->fvalue = fval;
+	expr->fvalue_b128_hi = hi;
+	expr->fvalue_b128_lo = lo;
+	expr->fvalue_b128 = 0;
+	expr->fvalue_dd = 1;
 }
 
 static inline bool fvalue_is_zero(const struct expression *expr)
@@ -384,6 +401,9 @@ static inline bool fvalue_is_zero(const struct expression *expr)
 	if (expr->fvalue_b128)
 		return !(expr->fvalue_b128_hi & ~(1ULL << 63)) &&
 		       !expr->fvalue_b128_lo;
+	if (expr->fvalue_dd)
+		return !(expr->fvalue_b128_hi & ~(1ULL << 63)) &&
+		       !(expr->fvalue_b128_lo & ~(1ULL << 63));
 	return expr->fvalue == 0.0L;
 }
 

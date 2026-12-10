@@ -2325,12 +2325,37 @@ static LLVMValueRef const_real_b128(LLVMTypeRef dtype, unsigned long long hi,
 	return const_real(dtype, decode_binary128_ld(hi, lo));
 }
 
+static LLVMValueRef const_real_dd(LLVMModuleRef module, LLVMTypeRef dtype,
+				  unsigned long long hi, unsigned long long lo)
+{
+	if (LLVMGetTypeKind(dtype) == LLVMPPC_FP128TypeKind) {
+		double dhi, dlo;
+		LLVMValueRef vhi, vlo, res;
+		LLVMBuilderRef b;
+
+		memcpy(&dhi, &hi, sizeof(dhi));
+		memcpy(&dlo, &lo, sizeof(dlo));
+		vhi = LLVMConstReal(dtype, dhi);
+		if (!isfinite(dhi) || !(lo & 0x7fffffffffffffffULL))
+			return vhi;
+		vlo = LLVMConstReal(dtype, dlo);
+		b = create_builder(module);
+		res = LLVMBuildFAdd(b, vhi, vlo, "");
+		LLVMDisposeBuilder(b);
+		return res;
+	}
+	return const_real(dtype, decode_ibm_dd_ld(hi, lo));
+}
+
 static void output_op_setfval(struct function *fn, struct instruction *insn)
 {
 	LLVMTypeRef dtype = symbol_type(insn->type);
 	LLVMValueRef target;
 
-	if (insn->fvalue_b128)
+	if (insn->fvalue_dd)
+		target = const_real_dd(fn->module, dtype, insn->fvalue_b128_hi,
+				       insn->fvalue_b128_lo);
+	else if (insn->fvalue_b128)
 		target = const_real_b128(dtype, insn->fvalue_b128_hi,
 					 insn->fvalue_b128_lo);
 	else
@@ -3469,6 +3494,10 @@ static LLVMValueRef expr_to_const_val(LLVMModuleRef module, struct symbol *sym,
 			warning(initializer->pos, "can't initialize type: %s", show_typename(sym));
 			return NULL;
 		}
+		if (initializer->fvalue_dd)
+			return const_real_dd(module, dtype,
+					     initializer->fvalue_b128_hi,
+					     initializer->fvalue_b128_lo);
 		if (initializer->fvalue_b128)
 			return const_real_b128(dtype,
 					       initializer->fvalue_b128_hi,

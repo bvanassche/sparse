@@ -34,5 +34,29 @@ extern bool binary128_to_int64(unsigned long long hi, unsigned long long lo,
 extern int compare_binary128(unsigned long long hi1, unsigned long long lo1,
 			     unsigned long long hi2, unsigned long long lo2,
 			     bool *unordered);
+extern void binary128_to_ibm_dd(unsigned long long hi, unsigned long long lo,
+				unsigned long long *dhi,
+				unsigned long long *dlo);
+extern void ibm_dd_to_binary128(unsigned long long dhi, unsigned long long dlo,
+				unsigned long long *hi,
+				unsigned long long *lo);
+extern void ibm_dd_to_float_b128(unsigned long long dhi, unsigned long long dlo,
+				 struct symbol *ctype, unsigned long long *hi,
+				 unsigned long long *lo);
+extern void int128_to_ibm_dd(long long lo, unsigned long long hi,
+			     bool is_signed, unsigned long long *dhi,
+			     unsigned long long *dlo);
+extern bool ibm_dd_to_int64(unsigned long long dhi, unsigned long long dlo,
+			    int size, bool is_unsigned, long long *val);
+extern bool ibm_dd_arith(int op, unsigned long long hi1,
+			 unsigned long long lo1, unsigned long long hi2,
+			 unsigned long long lo2, unsigned long long *hi,
+			 unsigned long long *lo);
+extern int compare_ibm_dd(unsigned long long hi1, unsigned long long lo1,
+			  unsigned long long hi2, unsigned long long lo2,
+			  bool *unordered);
+extern long double decode_ibm_dd_ld(unsigned long long dhi,
+				    unsigned long long dlo);
+extern void negate_ibm_dd(unsigned long long *hi, unsigned long long *lo);
 
 #endif

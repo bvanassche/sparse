@@ -158,6 +158,7 @@ struct instruction {
 			unsigned long long fvalue_b128_hi;
 			unsigned long long fvalue_b128_lo;
 			bool fvalue_b128;
+			bool fvalue_dd;
 		};
 		struct /* call */ {
 			pseudo_t func;

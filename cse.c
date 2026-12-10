@@ -39,9 +39,16 @@ static void setfval_128_bits(const struct instruction *insn,
 			     unsigned long long *hi,
 			     unsigned long long *lo)
 {
-	if (insn->fvalue_b128) {
+	if (insn->fvalue_b128 || insn->fvalue_dd) {
 		*hi = insn->fvalue_b128_hi;
 		*lo = insn->fvalue_b128_lo;
+		return;
+	}
+	if (is_ibm_double_double_type(insn->type)) {
+		unsigned long long b128_hi, b128_lo;
+
+		encode_binary128((double)insn->fvalue, &b128_hi, &b128_lo);
+		binary128_to_ibm_dd(b128_hi, b128_lo, hi, lo);
 		return;
 	}
 	encode_binary128(insn->fvalue, hi, lo);

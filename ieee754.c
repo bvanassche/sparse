@@ -353,6 +353,13 @@ void round_binary128(unsigned long long *hi, unsigned long long *lo,
 	int prec, min_exp, max_exp, exp;
 	unsigned long long sign, nhi, nlo;
 
+	if (is_ibm_double_double_type(ctype)) {
+		unsigned long long dhi, dlo;
+
+		binary128_to_ibm_dd(*hi, *lo, &dhi, &dlo);
+		ibm_dd_to_binary128(dhi, dlo, hi, lo);
+		return;
+	}
 	if (!float_format_params(ctype, &prec, &min_exp, &max_exp) ||
 	    prec == 113)
 		return;
@@ -977,3 +984,782 @@ int compare_binary128(unsigned long long hi1, unsigned long long lo1,
 	return 0;
 }
 
+static bool is_nan_b64(unsigned long long d)
+{
+	return (d & 0x7ff0000000000000ULL) == 0x7ff0000000000000ULL &&
+	       (d & ((1ULL << 52) - 1)) != 0;
+}
+
+static bool is_inf_b64(unsigned long long d)
+{
+	return (d & ~(1ULL << 63)) == 0x7ff0000000000000ULL;
+}
+
+static bool is_zero_b64(unsigned long long d)
+{
+	return (d & ~(1ULL << 63)) == 0;
+}
+
+static void binary64_to_binary128(unsigned long long d,
+				  unsigned long long *hi,
+				  unsigned long long *lo)
+{
+	unsigned long long sign = d & (1ULL << 63);
+	int bexp = (int)((d >> 52) & 0x7ff);
+	unsigned long long frac = d & ((1ULL << 52) - 1);
+
+	if (bexp == 0x7ff) {
+		*hi = sign | (frac ? 0x7fff800000000000ULL :
+				     0x7fff000000000000ULL);
+		*lo = 0;
+		return;
+	}
+	if (bexp == 0) {
+		int lz;
+
+		if (!frac) {
+			*hi = sign;
+			*lo = 0;
+			return;
+		}
+		lz = __builtin_clzll(frac);
+		pack_binary128(sign, -1011 - lz, frac << lz, 0, hi, lo);
+		return;
+	}
+	pack_binary128(sign, bexp - 1023, (1ULL << 63) | (frac << 11), 0,
+		       hi, lo);
+}
+
+static int compare_b64(unsigned long long a, unsigned long long b)
+{
+	bool neg1, neg2;
+	unsigned long long mag1, mag2;
+
+	if (is_zero_b64(a) && is_zero_b64(b))
+		return 0;
+	neg1 = (a >> 63) != 0;
+	neg2 = (b >> 63) != 0;
+	if (neg1 != neg2)
+		return neg1 ? -1 : 1;
+	mag1 = a & ~(1ULL << 63);
+	mag2 = b & ~(1ULL << 63);
+	if (mag1 == mag2)
+		return 0;
+	return (mag1 < mag2) ^ neg1 ? -1 : 1;
+}
+
+static unsigned long long add_b64(unsigned long long a, unsigned long long b)
+{
+	unsigned long long ha, la, hb, lb, hr, lr;
+
+	if (is_nan_b64(a))
+		return a | 0x0008000000000000ULL;
+	if (is_nan_b64(b))
+		return b | 0x0008000000000000ULL;
+	binary64_to_binary128(a, &ha, &la);
+	binary64_to_binary128(b, &hb, &lb);
+	add_binary128_prec(ha, la, hb, lb, 53, -1022, 1023, &hr, &lr);
+	return encode_binary64(hr, lr);
+}
+
+static unsigned long long sub_b64(unsigned long long a, unsigned long long b)
+{
+	if (is_nan_b64(a))
+		return a | 0x0008000000000000ULL;
+	if (is_nan_b64(b))
+		return b | 0x0008000000000000ULL;
+	return add_b64(a, b ^ (1ULL << 63));
+}
+
+static void two_sum_b64(unsigned long long a, unsigned long long b,
+			unsigned long long *s, unsigned long long *e)
+{
+	unsigned long long sum = add_b64(a, b);
+	unsigned long long bb;
+
+	*s = sum;
+	if (is_inf_b64(sum) || is_nan_b64(sum) || is_zero_b64(sum)) {
+		*e = 0;
+		return;
+	}
+	bb = sub_b64(sum, a);
+	if (is_inf_b64(bb)) {
+		unsigned long long ha, la, hb, lb, hs, ls, r_hi, r_lo;
+
+		binary64_to_binary128(a, &ha, &la);
+		binary64_to_binary128(b, &hb, &lb);
+		add_binary128(ha, la, hb, lb, &r_hi, &r_lo);
+		binary64_to_binary128(sum, &hs, &ls);
+		add_binary128(r_hi, r_lo, hs ^ (1ULL << 63), ls, &r_hi, &r_lo);
+		*e = encode_binary64(r_hi, r_lo);
+	} else {
+		*e = add_b64(sub_b64(a, sub_b64(sum, bb)), sub_b64(b, bb));
+	}
+	if (is_zero_b64(*e))
+		*e = 0;
+}
+
+void negate_ibm_dd(unsigned long long *hi, unsigned long long *lo)
+{
+	*hi ^= 1ULL << 63;
+	if (*lo & ~(1ULL << 63))
+		*lo ^= 1ULL << 63;
+	else
+		*lo = 0;
+}
+
+/*
+ * Convert the IEEE 754 binary128 value (@hi, @lo) to canonical IBM
+ * double-double (@dhi, @dlo).
+ */
+void binary128_to_ibm_dd(unsigned long long hi, unsigned long long lo,
+			 unsigned long long *dhi, unsigned long long *dlo)
+{
+	unsigned long long sign = hi & (1ULL << 63);
+	unsigned long long h, l, h128_hi, h128_lo, r_hi, r_lo;
+
+	if (is_nan_binary128(hi, lo)) {
+		*dhi = sign | 0x7ff8000000000000ULL;
+		*dlo = 0;
+		return;
+	}
+	if (is_inf_binary128(hi, lo)) {
+		*dhi = sign | 0x7ff0000000000000ULL;
+		*dlo = 0;
+		return;
+	}
+	if (is_zero_binary128(hi, lo)) {
+		*dhi = sign;
+		*dlo = 0;
+		return;
+	}
+	h = encode_binary64(hi, lo);
+	if (is_inf_b64(h) || is_zero_b64(h)) {
+		*dhi = h;
+		*dlo = 0;
+		return;
+	}
+	binary64_to_binary128(h, &h128_hi, &h128_lo);
+	add_binary128(hi, lo, h128_hi ^ (1ULL << 63), h128_lo, &r_hi, &r_lo);
+	l = encode_binary64(r_hi, r_lo);
+	if (is_zero_b64(l)) {
+		*dhi = h;
+		*dlo = 0;
+		return;
+	}
+	two_sum_b64(h, l, dhi, dlo);
+}
+
+/*
+ * Convert the IBM double-double value (@dhi, @dlo) to IEEE 754 binary128
+ * (@hi, @lo).
+ */
+void ibm_dd_to_binary128(unsigned long long dhi, unsigned long long dlo,
+			 unsigned long long *hi, unsigned long long *lo)
+{
+	unsigned long long h128_hi, h128_lo, l128_hi, l128_lo;
+
+	binary64_to_binary128(dhi, &h128_hi, &h128_lo);
+	if (is_nan_b64(dhi) || is_inf_b64(dhi) || is_zero_b64(dlo)) {
+		*hi = h128_hi;
+		*lo = h128_lo;
+		return;
+	}
+	binary64_to_binary128(dlo, &l128_hi, &l128_lo);
+	add_binary128(h128_hi, h128_lo, l128_hi, l128_lo, hi, lo);
+}
+
+/*
+ * Convert the IBM double-double value (@dhi, @dlo) to the IEEE 754 format of
+ * @ctype with single rounding and store the result in binary128 (@hi, @lo).
+ */
+void ibm_dd_to_float_b128(unsigned long long dhi, unsigned long long dlo,
+			  struct symbol *ctype, unsigned long long *hi,
+			  unsigned long long *lo)
+{
+	int prec, min_exp, max_exp;
+	unsigned long long h128_hi, h128_lo, l128_hi, l128_lo;
+
+	if (!float_format_params(ctype, &prec, &min_exp, &max_exp)) {
+		ibm_dd_to_binary128(dhi, dlo, hi, lo);
+		return;
+	}
+	binary64_to_binary128(dhi, &h128_hi, &h128_lo);
+	if (is_nan_b64(dhi) || is_inf_b64(dhi)) {
+		*hi = h128_hi;
+		*lo = h128_lo;
+		return;
+	}
+	if (is_zero_b64(dlo)) {
+		*hi = h128_hi;
+		*lo = h128_lo;
+		round_binary128(hi, lo, ctype);
+		return;
+	}
+	binary64_to_binary128(dlo, &l128_hi, &l128_lo);
+	add_binary128_prec(h128_hi, h128_lo, l128_hi, l128_lo,
+			   prec, min_exp, max_exp, hi, lo);
+}
+
+/*
+ * Convert the 128-bit integer (@hi, @lo) directly to canonical IBM
+ * double-double (@dhi, @dlo) without losing 128-bit span in binary128.
+ */
+void int128_to_ibm_dd(long long lo, unsigned long long hi, bool is_signed,
+		      unsigned long long *dhi, unsigned long long *dlo)
+{
+	unsigned long long ulo = (unsigned long long)lo;
+	unsigned long long uhi = hi;
+	unsigned long long sign = 0, nhi, nlo, h_hi, h_lo;
+	unsigned long long m_hi, m_lo, diff_hi, diff_lo, l_nhi, l_nlo;
+	unsigned long long h, l, lsign;
+	int exp, h_exp, l_exp, lz, shift;
+
+	if (is_signed && (uhi & (1ULL << 63))) {
+		sign = 1ULL << 63;
+		ulo = 0ULL - ulo;
+		uhi = ~uhi + (ulo == 0 ? 1ULL : 0ULL);
+	}
+	if (!uhi && !ulo) {
+		*dhi = 0;
+		*dlo = 0;
+		return;
+	}
+	lz = norm_u128(uhi, ulo, &nhi, &nlo);
+	exp = 127 - lz;
+	h_exp = exp;
+	h_hi = nhi;
+	h_lo = nlo;
+	round_norm_sig(&h_exp, &h_hi, &h_lo, 53, -1022);
+	h = pack_binary64(sign, h_exp, h_hi);
+	if (h_exp == 128) {
+		diff_lo = 0ULL - ulo;
+		diff_hi = (0ULL - uhi) - (ulo != 0 ? 1ULL : 0ULL);
+		lsign = sign ^ (1ULL << 63);
+	} else {
+		shift = 127 - h_exp;
+		if (shift == 0) {
+			m_hi = h_hi;
+			m_lo = 0;
+		} else if (shift < 64) {
+			m_hi = h_hi >> shift;
+			m_lo = h_hi << (64 - shift);
+		} else {
+			m_hi = 0;
+			m_lo = h_hi >> (shift - 64);
+		}
+		if (uhi > m_hi || (uhi == m_hi && ulo >= m_lo)) {
+			diff_lo = ulo - m_lo;
+			diff_hi = uhi - m_hi - (ulo < m_lo ? 1ULL : 0ULL);
+			lsign = sign;
+		} else {
+			diff_lo = m_lo - ulo;
+			diff_hi = m_hi - uhi - (m_lo < ulo ? 1ULL : 0ULL);
+			lsign = sign ^ (1ULL << 63);
+		}
+	}
+	if (!diff_hi && !diff_lo) {
+		*dhi = h;
+		*dlo = 0;
+		return;
+	}
+	lz = norm_u128(diff_hi, diff_lo, &l_nhi, &l_nlo);
+	l_exp = 127 - lz;
+	round_norm_sig(&l_exp, &l_nhi, &l_nlo, 53, -1022);
+	l = pack_binary64(lsign, l_exp, l_nhi);
+	if (is_zero_b64(l)) {
+		*dhi = h;
+		*dlo = 0;
+		return;
+	}
+	two_sum_b64(h, l, dhi, dlo);
+}
+
+static bool split_b64_int_frac(unsigned long long d, bool *neg,
+			       unsigned long long *uhi, unsigned long long *ulo,
+			       unsigned long long *frac_b64)
+{
+	int bexp = (int)((d >> 52) & 0x7ff);
+	unsigned long long frac = d & ((1ULL << 52) - 1);
+	unsigned long long sig;
+	int exp;
+
+	*neg = (d >> 63) != 0;
+	if (bexp == 0x7ff)
+		return false;
+	if (bexp == 0) {
+		*uhi = 0;
+		*ulo = 0;
+		*frac_b64 = is_zero_b64(d) ? 0 : d;
+		return true;
+	}
+	exp = bexp - 1023;
+	if (exp < 0) {
+		*uhi = 0;
+		*ulo = 0;
+		*frac_b64 = d;
+		return true;
+	}
+	if (exp >= 65)
+		return false;
+	sig = (1ULL << 52) | frac;
+	if (exp >= 52) {
+		int shift = exp - 52;
+
+		if (shift == 12) {
+			if (frac != 0)
+				return false;
+			*uhi = 1;
+			*ulo = 0;
+		} else {
+			*uhi = 0;
+			*ulo = sig << shift;
+		}
+		*frac_b64 = 0;
+		return true;
+	}
+	{
+		int frac_bits = 52 - exp;
+		unsigned long long rem = sig & ((1ULL << frac_bits) - 1);
+
+		*uhi = 0;
+		*ulo = sig >> frac_bits;
+		if (!rem) {
+			*frac_b64 = 0;
+		} else {
+			int lz = __builtin_clzll(rem);
+
+			*frac_b64 = pack_binary64(*neg ? (1ULL << 63) : 0ULL,
+						 (63 - lz) - frac_bits,
+						 rem << lz);
+		}
+		return true;
+	}
+}
+
+static void add_s128(long long *shi, unsigned long long *slo,
+		     long long ahi, unsigned long long alo)
+{
+	unsigned long long nlo = *slo + alo;
+	long long carry = nlo < *slo ? 1 : 0;
+
+	*slo = nlo;
+	*shi += ahi + carry;
+}
+
+static void add_mag_s128(long long *shi, unsigned long long *slo,
+		       bool neg, unsigned long long uhi,
+		       unsigned long long ulo)
+{
+	if (!neg) {
+		add_s128(shi, slo, (long long)uhi, ulo);
+	} else {
+		unsigned long long nlo = 0ULL - ulo;
+		long long nhi = (long long)(0ULL - uhi - !!ulo);
+
+		add_s128(shi, slo, nhi, nlo);
+	}
+}
+
+/*
+ * Convert the IBM double-double value (@dhi, @dlo) to an integer with @size
+ * (1..64) bits by truncating toward zero and store the result in *@val.
+ */
+bool ibm_dd_to_int64(unsigned long long dhi, unsigned long long dlo,
+		     int size, bool is_unsigned, long long *val)
+{
+	bool neg1, neg2;
+	unsigned long long uhi1, ulo1, f1, uhi2, ulo2, f2;
+	long long shi = 0;
+	unsigned long long slo = 0;
+	int carry = 0, rem_sign = 0;
+
+	if (is_nan_b64(dhi) || is_inf_b64(dhi))
+		return false;
+	if (!split_b64_int_frac(dhi, &neg1, &uhi1, &ulo1, &f1))
+		return false;
+	if (!split_b64_int_frac(dlo, &neg2, &uhi2, &ulo2, &f2))
+		return false;
+	add_mag_s128(&shi, &slo, neg1, uhi1, ulo1);
+	add_mag_s128(&shi, &slo, neg2, uhi2, ulo2);
+
+	if (is_zero_b64(f1)) {
+		rem_sign = is_zero_b64(f2) ? 0 : ((f2 >> 63) ? -1 : 1);
+	} else if (is_zero_b64(f2)) {
+		rem_sign = (f1 >> 63) ? -1 : 1;
+	} else if ((f1 ^ f2) & (1ULL << 63)) {
+		int cmp = compare_b64(f1 & ~(1ULL << 63),
+				      f2 & ~(1ULL << 63));
+
+		if (cmp > 0)
+			rem_sign = (f1 >> 63) ? -1 : 1;
+		else if (cmp < 0)
+			rem_sign = (f2 >> 63) ? -1 : 1;
+	} else {
+		unsigned long long a1 = f1 & ~(1ULL << 63);
+		unsigned long long a2 = f2 & ~(1ULL << 63);
+		int fsign = (f1 >> 63) ? -1 : 1;
+
+		if (compare_b64(a1, a2) < 0) {
+			unsigned long long t = a1;
+
+			a1 = a2;
+			a2 = t;
+		}
+		if (compare_b64(a1, 0x3fe0000000000000ULL) < 0) {
+			rem_sign = fsign;
+		} else {
+			unsigned long long rem1 =
+				sub_b64(0x3ff0000000000000ULL, a1);
+			int cmp = compare_b64(a2, rem1);
+
+			if (cmp < 0) {
+				rem_sign = fsign;
+			} else {
+				carry = fsign;
+				rem_sign = cmp == 0 ? 0 : fsign;
+			}
+		}
+	}
+	if (carry > 0)
+		add_s128(&shi, &slo, 0, 1);
+	else if (carry < 0)
+		add_s128(&shi, &slo, -1, ~0ULL);
+	if (shi || slo) {
+		if (shi >= 0 && rem_sign < 0)
+			add_s128(&shi, &slo, -1, ~0ULL);
+		else if (shi < 0 && rem_sign > 0)
+			add_s128(&shi, &slo, 0, 1);
+	}
+	if (is_unsigned) {
+		if (shi != 0)
+			return false;
+		if (size < 64 && slo >= (1ULL << size))
+			return false;
+		*val = (long long)slo;
+	} else {
+		unsigned long long lim = 1ULL << (size - 1);
+
+		if (shi == 0) {
+			if (slo >= lim)
+				return false;
+			*val = (long long)slo;
+		} else if (shi == -1LL) {
+			unsigned long long mag = 0ULL - slo;
+
+			if (slo == 0 || mag > lim)
+				return false;
+			*val = (long long)slo;
+		} else {
+			return false;
+		}
+	}
+	return true;
+}
+
+static void ibm_dd_add(unsigned long long hi1, unsigned long long lo1,
+		       unsigned long long hi2, unsigned long long lo2,
+		       unsigned long long *hi, unsigned long long *lo)
+{
+	unsigned long long s1, s2, t1, t2;
+
+	if (is_inf_b64(hi1) || is_inf_b64(hi2)) {
+		if (is_inf_b64(hi1) && is_inf_b64(hi2) &&
+		    ((hi1 ^ hi2) & (1ULL << 63))) {
+			*hi = 0x7ff8000000000000ULL;
+			*lo = 0;
+		} else {
+			*hi = is_inf_b64(hi1) ? hi1 : hi2;
+			*lo = 0;
+		}
+		return;
+	}
+	if (is_zero_b64(hi1) && is_zero_b64(lo1) &&
+	    is_zero_b64(hi2) && is_zero_b64(lo2)) {
+		*hi = (hi1 & hi2) & (1ULL << 63);
+		*lo = 0;
+		return;
+	}
+	if (is_zero_b64(hi2) && is_zero_b64(lo2)) {
+		*hi = hi1;
+		*lo = is_zero_b64(lo1) ? 0 : lo1;
+		return;
+	}
+	if (is_zero_b64(hi1) && is_zero_b64(lo1)) {
+		*hi = hi2;
+		*lo = is_zero_b64(lo2) ? 0 : lo2;
+		return;
+	}
+	two_sum_b64(hi1, hi2, &s1, &s2);
+	if (is_inf_b64(s1)) {
+		*hi = s1;
+		*lo = 0;
+		return;
+	}
+	two_sum_b64(lo1, lo2, &t1, &t2);
+	s2 = add_b64(s2, t1);
+	two_sum_b64(s1, s2, &s1, &s2);
+	if (is_inf_b64(s1)) {
+		*hi = s1;
+		*lo = 0;
+		return;
+	}
+	s2 = add_b64(s2, t2);
+	two_sum_b64(s1, s2, hi, lo);
+	if (is_inf_b64(*hi) || (is_zero_b64(*hi) && is_zero_b64(*lo)))
+		*lo = 0;
+}
+
+static void ibm_dd_mul(unsigned long long hi1, unsigned long long lo1,
+		       unsigned long long hi2, unsigned long long lo2,
+		       unsigned long long *hi, unsigned long long *lo)
+{
+	unsigned long long sign = (hi1 ^ hi2) & (1ULL << 63);
+	unsigned long long h1, l1, h2, l2, p_hi, p_lo;
+	unsigned long long p128_hi, p128_lo;
+	unsigned long long c1_hi, c1_lo, c2_hi, c2_lo, c3_hi, c3_lo;
+	unsigned long long t128_hi, t128_lo, t_hi, t_lo;
+
+	if (is_inf_b64(hi1) || is_inf_b64(hi2)) {
+		if (is_zero_b64(hi1) || is_zero_b64(hi2)) {
+			*hi = 0x7ff8000000000000ULL;
+			*lo = 0;
+		} else {
+			*hi = sign | 0x7ff0000000000000ULL;
+			*lo = 0;
+		}
+		return;
+	}
+	if (is_zero_b64(hi1) || is_zero_b64(hi2)) {
+		*hi = sign;
+		*lo = 0;
+		return;
+	}
+	binary64_to_binary128(hi1, &h1, &l1);
+	binary64_to_binary128(hi2, &h2, &l2);
+	mul_binary128(h1, l1, h2, l2, &p128_hi, &p128_lo);
+	binary128_to_ibm_dd(p128_hi, p128_lo, &p_hi, &p_lo);
+	if (is_zero_b64(lo1) && is_zero_b64(lo2)) {
+		*hi = p_hi;
+		*lo = p_lo;
+		return;
+	}
+	binary64_to_binary128(lo1, &c1_hi, &c1_lo);
+	binary64_to_binary128(lo2, &c2_hi, &c2_lo);
+	mul_binary128(h1, l1, c2_hi, c2_lo, &t128_hi, &t128_lo);
+	mul_binary128(c1_hi, c1_lo, h2, l2, &c3_hi, &c3_lo);
+	add_binary128(t128_hi, t128_lo, c3_hi, c3_lo, &t128_hi, &t128_lo);
+	mul_binary128(c1_hi, c1_lo, c2_hi, c2_lo, &c3_hi, &c3_lo);
+	add_binary128(t128_hi, t128_lo, c3_hi, c3_lo, &t128_hi, &t128_lo);
+	if (is_inf_b64(p_hi) || is_zero_b64(p_hi)) {
+		int pexp;
+		unsigned long long nh, nl;
+
+		unpack_binary128(p128_hi, p128_lo, &pexp, &nh, &nl);
+		if (is_inf_b64(p_hi) && pexp > 1024) {
+			*hi = p_hi;
+			*lo = 0;
+			return;
+		}
+		if (is_zero_b64(p_hi) && pexp < -1076) {
+			*hi = sign;
+			*lo = 0;
+			return;
+		}
+		add_binary128(p128_hi, p128_lo, t128_hi, t128_lo,
+			      &p128_hi, &p128_lo);
+		binary128_to_ibm_dd(p128_hi, p128_lo, hi, lo);
+		if (is_zero_b64(*hi)) {
+			*hi = sign;
+			*lo = 0;
+		}
+		return;
+	}
+	binary128_to_ibm_dd(t128_hi, t128_lo, &t_hi, &t_lo);
+	ibm_dd_add(p_hi, p_lo, t_hi, t_lo, hi, lo);
+	if (is_zero_b64(*hi)) {
+		*hi = sign;
+		*lo = 0;
+	}
+}
+
+static void ibm_dd_div(unsigned long long hi1, unsigned long long lo1,
+		       unsigned long long hi2, unsigned long long lo2,
+		       unsigned long long *hi, unsigned long long *lo)
+{
+	unsigned long long sign = (hi1 ^ hi2) & (1ULL << 63);
+	unsigned long long h1, l1, h2, l2, q1_128_hi, q1_128_lo;
+	unsigned long long l1_hi, l1_lo, r1_hi, r1_lo, b_hi, b_lo, t_hi, t_lo;
+	unsigned long long q2_128_hi, q2_128_lo, q1, q2_hi, q2_lo;
+	unsigned long long nh, nl;
+	int exp;
+
+	if (is_inf_b64(hi1)) {
+		*hi = is_inf_b64(hi2) ? 0x7ff8000000000000ULL :
+		      (sign | 0x7ff0000000000000ULL);
+		*lo = 0;
+		return;
+	}
+	if (is_inf_b64(hi2)) {
+		*hi = sign;
+		*lo = 0;
+		return;
+	}
+	if (is_zero_b64(hi2)) {
+		*hi = is_zero_b64(hi1) ? 0x7ff8000000000000ULL :
+		      (sign | 0x7ff0000000000000ULL);
+		*lo = 0;
+		return;
+	}
+	if (is_zero_b64(hi1)) {
+		*hi = sign;
+		*lo = 0;
+		return;
+	}
+	binary64_to_binary128(hi1, &h1, &l1);
+	binary64_to_binary128(hi2, &h2, &l2);
+	div_binary128(h1, l1, h2, l2, &q1_128_hi, &q1_128_lo);
+	q1 = encode_binary64(q1_128_hi, q1_128_lo);
+	if (is_inf_b64(q1)) {
+		unpack_binary128(q1_128_hi, q1_128_lo, &exp, &nh, &nl);
+		if (exp > 1024) {
+			*hi = q1;
+			*lo = 0;
+			return;
+		}
+		round_norm_sig(&exp, &nh, &nl, 53, -1022);
+		pack_binary128(sign, exp, nh, nl, &q1_128_hi, &q1_128_lo);
+	} else if (is_zero_b64(q1)) {
+		unpack_binary128(q1_128_hi, q1_128_lo, &exp, &nh, &nl);
+		if (exp < -1076) {
+			*hi = sign;
+			*lo = 0;
+			return;
+		}
+		q1_128_hi = sign;
+		q1_128_lo = 0;
+	} else {
+		binary64_to_binary128(q1, &q1_128_hi, &q1_128_lo);
+	}
+	binary64_to_binary128(lo1, &l1_hi, &l1_lo);
+	mul_binary128(q1_128_hi, q1_128_lo, h2, l2, &t_hi, &t_lo);
+	add_binary128(h1, l1, t_hi ^ (1ULL << 63), t_lo, &r1_hi, &r1_lo);
+	binary64_to_binary128(lo2, &t_hi, &t_lo);
+	add_binary128(h2, l2, t_hi, t_lo, &b_hi, &b_lo);
+	mul_binary128(q1_128_hi, q1_128_lo, t_hi, t_lo, &t_hi, &t_lo);
+	add_binary128(r1_hi, r1_lo, t_hi ^ (1ULL << 63), t_lo, &r1_hi, &r1_lo);
+	add_binary128(r1_hi, r1_lo, l1_hi, l1_lo, &r1_hi, &r1_lo);
+	div_binary128(r1_hi, r1_lo, b_hi, b_lo, &q2_128_hi, &q2_128_lo);
+	if (is_inf_b64(q1)) {
+		add_binary128(q1_128_hi, q1_128_lo, q2_128_hi, q2_128_lo,
+			      &r1_hi, &r1_lo);
+		binary128_to_ibm_dd(r1_hi, r1_lo, hi, lo);
+		return;
+	}
+	binary128_to_ibm_dd(q2_128_hi, q2_128_lo, &q2_hi, &q2_lo);
+	ibm_dd_add(q1, 0, q2_hi, q2_lo, hi, lo);
+	if (is_zero_b64(*hi)) {
+		*hi = sign;
+		*lo = 0;
+	}
+}
+
+/*
+ * Compute (@hi1, @lo1) @op (@hi2, @lo2) for the IBM double-double operands
+ * and the operator @op ('+', '-', '*' or '/') and store the canonical IBM
+ * double-double result in (*@hi, *@lo).
+ */
+bool ibm_dd_arith(int op, unsigned long long hi1, unsigned long long lo1,
+		  unsigned long long hi2, unsigned long long lo2,
+		  unsigned long long *hi, unsigned long long *lo)
+{
+	if (op != '+' && op != '-' && op != '*' && op != '/')
+		return false;
+	if (is_nan_b64(hi1) || is_nan_b64(hi2)) {
+		if (is_nan_b64(hi1))
+			*hi = hi1 | 0x0008000000000000ULL;
+		else
+			*hi = hi2 | 0x0008000000000000ULL;
+		*lo = 0;
+		return true;
+	}
+	switch (op) {
+	case '+':
+		ibm_dd_add(hi1, lo1, hi2, lo2, hi, lo);
+		break;
+	case '-':
+		negate_ibm_dd(&hi2, &lo2);
+		ibm_dd_add(hi1, lo1, hi2, lo2, hi, lo);
+		break;
+	case '*':
+		ibm_dd_mul(hi1, lo1, hi2, lo2, hi, lo);
+		break;
+	case '/':
+		ibm_dd_div(hi1, lo1, hi2, lo2, hi, lo);
+		break;
+	}
+	return true;
+}
+
+/*
+ * Compare two IBM double-double values (@hi1, @lo1) and (@hi2, @lo2).
+ * If either operand is NaN, set *@unordered to true and return 0.
+ * Otherwise set *@unordered to false and return -1, 0, or 1.
+ */
+int compare_ibm_dd(unsigned long long hi1, unsigned long long lo1,
+		   unsigned long long hi2, unsigned long long lo2,
+		   bool *unordered)
+{
+	int cmp;
+
+	if (is_nan_b64(hi1) || is_nan_b64(hi2)) {
+		*unordered = true;
+		return 0;
+	}
+	*unordered = false;
+	if (is_zero_b64(hi1) && !is_zero_b64(lo1))
+		two_sum_b64(hi1, lo1, &hi1, &lo1);
+	if (is_zero_b64(hi2) && !is_zero_b64(lo2))
+		two_sum_b64(hi2, lo2, &hi2, &lo2);
+	if (is_inf_b64(hi1) || is_inf_b64(hi2))
+		return compare_b64(hi1, hi2);
+	if (is_zero_b64(hi1) && is_zero_b64(hi2))
+		return 0;
+	cmp = compare_b64(hi1, hi2);
+	if (cmp == 0)
+		return compare_b64(lo1, lo2);
+	if (((hi1 ^ hi2) & (1ULL << 63)) == 0) {
+		int e1 = (int)((hi1 >> 52) & 0x7ff);
+		int e2 = (int)((hi2 >> 52) & 0x7ff);
+
+		if (e1 - e2 >= -1 && e1 - e2 <= 1) {
+			unsigned long long dhi, dlo;
+
+			ibm_dd_arith('-', hi1, lo1, hi2, lo2, &dhi, &dlo);
+			if (is_zero_b64(dhi))
+				return 0;
+			return (dhi >> 63) ? -1 : 1;
+		}
+	}
+	return cmp;
+}
+
+long double decode_ibm_dd_ld(unsigned long long dhi, unsigned long long dlo)
+{
+	unsigned long long h128_hi, h128_lo, l128_hi, l128_lo, bhi, blo;
+
+	if (is_nan_b64(dhi))
+		return (dhi >> 63) ? -NAN : NAN;
+	if (is_inf_b64(dhi))
+		return (dhi >> 63) ? -INFINITY : INFINITY;
+	if (is_zero_b64(dhi) && is_zero_b64(dlo))
+		return (dhi >> 63) ? -0.0L : 0.0L;
+	binary64_to_binary128(dhi, &h128_hi, &h128_lo);
+	if (is_zero_b64(dlo))
+		return decode_binary128_ld(h128_hi, h128_lo);
+	binary64_to_binary128(dlo, &l128_hi, &l128_lo);
+	add_binary128_prec(h128_hi, h128_lo, l128_hi, l128_lo,
+			   LDBL_MANT_DIG, LDBL_MIN_EXP - 1, LDBL_MAX_EXP - 1,
+			   &bhi, &blo);
+	return decode_binary128_ld(bhi, blo);
+}
