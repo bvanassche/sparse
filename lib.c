@@ -496,6 +496,7 @@ struct symbol_list * sparse_keep_tokens(char *filename)
 	/* Clear previous symbol list */
 	translation_unit_used_list = NULL;
 	free_ptr_list(&translation_unit_replayed_list);
+	late_replay_active = false;
 	tu_first_stream = input_stream_nr;
 	clear_deferred_duplicate_checks();
 	if (!++input_stream_tu_gen)
@@ -535,6 +536,7 @@ struct symbol_list * sparse(char *filename)
 	evaluate_replayed_symbols();
 	res = translation_unit_used_list;
 	run_deferred_duplicate_checks();
+	late_replay_active = true;
 
 	return res;
 }

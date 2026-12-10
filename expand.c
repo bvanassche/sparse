@@ -2169,6 +2169,17 @@ static int expand_symbol_call(struct expression *expr, int cost)
 			pop_eval_access_frame(&eval_frame, def);
 			return cost;
 		}
+		/*
+		 * A recursive call of an inline function is not inlined.
+		 * Make sure that an out-of-line copy of the function is
+		 * emitted unless we are in an unevaluated expression or the
+		 * definition is inline-only.
+		 */
+		if (!unevaluated_expr_depth &&
+		    def->ctype.base_type->expanding &&
+		    def->ctype.base_type->inline_stmt &&
+		    !is_inline_only_in_current_tu(def))
+			access_symbol(def);
 	}
 
 	if (ctype->op && ctype->op->expand)
@@ -2931,8 +2942,17 @@ static int expand_expression(struct expression *expr)
 	case EXPR_IMPLIED_CAST:
 		return expand_cast(expr);
 
-	case EXPR_CALL:
-		return expand_call(expr);
+	case EXPR_CALL: {
+		bool uneval = is_uneval_builtin_call(expr);
+		int cost;
+
+		if (uneval)
+			expand_uneval_depth++;
+		cost = expand_call(expr);
+		if (uneval)
+			expand_uneval_depth--;
+		return cost;
+	}
 
 	case EXPR_DEREF:
 		warning(expr->pos, "we should not have an EXPR_DEREF left at expansion time");
@@ -3002,6 +3022,8 @@ static void expand_const_expression(struct expression *expr, const char *where)
 	}
 }
 
+static unsigned int expand_symbol_depth;
+
 int expand_symbol(struct symbol *sym)
 {
 	int retval = 0;
@@ -3013,11 +3035,14 @@ int expand_symbol(struct symbol *sym)
 	if (!base_type)
 		return 0;
 
+	expand_symbol_depth++;
 	if (sym->initializer && !sym->expanding)
 		retval = expand_symbol_initializer(sym);
 	expand_expression(sym->cleanup);
 	/* expand the body of the symbol */
 	if (base_type->type == SYM_FN) {
+		if (sym->accessed && !base_type->stmt)
+			evaluate_late_inline_symbol(sym);
 		if (base_type->stmt) {
 			unsigned int saved_expanding = base_type->expanding;
 			base_type->expanding = 1;
@@ -3025,6 +3050,10 @@ int expand_symbol(struct symbol *sym)
 			base_type->expanding = saved_expanding;
 		}
 	}
+	expand_symbol_depth--;
+	if (!expand_symbol_depth && late_replay_active &&
+	    translation_unit_replayed_list)
+		evaluate_late_replayed_symbols();
 	return retval;
 }
 

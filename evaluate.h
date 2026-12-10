@@ -28,6 +28,7 @@ struct symbol *evaluate_statement(struct statement *stmt);
 // @list: the list of the symbol to be evaluated
 void evaluate_symbol_list(struct symbol_list *list);
 void evaluate_replayed_symbols(void);
+void evaluate_late_inline_symbol(struct symbol *sym);
 
 extern unsigned int parse_uneval_depth;
 extern unsigned int unevaluated_expr_depth;
@@ -48,5 +49,9 @@ bool is_uneval_builtin_call(struct expression *expr);
 int evaluate_arguments(struct symbol_list *argtypes, struct expression_list *args);
 struct symbol *inherit_composite_prototype(struct symbol *sym,
 					   struct symbol *base_type);
+
+extern unsigned int expand_uneval_depth;
+extern bool late_replay_active;
+void evaluate_late_replayed_symbols(void);
 
 #endif

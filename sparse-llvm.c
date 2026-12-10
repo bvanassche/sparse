@@ -1585,7 +1585,22 @@ static int compile(LLVMModuleRef module, struct symbol_list *list)
 
 	FOR_EACH_PTR(list, sym) {
 		struct entrypoint *ep;
+		struct symbol *tail = last_ptr_list((struct ptr_list *)list);
+
 		expand_symbol(sym);
+		if (last_ptr_list((struct ptr_list *)list) != tail) {
+			struct symbol *s;
+			bool after = false;
+
+			FOR_EACH_PTR(list, s) {
+				if (!after) {
+					if (s == tail)
+						after = true;
+					continue;
+				}
+				forget_earlier_tu_static_fn(s);
+			} END_FOR_EACH_PTR(s);
+		}
 
 		if (is_prototype(sym) || is_inline_only_in_current_tu(sym)) {
 			// this will do the LLVMAddFunction() we want

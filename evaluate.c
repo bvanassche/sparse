@@ -2446,7 +2446,8 @@ static struct symbol *create_pointer(struct expression *expr, struct symbol *sym
 	node->bit_size = bits_in_pointer;
 	node->ctype.alignment = pointer_alignment;
 
-	access_symbol(sym);
+	if (!expand_uneval_depth)
+		access_symbol(sym);
 	if (sym->ctype.modifiers & MOD_REGISTER) {
 		if (sym->ident)
 			warning(expr->pos, "taking address of 'register' variable '%s'", show_ident(sym->ident));
@@ -6244,6 +6245,8 @@ static bool has_invalid_constexpr_qualifiers(struct symbol *type)
 
 bool deferring_duplicate_checks;
 unsigned int unevaluated_expr_depth;
+unsigned int expand_uneval_depth;
+bool late_replay_active;
 unsigned int vla_freeze_capture_depth;
 struct symbol_list **vla_freeze_capture_list;
 
@@ -6699,6 +6702,72 @@ void evaluate_symbol_list(struct symbol_list *list)
 		evaluate_symbol(sym);
 		check_duplicates(sym);
 	} END_FOR_EACH_PTR(sym);
+}
+
+/*
+ * Evaluate the out-of-line copy of the inline function @sym if it only
+ * became needed during the expansion phase, e.g. because it is called
+ * recursively or because its address is taken in the body of an inline
+ * function that has been inlined.
+ */
+void evaluate_late_inline_symbol(struct symbol *sym)
+{
+	struct symbol *base_type = sym->ctype.base_type;
+
+	if (!base_type || base_type->type != SYM_FN || base_type->stmt ||
+	    !base_type->inline_stmt || is_inline_only_in_current_tu(sym))
+		return;
+	if (!sym->evaluated)
+		evaluate_symbol_isolated(sym);
+}
+
+/*
+ * Handle preamble inline functions that were already accessed in an earlier
+ * translation unit and became needed again during the expansion phase of the
+ * current translation unit (e.g. via a recursive call or an address taken in
+ * an inlined body). Re-uninline and evaluate them in the current translation
+ * unit and append them to translation_unit_used_list so the caller expands
+ * and linearizes them for this translation unit.
+ */
+void evaluate_late_replayed_symbols(void)
+{
+	bool saved_active = late_replay_active;
+	int saved_has_error = has_error;
+
+	late_replay_active = false;
+	while (translation_unit_replayed_list) {
+		struct symbol_list *replayed = translation_unit_replayed_list;
+		struct symbol *sym;
+
+		translation_unit_replayed_list = NULL;
+		FOR_EACH_PTR(replayed, sym) {
+			struct symbol *def = current_tu_definition(sym);
+			struct symbol *target = (def && in_preamble(def)) ? def : sym;
+			struct symbol *base_type = target->ctype.base_type;
+
+			if (!base_type || base_type->type != SYM_FN ||
+			    !base_type->inline_stmt)
+				continue;
+			if (is_inline_only_in_current_tu(target))
+				continue;
+			if (sym_in_list(translation_unit_used_list, target))
+				continue;
+			if (input_stream_tu_gen == 1 && target->evaluated &&
+			    base_type->stmt &&
+			    !preamble_inline_reuninline_target(target))
+				continue;
+			has_error &= ~ERROR_CURR_PHASE;
+			if (!target->evaluated)
+				evaluate_symbol_isolated(target);
+			else
+				reuninline_preamble_symbol(target);
+			if (!sym_in_list(translation_unit_used_list, target))
+				add_symbol(&translation_unit_used_list, target);
+		} END_FOR_EACH_PTR(sym);
+		free_ptr_list(&replayed);
+	}
+	has_error = saved_has_error;
+	late_replay_active = saved_active;
 }
 
 void evaluate_replayed_symbols(void)
