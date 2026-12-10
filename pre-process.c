@@ -1018,6 +1018,8 @@ static int already_tokenized(const char *path)
 		struct stream *s = input_streams + stream;
 
 		next = s->next_stream;
+		if (s->tu_gen && s->tu_gen != input_stream_tu_gen)
+			continue;
 		if (s->once) {
 			if (strcmp(path, s->name))
 				continue;
@@ -1026,6 +1028,29 @@ static int already_tokenized(const char *path)
 		if (s->constant != CONSTANT_FILE_YES)
 			continue;
 		if (strcmp(path, s->name))
+			continue;
+		if (s->protect && !lookup_macro(s->protect))
+			continue;
+		return 1;
+	}
+	return 0;
+}
+
+static int already_tokenized_stat(const struct stat *st)
+{
+	int stream, next;
+
+	for (stream = *hash_stream_ino(st->st_dev, st->st_ino); stream >= 0; stream = next) {
+		struct stream *s = input_streams + stream;
+
+		next = s->next_ino_stream;
+		if (s->tu_gen && s->tu_gen != input_stream_tu_gen)
+			continue;
+		if (!s->has_stat || s->dev != st->st_dev || s->ino != st->st_ino)
+			continue;
+		if (s->once)
+			return 1;
+		if (s->constant != CONSTANT_FILE_YES)
 			continue;
 		if (s->protect && !lookup_macro(s->protect))
 			continue;
@@ -1121,8 +1146,13 @@ static int try_include(struct position pos, const char *path, const char *filena
 	fd = open(fullname, O_RDONLY);
 	if (fd >= 0) {
 		if (fstat(fd, &st) == 0 && !S_ISDIR(st.st_mode)) {
+			if (S_ISREG(st.st_mode) && st.st_ino != 0 &&
+			    already_tokenized_stat(&st)) {
+				close(fd);
+				return 1;
+			}
 			char *streamname = xmemdup(fullname, plen + flen + 1);
-			*where = tokenize(&pos, streamname, fd, *where, next_path);
+			*where = tokenize_stat(&pos, streamname, fd, &st, *where, next_path);
 			close(fd);
 			return 1;
 		}
