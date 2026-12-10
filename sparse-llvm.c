@@ -2082,6 +2082,7 @@ static void output_op_ptrcast(struct function *fn, struct instruction *insn)
 	switch (insn->opcode) {
 	case OP_UTPTR:
 	case OP_SEXT:			// FIXME
+	case OP_TRUNC:
 		assert(is_llvm_int_type(otype));
 		assert(is_llvm_ptr_type(insn->type));
 		op = LLVMIntToPtr;
@@ -2092,16 +2093,25 @@ static void output_op_ptrcast(struct function *fn, struct instruction *insn)
 		op = LLVMPtrToInt;
 		break;
 	case OP_PTRCAST:
-	case OP_ZEXT:			// FIXME
 		assert(is_llvm_ptr_type(otype));
 		assert(is_llvm_ptr_type(insn->type));
 		op = LLVMBitCast;
+		break;
+	case OP_ZEXT:
+		assert(is_llvm_ptr_type(insn->type));
+		if (is_llvm_int_type(otype)) {
+			op = LLVMIntToPtr;
+		} else {
+			assert(is_llvm_ptr_type(otype));
+			op = LLVMBitCast;
+		}
 		break;
 	default:
 		assert(0);
 	}
 
 	target = LLVMBuildCast(fn->builder, op, src, dtype, target_name);
+	target = normalize_bitint_value(fn, insn->type, target);
 	insn->target->priv = target;
 }
 
