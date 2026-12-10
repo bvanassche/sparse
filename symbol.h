@@ -230,6 +230,7 @@ struct symbol {
 			struct expression *array_size;
 			struct ctype ctype;
 			struct symbol_list *arguments;
+			struct symbol_list *proto_syms;
 			struct statement *stmt;
 			struct symbol_list *symbol_list;
 			struct statement *inline_stmt;

@@ -37,6 +37,7 @@ static struct scope builtin_scope = { .next = &builtin_scope };
 
 struct scope	*block_scope = &builtin_scope,		// regular automatic variables etc
 		*label_scope = NULL,			// expr-stmt labels
+		*prototype_scope = NULL,		// parameters of a function declarator
 		*function_scope = &builtin_scope,	// labels, arguments etc
 		*file_scope = &builtin_scope,		// static
 		*global_scope = &builtin_scope;		// externally visible
@@ -143,6 +144,18 @@ void end_function_scope(void)
 	function_scope = label_scope;
 }
 
+void start_prototype_scope(void)
+{
+	start_scope(&prototype_scope);
+	prototype_scope->is_proto_scope = 1;
+	prototype_scope->block = block_scope;
+}
+
+void end_prototype_scope(void)
+{
+	end_scope(&prototype_scope);
+}
+
 void start_label_scope(void)
 {
 	start_scope(&label_scope);
@@ -165,6 +178,8 @@ void end_label_scope(void)
 
 int is_outer_scope(struct scope *scope)
 {
+	if (prototype_scope_active())
+		return scope != prototype_scope;
 	if (scope == block_scope)
 		return 0;
 	if (scope == &builtin_scope && block_scope->next == &builtin_scope)

@@ -30,11 +30,14 @@ struct symbol;
 struct scope {
 	struct symbol_list *symbols;	/* List of symbols in this scope */
 	struct scope *next;
+	struct scope *block;		/* Enclosing block_scope for proto scope */
+	unsigned int is_proto_scope : 1;
 };
 
 extern struct scope
 		*block_scope,
 		*label_scope,
+		*prototype_scope,
 		*function_scope,
 		*file_scope,
 		*global_scope;
@@ -42,6 +45,11 @@ extern struct scope
 static inline int toplevel(struct scope *scope)
 {
 	return scope == file_scope || scope == global_scope;
+}
+
+static inline int prototype_scope_active(void)
+{
+	return prototype_scope && prototype_scope->block == block_scope;
 }
 
 extern void start_file_scope(void);
@@ -56,6 +64,9 @@ extern void end_function_scope(void);
 
 extern void start_label_scope(void);
 extern void end_label_scope(void);
+
+extern void start_prototype_scope(void);
+extern void end_prototype_scope(void);
 
 extern void set_current_scope(struct symbol *);
 extern void bind_scope(struct symbol *, struct scope *);

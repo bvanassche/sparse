@@ -842,7 +842,9 @@ static struct token *struct_union_enum_specifier(enum type type,
 			// Either a new symbol, or else an out-of-scope
 			// symbol being redefined.
 			sym = alloc_symbol(token->pos, type);
-			bind_symbol(sym, token->ident, NS_STRUCT);
+			bind_symbol_with_scope(sym, token->ident, NS_STRUCT,
+					       prototype_scope_active() ?
+					       prototype_scope : block_scope);
 		}
 		if (sym->type != type)
 			error_die(token->pos, "invalid tag applied to %s", show_typename (sym));
@@ -1237,7 +1239,9 @@ static struct token *parse_enum_declaration(struct token *token, struct symbol *
 		}
 
 		sym = alloc_symbol(token->pos, SYM_NODE);
-		bind_symbol(sym, token->ident, NS_SYMBOL);
+		bind_symbol_with_scope(sym, token->ident, NS_SYMBOL,
+				       prototype_scope_active() ?
+				       prototype_scope : block_scope);
 		sym->ctype.modifiers &= ~MOD_ADDRESSABLE;
 		sym->initializer = expr;
 		sym->enum_member = 1;
@@ -3499,10 +3503,18 @@ static struct token *identifier_list(struct token *token, struct symbol *fn)
 static struct token *parameter_type_list(struct token *token, struct symbol *fn)
 {
 	struct symbol_list **list = &fn->arguments;
+	struct symbol *arg;
 
 	if (match_op(token, ')'))
 		return token;
 
+	/*
+	 * The scope of a parameter starts after its declarator and ends at
+	 * the end of the function declarator (C11 6.2.1p4 and p7). Hence, a
+	 * parameter can be referred to in the declaration of the parameters
+	 * that follow it, e.g. 'void f(int n, char buf[n]);'.
+	 */
+	start_prototype_scope();
 	for (;;) {
 		struct symbol *sym;
 
@@ -3523,10 +3535,29 @@ static struct token *parameter_type_list(struct token *token, struct symbol *fn)
 			sym->ctype.base_type = &bad_ctype;
 		}
 		add_symbol(list, sym);
+		if (sym->ident && !sym->ident->reserved)
+			bind_symbol_with_scope(sym, sym->ident, NS_SYMBOL,
+					       prototype_scope);
 		if (!match_op(token, ','))
 			break;
 		token = token->next;
 	}
+	{
+		struct symbol *s;
+
+		FOR_EACH_PTR(prototype_scope->symbols, s) {
+			if (s->namespace == NS_STRUCT || s->enum_member)
+				add_symbol(&fn->proto_syms, s);
+		} END_FOR_EACH_PTR(s);
+	}
+	end_prototype_scope();
+	/* The parameters and prototype tags of a function definition are bound again. */
+	FOR_EACH_PTR(*list, arg) {
+		arg->bound = 0;
+	} END_FOR_EACH_PTR(arg);
+	FOR_EACH_PTR(fn->proto_syms, arg) {
+		arg->bound = 0;
+	} END_FOR_EACH_PTR(arg);
 	return token;
 }
 
@@ -3719,6 +3750,10 @@ static struct token *parse_function_body(struct token *token, struct symbol *dec
 
 	FOR_EACH_PTR (base_type->arguments, arg) {
 		declare_argument(arg, base_type);
+	} END_FOR_EACH_PTR(arg);
+	FOR_EACH_PTR (base_type->proto_syms, arg) {
+		if (!arg->bound)
+			bind_symbol(arg, arg->ident, arg->namespace);
 	} END_FOR_EACH_PTR(arg);
 
 	token = statement_list(token->next, &stmt->stmts);
