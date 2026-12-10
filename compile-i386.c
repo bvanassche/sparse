@@ -52,6 +52,7 @@
 #include "allocate.h"
 #include "token.h"
 #include "parse.h"
+#include "evaluate.h"
 #include "symbol.h"
 #include "scope.h"
 #include "expression.h"
@@ -214,6 +215,13 @@ static bool multi_unit;
 static int unit_nr;
 
 /*
+ * The functions of the -include preamble that have been emitted for the
+ * current translation unit and the static functions of the preamble that are
+ * referenced by the current translation unit.
+ */
+static struct symbol_list *unit_preamble_fns, *used_preamble_fns;
+
+/*
  * A tentative definition of an object with external linkage that is not
  * defined in any of the translation units of a compile invocation.
  */
@@ -232,6 +240,7 @@ static void emit_move(struct storage *src, struct storage *dest,
 		      struct symbol *ctype, const char *comment);
 static struct storage *x86_address_gen(struct expression *expr);
 static void x86_symbol(struct symbol *sym);
+static void emit_used_preamble_fns(void);
 static struct storage *x86_statement(struct statement *stmt);
 static struct storage *x86_expression(struct expression *expr);
 static bool is_agg_ctype(struct symbol *ctype);
@@ -690,17 +699,39 @@ static bool has_internal_linkage(struct symbol *sym)
 	return false;
 }
 
-/* Whether @sym has been declared in the -include preamble. */
-static bool declared_in_preamble(struct symbol *sym)
+/*
+ * Return the definition in the -include preamble of the static function @sym
+ * or NULL if @sym is not a static function that is defined in the preamble.
+ */
+static struct symbol *preamble_static_fn_def(struct symbol *sym)
 {
-	struct symbol *s;
+	struct symbol *s, *type = sym->ctype.base_type;
 
+	if (!sym->ident || !type || type->type != SYM_FN ||
+	    !has_internal_linkage(sym))
+		return NULL;
 	for (s = sym->ident->symbols; s; s = s->next_id) {
-		if (s->namespace == NS_SYMBOL &&
-		    (s->ctype.modifiers & MOD_TOPLEVEL) && in_preamble(s))
-			return true;
+		if (s->namespace != NS_SYMBOL ||
+		    !(s->ctype.modifiers & MOD_TOPLEVEL) || !in_preamble(s))
+			continue;
+		type = s->ctype.base_type;
+		if (type && type->type == SYM_FN && type->stmt)
+			return s;
 	}
-	return false;
+	return NULL;
+}
+
+/* Record that the current translation unit references function @sym. */
+static void note_preamble_fn_use(struct symbol *sym)
+{
+	struct symbol *def;
+
+	if (!unit_nr)
+		return;
+	def = preamble_static_fn_def(sym);
+	if (def && !lookup_ptr_list_entry((struct ptr_list *)used_preamble_fns,
+					  def))
+		add_symbol(&used_preamble_fns, def);
 }
 
 /*
@@ -708,15 +739,17 @@ static bool declared_in_preamble(struct symbol *sym)
  * to a single assembler file. When compiling multiple translation units,
  * append the number of the translation unit to the assembler name of the
  * objects and functions with internal linkage so they cannot clash with
- * static or external symbols of other translation units. Symbols declared
- * in the -include preamble are only emitted once and hence keep their name.
+ * static or external symbols of other translation units. Each translation
+ * unit has its own instance of the static objects and functions of the
+ * -include preamble.
  */
 static const char *sym_asm_name(struct symbol *sym)
 {
 	const char *name = show_ident(sym->ident);
 
+	note_preamble_fn_use(sym);
 	if (!multi_unit || !unit_nr || !sym->ident ||
-	    !has_internal_linkage(sym) || declared_in_preamble(sym))
+	    !has_internal_linkage(sym))
 		return xstrdup(name);
 	return xasprintf("%s.%d", name, unit_nr);
 }
@@ -1485,6 +1518,19 @@ static bool resolve_global_sym_addr_sym(struct symbol *owner,
 	return true;
 }
 
+/*
+ * The static functions defined in the -include preamble are emitted for each
+ * translation unit. Hence append the number of the translation unit to the
+ * names of the labels of the second and later translation units.
+ */
+static void labelsym_name(char *buf, size_t size, struct symbol *sym)
+{
+	if (unit_nr < 2)
+		snprintf(buf, size, ".LS%p", sym);
+	else
+		snprintf(buf, size, ".LS%p.%d", sym, unit_nr);
+}
+
 static int is_unit_symbol(struct symbol *sym)
 {
 	if (!sym->ident || sym->string)
@@ -1586,10 +1632,14 @@ static const char *stor_op_name(struct storage *s)
 		snprintf(name, sizeof(name), "%s.L%d", s->flags & STOR_LABEL_VAL ? "$" : "",
 			s->label);
 		break;
-	case STOR_LABELSYM:
-		snprintf(name, sizeof(name), "%s.LS%p", s->flags & STOR_LABEL_VAL ? "$" : "",
-			s->labelsym);
+	case STOR_LABELSYM: {
+		char lbl[48];
+
+		labelsym_name(lbl, sizeof(lbl), s->labelsym);
+		snprintf(name, sizeof(name), "%s%s",
+			 s->flags & STOR_LABEL_VAL ? "$" : "", lbl);
 		break;
+	}
 	}
 
 	return name;
@@ -1811,13 +1861,14 @@ static void emit_label (int label, const char *comment)
 static void emit_labelsym (struct symbol *sym, const char *comment)
 {
 	struct function *f = current_func;
-	char s[64];
+	char name[48], s[128];
 
 	flush_reg_cache();
+	labelsym_name(name, sizeof(name), sym);
 	if (!comment)
-		sprintf(s, ".LS%p:\n", sym);
+		snprintf(s, sizeof(s), "%s:\n", name);
 	else
-		sprintf(s, ".LS%p:\t\t\t\t# %s\n", sym, comment);
+		snprintf(s, sizeof(s), "%s:\t\t\t\t# %s\n", name, comment);
 
 	push_text_atom(f, s);
 }
@@ -1837,6 +1888,7 @@ void emit_unit_end(void)
 {
 	struct symbol *sym;
 
+	emit_used_preamble_fns();
 	textbuf_emit(&unit_post_text);
 	current_section = NULL;
 	printf("\t.ident\t\"sparse silly x86 backend (version %s)\"\n", sparse_version);
@@ -1846,6 +1898,8 @@ void emit_unit_end(void)
 		sym->aux = NULL;
 	} END_FOR_EACH_PTR(sym);
 	free_ptr_list(&unit_syms);
+	free_ptr_list(&unit_preamble_fns);
+	free_ptr_list(&used_preamble_fns);
 }
 
 void emit_program_end(void)
@@ -2209,8 +2263,12 @@ static const char *addr_target_label(struct symbol *target)
 {
 	struct symbol_private *tpriv = target->aux;
 
-	if (target->namespace == NS_LABEL)
-		return xasprintf(".LS%p", target);
+	if (target->namespace == NS_LABEL) {
+		char buf[64];
+
+		labelsym_name(buf, sizeof(buf), target);
+		return xasprintf("%s", buf);
+	}
 	if (tpriv && tpriv->addr && tpriv->addr->sym_label)
 		return xasprintf(".L%d", tpriv->addr->sym_label);
 	return sym_asm_name(target);
@@ -6205,6 +6263,66 @@ static void emit_switch_statement(struct statement *stmt)
 	emit_label(switch_end, NULL);
 }
 
+/* Whether preamble function @sym has been emitted for the current unit. */
+static bool is_emitted_preamble_fn(struct symbol *sym)
+{
+	return lookup_ptr_list_entry((struct ptr_list *)unit_preamble_fns, sym);
+}
+
+static void emit_function(struct symbol *sym)
+{
+	if (unit_nr && in_preamble(sym)) {
+		if (is_emitted_preamble_fn(sym))
+			return;
+		add_symbol(&unit_preamble_fns, sym);
+	}
+	emit_func_pre(sym);
+	x86_statement(sym->ctype.base_type->stmt);
+	emit_func_post(sym);
+}
+
+/*
+ * Emit the static functions of the -include preamble that are referenced by
+ * the current translation unit, including out-of-line copies of preamble
+ * static inline functions and transitive callees of emitted preamble
+ * functions.
+ */
+static void emit_used_preamble_fns(void)
+{
+	struct symbol *sym, *next;
+
+	translation_unit_used_list = NULL;
+	do {
+		next = NULL;
+		FOR_EACH_PTR(used_preamble_fns, sym) {
+			if (!next && !is_emitted_preamble_fn(sym))
+				next = sym;
+		} END_FOR_EACH_PTR(sym);
+		if (next) {
+			struct symbol *base = next->ctype.base_type;
+
+			start_symbol_expansion();
+			if (base && base->inline_stmt) {
+				reuninline_preamble_symbol(next);
+				expand_symbol(next);
+			}
+			emit_function(next);
+		}
+		while (translation_unit_used_list) {
+			struct symbol_list *late = translation_unit_used_list;
+			struct symbol *s;
+
+			translation_unit_used_list = NULL;
+			FOR_EACH_PTR(late, s) {
+				start_symbol_expansion();
+				expand_symbol(s);
+				emit_one_symbol(s);
+			} END_FOR_EACH_PTR(s);
+			free_ptr_list(&late);
+		}
+	} while (next || translation_unit_used_list);
+}
+
 static void x86_symbol(struct symbol *sym)
 {
 	struct symbol *type;
@@ -6287,11 +6405,8 @@ static void x86_symbol(struct symbol *sym)
 
 	case SYM_FN: {
 		struct statement *stmt = type->stmt;
-		if (stmt && !is_inline_only_in_current_tu(sym)) {
-			emit_func_pre(sym);
-			x86_statement(stmt);
-			emit_func_post(sym);
-		}
+		if (stmt && !is_inline_only_in_current_tu(sym))
+			emit_function(sym);
 		break;
 	}
 
