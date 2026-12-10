@@ -1794,9 +1794,33 @@ static void output_op_store(struct function *fn, struct instruction *insn)
 			       insn->offset);
 }
 
+static bool is_llvm_fp_type(LLVMTypeRef type)
+{
+	switch (LLVMGetTypeKind(type)) {
+	case LLVMHalfTypeKind:
+#if LLVM_VERSION_MAJOR >= 11
+	case LLVMBFloatTypeKind:
+#endif
+	case LLVMFloatTypeKind:
+	case LLVMDoubleTypeKind:
+	case LLVMX86_FP80TypeKind:
+	case LLVMFP128TypeKind:
+	case LLVMPPC_FP128TypeKind:
+		return true;
+	default:
+		return false;
+	}
+}
+
 static LLVMValueRef bool_value(struct function *fn, LLVMValueRef value)
 {
-	if (LLVMTypeOf(value) != LLVMInt1TypeInContext(context))
+	LLVMTypeRef type = LLVMTypeOf(value);
+
+	if (is_llvm_fp_type(type))
+		return LLVMBuildFCmp(fn->builder, LLVMRealUNE, value,
+				     LLVMConstNull(type),
+				     LLVMGetValueName(value));
+	if (type != LLVMInt1TypeInContext(context))
 		value = LLVMBuildIsNotNull(fn->builder, value, LLVMGetValueName(value));
 
 	return value;
@@ -2475,23 +2499,6 @@ static void output_fn(LLVMModuleRef module, struct entrypoint *ep)
 static LLVMValueRef expr_to_const_val(LLVMModuleRef module, struct symbol *sym,
 				      struct expression *initializer);
 
-static bool is_llvm_fp_type(LLVMTypeRef type)
-{
-	switch (LLVMGetTypeKind(type)) {
-	case LLVMHalfTypeKind:
-#if LLVM_VERSION_MAJOR >= 11
-	case LLVMBFloatTypeKind:
-#endif
-	case LLVMFloatTypeKind:
-	case LLVMDoubleTypeKind:
-	case LLVMX86_FP80TypeKind:
-	case LLVMFP128TypeKind:
-	case LLVMPPC_FP128TypeKind:
-		return true;
-	default:
-		return false;
-	}
-}
 /*
  * Whether @sym (directly or through by-value members and array elements)
  * contains a struct or union that contains itself. Such invalid types
