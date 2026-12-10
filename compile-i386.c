@@ -418,6 +418,100 @@ static const char *pretty_offset(int ofs)
 	return esp_buf;
 }
 
+/*
+ * First stream of the translation unit that is being emitted. Symbols with
+ * external linkage are shared between the translation units processed by a
+ * single compile invocation and hence are linked via same_symbol and
+ * ident->symbols to the declarations of earlier translation units.
+ */
+static int unit_first_stream;
+
+static bool in_earlier_unit(const struct symbol *sym)
+{
+	return sym->pos.stream < unit_first_stream;
+}
+
+/*
+ * Return the next declaration in the same_symbol chain of @sym, skipping
+ * declarations from earlier translation units.
+ */
+static struct symbol *next_unit_same_symbol(struct symbol *sym)
+{
+	do {
+		sym = sym->same_symbol;
+	} while (sym && in_earlier_unit(sym));
+	return sym;
+}
+
+static struct symbol *find_tu_global_def(struct symbol *sym)
+{
+	struct symbol *s, *root, *p, *tentative = NULL;
+
+	root = sym;
+	for (p = next_unit_same_symbol(sym); p; p = next_unit_same_symbol(p)) {
+		root = p;
+		if (!(p->ctype.modifiers & MOD_TOPLEVEL))
+			continue;
+		if ((p->ctype.modifiers & MOD_EXTERN) && !p->initializer)
+			continue;
+		if (p->initializer)
+			return p;
+		if (!tentative)
+			tentative = p;
+	}
+
+	if ((sym->ctype.modifiers & MOD_EXTERN) &&
+	    !(sym->ctype.modifiers & MOD_STATIC)) {
+		for (p = sym->next_id; p; p = p->next_id) {
+			if (p->namespace != NS_SYMBOL ||
+			    !(p->ctype.modifiers & MOD_TOPLEVEL) ||
+			    !(p->ctype.modifiers & MOD_STATIC) ||
+			    in_earlier_unit(p))
+				continue;
+			if (p->initializer)
+				return p;
+			if (!tentative)
+				tentative = p;
+		}
+	}
+
+	if (!sym->ident)
+		return tentative;
+	for (s = sym->ident->symbols; s; s = s->next_id) {
+		if (s->namespace != NS_SYMBOL || s == sym ||
+		    in_earlier_unit(s))
+			continue;
+		if (!(s->ctype.modifiers & MOD_TOPLEVEL))
+			continue;
+		if ((s->ctype.modifiers & MOD_EXTERN) && !s->initializer)
+			continue;
+		for (p = s; p; p = next_unit_same_symbol(p)) {
+			if (p == root) {
+				if (s->initializer)
+					return s;
+				if (!tentative)
+					tentative = s;
+				break;
+			}
+		}
+	}
+	return tentative;
+}
+
+static bool has_earlier_tentative_def(struct symbol *sym)
+{
+	struct symbol *p;
+
+	for (p = next_unit_same_symbol(sym); p; p = next_unit_same_symbol(p)) {
+		if (!(p->ctype.modifiers & MOD_TOPLEVEL))
+			continue;
+		if ((p->ctype.modifiers & MOD_EXTERN) && !p->initializer)
+			continue;
+		return true;
+	}
+	return false;
+}
+
 static int is_unit_symbol(struct symbol *sym)
 {
 	if (!sym->ident || sym->string)
@@ -426,6 +520,12 @@ static int is_unit_symbol(struct symbol *sym)
 		return 1;
 	if (!(sym->ctype.modifiers & (MOD_TOPLEVEL | MOD_EXTERN)))
 		return 0;
+	if (!sym->initializer) {
+		struct symbol *def = find_tu_global_def(sym);
+
+		if (def && def->initializer)
+			sym = def;
+	}
 	if (sym->initializer && sym->initializer->type != EXPR_VALUE) {
 		struct symbol *base = sym->ctype.base_type;
 		if (base && (base->type == SYM_BASETYPE || base->type == SYM_PTR ||
@@ -723,6 +823,7 @@ void emit_unit_end(void)
 		sym->aux = NULL;
 	} END_FOR_EACH_PTR(sym);
 	free_ptr_list(&unit_syms);
+	unit_first_stream = input_stream_nr;
 }
 
 /* conditionally switch sections */
@@ -2040,8 +2141,14 @@ static void x86_symbol(struct symbol *sym)
 				emit_scalar(sym->initializer, sym->bit_size);
 				stor_sym_init(sym);
 			}
-		} else
-			emit_scalar_noinit(sym);
+		} else {
+			struct symbol *def = find_tu_global_def(sym);
+
+			if (!def || (!def->initializer && !has_earlier_tentative_def(sym)))
+				emit_scalar_noinit(sym);
+			else if (is_unit_symbol(sym))
+				stor_sym_init(sym);
+		}
 		break;
 
 	case SYM_STRUCT:
