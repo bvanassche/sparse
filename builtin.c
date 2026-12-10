@@ -27,6 +27,7 @@
 #include "expression.h"
 #include "evaluate.h"
 #include "expand.h"
+#include "parse.h"
 #include "symbol.h"
 #include "compat/bswap.h"
 #include "string.h"
@@ -103,6 +104,182 @@ static int args_triadic(struct expression *expr)
 	return eval_args(expr, 3);
 }
 
+/*
+ * Whether evaluating @expr may involve a function call or a statement
+ * expression.
+ */
+bool expr_has_call_or_stmt(struct expression *expr, int depth)
+{
+	if (!expr)
+		return false;
+	if (depth > 64)
+		return true;
+
+	switch (expr->type) {
+	case EXPR_CALL: {
+		struct expression *fn = expr->fn;
+		const char *name = NULL;
+
+		if (fn && fn->type == EXPR_PREOP && fn->op == '*' && fn->unop)
+			fn = fn->unop;
+		if (fn && fn->type == EXPR_SYMBOL) {
+			if (fn->symbol && fn->symbol->ident)
+				name = fn->symbol->ident->name;
+			else if (fn->symbol_name)
+				name = fn->symbol_name->name;
+		}
+		if (name) {
+			if (!strcmp(name, "__builtin_constant_p") ||
+			    !strcmp(name, "__builtin_safe_p"))
+				return false;
+			if (!strcmp(name, "__builtin_choose_expr")) {
+				struct expression *arg;
+
+				FOR_EACH_PTR(expr->args, arg) {
+					if (expr_has_call_or_stmt(arg, depth + 1))
+						return true;
+				} END_FOR_EACH_PTR(arg);
+				return false;
+			}
+			if (!strcmp(name, "__builtin_object_size") ||
+			    !strcmp(name, "__builtin_dynamic_object_size")) {
+				struct expression *arg;
+				int idx = 0;
+
+				FOR_EACH_PTR(expr->args, arg) {
+					if (idx < 2 &&
+					    expr_has_call_or_stmt(arg, depth + 1))
+						return true;
+					idx++;
+				} END_FOR_EACH_PTR(arg);
+				return false;
+			}
+		}
+		return true;
+	}
+	case EXPR_STATEMENT:
+		return true;
+	case EXPR_PREOP:
+	case EXPR_POSTOP:
+		return expr_has_call_or_stmt(expr->unop, depth + 1);
+	case EXPR_DEREF:
+		return expr_has_call_or_stmt(expr->deref, depth + 1);
+	case EXPR_SLICE:
+		return expr_has_call_or_stmt(expr->base, depth + 1);
+	case EXPR_BINOP:
+	case EXPR_COMPARE:
+	case EXPR_COMMA:
+	case EXPR_ASSIGNMENT:
+	case EXPR_LOGICAL:
+		return expr_has_call_or_stmt(expr->left, depth + 1) ||
+		       expr_has_call_or_stmt(expr->right, depth + 1);
+	case EXPR_CAST:
+	case EXPR_FORCE_CAST:
+	case EXPR_IMPLIED_CAST:
+		return expr_has_call_or_stmt(expr->cast_expression, depth + 1);
+	case EXPR_CONDITIONAL:
+	case EXPR_SELECT:
+		return expr_has_call_or_stmt(expr->conditional, depth + 1) ||
+		       expr_has_call_or_stmt(expr->cond_true, depth + 1) ||
+		       expr_has_call_or_stmt(expr->cond_false, depth + 1);
+	case EXPR_INITIALIZER: {
+		struct expression *e;
+		FOR_EACH_PTR(expr->expr_list, e) {
+			if (expr_has_call_or_stmt(e, depth + 1))
+				return true;
+		} END_FOR_EACH_PTR(e);
+		return false;
+	}
+	case EXPR_POS:
+		return expr_has_call_or_stmt(expr->init_expr, depth + 1);
+	case EXPR_IDENTIFIER:
+		return expr_has_call_or_stmt(expr->ident_expression, depth + 1);
+	case EXPR_INDEX:
+		return expr_has_call_or_stmt(expr->idx_expression, depth + 1);
+	case EXPR_GENERIC: {
+		struct type_expression *map;
+
+		if (expr_has_call_or_stmt(expr->def, depth + 1))
+			return true;
+		for (map = expr->map; map; map = map->next) {
+			if (expr_has_call_or_stmt(map->expr, depth + 1))
+				return true;
+		}
+		return false;
+	}
+	case EXPR_SYMBOL: {
+		struct symbol *sym = expr->symbol;
+		if (sym && !sym->ident && sym->initializer)
+			return expr_has_call_or_stmt(sym->initializer, depth + 1);
+		return false;
+	}
+	default:
+		return false;
+	}
+}
+
+static int args_unevaluated(struct expression *expr)
+{
+	struct symbol *fntype = expr->fn->ctype->ctype.base_type;
+	int rc;
+
+	unevaluated_expr_depth++;
+	rc = evaluate_arguments(fntype->arguments, expr->args);
+	unevaluated_expr_depth--;
+	return rc;
+}
+
+static int args_choose(struct expression *expr)
+{
+	struct symbol *sym = expr->fn->ctype;
+	struct expression *arg, *args[3];
+	bool cond;
+	int n = 0;
+	int rc = 1;
+
+	FOR_EACH_PTR(expr->args, arg) {
+		if (n == 3) {
+			expression_error(expr, "too many arguments for %s",
+					 show_ident(sym->ident));
+			return 0;
+		}
+		args[n++] = arg;
+	} END_FOR_EACH_PTR(arg);
+	if (n < 3) {
+		expression_error(expr, "not enough arguments for %s",
+				 show_ident(sym->ident));
+		return 0;
+	}
+
+	if (!evaluate_expression(args[0]))
+		return 0;
+	get_expression_value(args[0]);
+	if (args[0]->type == EXPR_VALUE) {
+		cond = args[0]->value || args[0]->value_hi;
+	} else {
+		expr_set_value(args[0], 0);
+		args[0]->ctype = &int_ctype;
+		cond = false;
+	}
+
+	if (cond) {
+		if (!evaluate_expression(args[1]))
+			rc = 0;
+		unevaluated_expr_depth++;
+		if (!evaluate_expression(args[2]))
+			rc = 0;
+		unevaluated_expr_depth--;
+	} else {
+		unevaluated_expr_depth++;
+		if (!evaluate_expression(args[1]))
+			rc = 0;
+		unevaluated_expr_depth--;
+		if (!evaluate_expression(args[2]))
+			rc = 0;
+	}
+	return rc;
+}
+
 static int evaluate_choose(struct expression *expr)
 {
 	struct expression_list *list = expr->args;
@@ -114,7 +291,8 @@ static int evaluate_choose(struct expression *expr)
 		args[n++] = arg;
 	} END_FOR_EACH_PTR(arg);
 
-	*expr = get_expression_value(args[0]) ? *args[1] : *args[2];
+	*expr = (args[0]->type == EXPR_VALUE &&
+		 (args[0]->value || args[0]->value_hi)) ? *args[1] : *args[2];
 
 	return 1;
 }
@@ -186,11 +364,13 @@ static int expand_safe_p(struct expression *expr, int cost)
 }
 
 static struct symbol_op constant_p_op = {
+	.args = args_unevaluated,
 	.evaluate = evaluate_to_int_const_expr,
 	.expand = expand_constant_p
 };
 
 static struct symbol_op safe_p_op = {
+	.args = args_unevaluated,
 	.evaluate = evaluate_to_int_const_expr,
 	.expand = expand_safe_p
 };
@@ -205,7 +385,7 @@ static struct symbol_op expect_op = {
 };
 
 static struct symbol_op choose_op = {
-	.args = args_triadic,
+	.args = args_choose,
 	.evaluate = evaluate_choose,
 };
 
@@ -600,6 +780,9 @@ static int expand_object_size(struct expression *expr, int cost)
 			break;
 		case EXPR_SYMBOL:
 			// the symbol we're looking after
+			if (!arg->symbol)
+				break;
+			examine_symbol_type(arg->symbol);
 			val = bits_to_bytes(arg->symbol->bit_size);
 			break;
 		case EXPR_CALL:
@@ -623,9 +806,91 @@ static int expand_object_size(struct expression *expr, int cost)
 	return 0;
 }
 
+bool bos_arg1_is_uneval(struct expression *arg1)
+{
+	struct expression *probe;
+
+	if (!arg1)
+		return false;
+	if (arg1->type == EXPR_VALUE)
+		return !(arg1->value & 1);
+	probe = clone_probe_expr_readonly(arg1);
+	if (!probe)
+		return false;
+	unevaluated_expr_depth++;
+	suppress_warnings++;
+	suppress_errors++;
+	expand_expression_cost_conservative(probe);
+	suppress_errors--;
+	suppress_warnings--;
+	unevaluated_expr_depth--;
+	return probe->type == EXPR_VALUE && !(probe->value & 1);
+}
+
+static int args_object_size(struct expression *expr)
+{
+	struct symbol *sym = expr->fn->ctype;
+	struct symbol *fntype = sym->ctype.base_type;
+	struct expression *arg, *args[2];
+	bool uneval = false;
+	int n = 0;
+
+	FOR_EACH_PTR(expr->args, arg) {
+		if (n == 2) {
+			expression_error(expr, "too many arguments for %s",
+					 show_ident(sym->ident));
+			return 0;
+		}
+		args[n++] = arg;
+	} END_FOR_EACH_PTR(arg);
+	if (n < 2) {
+		expression_error(expr, "not enough arguments for %s",
+				 show_ident(sym->ident));
+		return 0;
+	}
+
+	if (!evaluate_expression(args[1]))
+		return 0;
+	if (bos_arg1_is_uneval(args[1]) && !expr_has_call_or_stmt(args[0], 0))
+		uneval = true;
+
+	if (uneval) {
+		struct symbol *arg0_type;
+		int rc;
+
+		expr->bos_uneval = 1;
+		unevaluated_expr_depth++;
+		arg0_type = evaluate_expression(args[0]);
+		if (!arg0_type) {
+			unevaluated_expr_depth--;
+			return 0;
+		}
+		rc = evaluate_arguments(fntype->arguments, expr->args);
+		unevaluated_expr_depth--;
+		return rc;
+	}
+
+	return evaluate_arguments(fntype->arguments, expr->args);
+}
+
 static struct symbol_op object_size_op = {
+	.args = args_object_size,
 	.expand = expand_object_size,
 };
+
+bool is_uneval_builtin_call(struct expression *expr)
+{
+	struct symbol *sym;
+
+	if (!expr || expr->type != EXPR_CALL || !expr->fn)
+		return false;
+	sym = expr->fn->ctype;
+	if (!sym)
+		return false;
+	if (sym->op == &constant_p_op || sym->op == &safe_p_op)
+		return true;
+	return sym->op == &object_size_op && expr->bos_uneval;
+}
 
 static int evaluate_infer_alloc_token(struct expression *expr)
 {

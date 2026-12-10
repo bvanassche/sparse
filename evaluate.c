@@ -2451,7 +2451,7 @@ static struct symbol *create_pointer(struct expression *expr, struct symbol *sym
 }
 
 /* Arrays degenerate into pointers on pointer arithmetic */
-static struct symbol *degenerate(struct expression *expr)
+struct symbol *degenerate(struct expression *expr)
 {
 	struct symbol *ctype, *base;
 

@@ -1,6 +1,8 @@
 #ifndef EVALUATE_H
 #define EVALUATE_H
 
+#include <stdbool.h>
+
 struct expression;
 struct expression_list;
 struct statement;
@@ -34,6 +36,9 @@ void freeze_symbol_list(struct symbol_list **list);
 struct expression *clone_probe_expr(struct expression *expr);
 struct expression *clone_probe_expr_readonly(struct expression *expr);
 struct symbol *clone_probe_symbol(struct symbol *sym);
+bool expr_has_call_or_stmt(struct expression *expr, int depth);
+bool bos_arg1_is_uneval(struct expression *arg1);
+bool is_uneval_builtin_call(struct expression *expr);
 
 ///
 // evaluate the arguments of a function

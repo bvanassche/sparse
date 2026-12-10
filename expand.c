@@ -2119,9 +2119,15 @@ static int expand_call(struct expression *expr)
 	int cost;
 	struct symbol *sym;
 	struct expression *fn = expr->fn;
+	bool uneval;
 
-	cost = expand_arguments(expr->args);
 	sym = fn->ctype;
+	uneval = is_uneval_builtin_call(expr);
+	if (uneval)
+		unevaluated_expr_depth++;
+	cost = expand_arguments(expr->args);
+	if (uneval)
+		unevaluated_expr_depth--;
 	if (!sym) {
 		expression_error(expr, "function has no type");
 		return SIDE_EFFECTS;
