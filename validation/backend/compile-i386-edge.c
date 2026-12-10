@@ -545,10 +545,10 @@ int cmp_neg_bi(void)
  * check-output-contains: movzxb[[:space:]].*, %eax
  * check-output-contains: movsxw[[:space:]].*, %eax
  * check-output-contains: movzxw[[:space:]].*, %eax
- * check-output-contains: movb[[:space:]]*\$3,
- * check-output-pattern(6): movl[[:space:]]*\$-1, %eax
- * check-output-contains: movl[[:space:]]*\$255, %eax
- * check-output-contains: movl[[:space:]]*\$4095, %eax
+ * check-output-contains: andl[[:space:]]*\\$-8, %ecx
+ * check-output-pattern(6): movl[[:space:]]*\\$-1, %eax
+ * check-output-contains: movl[[:space:]]*\\$255, %eax
+ * check-output-contains: movl[[:space:]]*\\$4095, %eax
  * check-output-contains: movw[[:space:]]*%ax,
  * check-output-contains: movsxw[[:space:]]*(%esp), %eax[[:space:]]*# loop pre condition
  * check-output-contains: movsxb[[:space:]]*12(%esp), %eax[[:space:]]*# loop pre condition
