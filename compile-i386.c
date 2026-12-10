@@ -590,6 +590,130 @@ static bool has_earlier_tentative_def(struct symbol *sym)
 	return false;
 }
 
+static bool is_scalar_init_cast_type(struct symbol *ctype)
+{
+	ctype = unwrap_scalar_type(ctype);
+	if (!ctype)
+		return false;
+	return is_int_type(ctype) || ctype->type == SYM_PTR;
+}
+
+static void apply_scalar_cast_step(struct symbol *ctype, long long *lo,
+				   unsigned long long *hi)
+{
+	int width, is_signed;
+
+	ctype = unwrap_scalar_type(ctype);
+	if (!ctype)
+		return;
+	if (is_bool_type(ctype)) {
+		*lo = (*lo != 0 || *hi != 0) ? 1 : 0;
+		*hi = 0;
+		return;
+	}
+	if (ctype->type == SYM_PTR) {
+		width = ctype->bit_size > 0 ? ctype->bit_size : bits_in_pointer;
+		is_signed = 0;
+	} else {
+		width = effective_int_width(ctype);
+		is_signed = is_signed_type(ctype);
+	}
+	if (width > 0 && width < 64) {
+		*lo = bits_extend(*lo, width, is_signed);
+		*hi = (is_signed && *lo < 0) ? ~0ULL : 0ULL;
+	} else if (width == 64) {
+		*hi = (is_signed && *lo < 0) ? ~0ULL : 0ULL;
+	} else if (width > 64 && width < 128) {
+		*hi = (unsigned long long)bits_extend((long long)*hi,
+						      width - 64, is_signed);
+	}
+}
+
+static bool eval_scalar_init_val(struct expression *expr, long long *out_lo,
+				 unsigned long long *out_hi, int depth)
+{
+	if (!expr || depth > 64)
+		return false;
+	if (expr->type == EXPR_PREOP && expr->op == '(')
+		return eval_scalar_init_val(expr->unop, out_lo, out_hi,
+					    depth + 1);
+	if (expr->type == EXPR_PREOP && expr->op == '!') {
+		long long vlo;
+		unsigned long long vhi;
+
+		if (!eval_scalar_init_val(expr->unop, &vlo, &vhi, depth + 1))
+			return false;
+		*out_lo = (vlo == 0 && vhi == 0) ? 1 : 0;
+		*out_hi = 0;
+		return true;
+	}
+	if (expr->type == EXPR_COMPARE &&
+	    (expr->op == SPECIAL_NOTEQUAL || expr->op == SPECIAL_EQUAL)) {
+		long long llo, rlo;
+		unsigned long long lhi, rhi;
+
+		if (!eval_scalar_init_val(expr->left, &llo, &lhi, depth + 1) ||
+		    !eval_scalar_init_val(expr->right, &rlo, &rhi, depth + 1))
+			return false;
+		if (expr->op == SPECIAL_NOTEQUAL)
+			*out_lo = (llo != rlo || lhi != rhi) ? 1 : 0;
+		else
+			*out_lo = (llo == rlo && lhi == rhi) ? 1 : 0;
+		*out_hi = 0;
+		return true;
+	}
+	if (expr->type == EXPR_IMPLIED_CAST ||
+	    expr->type == EXPR_CAST ||
+	    expr->type == EXPR_FORCE_CAST) {
+		if (!expr->ctype || !is_scalar_init_cast_type(expr->ctype))
+			return false;
+		if (!eval_scalar_init_val(expr->cast_expression, out_lo, out_hi,
+					  depth + 1))
+			return false;
+		apply_scalar_cast_step(expr->ctype, out_lo, out_hi);
+		return true;
+	}
+	if (expr->type != EXPR_VALUE)
+		return false;
+	*out_lo = (long long)expr->value;
+	*out_hi = expr->value_hi;
+	if (expr->ctype) {
+		struct symbol *ct = unwrap_scalar_type(expr->ctype);
+		int src_width, src_signed;
+
+		if (!ct)
+			return true;
+		if (ct->type == SYM_PTR) {
+			src_width = ct->bit_size > 0 ? ct->bit_size : bits_in_pointer;
+			src_signed = 0;
+		} else {
+			src_width = effective_int_width(ct);
+			src_signed = is_signed_type(ct);
+		}
+
+		if (src_width > 0 && src_width < 64)
+			*out_lo = bits_extend(*out_lo, src_width, src_signed);
+		if (src_width > 64 && src_width < 128) {
+			*out_hi = (unsigned long long)bits_extend(
+				(long long)*out_hi, src_width - 64, src_signed);
+		} else if (src_width > 64) {
+			if (expr->value_neg && !*out_hi && *out_lo < 0)
+				*out_hi = ~0ULL;
+		} else {
+			*out_hi = (src_signed && *out_lo < 0) ? ~0ULL : 0ULL;
+		}
+	}
+	return true;
+}
+
+static struct expression *resolve_scalar_init_expr(struct expression *expr)
+{
+	long long lo;
+	unsigned long long hi;
+
+	return eval_scalar_init_val(expr, &lo, &hi, 0) ? expr : NULL;
+}
+
 static bool is_rodata_string_sym(struct symbol *sym)
 {
 	if (!sym || !sym->string || !sym->initializer ||
@@ -677,7 +801,7 @@ static bool is_emitted_global_target(struct symbol *sym,
 	    base->type != SYM_ENUM && base->type != SYM_RESTRICT &&
 	    base->type != SYM_FOULED)
 		return false;
-	if (!sym->initializer || sym->initializer->type == EXPR_VALUE)
+	if (!sym->initializer || resolve_scalar_init_expr(sym->initializer))
 		return true;
 	if (!is_sym_addr_init_type(sym))
 		return false;
@@ -773,7 +897,7 @@ static int is_unit_symbol(struct symbol *sym)
 		if (def && def->initializer)
 			sym = def;
 	}
-	if (sym->initializer && sym->initializer->type != EXPR_VALUE) {
+	if (sym->initializer && !resolve_scalar_init_expr(sym->initializer)) {
 		struct symbol *base = sym->ctype.base_type;
 		struct symbol *target;
 		long long off;
@@ -1346,26 +1470,33 @@ static void emit_object_pre(const char *name, unsigned long modifiers,
 static void emit_scalar(struct expression *expr, unsigned int bit_size)
 {
 	const char *type;
-	long long ll;
+	long long ll = 0;
+	unsigned long long v_hi = 0;
+	bool ok = eval_scalar_init_val(expr, &ll, &v_hi, 0);
 
-	assert(expr->type == EXPR_VALUE);
+	assert(ok);
 
-	if (expr->value == 0ULL) {
-		printf("\t.zero\t%d\n", bit_size / 8);
+	if ((int)bit_size <= 0)
+		return;
+
+	if (ll == 0 && v_hi == 0) {
+		printf("\t.zero\t%u\n", bits_to_bytes(bit_size));
 		return;
 	}
 
-	ll = (long long) expr->value;
-
 	switch (bit_size) {
-	case 8:		type = "byte";	ll = (char) ll; break;
+	case 1 ... 8:	type = "byte";	ll = (char) ll; break;
 	case 16:	type = "value";	ll = (short) ll; break;
 	case 32:	type = "long";	ll = (int) ll; break;
 	case 64:	type = "quad";	break;
-	default:	type = NULL;	break;
+	case 128:
+		printf("\t.quad\t%lld\n\t.quad\t%lld\n", ll, (long long)v_hi);
+		return;
+	default:
+		warning(expr->pos, "unsupported scalar bit size %u", bit_size);
+		printf("\t.zero\t%u\n", bits_to_bytes(bit_size));
+		return;
 	}
-
-	assert(type != NULL);
 
 	printf("\t.%s\t%lld\n", type, ll);
 }
@@ -1436,9 +1567,11 @@ static int emit_local_static_scalar(struct symbol *sym)
 	struct symbol *base;
 	struct symbol_private *priv;
 	struct symbol *target = NULL;
-	long long addr_off = 0;
+	long long addr_off = 0, ll = 0;
+	unsigned long long v_hi = 0;
 	bool is_addr = false;
 	char lbl[32], buf[256];
+	unsigned int byte_size;
 	int label;
 
 	if (!sym || !sym->ident || sym->string)
@@ -1451,20 +1584,27 @@ static int emit_local_static_scalar(struct symbol *sym)
 		      base->type != SYM_RESTRICT && base->type != SYM_FOULED &&
 		      base->type != SYM_PTR))
 		return 0;
-	if (sym->bit_size != 8 && sym->bit_size != 16 &&
-	    sym->bit_size != 32 && sym->bit_size != 64)
+	if (sym->bit_size <= 0 ||
+	    (sym->bit_size > 8 && sym->bit_size != 16 &&
+	     sym->bit_size != 32 && sym->bit_size != 64 &&
+	     sym->bit_size != 128))
 		return 0;
 	if (sym->initializer) {
 		if (is_sym_addr_init_type(sym) &&
 		    resolve_global_sym_addr_sym(sym, sym->initializer,
-						&target, &addr_off))
+						&target, &addr_off)) {
 			is_addr = true;
-		else if (sym->initializer->type != EXPR_VALUE)
+		} else if (eval_scalar_init_val(sym->initializer,
+						&ll, &v_hi, 0)) {
+			apply_scalar_cast_step(sym, &ll, &v_hi);
+		} else {
 			return 0;
+		}
 	}
 	if (sym->aux)
 		return 1;
 
+	byte_size = bits_to_bytes(sym->bit_size);
 	label = new_label();
 	snprintf(lbl, sizeof(lbl), ".L%d", label);
 	stor_sym_init(sym);
@@ -1473,7 +1613,7 @@ static int emit_local_static_scalar(struct symbol *sym)
 
 	if (!sym->initializer) {
 		emit_global_noinit(lbl, MOD_STATIC, sym->ctype.alignment,
-				   sym->bit_size / 8);
+				   byte_size);
 		return 1;
 	}
 
@@ -1487,8 +1627,8 @@ static int emit_local_static_scalar(struct symbol *sym)
 			 sym->ctype.alignment);
 		textbuf_push(&unit_post_text, buf);
 	}
-	snprintf(buf, sizeof(buf), "\t.type\t%s, @object\n\t.size\t%s, %d\n%s:\n",
-		 lbl, lbl, sym->bit_size / 8, lbl);
+	snprintf(buf, sizeof(buf), "\t.type\t%s, @object\n\t.size\t%s, %u\n%s:\n",
+		 lbl, lbl, byte_size, lbl);
 	textbuf_push(&unit_post_text, buf);
 
 	if (is_addr) {
@@ -1511,17 +1651,19 @@ static int emit_local_static_scalar(struct symbol *sym)
 			snprintf(buf, sizeof(buf), "%lld\n", addr_off);
 		else
 			snprintf(buf, sizeof(buf), "\n");
-	} else if (sym->initializer->value == 0ULL) {
-		snprintf(buf, sizeof(buf), "\t.zero\t%d\n", sym->bit_size / 8);
+	} else if (ll == 0 && v_hi == 0) {
+		snprintf(buf, sizeof(buf), "\t.zero\t%u\n", byte_size);
+	} else if (sym->bit_size == 128) {
+		snprintf(buf, sizeof(buf), "\t.quad\t%lld\n\t.quad\t%lld\n",
+			 ll, (long long)v_hi);
 	} else {
 		const char *dir = NULL;
-		long long ll = (long long) sym->initializer->value;
 
 		switch (sym->bit_size) {
-		case 8:  dir = "byte";  ll = (char) ll; break;
-		case 16: dir = "value"; ll = (short) ll; break;
-		case 32: dir = "long";  ll = (int) ll; break;
-		case 64: dir = "quad";  break;
+		case 1 ... 8: dir = "byte";  ll = (char) ll; break;
+		case 16:      dir = "value"; ll = (short) ll; break;
+		case 32:      dir = "long";  ll = (int) ll; break;
+		case 64:      dir = "quad";  break;
 		}
 		snprintf(buf, sizeof(buf), "\t.%s\t%lld\n", dir, ll);
 	}
@@ -1732,6 +1874,8 @@ static void emit_copy(struct storage *dest, struct storage *src,
 
 	if (!dest || !src)
 		return;
+	if (ctype && ctype->bit_size <= 0)
+		return;
 
 	if (ctype && ctype->bit_size > 0)
 		bit_size = ctype->bit_size;
@@ -1790,17 +1934,31 @@ static const char *opbits(const char *insn, unsigned int bits)
 	static char opbits_str[32];
 	char c;
 
-	switch (bits) {
-	case 8:	 c = 'b'; break;
-	case 16: c = 'w'; break;
-	case 32: c = 'l'; break;
-	case 64: c = 'q'; break;
-	default: abort(); break;
-	}
+	if (bits <= 8)
+		c = 'b';
+	else if (bits <= 16)
+		c = 'w';
+	else if (bits <= 32)
+		c = 'l';
+	else
+		c = 'q';
 
 	sprintf(opbits_str, "%s%c", insn, c);
 
 	return opbits_str;
+}
+
+static unsigned int store_alloc_bytes(int bits)
+{
+	if (bits <= 0)
+		return 0;
+	if (bits <= 8)
+		return 1;
+	if (bits <= 16)
+		return 2;
+	if (bits <= 32)
+		return 4;
+	return bits_to_bytes(bits);
 }
 
 static void emit_move(struct storage *src, struct storage *dest,
@@ -1815,7 +1973,7 @@ static void emit_move(struct storage *src, struct storage *dest,
 		return;
 	is_dest = (src->type == STOR_REG);
 
-	if (ctype) {
+	if (ctype && ctype->bit_size > 0) {
 		bits = ctype->bit_size;
 		is_signed = is_signed_type(ctype);
 	} else {
@@ -1890,9 +2048,10 @@ static struct storage *emit_compare(struct expression *expr)
 	struct storage *new, *val;
 	const char *opname = NULL;
 
+	unsigned int right_bits = expr->right->ctype ? expr->right->ctype->bit_size : 32;
+
 	if (!left || !right)
 		return NULL;
-	unsigned int right_bits = expr->right->ctype->bit_size;
 
 	switch(expr->op) {
 	case '<': 		opname = "setl";	break;
@@ -1962,7 +2121,11 @@ static struct storage *emit_divide(struct expression *expr, struct storage *left
 	/* init EDX to 0 */
 	emit_move(val, REG_EDX, NULL, NULL);
 
-	new = stack_alloc(expr->ctype->bit_size / 8);
+	{
+		unsigned int bytes = expr->ctype && expr->ctype->bit_size > 0 ?
+				     bits_to_bytes(expr->ctype->bit_size) : 4;
+		new = stack_alloc(bytes < 4 ? 4 : bytes);
+	}
 
 	/* EAX is dividend */
 	emit_move(left, REG_EAX, NULL, NULL);
@@ -2049,23 +2212,8 @@ static struct storage *emit_binop(struct expression *expr)
 
 	dest = get_reg_value(right, &regclass_32);
 	src = get_reg_value(left, &regclass_32);
-	switch (expr->ctype->bit_size) {
-	case 8:
-		suffix = "b";
-		break;
-	case 16:
-		suffix = "w";
-		break;
-	case 32:
-		suffix = "l";
-		break;
-	case 64:
-		suffix = "q";		/* FIXME */
-		break;
-	default:
-		assert(0);
-		break;
-	}
+	/* Operands are always loaded into 32-bit registers (&regclass_32). */
+	suffix = "l";
 
 	snprintf(opstr, sizeof(opstr), "%s%s", opname, suffix);
 
@@ -2074,7 +2222,11 @@ static struct storage *emit_binop(struct expression *expr)
 	put_reg(src);
 
 	/* store result in new pseudo / stack slot */
-	new = stack_alloc(expr->ctype->bit_size / 8);
+	{
+		unsigned int bytes = expr->ctype->bit_size > 0 ?
+				     bits_to_bytes(expr->ctype->bit_size) : 4;
+		new = stack_alloc(bytes < 4 ? 4 : bytes);
+	}
 	emit_move(dest, new, NULL, "end EXPR_BINOP");
 
 	put_reg(dest);
@@ -2167,7 +2319,7 @@ static struct storage *emit_inc_dec(struct expression *expr, int postop)
 			      expr->ctype->bit_size));
 
 	if (postop) {
-		struct storage *new = stack_alloc(4);
+		struct storage *new = stack_alloc(store_alloc_bytes(expr->ctype->bit_size));
 
 		emit_copy(new, addr, expr->unop->ctype);
 
@@ -2207,7 +2359,8 @@ static struct storage *emit_return_stmt(struct statement *stmt)
 static struct storage *emit_conditional_expr(struct expression *expr)
 {
 	struct storage *cond, *stot = NULL, *stof = NULL;
-	struct storage *new = stack_alloc(expr->ctype->bit_size / 8);
+	struct storage *new = stack_alloc(expr->ctype ?
+					  store_alloc_bytes(expr->ctype->bit_size) : 0);
 	int target_false, cond_end;
 
 	/* evaluate conditional */
@@ -2380,7 +2533,7 @@ static struct storage *emit_cast_expr(struct expression *expr)
 
 	emit_move(op, REG_EAX, old_type, "begin cast ..");
 
-	new = stack_alloc(newbits / 8);
+	new = stack_alloc(store_alloc_bytes(newbits));
 	emit_move(REG_EAX, new, new_type, ".... end cast");
 
 	return new;
@@ -2550,7 +2703,7 @@ static void x86_symbol(struct symbol *sym)
 			struct symbol *target;
 			long long off;
 
-			if (sym->initializer->type == EXPR_VALUE) {
+			if (resolve_scalar_init_expr(sym->initializer)) {
 				emit_object_pre(show_ident(sym->ident),
 						sym->ctype.modifiers,
 					        sym->ctype.alignment,
