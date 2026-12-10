@@ -8,6 +8,7 @@ struct symbol;
 extern bool is_x87_float_type(struct symbol *ctype);
 extern bool is_extended80_float_type(struct symbol *ctype);
 extern bool is_binary128_float_type(struct symbol *ctype);
+extern bool is_ibm_double_double_type(struct symbol *ctype);
 extern void encode_binary128(long double v, unsigned long long *hi,
 			     unsigned long long *lo);
 extern void round_binary128(unsigned long long *hi, unsigned long long *lo,

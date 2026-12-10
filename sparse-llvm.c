@@ -14,8 +14,10 @@
 #include <unistd.h>
 #include <string.h>
 #include <assert.h>
+#include <math.h>
 
 #include "bits.h"
+#include "ieee754.h"
 #include "scope.h"
 #include "symbol.h"
 #include "expression.h"
@@ -308,6 +310,26 @@ static LLVMTypeRef sym_basetype_type(struct symbol *sym)
 		case 80:
 			ret = LLVMX86FP80TypeInContext(context);
 			break;
+		case 96:
+			if (is_x87_float_type(sym)) {
+				ret = LLVMX86FP80TypeInContext(context);
+				break;
+			}
+			/* fall through */
+		case 128:
+			if (is_binary128_float_type(sym)) {
+				ret = LLVMFP128TypeInContext(context);
+				break;
+			}
+			if (is_x87_float_type(sym)) {
+				ret = LLVMX86FP80TypeInContext(context);
+				break;
+			}
+			if (is_ibm_double_double_type(sym)) {
+				ret = LLVMPPCFP128TypeInContext(context);
+				break;
+			}
+			/* fall through */
 		default:
 			die("invalid bit size %d for type %d", sym->bit_size, sym->type);
 			break;
@@ -2146,12 +2168,42 @@ static void output_op_setval(struct function *fn, struct instruction *insn)
 	insn->target->priv = target;
 }
 
+/*
+ * Return the floating-point constant @v of type @dtype. LLVMConstReal()
+ * takes a double, so pass a finite fp128 value as a hexadecimal string
+ * instead: that string represents the host long double exactly and fp128
+ * can represent every host long double value.
+ */
+static LLVMValueRef const_real(LLVMTypeRef dtype, long double v)
+{
+	char buf[64];
+
+	if (LLVMGetTypeKind(dtype) == LLVMX86_FP80TypeKind) {
+		unsigned long long hi, lo, mant;
+		unsigned int sexp;
+		uint64_t words[2];
+		LLVMTypeRef i80 = LLVMIntTypeInContext(context, 80);
+		LLVMValueRef bits;
+
+		encode_binary128(v, &hi, &lo);
+		encode_x87(hi, lo, &mant, &sexp);
+		words[0] = mant;
+		words[1] = sexp;
+		bits = LLVMConstIntOfArbitraryPrecision(i80, 2, words);
+		return LLVMConstBitCast(bits, dtype);
+	}
+	if (LLVMGetTypeKind(dtype) != LLVMFP128TypeKind || !isfinite(v))
+		return LLVMConstReal(dtype, v);
+	snprintf(buf, sizeof(buf), "%La", v);
+	return LLVMConstRealOfString(dtype, buf);
+}
+
 static void output_op_setfval(struct function *fn, struct instruction *insn)
 {
 	LLVMTypeRef dtype = symbol_type(insn->type);
 	LLVMValueRef target;
 
-	target = LLVMConstReal(dtype, insn->fvalue);
+	target = const_real(dtype, insn->fvalue);
 	insn->target->priv = target;
 }
 
@@ -3304,7 +3356,7 @@ static LLVMValueRef expr_to_const_val(LLVMModuleRef module, struct symbol *sym,
 			warning(initializer->pos, "can't initialize type: %s", show_typename(sym));
 			return NULL;
 		}
-		return LLVMConstReal(dtype, initializer->fvalue);
+		return const_real(dtype, initializer->fvalue);
 	case EXPR_SYMBOL: {
 		struct symbol *isym = initializer->symbol;
 		LLVMTypeRef itype = symbol_type(isym);

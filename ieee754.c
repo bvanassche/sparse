@@ -69,6 +69,17 @@ bool is_binary128_float_type(struct symbol *ctype)
 	       arch_target->mach != MACH_PPC64;
 }
 
+bool is_ibm_double_double_type(struct symbol *ctype)
+{
+	ctype = unwrap_float_type(ctype);
+	if (!ctype || ctype->bit_size != 128)
+		return false;
+	if (ctype != &ldouble_ctype && ctype != &float64x_ctype)
+		return false;
+	return arch_target->mach == MACH_PPC32 ||
+	       arch_target->mach == MACH_PPC64;
+}
+
 /*
  * Return the IEEE 754 precision (including the implicit or explicit integer
  * bit) and unbiased exponent range [min_exp, max_exp] of @ctype, or false if
