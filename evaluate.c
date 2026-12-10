@@ -709,6 +709,22 @@ static struct expression * cast_to(struct expression *old, struct symbol *type)
 	return expr;
 }
 
+static struct expression *force_cast_to(struct expression *old, struct symbol *type)
+{
+	struct expression *expr;
+
+	expr = alloc_expression(old->pos, EXPR_FORCE_CAST);
+	expr->ctype = type;
+	expr->cast_type = type;
+	expr->cast_expression = old;
+	expr->flags = cast_flags(expr, old);
+
+	if (is_bool_type(type) && !is_bool_type(old->ctype))
+		cast_to_bool(expr);
+
+	return expr;
+}
+
 enum {
 	TYPE_NUM = 1,
 	TYPE_BITFIELD = 2,
@@ -3245,6 +3261,19 @@ static int evaluate_fn_arguments(struct symbol_list *argtypes,
 			}
 			sprintf(where, "argument %d", i);
 			compatible_argument_type(expr, target, p, where);
+		} else {
+			struct symbol *t, *s;
+			int tclass, sclass;
+
+			examine_symbol_type(target);
+			degenerate(expr);
+			tclass = classify_type(target, &t);
+			sclass = classify_type(expr->ctype, &s);
+			if ((tclass || t == &nullptr_ctype) &&
+			    (sclass || s == &nullptr_ctype) &&
+			    !(tclass & TYPE_COMPOUND) &&
+			    !(sclass & TYPE_COMPOUND))
+				*p = force_cast_to(expr, target);
 		}
 
 		i++;
@@ -5286,6 +5315,23 @@ static struct symbol *cast_to_bool(struct expression *expr)
 	if (oclass & TYPE_PTR)
 		zero->ctype = otype;
 	expr->op = SPECIAL_NOTEQUAL;
+	if (expr->type == EXPR_FORCE_CAST) {
+		while (oclass & TYPE_RESTRICT) {
+			if (oclass & TYPE_FOULED)
+				otype = &int_ctype;
+			else
+				otype = otype->ctype.base_type;
+			oclass = classify_type(otype, &otype);
+		}
+		if (oclass & TYPE_PTR)
+			ctype = otype;
+		else
+			ctype = is_int(oclass) ? integer_promotion(otype) : otype;
+		expr->type = EXPR_COMPARE;
+		expr->left = old->ctype == ctype ? old : force_cast_to(old, ctype);
+		expr->right = zero->ctype == ctype ? zero : force_cast_to(zero, ctype);
+		return expr->ctype;
+	}
 	ctype = usual_conversions(expr->op, old, zero,
 			oclass, TYPE_NUM, otype, zero->ctype);
 	expr->type = EXPR_COMPARE;
@@ -6042,7 +6088,11 @@ struct symbol *evaluate_expression(struct expression *expr)
 	return NULL;
 }
 
-void check_duplicates(struct symbol *sym)
+/*
+ * Check @sym against earlier declarations of the same symbol. Skip the
+ * declarations from earlier translation units if @same_tu_only is set.
+ */
+static void __check_duplicates(struct symbol *sym, bool same_tu_only)
 {
 	int declared = 0;
 	struct symbol *next = sym;
@@ -6051,6 +6101,10 @@ void check_duplicates(struct symbol *sym)
 	while ((next = next->same_symbol) != NULL) {
 		unsigned long ignore = 0;
 		const char *typediff;
+		if (same_tu_only &&
+		    (in_earlier_translation_unit(next) ||
+		     type_is_context_dependent(next)))
+			continue;
 		if (next->ctype.modifiers & (MOD_TOPLEVEL | MOD_EXTERN))
 			evaluate_symbol(next);
 		else
@@ -6084,7 +6138,8 @@ void check_duplicates(struct symbol *sym)
 			return;
 		}
 	}
-	if (!declared) {
+	/* Only definitions must have been declared before. */
+	if (!declared && !same_tu_only) {
 		unsigned long mod = sym->ctype.modifiers;
 		if (mod & (MOD_STATIC | MOD_REGISTER | MOD_EXT_VISIBLE))
 			return;
@@ -6096,6 +6151,11 @@ void check_duplicates(struct symbol *sym)
 			return;
 		warning(sym->pos, "symbol '%s' was not declared. Should it be static?", show_ident(sym->ident));
 	}
+}
+
+void check_duplicates(struct symbol *sym)
+{
+	__check_duplicates(sym, false);
 }
 
 static void evaluate_cleanup(struct symbol *sym)
@@ -6360,6 +6420,14 @@ static void reuninline_preamble_symbol(struct symbol *sym)
 	restore_access_frames(&saved);
 }
 
+static bool is_preamble_inline_def(const struct symbol *sym)
+{
+	const struct symbol *base = sym ? sym->ctype.base_type : NULL;
+
+	return sym && in_preamble(sym) && base && base->type == SYM_FN &&
+	       base->inline_stmt && !base->stmt;
+}
+
 static struct symbol *evaluate_symbol(struct symbol *sym)
 {
 	struct access_frame frame, call_frame;
@@ -6438,6 +6506,13 @@ static struct symbol *evaluate_symbol(struct symbol *sym)
 		}
 		return sym;
 	}
+	if (deferring_duplicate_checks && is_preamble_inline_def(sym)) {
+		sym = examine_symbol_type(sym);
+		base_type = get_base_type(sym);
+		if (base_type && base_type->type == SYM_FN)
+			examine_fn_arguments(base_type);
+		return base_type;
+	}
 	sym->evaluated = 1;
 
 	push_eval_access_frame(&frame, sym);
@@ -6495,9 +6570,12 @@ static struct symbol *evaluate_symbol(struct symbol *sym)
 		struct symbol *curr = current_fn;
 
 		if (sym->definition && sym->definition != sym) {
+			examine_fn_arguments(base_type);
 			pop_eval_call_frame(&call_frame, sym);
 			pop_eval_access_frame(&frame, sym);
-			if (in_earlier_translation_unit(sym->definition))
+			if (in_earlier_translation_unit(sym->definition) ||
+			    (deferring_duplicate_checks &&
+			     is_preamble_inline_def(sym->definition)))
 				return base_type;
 			return evaluate_symbol_isolated(sym->definition);
 		}
@@ -6520,6 +6598,89 @@ static struct symbol *evaluate_symbol(struct symbol *sym)
 	pop_eval_call_frame(&call_frame, sym);
 	pop_eval_access_frame(&frame, sym);
 	return base_type;
+}
+
+static struct symbol_list *deferred_duplicate_checks;
+
+/*
+ * Check @sym against earlier declarations of the same symbol once parsing
+ * has finished. Used for declarations that are not added to the symbol
+ * list of the translation unit, e.g. 'extern int x;'.
+ */
+void defer_check_duplicates(struct symbol *sym)
+{
+	add_symbol(&deferred_duplicate_checks, sym);
+}
+
+void clear_deferred_duplicate_checks(void)
+{
+	free_ptr_list(&deferred_duplicate_checks);
+}
+
+static bool has_same_tu_prev(const struct symbol *sym)
+{
+	const struct symbol *next;
+
+	for (next = sym->same_symbol; next; next = next->same_symbol) {
+		if (!in_earlier_translation_unit(next))
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Called after the symbol list of a translation unit has been evaluated
+ * such that the evaluation order of definitions does not change.
+ */
+void run_deferred_duplicate_checks(void)
+{
+	struct symbol_list *list = deferred_duplicate_checks;
+	struct symbol_list *saved_used = translation_unit_used_list;
+	int saved_has_error = has_error;
+	struct symbol *sym;
+
+	deferred_duplicate_checks = NULL;
+	deferring_duplicate_checks = true;
+	FOR_EACH_PTR(list, sym) {
+		if (type_is_context_dependent(sym) || !has_same_tu_prev(sym))
+			continue;
+		translation_unit_used_list = NULL;
+		has_error &= ~ERROR_CURR_PHASE;
+		evaluate_symbol(sym);
+		/*
+		 * Symbols with external linkage are shared between the
+		 * translation units that are processed by a single sparse
+		 * invocation while types like bitwise types are not. Hence,
+		 * only compare with the declarations from the current
+		 * translation unit and from the preamble.
+		 */
+		__check_duplicates(sym, true);
+		/*
+		 * Inline functions whose address is taken while evaluating or
+		 * examining a deferred declaration were not evaluated in
+		 * evaluate_symbol_list(). Reset their accessed flag here; each
+		 * accessed helper has already been recorded on the evaluating
+		 * symbol's accessed_syms or examined type's type_accessed_syms
+		 * so a later translation unit (or the main translation unit
+		 * after -include) still evaluates and linearizes it when used.
+		 */
+		if (translation_unit_used_list) {
+			struct symbol *s;
+
+			FOR_EACH_PTR(translation_unit_used_list, s) {
+				s->accessed = 0;
+			} END_FOR_EACH_PTR(s);
+			free_ptr_list(&translation_unit_used_list);
+		}
+	} END_FOR_EACH_PTR(sym);
+	deferring_duplicate_checks = false;
+	free_ptr_list(&list);
+	translation_unit_used_list = saved_used;
+	/*
+	 * Whether or not warnings are reported while expanding and
+	 * linearizing must not depend on the deferred checks.
+	 */
+	has_error = saved_has_error;
 }
 
 void evaluate_symbol_list(struct symbol_list *list)

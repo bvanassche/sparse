@@ -4,6 +4,7 @@
  *  - incompatible function-pointer initialization is still diagnosed,
  *  - compatible function-pointer initialization is accepted,
  *  - typedef unprototyped function types are not mutated for other symbols,
+ *  - incompatible unprototyped redeclarations still report errors,
  *  - out-of-scope block-scope prototypes are NOT recovered,
  *  - prior prototypes hidden by an intervening ordinary-namespace declaration
  *    are NOT inherited.
@@ -22,6 +23,18 @@ unproto_fn other_td_fn;
 
 double (*fp_td_bad)(int) = td_fn;
 double (*fp_other_ok)(int) = other_td_fn;
+
+int incomp_char(char);
+int incomp_char();
+int (*fp_incomp_char)(int) = incomp_char;
+
+int incomp_float(float);
+int incomp_float();
+int (*fp_incomp_float)(double) = incomp_float;
+
+int incomp_va(int, ...);
+int incomp_va();
+int (*fp_incomp_va)(int) = incomp_va;
 
 void other_fn(void)
 {
@@ -157,20 +170,32 @@ void test_sh_reproto(void)
  * check-command: sparse -std=gnu11 -Wno-decl $file
  *
  * check-error-start
-unprototyped-fn-composite.c:16:25: warning: incorrect type in initializer (incompatible argument 1 (different base types))
-unprototyped-fn-composite.c:16:25:    expected double ( *[addressable] [toplevel] fp_bad )( ... )
-unprototyped-fn-composite.c:16:25:    got double ( * )( ... )
-unprototyped-fn-composite.c:23:28: warning: incorrect type in initializer (incompatible argument 1 (different base types))
-unprototyped-fn-composite.c:23:28:    expected double ( *[addressable] [toplevel] fp_td_bad )( ... )
-unprototyped-fn-composite.c:23:28:    got double ( * )( ... )
-unprototyped-fn-composite.c:38:36: warning: incorrect type in initializer (incompatible argument 1 (different base types))
-unprototyped-fn-composite.c:38:36:    expected double ( *fp_sb_bad )( ... )
-unprototyped-fn-composite.c:38:36:    got double ( * )( ... )
-unprototyped-fn-composite.c:48:45: warning: incorrect type in initializer (incompatible argument 1 (different base types))
-unprototyped-fn-composite.c:48:45:    expected double ( *fp_nsh_bad )( ... )
-unprototyped-fn-composite.c:48:45:    got double ( * )( ... )
-unprototyped-fn-composite.c:150:44: warning: incorrect type in initializer (incompatible argument 1 (different base types))
-unprototyped-fn-composite.c:150:44:    expected double ( *fp_rp_bad )( ... )
-unprototyped-fn-composite.c:150:44:    got double ( * )( ... )
+unprototyped-fn-composite.c:17:25: warning: incorrect type in initializer (incompatible argument 1 (different base types))
+unprototyped-fn-composite.c:17:25:    expected double ( *[addressable] [toplevel] fp_bad )( ... )
+unprototyped-fn-composite.c:17:25:    got double ( * )( ... )
+unprototyped-fn-composite.c:24:28: warning: incorrect type in initializer (incompatible argument 1 (different base types))
+unprototyped-fn-composite.c:24:28:    expected double ( *[addressable] [toplevel] fp_td_bad )( ... )
+unprototyped-fn-composite.c:24:28:    got double ( * )( ... )
+unprototyped-fn-composite.c:51:36: warning: incorrect type in initializer (incompatible argument 1 (different base types))
+unprototyped-fn-composite.c:51:36:    expected double ( *fp_sb_bad )( ... )
+unprototyped-fn-composite.c:51:36:    got double ( * )( ... )
+unprototyped-fn-composite.c:61:45: warning: incorrect type in initializer (incompatible argument 1 (different base types))
+unprototyped-fn-composite.c:61:45:    expected double ( *fp_nsh_bad )( ... )
+unprototyped-fn-composite.c:61:45:    got double ( * )( ... )
+unprototyped-fn-composite.c:163:44: warning: incorrect type in initializer (incompatible argument 1 (different base types))
+unprototyped-fn-composite.c:163:44:    expected double ( *fp_rp_bad )( ... )
+unprototyped-fn-composite.c:163:44:    got double ( * )( ... )
+unprototyped-fn-composite.c:28:5: error: symbol 'incomp_char' redeclared with different type (incompatible argument 1 (default argument promotion)):
+unprototyped-fn-composite.c:28:5:    int extern [addressable] [signed] [toplevel] incomp_char( ... )
+unprototyped-fn-composite.c:27:5: note: previously declared as:
+unprototyped-fn-composite.c:27:5:    int extern [addressable] [signed] [toplevel] incomp_char( ... )
+unprototyped-fn-composite.c:32:5: error: symbol 'incomp_float' redeclared with different type (incompatible argument 1 (default argument promotion)):
+unprototyped-fn-composite.c:32:5:    int extern [addressable] [signed] [toplevel] incomp_float( ... )
+unprototyped-fn-composite.c:31:5: note: previously declared as:
+unprototyped-fn-composite.c:31:5:    int extern [addressable] [signed] [toplevel] incomp_float( ... )
+unprototyped-fn-composite.c:36:5: error: symbol 'incomp_va' redeclared with different type (incompatible variadic arguments):
+unprototyped-fn-composite.c:36:5:    int extern [addressable] [signed] [toplevel] incomp_va( ... )
+unprototyped-fn-composite.c:35:5: note: previously declared as:
+unprototyped-fn-composite.c:35:5:    int extern [addressable] [signed] [toplevel] incomp_va( ... )
  * check-error-end
  */

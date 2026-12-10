@@ -2718,6 +2718,29 @@ static struct token *handle_bitfield(struct token *token, struct decl_state *ctx
 	return token;
 }
 
+static struct symbol *clone_ptr_chain(struct symbol *decl, struct symbol *base)
+{
+	struct symbol *ptr = alloc_symbol(decl->pos, SYM_PTR);
+	struct symbol *cur = decl->ctype.base_type;
+	struct symbol **dst = &decl->ctype.base_type;
+
+	*ptr = *base;
+	ptr->examined = 0;
+	ptr->examined_once = 0;
+	while (cur && cur != base && cur->type == SYM_NODE) {
+		struct symbol *n = alloc_symbol(decl->pos, SYM_NODE);
+
+		*n = *cur;
+		n->examined = 0;
+		n->examined_once = 0;
+		*dst = n;
+		dst = &n->ctype.base_type;
+		cur = cur->ctype.base_type;
+	}
+	*dst = ptr;
+	return ptr;
+}
+
 static void apply_fn_ptr_modifiers(struct symbol *decl, unsigned long f_modifiers)
 {
 	struct symbol *base;
@@ -2728,9 +2751,14 @@ static void apply_fn_ptr_modifiers(struct symbol *decl, unsigned long f_modifier
 	if (!f_modifiers)
 		return;
 	base = decl->ctype.base_type;
+	while (base && base->type == SYM_NODE)
+		base = base->ctype.base_type;
 	if (base && base->type == SYM_PTR &&
-	    base->ctype.base_type && base->ctype.base_type->type == SYM_FN)
-		base->ctype.modifiers |= f_modifiers;
+	    base->ctype.base_type && base->ctype.base_type->type == SYM_FN) {
+		struct symbol *ptr = clone_ptr_chain(decl, base);
+
+		ptr->ctype.modifiers |= f_modifiers;
+	}
 }
 
 static struct token *declaration_list(struct token *token, struct symbol_list **list)
@@ -4328,9 +4356,20 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 		if (decl->same_symbol) {
 			decl->definition = decl->same_symbol->definition;
 			decl->op = decl->same_symbol->op;
+			/*
+			 * Typedefs and declarations that are not definitions
+			 * are not added to the symbol list. Hence,
+			 * evaluate_symbol_list() does not check these against
+			 * earlier declarations. Check typedefs here and other
+			 * declarations after parsing has finished, such that
+			 * no types are examined before these are complete.
+			 */
 			if (is_typedef) {
 				// TODO: handle -std=c89 --pedantic
 				check_duplicates(decl);
+			} else if ((decl->ctype.modifiers & (MOD_EXTERN | MOD_INLINE)) &&
+				   !decl->context_dependent) {
+				defer_check_duplicates(decl);
 			}
 		}
 

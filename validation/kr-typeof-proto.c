@@ -116,6 +116,28 @@ int (*kr_comp_body(x))()
 	return (void *)0;
 }
 
+/* Trailing non-definition redeclarations (checked via deferred duplicates). */
+__typeof__(kr_float) h_flt_1;
+int h_flt_1(int);
+
+__typeof__(kr_float) h_flt_2;
+int h_flt_2(int, int);
+
+__typeof__(kr_int) h_int_2;
+int h_int_2(int, int);
+
+__typeof__(kr_empty) h_emp_1;
+int h_emp_1(int);
+
+__typeof__(kr_proto) h_proto_ok;
+int h_proto_ok(double);
+
+__typeof__(kr_proto) h_proto_bad;
+int h_proto_bad(int);
+
+__typeof__(kr_emp_proto) h_emp_proto_bad;
+int h_emp_proto_bad(int);
+
 /*
  * check-name: kr-typeof-proto
  * check-command: sparse -std=gnu11 -Wno-decl $file
@@ -149,5 +171,13 @@ kr-typeof-proto.c:105:25:    int ( *[addressable] [toplevel] g_comp_ret_bad( ...
 kr-typeof-proto.c:114:47: warning: incorrect type in initializer (different argument counts)
 kr-typeof-proto.c:114:47:    expected int ( *( *bad_ret )( ... ) )( ... )
 kr-typeof-proto.c:114:47:    got int ( *( *p )( ... ) )( ... )
+kr-typeof-proto.c:136:5: error: symbol 'h_proto_bad' redeclared with different type (incompatible argument 1 (different base types)):
+kr-typeof-proto.c:136:5:    int extern [addressable] [signed] [toplevel] h_proto_bad( ... )
+kr-typeof-proto.c:135:22: note: previously declared as:
+kr-typeof-proto.c:135:22:    int [addressable] [signed] [toplevel] h_proto_bad( ... )
+kr-typeof-proto.c:139:5: error: symbol 'h_emp_proto_bad' redeclared with different type (different argument counts):
+kr-typeof-proto.c:139:5:    int extern [addressable] [signed] [toplevel] h_emp_proto_bad( ... )
+kr-typeof-proto.c:138:26: note: previously declared as:
+kr-typeof-proto.c:138:26:    int [addressable] [signed] [toplevel] h_emp_proto_bad( ... )
  * check-error-end
  */

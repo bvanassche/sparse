@@ -485,6 +485,7 @@ struct symbol_list *sparse_initialize(int argc, char **argv, struct string_list 
 	 */
 	first_file_stream = tu_first_stream = input_stream_nr;
 	evaluate_symbol_list(list);
+	run_deferred_duplicate_checks();
 	return list;
 }
 
@@ -496,6 +497,7 @@ struct symbol_list * sparse_keep_tokens(char *filename)
 	translation_unit_used_list = NULL;
 	free_ptr_list(&translation_unit_replayed_list);
 	tu_first_stream = input_stream_nr;
+	clear_deferred_duplicate_checks();
 	if (!++input_stream_tu_gen)
 		input_stream_tu_gen = 1;
 	unfreeze_tu_layouts();
@@ -532,6 +534,7 @@ struct symbol_list * sparse(char *filename)
 	evaluate_symbol_list(res);
 	evaluate_replayed_symbols();
 	res = translation_unit_used_list;
+	run_deferred_duplicate_checks();
 
 	return res;
 }
