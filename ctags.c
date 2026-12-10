@@ -160,6 +160,9 @@ static void examine_symbol(struct symbol *sym)
 		break;
 	case SYM_LABEL:
 	case SYM_BASETYPE:
+	case SYM_UNINITIALIZED:
+	case SYM_FOULED:
+	case SYM_BAD:
 		break;
 
 	default:
@@ -179,6 +182,8 @@ static void examine_namespace(struct symbol *sym)
 		return;
 
 	switch(sym->namespace) {
+	case NS_NONE:
+	case NS_ITERATOR:
 	case NS_KEYWORD:
 	case NS_PREPROCESSOR:
 	case NS_BLOCK_EXTERN:
