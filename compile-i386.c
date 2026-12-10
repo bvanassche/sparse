@@ -418,6 +418,30 @@ static const char *pretty_offset(int ofs)
 	return esp_buf;
 }
 
+static bool is_addr_preserving_cast(struct symbol *ctype)
+{
+	struct symbol *base;
+	int bits;
+
+	if (!ctype)
+		return false;
+	base = ctype->type == SYM_NODE ? ctype->ctype.base_type : ctype;
+	if (!base)
+		return false;
+	if (base->type == SYM_PTR)
+		bits = ctype->bit_size > 0 ? ctype->bit_size : base->bit_size;
+	else if (is_int_type(base))
+		bits = effective_int_width(ctype);
+	else
+		return false;
+	return bits >= bits_in_pointer;
+}
+
+static bool resolve_global_sym_addr_u(struct expression *expr,
+				      struct symbol **out_sym,
+				      unsigned long long *out_off,
+				      struct symbol **visiting, int depth);
+
 /*
  * First stream of the translation unit that is being emitted. Symbols with
  * external linkage are shared between the translation units processed by a
@@ -512,6 +536,128 @@ static bool has_earlier_tentative_def(struct symbol *sym)
 	return false;
 }
 
+static bool is_emitted_global_target(struct symbol *sym,
+				     struct symbol **visiting, int depth)
+{
+	struct symbol *base;
+	int i;
+
+	if (!sym || !sym->ident || sym->string)
+		return false;
+	if (!sym->initializer) {
+		struct symbol *def = find_tu_global_def(sym);
+
+		if (sym->ctype.modifiers & MOD_EXTERN) {
+			if (!def)
+				return true;
+			sym = def;
+		} else if (def && def->initializer) {
+			sym = def;
+		}
+	}
+	if (!(sym->ctype.modifiers & MOD_TOPLEVEL)) {
+		struct symbol_private *priv = sym->aux;
+
+		if ((sym->ctype.modifiers & MOD_STATIC) &&
+		    priv && priv->addr && priv->addr->sym_label)
+			return true;
+		for (i = 0; i < depth; i++) {
+			if (visiting[i] == sym)
+				return true;
+		}
+		return false;
+	}
+	base = sym->ctype.base_type;
+	if (!base)
+		return false;
+	if (base->type == SYM_FN || base->type == SYM_ARRAY)
+		return true;
+	if (base->type != SYM_BASETYPE && base->type != SYM_PTR &&
+	    base->type != SYM_ENUM && base->type != SYM_RESTRICT &&
+	    base->type != SYM_FOULED)
+		return false;
+	if (!sym->initializer || sym->initializer->type == EXPR_VALUE)
+		return true;
+	if (base->type != SYM_PTR)
+		return false;
+	for (i = 0; i < depth; i++) {
+		if (visiting[i] == sym)
+			return true;
+	}
+	if (depth >= 32)
+		return false;
+	visiting[depth] = sym;
+	{
+		struct symbol *target;
+		unsigned long long uoff = 0;
+
+		return resolve_global_sym_addr_u(sym->initializer, &target,
+						 &uoff, visiting, depth + 1);
+	}
+}
+
+static bool resolve_global_sym_addr_u(struct expression *expr,
+				      struct symbol **out_sym,
+				      unsigned long long *out_off,
+				      struct symbol **visiting, int depth)
+{
+	while (expr) {
+		if (expr->type == EXPR_CAST || expr->type == EXPR_FORCE_CAST ||
+		    expr->type == EXPR_IMPLIED_CAST) {
+			if (!is_addr_preserving_cast(expr->ctype))
+				return false;
+			expr = expr->cast_expression;
+			continue;
+		}
+		if (expr->type == EXPR_PREOP && expr->op == '(') {
+			expr = expr->unop;
+			continue;
+		}
+		break;
+	}
+	if (!expr)
+		return false;
+	if (expr->type == EXPR_SYMBOL && expr->symbol &&
+	    is_emitted_global_target(expr->symbol, visiting, depth)) {
+		*out_sym = expr->symbol;
+		*out_off = 0;
+		return true;
+	}
+	if (expr->type == EXPR_BINOP && (expr->op == '+' || expr->op == '-') &&
+	    expr->right && expr->right->type == EXPR_VALUE &&
+	    resolve_global_sym_addr_u(expr->left, out_sym, out_off,
+				      visiting, depth)) {
+		unsigned long long off = (unsigned long long)expr->right->value;
+		*out_off = (expr->op == '+') ? (*out_off + off) : (*out_off - off);
+		return true;
+	}
+	if (expr->type == EXPR_BINOP && expr->op == '+' &&
+	    expr->left && expr->left->type == EXPR_VALUE &&
+	    resolve_global_sym_addr_u(expr->right, out_sym, out_off,
+				      visiting, depth)) {
+		*out_off += (unsigned long long)expr->left->value;
+		return true;
+	}
+	return false;
+}
+
+static bool resolve_global_sym_addr_sym(struct symbol *owner,
+					struct expression *expr,
+					struct symbol **out_sym,
+					long long *out_off)
+{
+	struct symbol *visiting[32];
+	unsigned long long uoff = 0;
+	int depth = 0;
+
+	if (owner)
+		visiting[depth++] = owner;
+	if (!resolve_global_sym_addr_u(expr, out_sym, &uoff, visiting, depth))
+		return false;
+	*out_off = (long long)(int)(unsigned int)uoff;
+	return true;
+}
+
 static int is_unit_symbol(struct symbol *sym)
 {
 	if (!sym->ident || sym->string)
@@ -528,6 +674,13 @@ static int is_unit_symbol(struct symbol *sym)
 	}
 	if (sym->initializer && sym->initializer->type != EXPR_VALUE) {
 		struct symbol *base = sym->ctype.base_type;
+		struct symbol *target;
+		long long off;
+
+		if (base && base->type == SYM_PTR &&
+		    resolve_global_sym_addr_sym(sym, sym->initializer,
+						&target, &off))
+			return 1;
 		if (base && (base->type == SYM_BASETYPE || base->type == SYM_PTR ||
 			     base->type == SYM_ENUM || base->type == SYM_RESTRICT ||
 			     base->type == SYM_FOULED))
@@ -1107,6 +1260,9 @@ static int emit_local_static_scalar(struct symbol *sym)
 {
 	struct symbol *base;
 	struct symbol_private *priv;
+	struct symbol *target = NULL;
+	long long addr_off = 0;
+	bool is_addr = false;
 	char lbl[32], buf[256];
 	int label;
 
@@ -1123,8 +1279,14 @@ static int emit_local_static_scalar(struct symbol *sym)
 	if (sym->bit_size != 8 && sym->bit_size != 16 &&
 	    sym->bit_size != 32 && sym->bit_size != 64)
 		return 0;
-	if (sym->initializer && sym->initializer->type != EXPR_VALUE)
-		return 0;
+	if (sym->initializer) {
+		if (base->type == SYM_PTR &&
+		    resolve_global_sym_addr_sym(sym, sym->initializer,
+						&target, &addr_off))
+			is_addr = true;
+		else if (sym->initializer->type != EXPR_VALUE)
+			return 0;
+	}
 	if (sym->aux)
 		return 1;
 
@@ -1150,7 +1312,27 @@ static int emit_local_static_scalar(struct symbol *sym)
 		 lbl, lbl, sym->bit_size / 8, lbl);
 	textbuf_push(&unit_post_text, buf);
 
-	if (sym->initializer->value == 0ULL) {
+	if (is_addr) {
+		char tbuf[32];
+		const char *tname;
+		struct symbol_private *tpriv = target->aux;
+
+		if (tpriv && tpriv->addr && tpriv->addr->sym_label) {
+			snprintf(tbuf, sizeof(tbuf), ".L%d",
+				 tpriv->addr->sym_label);
+			tname = tbuf;
+		} else {
+			tname = show_ident(target->ident);
+		}
+		textbuf_push(&unit_post_text, "\t.long\t");
+		textbuf_push(&unit_post_text, tname);
+		if (addr_off > 0)
+			snprintf(buf, sizeof(buf), "+%lld\n", addr_off);
+		else if (addr_off < 0)
+			snprintf(buf, sizeof(buf), "%lld\n", addr_off);
+		else
+			snprintf(buf, sizeof(buf), "\n");
+	} else if (sym->initializer->value == 0ULL) {
 		snprintf(buf, sizeof(buf), "\t.zero\t%d\n", sym->bit_size / 8);
 	} else {
 		const char *dir = NULL;
@@ -2133,12 +2315,29 @@ static void x86_symbol(struct symbol *sym)
 	case SYM_FOULED:
 	case SYM_PTR:
 		if (sym->initializer) {
+			struct symbol *target;
+			long long off;
+
 			if (sym->initializer->type == EXPR_VALUE) {
 				emit_object_pre(show_ident(sym->ident),
 						sym->ctype.modifiers,
 					        sym->ctype.alignment,
 						sym->bit_size / 8);
 				emit_scalar(sym->initializer, sym->bit_size);
+				stor_sym_init(sym);
+			} else if (type->type == SYM_PTR &&
+				   resolve_global_sym_addr_sym(sym, sym->initializer,
+							       &target, &off)) {
+				const char *tname = show_ident(target->ident);
+
+				emit_object_pre(show_ident(sym->ident),
+						sym->ctype.modifiers,
+					        sym->ctype.alignment,
+						sym->bit_size / 8);
+				if (off)
+					printf("\t.long\t%s%+lld\n", tname, off);
+				else
+					printf("\t.long\t%s\n", tname);
 				stor_sym_init(sym);
 			}
 		} else {
