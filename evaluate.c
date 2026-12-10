@@ -5077,8 +5077,6 @@ static void probe_collect_local_labels_expr(struct probe_sym_map *map,
 	case EXPR_CAST:
 	case EXPR_FORCE_CAST:
 	case EXPR_IMPLIED_CAST:
-		probe_collect_local_labels_expr(map, expr->cast_expression, depth + 1);
-		break;
 	case EXPR_SIZEOF:
 	case EXPR_PTRSIZEOF:
 	case EXPR_ALIGNOF:
@@ -6716,7 +6714,8 @@ static void evaluate_cleanup(struct symbol *sym)
 	sym->cleanup = call;
 }
 
-static bool check_constexpr_vm_type(struct symbol *type)
+static bool check_constexpr_vm_type(struct symbol *type,
+				    const struct sym_visit_frame *active)
 {
 	while (type) {
 		examine_symbol_type(type);
@@ -6731,6 +6730,21 @@ static bool check_constexpr_vm_type(struct symbol *type)
 				return true;
 			type = type->ctype.base_type;
 			continue;
+		case SYM_STRUCT:
+		case SYM_UNION: {
+			struct sym_visit_frame frame;
+			struct symbol *m;
+
+			if (sym_visit_active(active, type))
+				return false;
+			frame.sym = type;
+			frame.prev = active;
+			FOR_EACH_PTR(type->symbol_list, m) {
+				if (check_constexpr_vm_type(m, &frame))
+					return true;
+			} END_FOR_EACH_PTR(m);
+			return false;
+		}
 		default:
 			return false;
 		}
@@ -6742,12 +6756,19 @@ static bool has_invalid_constexpr_qualifiers(struct symbol *type,
 					const struct sym_visit_frame *active)
 {
 	while (type) {
-		if (type->ctype.modifiers &
-		    (MOD_VOLATILE | MOD_ATOMIC | MOD_RESTRICT))
-			return true;
 		switch (type->type) {
+		case SYM_PTR:
+		case SYM_FN:
+			/*
+			 * On SYM_PTR, ctype.modifiers holds the pointee's
+			 * qualifiers, not the pointer object's qualifiers.
+			 */
+			return false;
 		case SYM_NODE:
 		case SYM_ARRAY:
+			if (type->ctype.modifiers &
+			    (MOD_VOLATILE | MOD_ATOMIC | MOD_RESTRICT))
+				return true;
 			type = type->ctype.base_type;
 			continue;
 		case SYM_STRUCT:
@@ -6755,6 +6776,9 @@ static bool has_invalid_constexpr_qualifiers(struct symbol *type,
 			struct sym_visit_frame frame;
 			struct symbol *m;
 
+			if (type->ctype.modifiers &
+			    (MOD_VOLATILE | MOD_ATOMIC | MOD_RESTRICT))
+				return true;
 			/* Do not recurse forever into cyclic types. */
 			if (sym_visit_active(active, type))
 				return false;
@@ -6767,7 +6791,8 @@ static bool has_invalid_constexpr_qualifiers(struct symbol *type,
 			return false;
 		}
 		default:
-			return false;
+			return (type->ctype.modifiers &
+				(MOD_VOLATILE | MOD_ATOMIC | MOD_RESTRICT)) != 0;
 		}
 	}
 	return false;
@@ -7106,8 +7131,8 @@ static struct symbol *evaluate_symbol(struct symbol *sym)
 	}
 
 	if ((sym->ctype.modifiers & MOD_CONSTEXPR) &&
-	    base_type->type != SYM_FN && !(sym->ctype.modifiers & MOD_USERTYPE)) {
-		if (check_constexpr_vm_type(sym))
+	    base_type->type != SYM_FN && sym->namespace != NS_TYPEDEF) {
+		if (check_constexpr_vm_type(sym, NULL))
 			sparse_error(
 				sym->pos,
 				"constexpr variable '%s' cannot have variably modified type",
