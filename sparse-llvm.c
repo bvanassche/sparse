@@ -363,6 +363,20 @@ static void set_global_aux(struct symbol *sym, LLVMValueRef val)
 	sym->aux = val;
 }
 
+static void propagate_static_global_aux(struct symbol *sym, LLVMValueRef val)
+{
+	struct symbol *p;
+
+	if (!sym->ident || !(sym->ctype.modifiers & MOD_STATIC))
+		return;
+	for (p = sym->same_symbol; p; p = p->same_symbol) {
+		if (in_earlier_translation_unit(p))
+			break;
+		if (!p->aux)
+			set_global_aux(p, val);
+	}
+}
+
 static bool same_decl_chain(const struct symbol *a, const struct symbol *b)
 {
 	return in_decl_chain(a, b) || in_decl_chain(b, a);
@@ -599,6 +613,70 @@ static LLVMValueRef get_fn_value(LLVMModuleRef module, struct symbol *sym,
 	return fn;
 }
 
+static bool is_preamble_toplevel(struct symbol *sym)
+{
+	return in_preamble(sym) && (sym->ctype.modifiers & MOD_TOPLEVEL);
+}
+
+/*
+ * Return @p instead of @best if @p is a file-scope declaration in the
+ * -include preamble with a larger size than @best.
+ */
+static struct symbol *larger_preamble_decl(struct symbol *best,
+					   struct symbol *p)
+{
+	if (!is_preamble_toplevel(p))
+		return best;
+	if (!best || p->bit_size > best->bit_size)
+		return p;
+	return best;
+}
+
+/*
+ * Return the declaration that carries the initializer of the file-scope
+ * static object @sym if that declaration is in the -include preamble. Such
+ * definitions are not compiled again for each translation unit, so a later
+ * declaration without initializer must not emit a zero-initialized object.
+ * If no declaration of @sym in the current translation unit has an
+ * initializer and if @sym itself is not a file-scope declaration in the
+ * preamble, return the file-scope tentative definition in the preamble
+ * with the largest size, e.g. 'static int a[4];' for 'extern int a[];'.
+ */
+static struct symbol *preamble_static_def(struct symbol *sym)
+{
+	struct symbol *p, *tentative = NULL;
+	bool has_init = false;
+
+	if (!sym->ident || sym->initializer ||
+	    !(sym->ctype.modifiers & MOD_STATIC) ||
+	    !(sym->ctype.modifiers & (MOD_TOPLEVEL | MOD_EXTERN)))
+		return NULL;
+	for (p = sym->same_symbol; p; p = p->same_symbol) {
+		if (in_earlier_translation_unit(p))
+			break;
+		if (p->initializer)
+			return in_preamble(p) ? p : NULL;
+		tentative = larger_preamble_decl(tentative, p);
+	}
+	for (p = sym->ident->symbols; p; p = p->next_id) {
+		if (p == sym || p->namespace != NS_SYMBOL ||
+		    in_earlier_translation_unit(p))
+			continue;
+		if (!same_decl_chain(sym, p))
+			continue;
+		if (p->initializer) {
+			if (in_preamble(p))
+				return p;
+			has_init = true;
+			continue;
+		}
+		tentative = larger_preamble_decl(tentative, p);
+	}
+	if (has_init || is_preamble_toplevel(sym))
+		return NULL;
+	return tentative;
+}
+
 static LLVMValueRef get_sym_value(LLVMModuleRef module, struct symbol *sym)
 {
 	const char *name = show_ident(sym->ident);
@@ -685,16 +763,30 @@ static LLVMValueRef get_sym_value(LLVMModuleRef module, struct symbol *sym)
 		if (result) {
 			result = upgrade_prior_global(module, sym, result);
 		} else {
-			result = LLVMAddGlobal(module, type, name);
-			if (is_static) {
-				apply_global_attrs(result, sym);
-				LLVMSetInitializer(result, LLVMConstNull(type));
-			} else if (!is_global) {
-				LLVMSetLinkage(result, LLVMPrivateLinkage);
-				LLVMSetInitializer(result, LLVMConstNull(type));
+			if (is_static && (sym->initializer ? in_preamble(sym) :
+					  !!preamble_static_def(sym))) {
+				expand_symbol(sym);
+				result = output_data(module, sym);
+			}
+			if (!result) {
+				result = LLVMAddGlobal(module, type, name);
+				if (is_static) {
+					apply_global_attrs(result, sym);
+					LLVMSetInitializer(result, LLVMConstNull(type));
+				} else if (is_global) {
+					unsigned int al = max_decl_alignment(sym);
+
+					apply_global_attrs_align(result, sym,
+								 al);
+				} else {
+					LLVMSetLinkage(result, LLVMPrivateLinkage);
+					LLVMSetInitializer(result, LLVMConstNull(type));
+				}
 			}
 		}
 		set_global_aux(sym, result);
+		if (is_static && (sym->ctype.modifiers & (MOD_TOPLEVEL | MOD_EXTERN)))
+			propagate_static_global_aux(sym, result);
 	}
 
 	return result;
@@ -1806,7 +1898,17 @@ static LLVMValueRef output_data(LLVMModuleRef module, struct symbol *sym)
 	unsigned int max_align = max_decl_alignment(sym);
 	bool precreated = false;
 	bool reused = false;
+	struct symbol *def = preamble_static_def(sym);
 
+	if (def) {
+		expand_symbol(def);
+		data = output_data(module, def);
+		if (data) {
+			set_global_aux(sym, data);
+			propagate_static_global_aux(sym, data);
+			return data;
+		}
+	}
 	if (!existing && !(sym->ctype.modifiers & MOD_STATIC) && *name) {
 		evict_static_llvm_name(module, name);
 		existing = LLVMGetNamedGlobal(module, name);
@@ -1867,6 +1969,7 @@ static LLVMValueRef output_data(LLVMModuleRef module, struct symbol *sym)
 			if (max_align > prev_align)
 				LLVMSetAlignment(existing, max_align);
 			set_global_aux(sym, existing);
+			propagate_static_global_aux(sym, existing);
 			return existing;
 		}
 	}
@@ -1881,6 +1984,7 @@ static LLVMValueRef output_data(LLVMModuleRef module, struct symbol *sym)
 			LLVMSetAlignment(existing, max_align);
 		LLVMSetInitializer(existing, LLVMConstNull(etype));
 		set_global_aux(sym, existing);
+		propagate_static_global_aux(sym, existing);
 		return existing;
 	}
 
@@ -1921,6 +2025,7 @@ static LLVMValueRef output_data(LLVMModuleRef module, struct symbol *sym)
 				return NULL;
 			}
 			LLVMSetInitializer(data, LLVMConstNull(dtype));
+			propagate_static_global_aux(sym, data);
 			return data;
 		}
 		return NULL;
@@ -1950,8 +2055,10 @@ static LLVMValueRef output_data(LLVMModuleRef module, struct symbol *sym)
 		if (max_align > LLVMGetAlignment(data))
 			LLVMSetAlignment(data, max_align);
 	}
-	if (sym->ident && (sym->ctype.modifiers & (MOD_TOPLEVEL | MOD_STATIC)))
+	if (sym->ident && (sym->ctype.modifiers & (MOD_TOPLEVEL | MOD_STATIC))) {
 		set_global_aux(sym, data);
+		propagate_static_global_aux(sym, data);
+	}
 
 	LLVMSetInitializer(data, initial_value);
 	return data;
@@ -1962,6 +2069,24 @@ static int is_prototype(struct symbol *sym)
 	if (sym->type == SYM_NODE)
 		sym = sym->ctype.base_type;
 	return sym && sym->type == SYM_FN && !sym->stmt;
+}
+
+static void reset_preamble_static_globals(void)
+{
+	struct symbol *sym;
+
+	FOR_EACH_PTR(global_scope->symbols, sym) {
+		struct symbol *base;
+
+		if (!sym || !in_preamble(sym) || !sym->aux)
+			continue;
+		if (!(sym->ctype.modifiers & MOD_STATIC))
+			continue;
+		base = sym->type == SYM_NODE ? sym->ctype.base_type : sym;
+		if (base && base->type == SYM_FN)
+			continue;
+		sym->aux = NULL;
+	} END_FOR_EACH_PTR(sym);
 }
 
 static void upgrade_scope_extern_globals(LLVMModuleRef module,
@@ -2108,9 +2233,14 @@ int main(int argc, char **argv)
 	module = LLVMModuleCreateWithNameInContext("sparse", context);
 	set_target(module);
 
+	int tu_idx = 0;
+
 	compile(module, symlist);
 
 	FOR_EACH_PTR(filelist, file) {
+		if (tu_idx > 0)
+			reset_preamble_static_globals();
+		tu_idx++;
 		symlist = sparse(file);
 		if (die_if_error) {
 			ret = 1;
