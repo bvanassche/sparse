@@ -62,6 +62,7 @@ const struct target target_s390x = {
 	.big_endian = 1,
 	.unsigned_char = 1,
 	.has_int128 = 1,
+	.int128_alignment = 8,
 
 	.bits_in_longdouble = 64,
 	.max_fp_alignment = 8,

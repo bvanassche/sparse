@@ -51,6 +51,7 @@ int bits_in_int = 32;
 int bits_in_long = 64;
 int bits_in_longlong = 64;
 int bits_in_longlonglong = 128;
+int int128_alignment = 16;
 
 int max_int_alignment = 8;
 int bitint64_alignment = 8;
@@ -259,6 +260,10 @@ void target_init(void)
 	if (fpie > fpic)
 		fpic = fpie;
 
+	if (target->int128_alignment)
+		int128_alignment = target->int128_alignment;
+	else if (!target->has_int128)
+		int128_alignment = max_int_alignment;
 	if (target->wchar)
 		wchar_ctype = target->wchar;
 	if (target->wint)

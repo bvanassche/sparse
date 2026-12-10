@@ -49,6 +49,7 @@ extern int bits_in_int;
 extern int bits_in_long;
 extern int bits_in_longlong;
 extern int bits_in_longlonglong;
+extern int int128_alignment;
 
 extern int max_int_alignment;
 extern int bitint64_alignment;
@@ -86,6 +87,7 @@ struct target {
 	unsigned int	unsigned_char:1;
 	unsigned int	size_t_long:1;
 	unsigned int	has_int128:1;
+	unsigned int	int128_alignment;
 	unsigned long	flags;
 
 	struct symbol	*wchar;

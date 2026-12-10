@@ -3033,6 +3033,7 @@ static int bits_in_type128 = 128;
 #define T__INT(R, S)    T_INT(R, S, MOD_SIGNED)
 #define T_SINT(R, S)    T_INT(R, S, MOD_ESIGNED)
 #define T_UINT(R,S)     T_INT(R, S, MOD_UNSIGNED)
+#define T_INT128(M)     SYM_BASETYPE, M, 3, &bits_in_type128, &int128_alignment, &int_type
 #define T_FLOAT_(R,S,A) SYM_BASETYPE, 0, R, &bits_in_##S, A, &fp_type
 #define T_FLOAT(R, S)   T_FLOAT_(R, S, &max_fp_alignment)
 #define T_PTR(B)        SYM_PTR, 0, 0, &bits_in_pointer, &pointer_alignment, B
@@ -3071,9 +3072,9 @@ static const struct ctype_declare {
 	{ &llong_ctype,        T__INT( 2, longlong) },
 	{ &sllong_ctype,       T_SINT( 2, longlong) },
 	{ &ullong_ctype,       T_UINT( 2, longlong) },
-	{ &int128_ctype,       T__INT( 3, type128) },
-	{ &sint128_ctype,      T_SINT( 3, type128) },
-	{ &uint128_ctype,      T_UINT( 3, type128) },
+	{ &int128_ctype,       T_INT128(MOD_SIGNED) },
+	{ &sint128_ctype,      T_INT128(MOD_ESIGNED) },
+	{ &uint128_ctype,      T_INT128(MOD_UNSIGNED) },
 
 	{ &float_ctype,        T_FLOAT(-1, float) },
 	{ &double_ctype,       T_FLOAT( 0, double) },
