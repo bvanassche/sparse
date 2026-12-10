@@ -3530,17 +3530,111 @@ static void emit_case_statement(struct statement *stmt)
 static void loopstk_push(int cont_lbl, int loop_bottom_lbl);
 static void loopstk_pop(void);
 
+static struct symbol *promote_switch_type(struct symbol *sw_type)
+{
+	if (!sw_type)
+		return NULL;
+	if (!is_bitint_type(sw_type) && sw_type->bit_size > 0 &&
+	    sw_type->bit_size < bits_in_int)
+		return &int_ctype;
+	return sw_type;
+}
+
+static unsigned long long switch_case_value(struct expression *expr,
+					    struct symbol *sw_type)
+{
+	long long v = expr->ctype ? extend_value(expr->value, expr->ctype) :
+		      (long long)expr->value;
+
+	if (sw_type)
+		v = extend_value(v, sw_type);
+	return (unsigned long long)v;
+}
+
+static struct storage *switch_word128(struct storage *val,
+				      unsigned int sw_w[4], unsigned int w)
+{
+	if (is_mem_storage(val))
+		return offset_storage(val, w * 4);
+	return new_val((int)sw_w[w]);
+}
+
+static void switch_case_words128(struct expression *expr,
+				 struct symbol *sw_type, unsigned int out[4])
+{
+	long long lo = 0;
+	unsigned long long hi = 0;
+
+	if (!eval_scalar_init_val(expr, &lo, &hi, 0)) {
+		lo = (long long)expr->value;
+		hi = expr->value_hi;
+	}
+	apply_scalar_cast_step(sw_type, &lo, &hi);
+	out[0] = (unsigned int)(unsigned long long)lo;
+	out[1] = (unsigned int)((unsigned long long)lo >> 32);
+	out[2] = (unsigned int)hi;
+	out[3] = (unsigned int)(hi >> 32);
+}
+
 static void emit_switch_statement(struct statement *stmt)
 {
 	struct storage *val = x86_expression(stmt->switch_expression);
 	struct symbol *sym, *default_sym = NULL;
+	struct symbol *sw_type = stmt->switch_expression ?
+				 stmt->switch_expression->ctype : NULL;
+	struct symbol *case_type = promote_switch_type(sw_type);
 	struct storage *labelsym, *label;
 	int switch_end = new_label();
 	int cont_lbl = current_func->loop_stack ?
 		current_func->loop_stack->continue_lbl : 0;
+	bool is64 = val && sw_type && sw_type->bit_size > 32 &&
+		    sw_type->bit_size <= 64;
+	bool is128 = val && sw_type && sw_type->bit_size > 64 &&
+		     sw_type->bit_size <= 128;
+	unsigned int sw_w[4] = { 0 };
 
-	if (val && stmt->switch_expression)
-		emit_move(val, REG_EAX, stmt->switch_expression->ctype, "begin case");
+	if (is128) {
+		if (val->type == STOR_VALUE) {
+			stor_value_words(val, sw_type, sw_w);
+		} else if (!is_mem_storage(val)) {
+			struct storage *tmp = stack_alloc(16);
+			unsigned int w;
+
+			emit_move(val, offset_storage(tmp, 0), &int_ctype, NULL);
+			for (w = 1; w < 4; w++)
+				emit_move(new_val(0), offset_storage(tmp, (int)(w * 4)),
+					  &uint_ctype, NULL);
+			val = tmp;
+		} else if (sw_type->bit_size < 128) {
+			/* extend the value to the four words compared below */
+			unsigned int nw = (store_alloc_bytes(sw_type->bit_size) + 3) / 4;
+			struct storage *tmp = stack_alloc(16);
+			struct storage *reg = get_reg(&regclass_32);
+			unsigned int w;
+
+			for (w = 0; w < 4; w++) {
+				if (w < nw) {
+					emit_move(offset_storage(val, (int)(w * 4)), reg,
+						  &uint_ctype, NULL);
+				} else if (w == nw) {
+					if (is_signed_type(sw_type))
+						insn("sarl", new_val(31), reg, NULL);
+					else
+						emit_move(new_val(0), reg, &uint_ctype, NULL);
+					clear_reg_cache(reg->reg);
+				}
+				emit_move(reg, offset_storage(tmp, (int)(w * 4)),
+					  &uint_ctype, NULL);
+			}
+			put_reg(reg);
+			val = tmp;
+		}
+	} else if (is64) {
+		emit_move(select_half_64(val, 0), REG_EAX, &int_ctype, "begin case");
+		emit_move(select_half_64(val, 1), REG_EDX, &int_ctype, NULL);
+	} else if (val && stmt->switch_expression) {
+		emit_move(val, REG_EAX, sw_type, "begin case");
+	}
 
 	/*
 	 * This is where a _real_ back-end would go through the
@@ -3554,14 +3648,138 @@ static void emit_switch_statement(struct statement *stmt)
 		struct expression *to = case_stmt->case_to;
 
 		/* default: */
-		if (!expr)
+		if (!expr) {
 			default_sym = sym;
+			continue;
+		}
+		if (expr->type != EXPR_VALUE ||
+		    (to && to->type != EXPR_VALUE)) {
+			warning(case_stmt->pos, "non-constant case expression");
+			continue;
+		}
 
 		/* case NNN: */
-		else {
-			struct storage *case_val = new_val(expr->value);
+		if (is128) {
+			unsigned int cw[4];
+			int next_test = new_label();
 
-			assert (expr->type == EXPR_VALUE);
+			switch_case_words128(expr, sw_type, cw);
+			label = new_storage(STOR_LABEL);
+			label->label = next_test;
+			if (!to) {
+				int w;
+
+				for (w = 0; w < 4; w++) {
+					clear_reg_cache(REG_EAX->reg);
+					emit_move(switch_word128(val, sw_w, w),
+						  REG_EAX, &int_ctype,
+						  w == 0 ? "begin case" : NULL);
+					insn("cmpl", new_val((int)cw[w]), REG_EAX, NULL);
+					insn("jne", label, NULL, NULL);
+				}
+				labelsym = new_labelsym(sym);
+				insn("jmp", labelsym, NULL, NULL);
+				emit_label(next_test, NULL);
+				clear_reg_cache(REG_EAX->reg);
+			} else {
+				unsigned int tw[4];
+				bool is_unsigned = !is_signed_type(sw_type);
+				int lo_ok = new_label();
+				int match_lbl = new_label();
+				struct storage *lbl_lo_ok = new_storage(STOR_LABEL);
+				struct storage *lbl_match = new_storage(STOR_LABEL);
+				int w;
+
+				switch_case_words128(to, sw_type, tw);
+				lbl_lo_ok->label = lo_ok;
+				lbl_match->label = match_lbl;
+				for (w = 3; w >= 0; w--) {
+					const char *jlt = (w == 3 && !is_unsigned) ? "jl" : "jb";
+					const char *jgt = (w == 3 && !is_unsigned) ? "jg" : "ja";
+
+					clear_reg_cache(REG_EAX->reg);
+					emit_move(switch_word128(val, sw_w, w),
+						  REG_EAX, &int_ctype, NULL);
+					insn("cmpl", new_val((int)cw[w]), REG_EAX, NULL);
+					insn(jlt, label, NULL, NULL);
+					if (w > 0)
+						insn(jgt, lbl_lo_ok, NULL, NULL);
+				}
+				emit_label(lo_ok, NULL);
+				for (w = 3; w >= 0; w--) {
+					const char *jlt = (w == 3 && !is_unsigned) ? "jl" : "jb";
+					const char *jgt = (w == 3 && !is_unsigned) ? "jg" : "ja";
+
+					clear_reg_cache(REG_EAX->reg);
+					emit_move(switch_word128(val, sw_w, w),
+						  REG_EAX, &int_ctype, NULL);
+					insn("cmpl", new_val((int)tw[w]), REG_EAX, NULL);
+					insn(jgt, label, NULL, NULL);
+					if (w > 0)
+						insn(jlt, lbl_match, NULL, NULL);
+				}
+				emit_label(match_lbl, NULL);
+				clear_reg_cache(REG_EAX->reg);
+				labelsym = new_labelsym(sym);
+				insn("jmp", labelsym, NULL, NULL);
+				emit_label(next_test, NULL);
+				clear_reg_cache(REG_EAX->reg);
+			}
+		} else if (is64) {
+			unsigned long long lo_v = switch_case_value(expr, sw_type);
+			unsigned int v_lo = (unsigned int)lo_v;
+			unsigned int v_hi = (unsigned int)(lo_v >> 32);
+
+			if (!to) {
+				int next_test = new_label();
+
+				label = new_storage(STOR_LABEL);
+				label->label = next_test;
+				insn("cmpl", new_val(v_lo), REG_EAX, NULL);
+				insn("jne", label, NULL, NULL);
+				insn("cmpl", new_val(v_hi), REG_EDX, NULL);
+				labelsym = new_labelsym(sym);
+				insn("je", labelsym, NULL, NULL);
+				emit_label(next_test, NULL);
+			} else {
+				unsigned long long hi_v = switch_case_value(to, sw_type);
+				unsigned int t_lo = (unsigned int)hi_v;
+				unsigned int t_hi = (unsigned int)(hi_v >> 32);
+				bool is_unsigned = !is_signed_type(sw_type);
+				const char *jlt = is_unsigned ? "jb" : "jl";
+				const char *jgt = is_unsigned ? "ja" : "jg";
+				int next_test = new_label();
+				int lo_ok = new_label();
+				int match_lbl = new_label();
+				struct storage *lbl_lo_ok = new_storage(STOR_LABEL);
+				struct storage *lbl_match = new_storage(STOR_LABEL);
+
+				label = new_storage(STOR_LABEL);
+				label->label = next_test;
+				lbl_lo_ok->label = lo_ok;
+				lbl_match->label = match_lbl;
+
+				insn("cmpl", new_val(v_hi), REG_EDX, NULL);
+				insn(jlt, label, NULL, NULL);
+				insn(jgt, lbl_lo_ok, NULL, NULL);
+				insn("cmpl", new_val(v_lo), REG_EAX, NULL);
+				insn("jb", label, NULL, NULL);
+				emit_label(lo_ok, NULL);
+
+				insn("cmpl", new_val(t_hi), REG_EDX, NULL);
+				insn(jgt, label, NULL, NULL);
+				insn(jlt, lbl_match, NULL, NULL);
+				insn("cmpl", new_val(t_lo), REG_EAX, NULL);
+				insn("ja", label, NULL, NULL);
+				emit_label(match_lbl, NULL);
+
+				labelsym = new_labelsym(sym);
+				insn("jmp", labelsym, NULL, NULL);
+				emit_label(next_test, NULL);
+			}
+		} else {
+			long long lo_v = (long long)switch_case_value(expr, case_type);
+			struct storage *case_val = new_val((int)lo_v);
 
 			insn("cmpl", case_val, REG_EAX, NULL);
 
@@ -3569,19 +3787,21 @@ static void emit_switch_statement(struct statement *stmt)
 				labelsym = new_labelsym(sym);
 				insn("je", labelsym, NULL, NULL);
 			} else {
+				bool is_unsigned = case_type && !is_signed_type(case_type);
+				const char *jlt = is_unsigned ? "jb" : "jl";
+				const char *jgt = is_unsigned ? "ja" : "jg";
+				long long hi_v = (long long)switch_case_value(to, case_type);
 				int next_test;
 
 				label = new_storage(STOR_LABEL);
 				label->label = next_test = new_label();
 
-				/* FIXME: signed/unsigned */
-				insn("jl", label, NULL, NULL);
+				insn(jlt, label, NULL, NULL);
 
-				case_val = new_val(to->value);
+				case_val = new_val((int)hi_v);
 				insn("cmpl", case_val, REG_EAX, NULL);
 
-				/* FIXME: signed/unsigned */
-				insn("jg", label, NULL, NULL);
+				insn(jgt, label, NULL, NULL);
 
 				labelsym = new_labelsym(sym);
 				insn("jmp", labelsym, NULL, NULL);
