@@ -2562,7 +2562,6 @@ static struct storage *emit_compare(struct expression *expr)
 	struct storage *reg1, *reg2;
 	struct storage *new, *val;
 	const char *opname = NULL;
-
 	unsigned int right_bits = expr->right->ctype ? expr->right->ctype->bit_size : 32;
 
 	if (!left || !right)
@@ -2597,10 +2596,35 @@ static struct storage *emit_compare(struct expression *expr)
 	emit_move(val, reg1, NULL, NULL);
 
 	/* move op1 into EAX */
-	reg2 = get_reg_value(left, get_regclass(expr->left));
+	reg2 = get_reg_value_typed(left, get_regclass(expr->left),
+				   expr->left ? expr->left->ctype : NULL);
 
 	/* perform comparison, RHS (op1, right) and LHS (op2, EAX) */
-	insn(opbits("cmp", right_bits), right, reg2, NULL);
+	if (right->type == STOR_VALUE) {
+		if (expr->right && expr->right->ctype) {
+			int width = effective_int_width(expr->right->ctype);
+			if (width > 0 && width <= 32) {
+				long long v = bits_extend(right->value, width,
+							  is_signed_type(expr->right->ctype));
+				if (v != right->value)
+					right = new_val(v);
+			} else if (right->value < -2147483648LL ||
+				   right->value > 4294967295LL) {
+				right = new_val((int)(unsigned int)right->value);
+			}
+		} else if (right->value < -2147483648LL ||
+			   right->value > 4294967295LL) {
+			right = new_val((int)(unsigned int)right->value);
+		}
+	}
+	if (right_bits > 0 && right_bits <= 16 && right->type == STOR_LABEL) {
+		struct storage *rreg = get_reg(get_regclass_bits(right_bits));
+		emit_move(right, rreg, expr->right ? expr->right->ctype : NULL, NULL);
+		insn(opbits("cmp", right_bits), rreg, reg2, NULL);
+		put_reg(rreg);
+	} else {
+		insn(opbits("cmp", right_bits), right, reg2, NULL);
+	}
 	put_reg(reg2);
 
 	/* store result of operation, 0 or 1, in DL using SETcc */
@@ -2645,9 +2669,10 @@ static struct storage *emit_divide(struct expression *expr, struct storage *left
 	}
 
 	/* EAX is dividend */
-	emit_move(left, REG_EAX, NULL, NULL);
+	emit_move(left, REG_EAX, expr->left ? expr->left->ctype : NULL, NULL);
 
-	reg = get_reg_value(right, &regclass_32);
+	reg = get_reg_value_typed(right, &regclass_32,
+				  expr->right ? expr->right->ctype : NULL);
 
 	/* perform binop */
 	insn("div", reg, REG_EAX, NULL);
@@ -2838,6 +2863,7 @@ static struct storage *emit_inc_dec(struct expression *expr, int postop)
 	if (postop) {
 		struct storage *new = stack_alloc(store_alloc_bytes(expr->ctype->bit_size));
 
+		new->ctype = expr->ctype;
 		emit_copy(new, addr, expr->unop->ctype);
 
 		retval = new;
@@ -2879,6 +2905,8 @@ static struct storage *emit_conditional_expr(struct expression *expr)
 	struct storage *new = stack_alloc(expr->ctype ?
 					  store_alloc_bytes(expr->ctype->bit_size) : 0);
 	int target_false, cond_end;
+
+	new->ctype = expr->ctype;
 
 	/* evaluate conditional */
 	cond = x86_expression(expr->conditional);
@@ -3091,6 +3119,7 @@ static struct storage *emit_regular_preop(struct expression *expr)
 	if (!target)
 		return NULL;
 	new = stack_alloc(4);
+	new->ctype = expr->ctype;
 
 	switch (expr->op) {
 	case '!':
@@ -3099,7 +3128,7 @@ static struct storage *emit_regular_preop(struct expression *expr)
 		emit_move(target, REG_EAX, expr->unop->ctype, NULL);
 		insn("test", REG_EAX, REG_EAX, NULL);
 		insn("setz", REG_DL, NULL, NULL);
-		emit_move(REG_EDX, new, expr->unop->ctype, NULL);
+		emit_move(REG_EDX, new, expr->ctype, NULL);
 
 		break;
 	case '~':
@@ -3109,7 +3138,7 @@ static struct storage *emit_regular_preop(struct expression *expr)
 			opname = "neg";
 		emit_move(target, REG_EAX, expr->unop->ctype, NULL);
 		insn(opname, REG_EAX, NULL, NULL);
-		emit_move(REG_EAX, new, expr->unop->ctype, NULL);
+		emit_move(REG_EAX, new, expr->ctype, NULL);
 		break;
 	case '&':
 		return NULL;
@@ -3403,7 +3432,17 @@ static void emit_loop(struct statement *stmt)
 
 			val = x86_expression(pre_condition);
 
-			emit_move(val, REG_EAX, NULL, "loop pre condition");
+			struct symbol *cond_ctype =
+				(pre_condition->ctype &&
+				 pre_condition->ctype->bit_size > 0 &&
+				 pre_condition->ctype->bit_size <= 32) ?
+				pre_condition->ctype :
+				(val && val->ctype &&
+				 val->ctype->bit_size > 0 &&
+				 val->ctype->bit_size <= 32 ?
+				 val->ctype : NULL);
+
+			emit_move(val, REG_EAX, cond_ctype, "loop pre condition");
 			insn("test", REG_EAX, REG_EAX, NULL);
 			insn("jz", lbv, NULL, NULL);
 		}
@@ -3428,7 +3467,17 @@ static void emit_loop(struct statement *stmt)
 
 		val = x86_expression(post_condition);
 
-		emit_move(val, REG_EAX, NULL, "loop post condition");
+			struct symbol *cond_ctype =
+				(post_condition->ctype &&
+				 post_condition->ctype->bit_size > 0 &&
+				 post_condition->ctype->bit_size <= 32) ?
+				post_condition->ctype :
+				(val && val->ctype &&
+				 val->ctype->bit_size > 0 &&
+				 val->ctype->bit_size <= 32 ?
+				 val->ctype : NULL);
+
+			emit_move(val, REG_EAX, cond_ctype, "loop post condition");
 		insn("test", REG_EAX, REG_EAX, NULL);
 		insn("jnz", lbv, NULL, NULL);
 	}
