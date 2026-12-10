@@ -2557,7 +2557,7 @@ static struct symbol *evaluate_member_dereference(struct expression *expr)
 		return NULL;
 	}
 	offset = 0;
-	member = find_identifier(ident, ctype->symbol_list, &offset);
+	member = ctype->defined ? find_identifier(ident, ctype->symbol_list, &offset) : NULL;
 	if (!member) {
 		const char *type = ctype->type == SYM_STRUCT ? "struct" : "union";
 		const char *name = "<unnamed>";
@@ -2566,7 +2566,7 @@ static struct symbol *evaluate_member_dereference(struct expression *expr)
 			name = ctype->ident->name;
 			namelen = ctype->ident->len;
 		}
-		if (ctype->symbol_list)
+		if (ctype->defined && ctype->symbol_list)
 			expression_error(expr, "no member '%s' in %s %.*s",
 				show_ident(ident), type, namelen, name);
 		else
@@ -4061,6 +4061,11 @@ static struct symbol *evaluate_offsetof(struct expression *expr)
 			expression_error(expr, "expected structure or union");
 			return NULL;
 		}
+		if (!ctype->defined) {
+			expression_error(expr, "offsetof of incomplete type '%s'",
+					 show_typename(ctype));
+			return NULL;
+		}
 
 		field = find_identifier(expr->ident, ctype->symbol_list, &offset);
 		if (!field) {
@@ -4099,6 +4104,11 @@ static struct symbol *evaluate_offsetof(struct expression *expr)
 
 			if (!i_type)
 				return NULL;
+			if (ctype->bit_size < 0) {
+				expression_error(expr, "offsetof of incomplete type '%s'",
+						 show_typename(ctype));
+				return NULL;
+			}
 			i_class = classify_type(i_type, &i_type);
 
 			if (!is_int(i_class)) {

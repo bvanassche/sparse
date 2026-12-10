@@ -773,6 +773,11 @@ static struct symbol *examine_enum_type(struct symbol *sym)
 	struct symbol *base_type;
 	unsigned long alignment;
 
+	if (!sym->defined && !sym->fixed_type) {
+		sym->bit_size = -1;
+		return sym;
+	}
+
 	if (sym->packed && !sym->fixed_type && !sym->has_mode &&
 	    sym->ctype.base_type && is_int_type(sym->ctype.base_type) &&
 	    sym->ctype.base_type != &incomplete_ctype) {
