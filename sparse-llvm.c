@@ -208,9 +208,27 @@ static LLVMTypeRef symbol_type(struct symbol *sym)
 {
 	LLVMTypeRef ret = NULL;
 
+	if (sym->type != SYM_NODE && sym->aux)
+		return sym->aux;
+	if (!sym->examined)
+		examine_symbol_type(sym);
+
 	/* don't cache the result for SYM_NODE */
-	if (sym->type == SYM_NODE)
-		sym = sym->ctype.base_type;
+	{
+		int depth = 0;
+
+		while (sym->type == SYM_NODE && depth++ < 64) {
+			sym = sym->ctype.base_type;
+			if (!sym)
+				return NULL;
+			if (sym->type != SYM_NODE && sym->aux)
+				return sym->aux;
+			if (!sym->examined)
+				examine_symbol_type(sym);
+		}
+		if (sym->type == SYM_NODE)
+			return NULL;
+	}
 
 	if (sym->aux)
 		return sym->aux;

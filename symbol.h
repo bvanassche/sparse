@@ -117,6 +117,7 @@ struct decl_state {
 	struct symbol *typeof_target;		// object named by typeof(typeof(x))
 	struct symbol *typeof_base;		// base type set by that typeof()
 	struct expression *cleanup;
+	struct symbol_list *type_accessed_syms;
 	unsigned long f_modifiers;		// function attributes
 	unsigned long inner_f_modifiers;	// parenthesized inner function attributes
 	unsigned long ident_modifiers;		// declarator-id C23 attributes
@@ -257,6 +258,8 @@ struct symbol {
 			unsigned int has_aligned : 1;
 			unsigned int explicit_extern : 1;
 			unsigned int extern_def : 1;
+			unsigned int typeof_resolved : 1;
+			unsigned int typeof_resolving : 1;
 			int		rank:3;	// arithmetic's rank
 			struct expression *array_size;
 			struct symbol_list *vla_freezes;
@@ -275,6 +278,8 @@ struct symbol {
 			unsigned int probe_init_gen;
 			struct expression *probe_initializer;
 			struct symbol *typeof_target;
+			struct symbol_op *typeof_mode;
+			unsigned long deferred_f_modifiers;
 			struct expression *cleanup;
 			struct range range;
 			struct entrypoint *ep;
@@ -513,6 +518,7 @@ extern void bind_symbol_with_scope(struct symbol *, struct ident *, enum namespa
 extern struct symbol *strip_array_qualifiers(struct symbol *);
 extern struct symbol *examine_symbol_type(struct symbol *);
 extern struct symbol *typeof_unwrap_target(struct symbol *type);
+extern bool typeof_reaches_resolving(struct symbol *sym, int depth);
 extern unsigned int tag_def_gen;
 extern void bump_tag_def_gen(void);
 extern void unfreeze_tu_layouts(void);
@@ -568,6 +574,19 @@ static inline struct symbol *get_base_type(const struct symbol *sym)
 //
 // @return: ``1`` for plain integer type, enums & bitfields
 //	but ``0`` for bitwise types!
+static inline bool is_deferred_typeof(const struct symbol *s)
+{
+	while (s) {
+		if (s->type == SYM_TYPEOF || s->type == SYM_TYPEOF_UNQUAL ||
+		    s->typeof_resolved)
+			return true;
+		if (s->type != SYM_NODE)
+			return false;
+		s = s->ctype.base_type;
+	}
+	return false;
+}
+
 static inline int is_int_type(const struct symbol *type)
 {
 	if (type->type == SYM_NODE)

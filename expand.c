@@ -2932,9 +2932,25 @@ static int expand_has_attribute(struct expression *expr)
 			else if (base->type != SYM_PTR)
 				has_attr = check_symbol_has_attr(base, attr_name, false);
 			else if (base->ctype.base_type &&
-				 base->ctype.base_type->type == SYM_FN &&
-				 is_fun_attr_name(attr_name))
-				has_attr = check_symbol_has_attr(base, attr_name, false);
+				 is_fun_attr_name(attr_name)) {
+				struct symbol *target = base->ctype.base_type;
+				int depth = 0;
+
+				while (target &&
+				       (target->type == SYM_NODE ||
+					target->type == SYM_TYPEOF ||
+					target->type == SYM_TYPEOF_UNQUAL) &&
+				       depth++ < 64) {
+					if (!target->examined)
+						examine_symbol_type(target);
+					if (target->type == SYM_NODE)
+						target = target->ctype.base_type;
+					else
+						break;
+				}
+				if (target && target->type == SYM_FN)
+					has_attr = check_symbol_has_attr(base, attr_name, false);
+			}
 		} else {
 			has_attr = check_symbol_has_attr(sym, attr_name, is_decl);
 		}

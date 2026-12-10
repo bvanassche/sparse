@@ -3396,6 +3396,10 @@ static struct symbol *evaluate_type_information(struct expression *expr)
 	unevaluated_expr_depth++;
 	examine_symbol_type(sym);
 	unevaluated_expr_depth--;
+	if (typeof_reaches_resolving(sym, 0)) {
+		sparse_error(expr->pos, "recursive typeof");
+		return NULL;
+	}
 	if (is_bitfield_type(sym)) {
 		expression_error(expr, "trying to examine bitfield type");
 		return NULL;
@@ -4785,7 +4789,9 @@ static bool type_needs_probe_clone_rec(struct symbol *sym,
 						  vis, depth + 1, false);
 	case SYM_TYPEOF:
 	case SYM_TYPEOF_UNQUAL:
-		return sym->initializer != NULL;
+		return sym->initializer != NULL ||
+		       type_needs_probe_clone_rec(sym->ctype.base_type,
+						  vis, depth + 1, in_record);
 	case SYM_RESTRICT:
 	case SYM_FOULED:
 		if (sym->ident)
@@ -6099,12 +6105,29 @@ static struct symbol *evaluate_call(struct expression *expr)
 	if (!evaluate_expression(fn))
 		return NULL;
 	sym = ctype = fn->ctype;
-	if (ctype->type == SYM_NODE)
-		ctype = ctype->ctype.base_type;
-	if (ctype->type == SYM_PTR)
-		ctype = get_base_type(ctype);
+	{
+		int depth = 0;
 
-	if (ctype->type != SYM_FN) {
+		while (ctype && ctype->type == SYM_NODE && depth++ < 64)
+			ctype = ctype->ctype.base_type;
+		if (ctype && ctype->type == SYM_PTR) {
+			ctype = get_base_type(ctype);
+			depth = 0;
+			while (ctype && (ctype->type == SYM_NODE ||
+					 ctype->type == SYM_TYPEOF ||
+					 ctype->type == SYM_TYPEOF_UNQUAL) &&
+			       depth++ < 64) {
+				if (!ctype->examined)
+					examine_symbol_type(ctype);
+				if (ctype->type == SYM_NODE)
+					ctype = ctype->ctype.base_type;
+				else
+					break;
+			}
+		}
+	}
+
+	if (!ctype || ctype->type != SYM_FN) {
 		struct expression *arg;
 
 		if (fn->ctype == &bad_ctype)
@@ -7305,7 +7328,17 @@ static struct symbol *evaluate_return_expression(struct statement *stmt)
 	evaluate_expression(expr);
 	if (current_fn) {
 		fntype = current_fn->ctype.base_type;
-		rettype = fntype->ctype.base_type;
+		if (fntype && !fntype->examined)
+			examine_symbol_type(current_fn);
+		fntype = current_fn->ctype.base_type;
+		rettype = fntype ? fntype->ctype.base_type : NULL;
+		if (rettype &&
+		    (rettype->type == SYM_TYPEOF ||
+		     rettype->type == SYM_TYPEOF_UNQUAL) &&
+		    !rettype->typeof_resolving)
+			rettype = examine_symbol_type(rettype);
+		if (rettype && rettype->type == SYM_NODE)
+			rettype = rettype->ctype.base_type;
 	} else if (stmt->ret_target) {
 		examine_symbol_type(stmt->ret_target);
 		rettype = stmt->ret_target->ctype.base_type;

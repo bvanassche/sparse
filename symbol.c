@@ -555,7 +555,9 @@ static bool sym_needs_reexam_rec(struct symbol *sym,
 	}
 	case SYM_TYPEOF:
 	case SYM_TYPEOF_UNQUAL:
-		return expr_has_reexam_type_rec(sym->initializer, visited, depth + 1);
+		return sym->initializer ?
+			expr_has_reexam_type_rec(sym->initializer, visited, depth + 1) :
+			sym_needs_reexam_rec(sym->ctype.base_type, visited, depth + 1);
 	default:
 		return false;
 	}
@@ -850,6 +852,14 @@ static struct symbol *unnull_type(struct symbol *type)
 	return type == &null_ctype ? &ptr_ctype : type;
 }
 
+static unsigned int node_typedef_alignment(const struct symbol *sym)
+{
+	if (sym->packed)
+		return sym->explicit_alignment;
+	return sym->explicit_alignment > sym->typedef_alignment ?
+	       sym->explicit_alignment : sym->typedef_alignment;
+}
+
 static struct symbol *examine_base_type(struct symbol *sym)
 {
 	struct symbol *base_type;
@@ -943,9 +953,21 @@ static struct symbol *examine_base_type(struct symbol *sym)
 		sym->examined_once = 1;
 	}
 	if (base_type->type == SYM_NODE) {
+		if (sym->type != SYM_PTR && sym->type != SYM_FN) {
+			unsigned int node_align =
+				node_typedef_alignment(base_type);
+			sym->ctype.modifiers |=
+				base_type->ctype.modifiers &
+				~(MOD_STORAGE | MOD_ACCESS | MOD_USERTYPE);
+			if (node_align && !sym->packed &&
+			    node_align > sym->ctype.alignment)
+				sym->ctype.alignment = node_align;
+			if (node_align > sym->typedef_alignment)
+				sym->typedef_alignment = node_align;
+			sym->rank = base_type->ctype.base_type->rank;
+		}
 		base_type = base_type->ctype.base_type;
 		sym->ctype.base_type = base_type;
-		sym->rank = base_type->rank;
 	}
 	return base_type;
 }
@@ -1154,17 +1176,45 @@ done_size:
 
 static struct symbol *examine_bitfield_type(struct symbol *sym)
 {
+	bool was_typeof = is_deferred_typeof(sym->ctype.base_type);
 	struct symbol *base_type = examine_base_type(sym);
 	unsigned long alignment, modifiers;
 	bool valid = true;
 
 	if (!base_type)
 		return sym;
+	if (base_type == &bad_ctype ||
+	    (base_type->type == SYM_RESTRICT &&
+	     base_type->ctype.base_type == &bad_ctype)) {
+		sym->bit_size = -1;
+		return sym;
+	}
+	if (base_type != &int_type && !is_int_type(base_type)) {
+		sparse_error(sym->pos, "invalid bitfield specifier for type %s.",
+			     show_typename(base_type));
+		sym->bit_size = -1;
+		return sym;
+	}
 	if (sym->bit_size > effective_int_width(base_type)) {
 		sparse_error(sym->pos, "bitfield '%s' is wider (%d) than its type (%s)",
 			show_ident(sym->ident), sym->bit_size, show_typename(base_type));
 		sym->bit_size = -1;
 		valid = false;
+	}
+	if (was_typeof && sym->ident && sym->bit_size > 0 && valid &&
+	    base_type != &bad_ctype) {
+		struct symbol *bitfield_type = base_type == &int_type ? sym : base_type;
+		int is_signed = !(bitfield_type->ctype.modifiers & MOD_UNSIGNED);
+		struct position wpos = sym->endpos.line ? sym->endpos : sym->pos;
+
+		if (Wone_bit_signed_bitfield && sym->bit_size == 1 && is_signed)
+			sparse_error(wpos, "dubious one-bit signed bitfield");
+		if (Wdefault_bitfield_sign &&
+		    bitfield_type->type != SYM_ENUM &&
+		    !is_bitint_type(bitfield_type) &&
+		    !(bitfield_type->ctype.modifiers & MOD_EXPLICITLY_SIGNED) &&
+		    is_signed)
+			warning(wpos, "dubious bitfield without explicit `signed' or `unsigned'");
 	}
 
 	alignment = base_type->ctype.alignment;
@@ -1335,6 +1385,8 @@ struct symbol *typeof_unwrap_target(struct symbol *type)
 		if (type->has_mode)
 			return NULL;
 		if (type->type == SYM_TYPEOF) {
+			if (type->typeof_mode)
+				return NULL;
 			if (type->initializer)
 				return typeof_expr_symbol(type->initializer);
 			type = type->ctype.base_type;
@@ -1402,10 +1454,135 @@ bool should_bind_in_file_scope(struct symbol *decl)
 	       !in_earlier_translation_unit(decl->definition);
 }
 
+static void add_block_extern(struct symbol *sym);
+static void set_visible_same(struct symbol *sym);
+static void inherit_declaration(struct symbol *sym, struct symbol *prev);
+static bool in_same_symbol_chain(struct symbol *head, struct symbol *target);
+static bool is_external_toplevel(const struct symbol *sym);
+static struct symbol *find_block_extern(struct symbol *sym, struct symbol *next);
+
+/*
+ * Link a block-scope function declaration whose type was deferred via
+ * typeof() to its visible prior declaration (or block-extern chain) and
+ * back-link later translation-unit declarations when @sym is in the
+ * -include preamble.
+ */
+static void link_deferred_block_fn(struct symbol *sym)
+{
+	bool preamble_sym = in_preamble(sym);
+	struct symbol *s;
+
+	sym->ctype.modifiers |= MOD_EXTERN;
+	if (!sym->same_symbol) {
+		struct symbol *prev = NULL, *ext;
+		bool shadowed = false;
+
+		for (s = sym->next_id; s; s = s->next_id) {
+			if (s->namespace != NS_SYMBOL) {
+				if (s->namespace == NS_TYPEDEF &&
+				    !in_earlier_translation_unit(s))
+					shadowed = true;
+				continue;
+			}
+			if (s->builtin || in_earlier_translation_unit(s))
+				continue;
+			if (preamble_sym && !in_preamble(s))
+				continue;
+			if (s->enum_member) {
+				shadowed = true;
+				continue;
+			}
+			if (s->scope == sym->scope) {
+				if (s->ctype.modifiers & MOD_EXTERN) {
+					if (s->ctype.modifiers & MOD_STATIC)
+						sym->ctype.modifiers |= MOD_STATIC;
+					prev = s;
+					break;
+				}
+				shadowed = true;
+				continue;
+			}
+			if (is_external_toplevel(s)) {
+				prev = s;
+				break;
+			}
+			if (!shadowed &&
+			    (s->ctype.modifiers & (MOD_TOPLEVEL | MOD_STATIC)) ==
+			    (MOD_TOPLEVEL | MOD_STATIC)) {
+				sym->ctype.modifiers |= MOD_STATIC;
+				prev = s;
+				break;
+			}
+			if (!(s->ctype.modifiers & (MOD_TOPLEVEL | MOD_EXTERN)))
+				shadowed = true;
+		}
+		ext = find_block_extern(sym, prev);
+		if (ext && (!preamble_sym || in_preamble(ext)))
+			prev = ext;
+		if (!prev && !preamble_sym) {
+			for (s = sym->ident->symbols; s && s != sym;
+			     s = s->next_id) {
+				if (s->namespace != NS_SYMBOL ||
+				    s->builtin || s->enum_member ||
+				    in_earlier_translation_unit(s))
+					continue;
+				if (in_same_symbol_chain(s, sym))
+					continue;
+				if (is_external_toplevel(s)) {
+					prev = s;
+					break;
+				}
+			}
+		}
+		if (prev) {
+			struct symbol *def = current_tu_definition(prev);
+
+			sym->same_symbol = prev;
+			set_visible_same(sym);
+			inherit_declaration(sym, prev);
+			sym->definition = def;
+			sym->op = prev->op;
+			if (sym->accessed && def && def != sym &&
+			    !in_earlier_translation_unit(def))
+				access_symbol(def);
+		}
+	}
+	add_block_extern(sym);
+	if (!preamble_sym || (sym->ctype.modifiers & MOD_STATIC))
+		return;
+
+	for (s = sym->ident->symbols; s && s != sym; s = s->next_id) {
+		struct symbol *last;
+
+		if (s->namespace != NS_SYMBOL || s->builtin || s->enum_member ||
+		    in_preamble(s) || in_earlier_translation_unit(s) ||
+		    !is_external_toplevel(s))
+			continue;
+		if (in_decl_chain(s, sym))
+			continue;
+		for (last = s;
+		     last->same_symbol && !in_preamble(last->same_symbol);
+		     last = last->same_symbol)
+			;
+		if (last->same_symbol &&
+		    last->same_symbol->pos.stream == sym->pos.stream &&
+		    last->same_symbol->pos.line == sym->pos.line &&
+		    last->same_symbol->pos.pos == sym->pos.pos)
+			continue;
+		if (!last->same_symbol ||
+		    in_decl_chain(sym, last->same_symbol)) {
+			last->same_symbol = sym;
+			defer_check_duplicates(s);
+		}
+	}
+}
+
 static struct symbol * examine_node_type(struct symbol *sym)
 {
 	struct symbol *typeof_prev =
 		sym->type == SYM_NODE ? typeof_self_redecl_prev(sym) : NULL;
+	bool was_typeof = sym->type == SYM_NODE &&
+		is_deferred_typeof(sym->ctype.base_type);
 	bool explicit_as_mod = sym->ctype.as ||
 		(sym->ctype.modifiers & (MOD_NODEREF | MOD_SAFE));
 	struct symbol *base_type;
@@ -1422,6 +1599,88 @@ static struct symbol * examine_node_type(struct symbol *sym)
 	alignment = 0;
 	if (!base_type)
 		return sym;
+
+	if (was_typeof && sym->namespace == NS_TYPEDEF)
+		sym->typeof_resolved = 1;
+
+	if (was_typeof && sym->deferred_f_modifiers) {
+		if (base_type->type == SYM_FN) {
+			sym->ctype.modifiers |= sym->deferred_f_modifiers;
+		} else if (base_type->type == SYM_PTR &&
+			   base_type->ctype.base_type) {
+			struct symbol *target = base_type->ctype.base_type;
+			int depth = 0;
+
+			while (target &&
+			       (target->type == SYM_NODE ||
+				target->type == SYM_TYPEOF ||
+				target->type == SYM_TYPEOF_UNQUAL) &&
+			       depth++ < 64) {
+				if (!target->examined)
+					examine_symbol_type(target);
+				if (target->type == SYM_NODE)
+					target = target->ctype.base_type;
+				else
+					break;
+			}
+			if (target && target->type == SYM_FN) {
+				struct symbol *ptr = alloc_symbol(sym->pos, SYM_PTR);
+				*ptr = *base_type;
+				ptr->ctype.modifiers |= sym->deferred_f_modifiers;
+				sym->ctype.base_type = base_type = ptr;
+			}
+		}
+		sym->deferred_f_modifiers = 0;
+	}
+
+	if (was_typeof && base_type == &void_ctype && sym->ident &&
+	    !sym->is_param && sym->namespace == NS_SYMBOL &&
+	    !(sym->ctype.modifiers & MOD_EXTERN))
+		sparse_error(sym->pos, "void declaration");
+
+	if (was_typeof && base_type->type == SYM_FN && sym->ident &&
+	    !sym->is_param && sym->namespace == NS_SYMBOL) {
+		if (sym->ctype.modifiers & MOD_CONSTEXPR)
+			sparse_error(sym->pos,
+				     "function '%s' cannot be declared constexpr",
+				     show_ident(sym->ident));
+		if (sym->has_alignas)
+			sparse_error(sym->pos,
+				     "alignment specified for function '%s'",
+				     show_ident(sym->ident));
+		if (sym->ctype.modifiers & MOD_TLS)
+			sparse_error(sym->pos,
+				     "function '%s' cannot be thread-local",
+				     show_ident(sym->ident));
+		if (sym->initializer && !sym->explicit_extern &&
+		    !(sym->ctype.modifiers & (MOD_STATIC | MOD_AUTO | MOD_EXTERN)))
+			warning(sym->pos, "symbol with external linkage has initializer");
+	} else if (was_typeof && base_type->type != SYM_FN && sym->ident &&
+		   !sym->is_param && sym->namespace == NS_SYMBOL) {
+		if ((sym->ctype.modifiers & MOD_CONSTEXPR) && !sym->initializer &&
+		    !(sym->ctype.modifiers & (MOD_EXTERN | MOD_TLS)))
+			sparse_error(sym->pos,
+				     "constexpr variable '%s' without initializer",
+				     show_ident(sym->ident));
+		if ((sym->ctype.modifiers & MOD_TLS) &&
+		    !(sym->ctype.modifiers & (MOD_TOPLEVEL | MOD_STATIC | MOD_EXTERN)))
+			sparse_error(sym->pos,
+				     "thread-local variable '%s' at block scope must be 'static' or 'extern'",
+				     show_ident(sym->ident));
+	}
+
+	if (was_typeof && base_type->type == SYM_FN && sym->ident &&
+	    !sym->is_param && !base_type->stmt && !base_type->inline_stmt &&
+	    sym->namespace == NS_SYMBOL && sym->scope &&
+	    !(sym->ctype.modifiers & (MOD_STATIC | MOD_AUTO))) {
+		if (!toplevel(sym->scope)) {
+			link_deferred_block_fn(sym);
+		} else if (!sym->initializer) {
+			sym->ctype.modifiers |= MOD_EXTERN;
+			if (should_bind_in_file_scope(sym))
+				rebind_scope(sym, file_scope);
+		}
+	}
 
 	if (sym->is_param &&
 	    (base_type->type == SYM_ARRAY || base_type->type == SYM_FN)) {
@@ -1613,6 +1872,15 @@ static struct symbol *examine_pointer_type(struct symbol *sym)
 		sym->bit_size = bits_in_pointer;
 	if (!sym->ctype.alignment)
 		sym->ctype.alignment = pointer_alignment;
+	if (sym->deferred_f_modifiers && sym->ctype.base_type) {
+		struct symbol *target = examine_symbol_type(sym->ctype.base_type);
+
+		while (target && target->type == SYM_NODE)
+			target = target->ctype.base_type;
+		if (target && target->type == SYM_FN)
+			sym->ctype.modifiers |= sym->deferred_f_modifiers;
+		sym->deferred_f_modifiers = 0;
+	}
 	return sym;
 }
 
@@ -1697,21 +1965,83 @@ static struct symbol *strip_kr_fn_type(struct symbol *sym, int depth)
 	}
 }
 
+bool typeof_reaches_resolving(struct symbol *sym, int depth)
+{
+	struct symbol *arg;
+
+	while (sym) {
+		if (sym->typeof_resolving)
+			return true;
+		if (depth++ > 256)
+			return false;
+		switch (sym->type) {
+		case SYM_NODE:
+		case SYM_PTR:
+		case SYM_ARRAY:
+		case SYM_RESTRICT:
+		case SYM_FOULED:
+		case SYM_BITFIELD:
+		case SYM_TYPEOF:
+		case SYM_TYPEOF_UNQUAL:
+			sym = sym->ctype.base_type;
+			continue;
+		case SYM_FN:
+			FOR_EACH_PTR(sym->arguments, arg) {
+				if (typeof_reaches_resolving(arg, depth + 1))
+					return true;
+			} END_FOR_EACH_PTR(arg);
+			sym = sym->ctype.base_type;
+			continue;
+		default:
+			return false;
+		}
+	}
+	return false;
+}
+
 static struct symbol *examine_typeof_helper(struct symbol *sym, bool qual)
 {
+	bool is_typename = !sym->initializer;
 	struct symbol *typeof_target =
-		qual ? typeof_expr_symbol(sym->initializer) : NULL;
+		qual ? typeof_unwrap_target(sym) : NULL;
+	unsigned int saved_resolving = sym->typeof_resolving;
 	struct symbol *base;
 	unsigned long mod = 0;
 
+	sym->typeof_resolving = 1;
 	unevaluated_expr_depth++;
-	base = evaluate_expression(sym->initializer);
+	if (!is_typename)
+		base = evaluate_expression(sym->initializer);
+	else
+		base = examine_symbol_type(sym->ctype.base_type);
 	unevaluated_expr_depth--;
 
 	if (!base)
 		base = &bad_ctype;
+	if (typeof_reaches_resolving(base, 0)) {
+		sparse_error(sym->pos, "recursive typeof");
+		base = &bad_ctype;
+	}
+	sym->typeof_resolving = saved_resolving;
 	while (base->type == SYM_NODE) {
-		mod |= base->ctype.modifiers & MOD_TYPEOF;
+		if (is_typename) {
+			unsigned int node_align = node_typedef_alignment(base);
+
+			mod |= base->ctype.modifiers &
+			       ~(MOD_STORAGE | MOD_ACCESS | MOD_USERTYPE);
+			if (qual && !sym->ctype.as && base->ctype.as)
+				sym->ctype.as = base->ctype.as;
+			if (base->ctype.contexts)
+				concat_ptr_list((struct ptr_list *)base->ctype.contexts,
+						(struct ptr_list **)&sym->ctype.contexts);
+			if (node_align && !sym->packed &&
+			    node_align > sym->ctype.alignment)
+				sym->ctype.alignment = node_align;
+			if (node_align > sym->typedef_alignment)
+				sym->typedef_alignment = node_align;
+		} else {
+			mod |= base->ctype.modifiers & MOD_TYPEOF;
+		}
 		base = base->ctype.base_type;
 	}
 	if (!qual) {
@@ -1722,10 +2052,40 @@ static struct symbol *examine_typeof_helper(struct symbol *sym, bool qual)
 		base = strip_array_qualifiers(base);
 	}
 	base = unnull_type(base);
+	if (sym->typeof_mode) {
+		if (base == &bad_ctype ||
+		    (base->type == SYM_RESTRICT &&
+		     base->ctype.base_type == &bad_ctype)) {
+			base = &bad_ctype;
+		} else {
+			struct symbol *mtype = sym->typeof_mode->to_mode(base);
+			if (!mtype) {
+				sparse_error(sym->pos,
+					     "don't know how to apply mode to %s",
+					     show_typename(base));
+			} else {
+				base = mtype;
+				/*
+				 * Replacing base with a mode type discards
+				 * prior _BitInt and signedness specifiers.
+				 */
+				mod = (mod & ~MOD_SPECIFIER) |
+				      (mtype->ctype.modifiers & MOD_BITINT);
+			}
+		}
+	}
 	base = strip_kr_fn_type(base, 0);
+	if (base->type == SYM_FN && (base->stmt || base->inline_stmt)) {
+		struct symbol *fn = alloc_symbol(base->pos, SYM_FN);
+		*fn = *base;
+		fn->stmt = NULL;
+		fn->inline_stmt = NULL;
+		base = fn;
+	}
 	if (base->type == SYM_BITFIELD)
 		warning(base->pos, "typeof applied to bitfield type");
 	sym->type = SYM_NODE;
+	sym->typeof_resolved = 1;
 	sym->typeof_target = typeof_target;
 	sym->ctype.modifiers = mod;
 	sym->ctype.base_type = base;
@@ -1755,6 +2115,49 @@ static struct symbol *__examine_symbol_type(struct symbol *sym)
 
 		sym->expanding = 1;
 		res = examine_node_type(sym);
+		if (sym->arguments) {
+			struct symbol *arg;
+			int n = 0;
+			bool has_typeof_arg = false;
+
+			FOR_EACH_PTR(sym->arguments, arg) {
+				n++;
+				if (is_deferred_typeof(arg->ctype.base_type))
+					has_typeof_arg = true;
+			} END_FOR_EACH_PTR(arg);
+			if (has_typeof_arg) {
+				bool drop_void_arg = false;
+
+				FOR_EACH_PTR(sym->arguments, arg) {
+					bool was_unqual;
+
+					if (!is_deferred_typeof(arg->ctype.base_type))
+						continue;
+					was_unqual = !(arg->ctype.modifiers &
+						       (MOD_QUALIFIER | MOD_STORAGE | MOD_ATOMIC));
+					examine_symbol_type(arg);
+					if (arg->ctype.base_type == &void_ctype) {
+						if (n == 1 && !sym->variadic && !arg->ident &&
+						    !(arg->ctype.modifiers &
+						      (MOD_QUALIFIER | MOD_STORAGE | MOD_ATOMIC))) {
+							drop_void_arg = true;
+							continue;
+						}
+						sparse_error(arg->pos, "'void' must be the only parameter");
+						arg->ctype.base_type = &bad_ctype;
+					} else if (standard < STANDARD_C23 && !arg->ident &&
+						   n == 1 && !sym->variadic &&
+						   (sym->stmt || sym->inline_stmt) &&
+						   was_unqual &&
+						   arg->ctype.base_type != &bad_ctype) {
+						sparse_error(arg->pos,
+							     "omitting parameter name in function definition is a C23 feature");
+					}
+				} END_FOR_EACH_PTR(arg);
+				if (drop_void_arg)
+					free_ptr_list(&sym->arguments);
+			}
+		}
 		sym->expanding = saved_expanding;
 		return res;
 	}
@@ -1790,11 +2193,18 @@ static struct symbol *__examine_symbol_type(struct symbol *sym)
 		struct symbol *base = examine_base_type(sym);
 		if (base) {
 			struct symbol *ubase = base;
+			int udepth = 0;
+			if (sym->type == SYM_RESTRICT &&
+			    base != &bad_ctype && !is_int_type(base)) {
+				sparse_error(sym->pos, "invalid modifier");
+				sym->ctype.base_type = &bad_ctype;
+				return sym;
+			}
 			if (sym->bit_size <= 0)
 				sym->bit_size = base->bit_size;
 			while ((ubase->type == SYM_NODE ||
 				ubase->type == SYM_RESTRICT) &&
-			       ubase->ctype.base_type)
+			       ubase->ctype.base_type && udepth++ < 64)
 				ubase = ubase->ctype.base_type;
 			if (sym->type == SYM_RESTRICT) {
 				if (!sym->ctype.alignment ||
@@ -1806,6 +2216,9 @@ static struct symbol *__examine_symbol_type(struct symbol *sym)
 				}
 				sym->ctype.modifiers |= base->ctype.modifiers & MOD_SIGNEDNESS;
 				sym->rank = base->rank;
+				if (sym->bit_size > 0 && sym->bit_size < bits_in_int &&
+				    !is_bitint_type(sym) && !befoul(sym))
+					create_fouled(sym);
 			} else {
 				sym->ctype.alignment = int_ctype.ctype.alignment;
 				sym->ctype.modifiers &= ~MOD_SIGNEDNESS;
@@ -1954,11 +2367,23 @@ static void inherit_declaration(struct symbol *sym, struct symbol *prev)
  */
 static void add_block_extern(struct symbol *sym)
 {
-	struct symbol *ext = alloc_symbol(sym->pos, SYM_NODE);
+	struct symbol *ext;
+	struct scope *scope = in_preamble(sym) ? global_scope : file_scope;
 
+	for (ext = sym->ident->symbols; ext; ext = ext->next_id) {
+		if (ext->namespace == NS_BLOCK_EXTERN && ext->scope == scope &&
+		    (ext->block_extern == sym ||
+		     (scope == global_scope &&
+		      ext->block_extern->pos.stream == sym->pos.stream &&
+		      ext->block_extern->pos.line == sym->pos.line &&
+		      ext->block_extern->pos.pos == sym->pos.pos)))
+			return;
+	}
+	ext = alloc_symbol(sym->pos, SYM_NODE);
 	ext->block_extern = sym;
-	bind_symbol_with_scope(ext, sym->ident, NS_BLOCK_EXTERN, file_scope);
+	bind_symbol_with_scope(ext, sym->ident, NS_BLOCK_EXTERN, scope);
 }
+
 
 static bool in_same_symbol_chain(struct symbol *head, struct symbol *target)
 {
@@ -1986,6 +2411,8 @@ static struct symbol *find_block_extern(struct symbol *sym, struct symbol *next)
 
 	for (ext = sym->ident->symbols; ext; ext = ext->next_id) {
 		if (ext->namespace != NS_BLOCK_EXTERN)
+			continue;
+		if (!(ext->block_extern->ctype.modifiers & MOD_EXTERN))
 			continue;
 		if (in_same_symbol_chain(ext->block_extern, sym))
 			continue;
@@ -2299,6 +2726,8 @@ void set_block_extern_definition(struct symbol *decl)
 		return;
 	for (ext = decl->ident->symbols; ext; ext = ext->next_id) {
 		if (ext->namespace != NS_BLOCK_EXTERN)
+			continue;
+		if (!(ext->block_extern->ctype.modifiers & MOD_EXTERN))
 			continue;
 		if (!in_same_symbol_chain(ext->block_extern, decl))
 			continue;

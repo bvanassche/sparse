@@ -156,28 +156,28 @@ kr-typeof-proto.c:111:9: warning: non-ANSI definition of function 'kr_comp_body'
 kr-typeof-proto.c:77:5: error: symbol 'g_proto_bad' redeclared with different type (incompatible argument 1 (different base types)):
 kr-typeof-proto.c:77:5:    int extern [addressable] [signed] [toplevel] g_proto_bad( ... )
 kr-typeof-proto.c:76:22: note: previously declared as:
-kr-typeof-proto.c:76:22:    int [addressable] [signed] [toplevel] g_proto_bad( ... )
+kr-typeof-proto.c:76:22:    int extern [addressable] [signed] [toplevel] g_proto_bad( ... )
 kr-typeof-proto.c:79:38: warning: incorrect type in initializer (incompatible argument 1 (different base types))
 kr-typeof-proto.c:79:38:    expected int ( *[addressable] [toplevel] fp_proto_bad )( ... )
 kr-typeof-proto.c:79:38:    got int ( * )( ... )
 kr-typeof-proto.c:91:5: error: symbol 'g_emp_proto_bad' redeclared with different type (different argument counts):
 kr-typeof-proto.c:91:5:    int extern [addressable] [signed] [toplevel] g_emp_proto_bad( ... )
 kr-typeof-proto.c:90:26: note: previously declared as:
-kr-typeof-proto.c:90:26:    int [addressable] [signed] [toplevel] g_emp_proto_bad( ... )
+kr-typeof-proto.c:90:26:    int extern [addressable] [signed] [toplevel] g_emp_proto_bad( ... )
 kr-typeof-proto.c:106:5: error: symbol 'g_comp_ret_bad' redeclared with different type (different argument counts):
 kr-typeof-proto.c:106:5:    int ( *extern [addressable] [toplevel] g_comp_ret_bad( ... ) )( ... )
 kr-typeof-proto.c:105:25: note: previously declared as:
-kr-typeof-proto.c:105:25:    int ( *[addressable] [toplevel] g_comp_ret_bad( ... ) )( ... )
+kr-typeof-proto.c:105:25:    int ( *extern [addressable] [toplevel] g_comp_ret_bad( ... ) )( ... )
 kr-typeof-proto.c:114:47: warning: incorrect type in initializer (different argument counts)
 kr-typeof-proto.c:114:47:    expected int ( *( *bad_ret )( ... ) )( ... )
 kr-typeof-proto.c:114:47:    got int ( *( *p )( ... ) )( ... )
 kr-typeof-proto.c:136:5: error: symbol 'h_proto_bad' redeclared with different type (incompatible argument 1 (different base types)):
 kr-typeof-proto.c:136:5:    int extern [addressable] [signed] [toplevel] h_proto_bad( ... )
 kr-typeof-proto.c:135:22: note: previously declared as:
-kr-typeof-proto.c:135:22:    int [addressable] [signed] [toplevel] h_proto_bad( ... )
+kr-typeof-proto.c:135:22:    int extern [addressable] [signed] [toplevel] h_proto_bad( ... )
 kr-typeof-proto.c:139:5: error: symbol 'h_emp_proto_bad' redeclared with different type (different argument counts):
 kr-typeof-proto.c:139:5:    int extern [addressable] [signed] [toplevel] h_emp_proto_bad( ... )
 kr-typeof-proto.c:138:26: note: previously declared as:
-kr-typeof-proto.c:138:26:    int [addressable] [signed] [toplevel] h_emp_proto_bad( ... )
+kr-typeof-proto.c:138:26:    int extern [addressable] [signed] [toplevel] h_emp_proto_bad( ... )
  * check-error-end
  */
