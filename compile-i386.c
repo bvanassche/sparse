@@ -1201,10 +1201,13 @@ static const char *stor_op_name(struct storage *s)
 			sname = show_ident(s->sym->ident);
 		}
 		if (s->byte_offset)
-			snprintf(name, sizeof(name), "%s+%d",
+			snprintf(name, sizeof(name), "%s%s+%d",
+				 s->flags & STOR_LABEL_VAL ? "$" : "",
 				 sname, s->byte_offset);
 		else
-			snprintf(name, sizeof(name), "%s", sname);
+			snprintf(name, sizeof(name), "%s%s",
+				 s->flags & STOR_LABEL_VAL ? "$" : "",
+				 sname);
 		break;
 	}
 	case STOR_REG:
@@ -2201,7 +2204,7 @@ void emit_one_symbol(struct symbol *sym)
 static bool is_mem_storage(const struct storage *s)
 {
 	return s && (s->type == STOR_PSEUDO || s->type == STOR_ARG ||
-		     s->type == STOR_SYM);
+		     (s->type == STOR_SYM && !(s->flags & STOR_LABEL_VAL)));
 }
 
 static unsigned int clamp_copy_bytes(unsigned int bytes,
@@ -2546,7 +2549,9 @@ reg_reg_move:
 		dest->reg = NULL;
 	}
 
-	if (bits > 0 && bits <= 16 && src->type == STOR_LABEL) {
+	if (bits > 0 && bits <= 16 &&
+	    (src->type == STOR_LABEL ||
+	     (src->type == STOR_SYM && (src->flags & STOR_LABEL_VAL)))) {
 		if (dest->type == STOR_REG && dest->reg->name[1] == 'e') {
 			insn("movl", src, dest, comment);
 			if (is_signed) {
@@ -2585,7 +2590,8 @@ reg_reg_move:
 
 	if (bits > 0 && bits <= 16 && dest->type == STOR_REG &&
 	    dest->reg->name[1] == 'e' &&
-	    src->type != STOR_VALUE && src->type != STOR_LABEL) {
+	    src->type != STOR_VALUE && src->type != STOR_LABEL &&
+	    !(src->type == STOR_SYM && (src->flags & STOR_LABEL_VAL))) {
 		opname = is_signed ? "movsx" : "movzx";
 	} else {
 		opname = "mov";
@@ -2720,7 +2726,9 @@ static struct storage *emit_compare(struct expression *expr)
 			right = new_val((int)(unsigned int)right->value);
 		}
 	}
-	if (right_bits > 0 && right_bits <= 16 && right->type == STOR_LABEL) {
+	if (right_bits > 0 && right_bits <= 16 &&
+	    (right->type == STOR_LABEL ||
+	     (right->type == STOR_SYM && (right->flags & STOR_LABEL_VAL)))) {
 		struct storage *rreg = get_reg(get_regclass_bits(right_bits));
 		emit_move(right, rreg, expr->right ? expr->right->ctype : NULL, NULL);
 		insn(opbits("cmp", right_bits), rreg, reg2, NULL);
@@ -3514,6 +3522,30 @@ static struct storage *emit_symbol_expr_init(struct symbol *sym)
 	}
 
 	return priv->addr;
+}
+
+static struct storage *emit_symbol_address(struct symbol *sym)
+{
+	struct storage *stor = emit_symbol_expr_init(sym);
+
+	if (!stor)
+		return NULL;
+	if (stor->type == STOR_SYM && !(stor->flags & STOR_LABEL_VAL)) {
+		struct storage *addr = new_storage(STOR_SYM);
+		addr->sym = stor->sym;
+		addr->sym_label = stor->sym_label;
+		addr->byte_offset = stor->byte_offset;
+		addr->flags = STOR_LABEL_VAL;
+		return addr;
+	}
+	if (stor->type == STOR_PSEUDO || stor->type == STOR_ARG) {
+		struct storage *slot = stack_alloc(4);
+		clear_reg_cache(REG_EAX->reg);
+		insn("leal", stor, REG_EAX, "address of local");
+		emit_move(REG_EAX, slot, NULL, NULL);
+		return slot;
+	}
+	return stor;
 }
 
 static struct storage *emit_string_expr(struct expression *expr)
@@ -4996,9 +5028,11 @@ static struct storage *x86_address_gen(struct expression *expr)
 	if (!expr || expr->type != EXPR_PREOP || expr->op != '*' || !expr->unop)
 		return NULL;
 
+	if (expr->unop->type == EXPR_SYMBOL)
+		return emit_symbol_expr_init(expr->unop->symbol);
 	addr = x86_expression(expr->unop);
-	if (!addr || expr->unop->type == EXPR_SYMBOL)
-		return addr;
+	if (!addr)
+		return NULL;
 
 	return emit_indir_load(addr, expr->ctype);
 }
@@ -5028,9 +5062,14 @@ static struct storage *x86_assignment(struct expression *expr)
 
 	switch (val->type) {
 	/* copy, where both operands are memory */
+	case STOR_SYM:
+		if (val->flags & STOR_LABEL_VAL) {
+			emit_move(val, addr, expr->left->ctype, NULL);
+			break;
+		}
+		/* fall through */
 	case STOR_PSEUDO:
 	case STOR_ARG:
-	case STOR_SYM:
 		emit_copy(addr, val, expr->ctype);
 		break;
 
@@ -5465,7 +5504,7 @@ static struct storage *x86_expression(struct expression *expr)
 	case EXPR_POSTOP:
 		return emit_postop(expr);
 	case EXPR_SYMBOL:
-		return emit_symbol_expr_init(expr->symbol);
+		return emit_symbol_address(expr->symbol);
 	case EXPR_DEREF:
 	case EXPR_SIZEOF:
 	case EXPR_ALIGNOF:

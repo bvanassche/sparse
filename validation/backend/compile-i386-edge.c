@@ -448,6 +448,15 @@ int div_cast_bi8_right(unsigned _BitInt(8) a, int big)
 }
 
 
+int cmp_str_bi8(unsigned _BitInt(8) a)
+{
+	return a == (unsigned _BitInt(8))(unsigned long)"hi";
+}
+
+int cmp_str_bi8_lhs(unsigned _BitInt(8) a)
+{
+	return (unsigned _BitInt(8))(unsigned long)"hi" == a;
+}
 void store_i128_pos_u64(void)
 {
 	__int128 x = 0xffffffffffffffffULL;
@@ -503,6 +512,11 @@ int cmp_neg_bi(void)
  * check-output-pattern(4): movl[[:space:]]*(%esp), %eax[[:space:]]*# return
  * check-output-contains: ^div_not_ubi8:
  * check-output-contains: ^div_cast_bi8_right:
+ * check-output-contains: ^cmp_str_bi8:
+ * check-output-contains: ^cmp_str_bi8_lhs:
+ * check-output-contains: cmpb[[:space:]]*%cl, %dl
+ * check-output-excludes: cmpb[[:space:]]*\\$\\.L
+ * check-output-excludes: movl[[:space:]]*\\$\\.L[0-9]*, %d[lx]
  * check-output-contains: ^store_i128_pos_u64:
  * check-output-contains: movl[[:space:]]*\\$0, g_i128+8
  * check-output-contains: ^store_neg_bi_mem:
