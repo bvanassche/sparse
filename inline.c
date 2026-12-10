@@ -158,6 +158,19 @@ static bool is_fn_local_tag(struct symbol *type)
 	return false;
 }
 
+static struct symbol *copy_decayed_array_type(struct symbol *old_decayed)
+{
+	struct symbol *new_decayed = copy_type(old_decayed);
+
+	if (new_decayed && new_decayed != old_decayed) {
+		if (old_decayed->vla_warned)
+			new_decayed->vla_warned = 1;
+		if (old_decayed->examined && !sym_needs_reexam(old_decayed))
+			new_decayed->examined = 1;
+	}
+	return new_decayed;
+}
+
 static struct symbol *copy_type(struct symbol *type)
 {
 	if (!type)
@@ -235,9 +248,38 @@ static struct symbol *copy_type(struct symbol *type)
 		bf->call_replayed_gen = 0;
 		bf->ctype.base_type = base;
 		bf->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
-		if (!copy_allow_unreplaced)
+		if (!copy_allow_unreplaced) {
 			bf->examined = 0;
+		}
 		return bf;
+	}
+	case SYM_RESTRICT: {
+		struct symbol *base, *r;
+		if (!is_fn_local_tag(type))
+			return type;
+		if (type->replace)
+			return type->replace;
+		base = copy_type(type->ctype.base_type);
+		if (base == type->ctype.base_type)
+			return type;
+		r = alloc_symbol(type->pos, SYM_RESTRICT);
+		clone_symbol_fields(r, type);
+		r->ctype.base_type = base;
+		r->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
+		if (!copy_allow_unreplaced) {
+			r->bit_size = 0;
+			r->ctype.alignment = r->packed ?
+					     (r->explicit_alignment ? : 1) :
+					     (r->explicit_alignment >
+					      r->typedef_alignment ?
+					      r->explicit_alignment :
+					      r->typedef_alignment);
+			r->examined = 0;
+			r->examined_once = 0;
+			set_replace(type, r);
+			add_symbol(&current_copied_types, type);
+		}
+		return r;
 	}
 	case SYM_STRUCT:
 	case SYM_UNION: {
@@ -304,10 +346,14 @@ static struct symbol *copy_type(struct symbol *type)
 
 		FOR_EACH_PTR(type->arguments, arg) {
 			struct symbol *new_base = copy_type(arg->ctype.base_type);
-			if (new_base != arg->ctype.base_type) {
+			struct symbol *new_decayed =
+				copy_decayed_array_type(arg->decayed_array);
+			if (new_base != arg->ctype.base_type ||
+			    new_decayed != arg->decayed_array) {
 				struct symbol *na = alloc_symbol(arg->pos, arg->type);
 				clone_symbol_fields(na, arg);
 				na->ctype.base_type = new_base;
+				na->decayed_array = new_decayed;
 				na->type_accessed_syms = dup_symbol_list(arg->type_accessed_syms);
 				if (!copy_allow_unreplaced) {
 					na->examined = 0;
@@ -351,8 +397,9 @@ static struct symbol *copy_type(struct symbol *type)
 	case SYM_TYPEOF:
 	case SYM_TYPEOF_UNQUAL: {
 		struct expression *init = copy_expression(type->initializer);
+		struct symbol *base = copy_type(type->ctype.base_type);
 		struct symbol *t;
-		if (init == type->initializer)
+		if (init == type->initializer && base == type->ctype.base_type)
 			return type;
 		t = alloc_symbol(type->pos, type->type);
 		*t = *type;
@@ -360,9 +407,11 @@ static struct symbol *copy_type(struct symbol *type)
 		t->called_syms = NULL;
 		t->call_replayed_gen = 0;
 		t->initializer = init;
+		t->ctype.base_type = base;
 		t->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
-		if (!copy_allow_unreplaced)
+		if (!copy_allow_unreplaced) {
 			t->examined = 0;
+		}
 		return t;
 	}
 	default:
@@ -715,6 +764,27 @@ static void unset_replace_list(struct symbol_list *list)
 	} END_FOR_EACH_PTR(sym);
 }
 
+static struct symbol *copy_local_decl_symbol(struct position pos,
+					     struct symbol *sym)
+{
+	struct symbol *newsym = copy_symbol(pos, sym);
+
+	if (newsym != sym) {
+		struct symbol *old_base = newsym->ctype.base_type;
+		struct symbol *new_base = copy_type(old_base);
+
+		newsym->ctype.base_type = new_base;
+		if (!copy_allow_unreplaced && new_base != old_base &&
+		    new_base &&
+		    (new_base->bit_size < 0 || !new_base->examined))
+			newsym->examined = 0;
+		newsym->initializer = copy_expression(sym->initializer);
+		newsym->cleanup = copy_expression(sym->cleanup);
+		remap_cloned_same_symbol(newsym);
+	}
+	return newsym;
+}
+
 static struct statement *copy_one_statement(struct statement *stmt)
 {
 	if (!stmt)
@@ -727,19 +797,8 @@ static struct statement *copy_one_statement(struct statement *stmt)
 		struct statement *newstmt = dup_statement(stmt);
 		newstmt->declaration = NULL;
 		FOR_EACH_PTR(stmt->declaration, sym) {
-			struct symbol *newsym = copy_symbol(stmt->pos, sym);
-			if (newsym != sym) {
-				struct symbol *old_base = newsym->ctype.base_type;
-				struct symbol *new_base = copy_type(old_base);
-				newsym->ctype.base_type = new_base;
-				if (!copy_allow_unreplaced && new_base != old_base &&
-				    new_base && (new_base->bit_size < 0 || !new_base->examined))
-					newsym->examined = 0;
-				newsym->initializer = copy_expression(sym->initializer);
-				newsym->cleanup = copy_expression(sym->cleanup);
-				remap_cloned_same_symbol(newsym);
-			}
-			add_symbol(&newstmt->declaration, newsym);
+			add_symbol(&newstmt->declaration,
+				   copy_local_decl_symbol(stmt->pos, sym));
 		} END_FOR_EACH_PTR(sym);
 		stmt = newstmt;
 		break;
@@ -819,19 +878,8 @@ static struct statement *copy_one_statement(struct statement *stmt)
 		stmt->iterator_continue = copy_symbol(stmt->pos, stmt->iterator_continue);
 		stmt->iterator_syms = NULL;
 		FOR_EACH_PTR(old_syms, sym) {
-			struct symbol *newsym = copy_symbol(stmt->pos, sym);
-			if (newsym != sym) {
-				struct symbol *old_base = newsym->ctype.base_type;
-				struct symbol *new_base = copy_type(old_base);
-				newsym->ctype.base_type = new_base;
-				if (!copy_allow_unreplaced && new_base != old_base &&
-				    new_base && (new_base->bit_size < 0 || !new_base->examined))
-					newsym->examined = 0;
-				newsym->initializer = copy_expression(sym->initializer);
-				newsym->cleanup = copy_expression(sym->cleanup);
-				remap_cloned_same_symbol(newsym);
-			}
-			add_symbol(&stmt->iterator_syms, newsym);
+			add_symbol(&stmt->iterator_syms,
+				   copy_local_decl_symbol(stmt->pos, sym));
 		} END_FOR_EACH_PTR(sym);
 
 		stmt->iterator_pre_statement = copy_one_statement(stmt->iterator_pre_statement);
@@ -899,10 +947,11 @@ static struct symbol *create_copy_symbol(struct symbol *orig)
 	if (orig) {
 		sym = alloc_symbol(orig->pos, orig->type);
 		clone_local_symbol(sym, orig);
-		if (!copy_allow_unreplaced &&
-		    !(orig->evaluated && orig->initializer &&
-		      orig->initializer->type == EXPR_INITIALIZER))
-			sym->evaluated = 0;
+		if (!copy_allow_unreplaced) {
+			if (!(orig->evaluated && orig->initializer &&
+			      orig->initializer->type == EXPR_INITIALIZER))
+				sym->evaluated = 0;
+		}
 		set_replace(orig, sym);
 		orig = sym;
 	}
@@ -1110,18 +1159,23 @@ static void collect_stmt_local_symbols(struct statement *stmt, struct symbol_lis
 
 struct expression *copy_cleanup_expression(struct expression *expr)
 {
+	struct symbol_list *saved_copied_types = current_copied_types;
 	struct symbol_list *syms = NULL;
 	struct expression *dup;
 
 	if (!expr || expr->type != EXPR_STATEMENT)
 		return expr;
 
+	current_copied_types = NULL;
 	copy_allow_unreplaced = true;
 	collect_expr_local_symbols(expr, &syms);
 	dup = copy_expression(expr);
 	copy_allow_unreplaced = false;
 	unset_replace_list(syms);
 	free_ptr_list(&syms);
+	unset_replace_list(current_copied_types);
+	free_ptr_list(&current_copied_types);
+	current_copied_types = saved_copied_types;
 	return dup;
 }
 
@@ -1281,18 +1335,9 @@ int inline_function(struct expression *expr, struct symbol *sym)
 		FOR_EACH_PTR(arg_decl, name) {
 			struct symbol *old_base = name->ctype.base_type;
 			struct symbol *new_base = copy_type(old_base);
-			struct symbol *old_decayed = name->decayed_array;
 			name->ctype.base_type = new_base;
-			name->decayed_array = copy_type(old_decayed);
-			if (name->decayed_array &&
-			    name->decayed_array != old_decayed &&
-			    old_decayed) {
-				if (old_decayed->vla_warned)
-					name->decayed_array->vla_warned = 1;
-				if (old_decayed->examined &&
-				    !sym_needs_reexam(old_decayed))
-					name->decayed_array->examined = 1;
-			}
+			name->decayed_array =
+				copy_decayed_array_type(name->decayed_array);
 			if (!copy_allow_unreplaced && new_base != old_base &&
 			    new_base && (new_base->bit_size < 0 || !new_base->examined))
 				name->examined = 0;
