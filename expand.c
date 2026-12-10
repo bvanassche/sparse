@@ -2105,11 +2105,35 @@ static int expand_symbol_call(struct expression *expr, int cost)
 		struct symbol *def;
 
 		def = ctype->definition ? ctype->definition : ctype;
-		if (inline_function(expr, def)) {
+		if (!in_preamble(def)) {
+			struct access_frame_state saved;
+			int ok;
+
+			isolate_access_frames(&saved);
+			ok = inline_function(expr, def);
+			if (ok) {
+				struct symbol *fn = def->ctype.base_type;
+				struct symbol *curr = current_fn;
+				unsigned int saved_expanding = fn->expanding;
+
+				fn->expanding = 1;
+				current_fn = def;
+				evaluate_statement(expr->statement);
+				current_fn = curr;
+
+				cost = expand_expression(expr);
+				fn->expanding = saved_expanding;
+			}
+			restore_access_frames(&saved);
+			if (ok)
+				return cost;
+		} else if (inline_function(expr, def)) {
+			struct access_frame eval_frame;
 			struct symbol *fn = def->ctype.base_type;
 			struct symbol *curr = current_fn;
 			unsigned int saved_expanding = fn->expanding;
 
+			push_eval_access_frame(&eval_frame, def);
 			fn->expanding = 1;
 			current_fn = def;
 			evaluate_statement(expr->statement);
@@ -2117,6 +2141,7 @@ static int expand_symbol_call(struct expression *expr, int cost)
 
 			cost = expand_expression(expr);
 			fn->expanding = saved_expanding;
+			pop_eval_access_frame(&eval_frame, def);
 			return cost;
 		}
 	}

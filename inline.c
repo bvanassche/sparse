@@ -81,12 +81,15 @@ static void clone_symbol_fields(struct symbol *dst, const struct symbol *src)
 	dst->expanding = 0;
 	dst->init_cost = 0;
 	dst->vla_freezes = NULL;
+	dst->accessed_syms = NULL;
+	dst->type_accessed_syms = NULL;
 	dst->replace = NULL;
 }
 
 static void clone_local_symbol(struct symbol *dst, const struct symbol *src)
 {
 	clone_symbol_fields(dst, src);
+	dst->type_accessed_syms = dup_symbol_list(src->type_accessed_syms);
 	dst->bb_target = NULL;
 	dst->pseudo = NULL;
 	dst->cleanup_scope = NULL;
@@ -150,7 +153,9 @@ static struct symbol *copy_type(struct symbol *type)
 			return type;
 		n = alloc_symbol(type->pos, SYM_NODE);
 		*n = *type;
+		n->accessed_syms = NULL;
 		n->ctype.base_type = base;
+		n->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
 		if (!copy_allow_unreplaced && base &&
 		    (base->bit_size < 0 || !base->examined))
 			n->examined = 0;
@@ -165,9 +170,11 @@ static struct symbol *copy_type(struct symbol *type)
 			return type;
 		arr = alloc_symbol(type->pos, SYM_ARRAY);
 		*arr = *type;
+		arr->accessed_syms = NULL;
 		arr->ctype.base_type = elem;
 		arr->array_size = size;
 		arr->vla_freezes = copy_vla_freezes(type->vla_freezes);
+		arr->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
 		if (!copy_allow_unreplaced &&
 		    (type->array_size || elem != type->ctype.base_type)) {
 			arr->examined = 0;
@@ -184,7 +191,9 @@ static struct symbol *copy_type(struct symbol *type)
 			return type;
 		ptr = alloc_symbol(type->pos, SYM_PTR);
 		*ptr = *type;
+		ptr->accessed_syms = NULL;
 		ptr->ctype.base_type = base;
+		ptr->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
 		if (!copy_allow_unreplaced && base && !base->examined)
 			ptr->examined = 0;
 		return ptr;
@@ -196,7 +205,9 @@ static struct symbol *copy_type(struct symbol *type)
 			return type;
 		bf = alloc_symbol(type->pos, SYM_BITFIELD);
 		*bf = *type;
+		bf->accessed_syms = NULL;
 		bf->ctype.base_type = base;
+		bf->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
 		if (!copy_allow_unreplaced)
 			bf->examined = 0;
 		return bf;
@@ -212,6 +223,7 @@ static struct symbol *copy_type(struct symbol *type)
 		ns = alloc_symbol(type->pos, type->type);
 		clone_symbol_fields(ns, type);
 		ns->symbol_list = NULL;
+		ns->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
 		ns->bit_size = 0;
 		ns->ctype.alignment = type->packed ?
 				      (type->explicit_alignment ? : 1) :
@@ -227,6 +239,7 @@ static struct symbol *copy_type(struct symbol *type)
 			struct symbol *nm = alloc_symbol(m->pos, m->type);
 			clone_symbol_fields(nm, m);
 			nm->ctype.base_type = copy_type(m->ctype.base_type);
+			nm->type_accessed_syms = dup_symbol_list(m->type_accessed_syms);
 			nm->bit_size = 0;
 			nm->ctype.alignment = m->packed ?
 					      (m->explicit_alignment ? : 1) :
@@ -268,6 +281,7 @@ static struct symbol *copy_type(struct symbol *type)
 				struct symbol *na = alloc_symbol(arg->pos, arg->type);
 				clone_symbol_fields(na, arg);
 				na->ctype.base_type = new_base;
+				na->type_accessed_syms = dup_symbol_list(arg->type_accessed_syms);
 				if (!copy_allow_unreplaced) {
 					na->examined = 0;
 					na->evaluated = 0;
@@ -299,6 +313,7 @@ static struct symbol *copy_type(struct symbol *type)
 			clone_symbol_fields(nfn, type);
 			nfn->ctype.base_type = ret;
 			nfn->arguments = new_args;
+			nfn->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
 			if (!copy_allow_unreplaced) {
 				nfn->examined = 0;
 				nfn->evaluated = 0;
@@ -314,7 +329,9 @@ static struct symbol *copy_type(struct symbol *type)
 			return type;
 		t = alloc_symbol(type->pos, type->type);
 		*t = *type;
+		t->accessed_syms = NULL;
 		t->initializer = init;
+		t->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
 		if (!copy_allow_unreplaced)
 			t->examined = 0;
 		return t;

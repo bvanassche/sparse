@@ -27,6 +27,7 @@ struct symbol *evaluate_statement(struct statement *stmt);
 // evaluate the type of a set of symbols
 // @list: the list of the symbol to be evaluated
 void evaluate_symbol_list(struct symbol_list *list);
+void evaluate_replayed_symbols(void);
 
 extern unsigned int parse_uneval_depth;
 extern unsigned int unevaluated_expr_depth;

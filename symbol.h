@@ -209,6 +209,7 @@ struct symbol {
 			unsigned int typedef_alignment;
 			unsigned int examined_gen;
 			unsigned int frozen_tu_gen;
+			unsigned int replayed_gen;
 			unsigned int bit_offset : 8;
 			unsigned int bogus_linear : 1;
 			unsigned int variadic : 1;
@@ -256,6 +257,8 @@ struct symbol {
 			struct symbol_list *symbol_list;
 			struct statement *inline_stmt;
 			struct symbol_list *inline_symbol_list;
+			struct symbol_list *accessed_syms;
+			struct symbol_list *type_accessed_syms;
 			struct expression *initializer;
 			unsigned int probe_init_gen;
 			struct expression *probe_initializer;
@@ -389,6 +392,28 @@ extern struct symbol	zero_int;
 
 
 extern struct symbol_list *translation_unit_used_list;
+extern struct symbol_list *translation_unit_replayed_list;
+extern bool deferring_duplicate_checks;
+
+struct access_frame {
+	struct symbol_list *saved_syms;
+	unsigned int saved_depth;
+	bool active;
+	bool save_on_sym;
+};
+
+extern void record_access_frames(struct symbol *sym);
+extern void push_eval_access_frame(struct access_frame *frame,
+				   const struct symbol *sym);
+extern void pop_eval_access_frame(struct access_frame *frame,
+				  struct symbol *sym);
+struct access_frame_state {
+	struct access_frame eval;
+	struct access_frame type;
+};
+
+extern void isolate_access_frames(struct access_frame_state *state);
+extern void restore_access_frames(const struct access_frame_state *state);
 
 /*
  * Stream numbers are assigned in increasing order. Hence, a stream number
@@ -398,6 +423,11 @@ extern struct symbol_list *translation_unit_used_list;
  */
 extern int first_file_stream;	/* first stream that follows the preamble */
 extern int tu_first_stream;	/* first stream of the current translation unit */
+
+static inline bool in_preamble(const struct symbol *sym)
+{
+	return sym->pos.stream < first_file_stream;
+}
 
 static inline bool in_earlier_translation_unit(const struct symbol *sym)
 {

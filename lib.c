@@ -25,6 +25,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -408,7 +409,7 @@ static struct symbol_list *sparse_initial(void)
 	return sparse_tokenstream(pre_buffer_begin);
 }
 
-int first_file_stream, tu_first_stream;
+int first_file_stream = INT_MAX, tu_first_stream;
 
 struct symbol_list *sparse_initialize(int argc, char **argv, struct string_list **filelist)
 {
@@ -416,6 +417,8 @@ struct symbol_list *sparse_initialize(int argc, char **argv, struct string_list 
 	struct symbol_list *list;
 
 	base_filename = "command-line";
+	first_file_stream = INT_MAX;
+	tu_first_stream = 0;
 	input_stream_tu_gen = 0;
 
 	// Initialize symbol stream first, so that we can add defines etc
@@ -480,8 +483,8 @@ struct symbol_list *sparse_initialize(int argc, char **argv, struct string_list 
 	 *	 and thus won't be able to be linearized correctly.
 	 *	 Hence the evaluate_symbol_list() here under.
 	 */
-	evaluate_symbol_list(list);
 	first_file_stream = tu_first_stream = input_stream_nr;
+	evaluate_symbol_list(list);
 	return list;
 }
 
@@ -491,6 +494,7 @@ struct symbol_list * sparse_keep_tokens(char *filename)
 
 	/* Clear previous symbol list */
 	translation_unit_used_list = NULL;
+	free_ptr_list(&translation_unit_replayed_list);
 	tu_first_stream = input_stream_nr;
 	if (!++input_stream_tu_gen)
 		input_stream_tu_gen = 1;
@@ -526,6 +530,8 @@ struct symbol_list * sparse(char *filename)
 		has_error = ERROR_PREV_PHASE;
 	/* Evaluate the complete symbol list */
 	evaluate_symbol_list(res);
+	evaluate_replayed_symbols();
+	res = translation_unit_used_list;
 
 	return res;
 }

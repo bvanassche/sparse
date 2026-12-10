@@ -44,6 +44,111 @@
  * was used. 
  */
 struct symbol_list *translation_unit_used_list = NULL;
+struct symbol_list *translation_unit_replayed_list = NULL;
+
+struct access_tracker {
+	struct symbol_list *syms;
+	unsigned int depth;
+};
+
+static struct access_tracker type_access_tracker;
+static struct access_tracker eval_access_tracker;
+
+static void add_unique_symbol(struct symbol_list **list, struct symbol *sym)
+{
+	struct symbol *s;
+
+	FOR_EACH_PTR(*list, s) {
+		if (s == sym)
+			return;
+	} END_FOR_EACH_PTR(s);
+	add_symbol(list, sym);
+}
+
+static void push_access_frame(struct access_tracker *tracker,
+			      struct access_frame *frame,
+			      const struct symbol *sym,
+			      bool save_inline)
+{
+	bool save = deferring_duplicate_checks || in_preamble(sym) ||
+		    (save_inline && (sym->ctype.modifiers & MOD_INLINE));
+
+	frame->active = save || tracker->depth > 0;
+	frame->save_on_sym = save;
+	if (!frame->active)
+		return;
+	frame->saved_syms = tracker->syms;
+	tracker->syms = NULL;
+	tracker->depth++;
+}
+
+static void pop_access_frame(struct access_tracker *tracker,
+			     struct access_frame *frame,
+			     struct symbol_list **sym_list)
+{
+	struct symbol_list *collected;
+	struct symbol *s;
+
+	if (!frame->active)
+		return;
+	collected = tracker->syms;
+	tracker->depth--;
+	tracker->syms = frame->saved_syms;
+	FOR_EACH_PTR(collected, s) {
+		if (frame->save_on_sym)
+			add_unique_symbol(sym_list, s);
+		if (tracker->depth)
+			add_unique_symbol(&tracker->syms, s);
+	} END_FOR_EACH_PTR(s);
+	free_ptr_list(&collected);
+}
+
+void record_access_frames(struct symbol *sym)
+{
+	if (type_access_tracker.depth)
+		add_unique_symbol(&type_access_tracker.syms, sym);
+	if (eval_access_tracker.depth)
+		add_unique_symbol(&eval_access_tracker.syms, sym);
+}
+
+void push_eval_access_frame(struct access_frame *frame,
+			    const struct symbol *sym)
+{
+	push_access_frame(&eval_access_tracker, frame, sym, true);
+}
+
+void pop_eval_access_frame(struct access_frame *frame, struct symbol *sym)
+{
+	pop_access_frame(&eval_access_tracker, frame, &sym->accessed_syms);
+}
+
+static void isolate_tracker(struct access_tracker *tracker,
+			    struct access_frame *frame)
+{
+	frame->saved_syms = tracker->syms;
+	frame->saved_depth = tracker->depth;
+	tracker->syms = NULL;
+	tracker->depth = 0;
+}
+
+static void restore_tracker(struct access_tracker *tracker,
+			    const struct access_frame *frame)
+{
+	tracker->syms = frame->saved_syms;
+	tracker->depth = frame->saved_depth;
+}
+
+void isolate_access_frames(struct access_frame_state *state)
+{
+	isolate_tracker(&eval_access_tracker, &state->eval);
+	isolate_tracker(&type_access_tracker, &state->type);
+}
+
+void restore_access_frames(const struct access_frame_state *state)
+{
+	restore_tracker(&type_access_tracker, &state->type);
+	restore_tracker(&eval_access_tracker, &state->eval);
+}
 
 /*
  * If the symbol is an inline symbol, add it to the list of symbols to parse
@@ -51,9 +156,16 @@ struct symbol_list *translation_unit_used_list = NULL;
 void access_symbol(struct symbol *sym)
 {
 	if (sym->ctype.modifiers & MOD_INLINE) {
+		record_access_frames(sym);
 		if (!sym->accessed) {
 			add_symbol(&translation_unit_used_list, sym);
 			sym->accessed = 1;
+			sym->replayed_gen = input_stream_tu_gen;
+		} else if (!deferring_duplicate_checks &&
+			   sym->replayed_gen != input_stream_tu_gen &&
+			   in_preamble(sym)) {
+			sym->replayed_gen = input_stream_tu_gen;
+			add_symbol(&translation_unit_replayed_list, sym);
 		}
 	}
 }
@@ -1530,21 +1642,8 @@ static struct symbol *examine_typeof_unqual(struct symbol *sym)
  * Fill in type size and alignment information for
  * regular SYM_TYPE things.
  */
-struct symbol *examine_symbol_type(struct symbol * sym)
+static struct symbol *__examine_symbol_type(struct symbol *sym)
 {
-	if (!sym)
-		return sym;
-
-	/* Already done? */
-	if (sym->examined &&
-	    (!sym->needs_reexam || sym->examined_gen == tag_def_gen ||
-	     is_layout_frozen(sym)))
-		return sym;
-	sym->examined = 1;
-	sym->needs_reexam = 0;
-	sym->layout_frozen = 0;
-	sym->examined_gen = tag_def_gen;
-
 	switch (sym->type) {
 	case SYM_FN: {
 		unsigned int saved_expanding = sym->expanding;
@@ -1618,6 +1717,41 @@ struct symbol *examine_symbol_type(struct symbol * sym)
 		break;
 	}
 	return sym;
+}
+
+struct symbol *examine_symbol_type(struct symbol *sym)
+{
+	struct access_frame frame;
+	struct symbol *ret;
+
+	if (!sym)
+		return sym;
+
+	if (sym->type_accessed_syms) {
+		struct symbol *s;
+
+		FOR_EACH_PTR(sym->type_accessed_syms, s) {
+			if (deferring_duplicate_checks)
+				record_access_frames(s);
+			else
+				access_symbol(s);
+		} END_FOR_EACH_PTR(s);
+	}
+
+	/* Already done? */
+	if (sym->examined &&
+	    (!sym->needs_reexam || sym->examined_gen == tag_def_gen ||
+	     is_layout_frozen(sym)))
+		return sym;
+	sym->examined = 1;
+	sym->needs_reexam = 0;
+	sym->layout_frozen = 0;
+	sym->examined_gen = tag_def_gen;
+	push_access_frame(&type_access_tracker, &frame, sym, false);
+	ret = __examine_symbol_type(sym);
+	pop_access_frame(&type_access_tracker, &frame,
+			 &sym->type_accessed_syms);
+	return ret;
 }
 
 const char* get_type_name(enum type type)

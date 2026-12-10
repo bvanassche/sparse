@@ -6175,12 +6175,27 @@ static bool has_invalid_constexpr_qualifiers(struct symbol *type)
 	return false;
 }
 
+bool deferring_duplicate_checks;
 unsigned int unevaluated_expr_depth;
 unsigned int vla_freeze_capture_depth;
 struct symbol_list **vla_freeze_capture_list;
 
+static struct symbol *evaluate_symbol(struct symbol *sym);
+
+static struct symbol *evaluate_symbol_isolated(struct symbol *def)
+{
+	struct access_frame_state saved;
+	struct symbol *ret;
+
+	isolate_access_frames(&saved);
+	ret = evaluate_symbol(def);
+	restore_access_frames(&saved);
+	return ret;
+}
+
 static struct symbol *evaluate_symbol(struct symbol *sym)
 {
+	struct access_frame frame;
 	struct symbol *base_type;
 
 	if (!sym)
@@ -6192,14 +6207,61 @@ static struct symbol *evaluate_symbol(struct symbol *sym)
 			refreeze_uneval_expr(sym->initializer, 0);
 		}
 		examine_symbol_type(sym);
+		if (!deferring_duplicate_checks) {
+			struct symbol *s;
+
+			FOR_EACH_PTR(sym->accessed_syms, s) {
+				access_symbol(s);
+			} END_FOR_EACH_PTR(s);
+			if (sym->definition && sym->definition != sym &&
+			    !in_earlier_translation_unit(sym->definition)) {
+				if (!sym->definition->evaluated) {
+					base_type = get_base_type(sym);
+					if (base_type &&
+					    base_type->type == SYM_FN) {
+						evaluate_symbol_isolated(sym->definition);
+						if (!in_preamble(sym->definition)) {
+							struct access_frame_state saved;
+
+							isolate_access_frames(&saved);
+							expand_symbol(sym->definition);
+							restore_access_frames(&saved);
+						}
+					}
+				}
+				if (!in_preamble(sym->definition)) {
+					struct access_frame_state saved;
+
+					isolate_access_frames(&saved);
+					FOR_EACH_PTR(sym->definition->accessed_syms, s) {
+						access_symbol(s);
+					} END_FOR_EACH_PTR(s);
+					restore_access_frames(&saved);
+				} else {
+					FOR_EACH_PTR(sym->definition->accessed_syms, s) {
+						access_symbol(s);
+					} END_FOR_EACH_PTR(s);
+				}
+			}
+		} else {
+			struct symbol *s;
+
+			FOR_EACH_PTR(sym->accessed_syms, s) {
+				record_access_frames(s);
+			} END_FOR_EACH_PTR(s);
+		}
 		return sym;
 	}
 	sym->evaluated = 1;
 
+	push_eval_access_frame(&frame, sym);
+
 	sym = examine_symbol_type(sym);
 	base_type = get_base_type(sym);
-	if (!base_type)
+	if (!base_type) {
+		pop_eval_access_frame(&frame, sym);
 		return NULL;
+	}
 	base_type = inherit_composite_prototype(sym, base_type);
 
 	if (!unevaluated_expr_depth)
@@ -6244,8 +6306,12 @@ static struct symbol *evaluate_symbol(struct symbol *sym)
 	if (base_type->type == SYM_FN) {
 		struct symbol *curr = current_fn;
 
-		if (sym->definition && sym->definition != sym)
-			return evaluate_symbol(sym->definition);
+		if (sym->definition && sym->definition != sym) {
+			pop_eval_access_frame(&frame, sym);
+			if (in_earlier_translation_unit(sym->definition))
+				return base_type;
+			return evaluate_symbol_isolated(sym->definition);
+		}
 
 		unsigned int saved_expanding = base_type->expanding;
 
@@ -6262,6 +6328,7 @@ static struct symbol *evaluate_symbol(struct symbol *sym)
 		current_fn = curr;
 	}
 
+	pop_eval_access_frame(&frame, sym);
 	return base_type;
 }
 
@@ -6274,6 +6341,48 @@ void evaluate_symbol_list(struct symbol_list *list)
 		evaluate_symbol(sym);
 		check_duplicates(sym);
 	} END_FOR_EACH_PTR(sym);
+}
+
+void evaluate_replayed_symbols(void)
+{
+	struct symbol_list *saved_used;
+	struct symbol_list *pending = NULL;
+
+	if (!translation_unit_replayed_list)
+		return;
+
+	saved_used = translation_unit_used_list;
+	while (translation_unit_replayed_list || pending) {
+		struct symbol_list *replayed = translation_unit_replayed_list;
+		struct symbol_list *cur = pending;
+		struct symbol_list *added;
+		struct symbol *sym;
+
+		translation_unit_replayed_list = NULL;
+		pending = NULL;
+		translation_unit_used_list = NULL;
+
+		FOR_EACH_PTR(replayed, sym) {
+			has_error &= ~ERROR_CURR_PHASE;
+			evaluate_symbol(sym);
+		} END_FOR_EACH_PTR(sym);
+		free_ptr_list(&replayed);
+
+		FOR_EACH_PTR(cur, sym) {
+			has_error &= ~ERROR_CURR_PHASE;
+			evaluate_symbol(sym);
+			check_duplicates(sym);
+		} END_FOR_EACH_PTR(sym);
+		free_ptr_list(&cur);
+
+		added = translation_unit_used_list;
+		FOR_EACH_PTR(added, sym) {
+			add_symbol(&saved_used, sym);
+			add_symbol(&pending, sym);
+		} END_FOR_EACH_PTR(sym);
+		free_ptr_list(&added);
+	}
+	translation_unit_used_list = saved_used;
 }
 
 static struct symbol *evaluate_return_expression(struct statement *stmt)
