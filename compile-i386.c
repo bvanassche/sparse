@@ -6481,7 +6481,7 @@ static struct storage *x86_statement(struct statement *stmt)
 		}
 		break;
 	case STMT_ASM:
-		printf("\tasm( .... )\n");
+		warning(stmt->pos, "inline asm not supported");
 		break;
 	}
 	return NULL;
