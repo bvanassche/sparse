@@ -2255,6 +2255,8 @@ static int expand_call(struct expression *expr)
 	if (sym->type == SYM_NODE)
 		return expand_symbol_call(expr, cost);
 
+	/* e.g. f()(x), s.get()(x) or tbl[i](x) */
+	expand_expression(fn);
 	return SIDE_EFFECTS;
 }
 
