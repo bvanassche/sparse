@@ -1385,27 +1385,95 @@ static int expand_expression_list(struct expression_list *list)
  * We can simplify nested position expressions if
  * this is a simple (single) positional expression.
  */
+static struct init_union_step *clone_union_steps(const struct init_union_step *steps,
+						 unsigned int delta)
+{
+	struct init_union_step *head = NULL, **tail = &head;
+
+	for (; steps; steps = steps->next) {
+		struct init_union_step *copy = __alloc_init_union_step(0);
+
+		copy->offset = steps->offset + delta;
+		copy->union_type = steps->union_type;
+		copy->member = steps->member;
+		copy->next = NULL;
+		*tail = copy;
+		tail = &copy->next;
+	}
+	return head;
+}
+
+static struct init_union_step *concat_union_steps(const struct init_union_step *a,
+						  struct init_union_step *b)
+{
+	struct init_union_step *head, *p;
+
+	if (!a)
+		return b;
+	head = clone_union_steps(a, 0);
+	if (!b)
+		return head;
+	p = head;
+	while (p->next)
+		p = p->next;
+	p->next = b;
+	return head;
+}
+
+static void shift_init_entry_offsets(struct expression *entry, unsigned int delta)
+{
+	if (!entry || !delta)
+		return;
+	if (entry->type == EXPR_POS) {
+		entry->init_offset += delta;
+		if (entry->pos_union_steps)
+			entry->pos_union_steps = clone_union_steps(entry->pos_union_steps, delta);
+	} else if (entry->type == EXPR_INITIALIZER) {
+		struct expression *sub;
+
+		entry->init_base_offset += delta;
+		if (entry->init_union_steps)
+			entry->init_union_steps = clone_union_steps(entry->init_union_steps, delta);
+		FOR_EACH_PTR(entry->expr_list, sub) {
+			shift_init_entry_offsets(sub, delta);
+		} END_FOR_EACH_PTR(sub);
+	}
+}
+
 static int expand_pos_expression(struct expression *expr)
 {
 	struct expression *nested = expr->init_expr;
 	unsigned long offset = expr->init_offset;
+	struct init_union_step *outer_steps = expr->pos_union_steps;
 	int nr = expr->init_nr;
 
 	if (nr == 1) {
 		switch (nested->type) {
-		case EXPR_POS:
+		case EXPR_POS: {
+			struct init_union_step *inner_steps = nested->pos_union_steps;
+
 			offset += nested->init_offset;
 			*expr = *nested;
 			expr->init_offset = offset;
+			expr->pos_union_steps = concat_union_steps(outer_steps,
+						clone_union_steps(inner_steps,
+								  offset - nested->init_offset));
 			nested = expr;
 			break;
+		}
 
 		case EXPR_INITIALIZER: {
+			struct init_union_step *inner_steps = nested->init_union_steps;
 			struct expression *reuse = nested, *entry;
+
 			*expr = *nested;
+			expr->init_base_offset = offset;
+			expr->init_union_steps = concat_union_steps(outer_steps,
+						 clone_union_steps(inner_steps, offset));
 			FOR_EACH_PTR(expr->expr_list, entry) {
-				if (entry->type == EXPR_POS) {
-					entry->init_offset += offset;
+				if (entry->type == EXPR_POS ||
+				    entry->type == EXPR_INITIALIZER) {
+					shift_init_entry_offsets(entry, offset);
 				} else {
 					if (!reuse) {
 						/*
@@ -1420,6 +1488,7 @@ static int expand_pos_expression(struct expression *expr)
 					reuse->init_offset = offset;
 					reuse->init_nr = 1;
 					reuse->init_expr = entry;
+					reuse->pos_union_steps = NULL;
 					REPLACE_CURRENT_PTR(entry, reuse);
 					reuse = NULL;
 				}

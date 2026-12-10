@@ -155,6 +155,13 @@ struct type_expression {
 	struct type_expression *next;
 };
 
+struct init_union_step {
+	struct init_union_step *next;
+	unsigned int offset;
+	struct symbol *union_type;
+	struct symbol *member;
+};
+
 DECLARE_ALLOCATOR(type_expression);
 
 struct expression {
@@ -162,6 +169,7 @@ struct expression {
 	unsigned flags:8;
 	unsigned zero_init:1;
 	unsigned value_neg:1;
+	unsigned init_unsorted:1;
 	int op;
 	struct position pos;
 	struct symbol *ctype;
@@ -233,7 +241,11 @@ struct expression {
 			struct symbol *label_symbol;
 		};
 		// EXPR_INITIALIZER
-		struct expression_list *expr_list;
+		struct {
+			struct expression_list *expr_list;
+			unsigned int init_base_offset;
+			struct init_union_step *init_union_steps;
+		};
 		// EXPR_IDENTIFIER
 		struct /* ident_expr */ {
 			int offset;
@@ -250,6 +262,7 @@ struct expression {
 		struct /* initpos_expr */ {
 			unsigned int init_offset, init_nr;
 			struct expression *init_expr;
+			struct init_union_step *pos_union_steps;
 		};
 		// EXPR_OFFSETOF
 		struct {

@@ -379,6 +379,27 @@ static inline bool in_earlier_translation_unit(const struct symbol *sym)
 	       sym->pos.stream < tu_first_stream;
 }
 
+/*
+ * Stack-allocated chain of the struct or union types that a recursive walker
+ * is currently visiting. Invalid self-containing types (e.g. an anonymous
+ * member of the enclosing struct type) make such walkers recurse forever;
+ * sym_visit_active() lets them detect and break these cycles.
+ */
+struct sym_visit_frame {
+	const struct symbol *sym;
+	const struct sym_visit_frame *prev;
+};
+
+static inline bool sym_visit_active(const struct sym_visit_frame *f,
+				    const struct symbol *sym)
+{
+	for (; f; f = f->prev) {
+		if (f->sym == sym)
+			return true;
+	}
+	return false;
+}
+
 extern void access_symbol(struct symbol *);
 
 extern const char * type_difference(struct ctype *c1, struct ctype *c2,

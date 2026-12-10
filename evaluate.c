@@ -2780,6 +2780,64 @@ int evaluate_arguments(struct symbol_list *argtypes, struct expression_list *hea
 	return 1;
 }
 
+static bool collect_member_union_steps(struct symbol *agg,
+				       struct symbol *target,
+				       unsigned int base_off,
+				       struct init_union_step **out,
+				       const struct sym_visit_frame *active)
+{
+	struct sym_visit_frame frame;
+	struct symbol *m;
+
+	if (!agg || !target)
+		return false;
+	if (agg->type == SYM_NODE)
+		agg = agg->ctype.base_type;
+	if (!agg || (agg->type != SYM_STRUCT && agg->type != SYM_UNION))
+		return false;
+	/* Do not recurse forever into cyclic anonymous members. */
+	if (sym_visit_active(active, agg))
+		return false;
+	frame.sym = agg;
+	frame.prev = active;
+
+	FOR_EACH_PTR(agg->symbol_list, m) {
+		if (m == target) {
+			if (agg->type == SYM_UNION) {
+				struct init_union_step *step = __alloc_init_union_step(0);
+				step->offset = base_off;
+				step->union_type = agg;
+				step->member = m;
+				step->next = NULL;
+				*out = step;
+			} else {
+				*out = NULL;
+			}
+			return true;
+		}
+		if (!m->ident) {
+			struct init_union_step *sub = NULL;
+
+			if (collect_member_union_steps(m->ctype.base_type, target,
+						       base_off + m->offset,
+						       &sub, &frame)) {
+				if (agg->type == SYM_UNION) {
+					struct init_union_step *step = __alloc_init_union_step(0);
+					step->offset = base_off;
+					step->union_type = agg;
+					step->member = m;
+					step->next = sub;
+					*out = step;
+				} else {
+					*out = sub;
+				}
+				return true;
+			}
+		}
+	} END_FOR_EACH_PTR(m);
+	return false;
+}
+
 static void convert_index(struct expression *e)
 {
 	struct expression *child = e->idx_expression;
@@ -2789,28 +2847,36 @@ static void convert_index(struct expression *e)
 	e->init_offset = from * bits_to_bytes(e->ctype->bit_size);
 	e->init_nr = to - from;
 	e->init_expr = child;
+	e->pos_union_steps = NULL;
 }
 
-static void convert_ident(struct expression *e)
+static void convert_ident(struct expression *e, struct symbol *parent_ctype)
 {
 	struct expression *child = e->ident_expression;
+	struct symbol *field = e->field;
+	struct init_union_step *steps = NULL;
 	int offset = e->offset;
 
+	collect_member_union_steps(parent_ctype, field, 0, &steps, NULL);
 	e->type = EXPR_POS;
 	e->init_offset = offset;
 	e->init_nr = 1;
 	e->init_expr = child;
+	e->pos_union_steps = steps;
 }
 
-static void convert_designators(struct expression *e)
+static void convert_designators(struct expression *e, struct symbol *ctype)
 {
 	while (e) {
-		if (e->type == EXPR_INDEX)
+		if (e->type == EXPR_INDEX) {
 			convert_index(e);
-		else if (e->type == EXPR_IDENTIFIER)
-			convert_ident(e);
-		else
+			ctype = e->ctype;
+		} else if (e->type == EXPR_IDENTIFIER) {
+			convert_ident(e, ctype);
+			ctype = e->ctype;
+		} else {
 			break;
+		}
 		e = e->init_expr;
 	}
 }
@@ -2967,7 +3033,7 @@ static struct expression *next_designators(struct expression *old,
 		if (!copy) {
 			field = old->field->next_subobject;
 			if (!field) {
-				convert_ident(old);
+				convert_ident(old, ctype);
 				return NULL;
 			}
 			copy = e;
@@ -2993,7 +3059,7 @@ static struct expression *next_designators(struct expression *old,
 		new->ident_expression = copy;
 		new->ctype = field;
 		new->offset = field->offset + offset;
-		convert_ident(old);
+		convert_ident(old, ctype);
 	}
 	return new;
 }
@@ -3007,6 +3073,7 @@ static int handle_initializer(struct expression **ep, int nested,
 static void handle_list_initializer(struct expression *expr,
 		int class, struct symbol *ctype, unsigned long mods)
 {
+	struct symbol *struct_sym = ctype->type == SYM_NODE ? ctype->ctype.base_type : ctype;
 	struct expression *e, *last = NULL, *top = NULL, *next;
 	int jumped = 0;	// has the last designator multiple levels?
 
@@ -3019,7 +3086,6 @@ static void handle_list_initializer(struct expression *expr,
 		int lclass;
 
 		if (e->type != EXPR_INDEX && e->type != EXPR_IDENTIFIER) {
-			struct symbol *struct_sym;
 			if (!top) {
 				top = e;
 				last = first_subobject(ctype, class, &top);
@@ -3032,7 +3098,6 @@ static void handle_list_initializer(struct expression *expr,
 				DELETE_CURRENT_PTR(e);
 				continue;
 			}
-			struct_sym = ctype->type == SYM_NODE ? ctype->ctype.base_type : ctype;
 			if (Wdesignated_init && struct_sym->designated_init)
 				warning(e->pos, "%s%.*s%spositional init of field in %s %s, declared with attribute designated_init",
 					ctype->ident ? "in initializer for " : "",
@@ -3055,7 +3120,7 @@ static void handle_list_initializer(struct expression *expr,
 			top = next;
 			/* deeper than one designator? */
 			jumped = top != e;
-			convert_designators(last);
+			convert_designators(last, ctype);
 			last = e;
 		}
 
@@ -3088,7 +3153,7 @@ found:
 
 	} END_FOR_EACH_PTR(e);
 
-	convert_designators(last);
+	convert_designators(last, ctype);
 	expr->ctype = ctype;
 }
 

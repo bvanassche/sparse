@@ -154,6 +154,7 @@ ALLOCATOR(context, "contexts");
 ALLOCATOR(symbol, "symbols");
 ALLOCATOR(asm_operand, "asmops");
 ALLOCATOR(expression, "expressions");
+ALLOCATOR(init_union_step, "init_union_steps");
 ALLOCATOR(statement, "statements");
 ALLOCATOR(string, "strings");
 ALLOCATOR(scope, "scopes");
