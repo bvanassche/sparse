@@ -1,7 +1,7 @@
 /*
  * Exercise switch break outside a loop (and inside a loop), register reuse
- * when the same operand appears twice in select/binop, and unsupported float
- * expressions/returns without crashing.
+ * when the same operand appears twice in select/binop, unsupported float
+ * expressions/returns, and nested array initializers without crashing.
  */
 extern void sink(int x);
 
@@ -60,6 +60,8 @@ double ret_float(void)
 	return 1.5;
 }
 
+int nested_arr[2][2] = { [0 ... 1] = { 1, 2 } };
+
 /*
  * check-name: compile-i386-edge
  * check-command: compile -m32 -std=gnu23 -Wno-decl $file
@@ -77,5 +79,6 @@ double ret_float(void)
  * check-error-start
 backend/compile-i386-edge.c:54:27: warning: floating point support is not implemented
 backend/compile-i386-edge.c:60:16: warning: floating point support is not implemented
+backend/compile-i386-edge.c:63:38: warning: nested array initializer not implemented
  * check-error-end
  */

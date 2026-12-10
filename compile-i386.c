@@ -1556,7 +1556,7 @@ static void emit_initializer(struct symbol *sym,
 	if (expr->type != EXPR_INITIALIZER)
 		return;
 
-	assert(0); /* FIXME */
+	warning(expr->pos, "nested array initializer not implemented");
 }
 
 static int sort_array_cmp(const struct expression *a,
