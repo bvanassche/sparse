@@ -2658,6 +2658,9 @@ static struct storage *emit_value(struct expression *expr)
 	return val;
 }
 
+static struct storage *select_half_64(struct storage *s, int hi);
+static void emit_norm_hi32_bitint(struct storage *reg, struct symbol *ctype);
+
 static struct storage *emit_divide(struct expression *expr, struct storage *left, struct storage *right)
 {
 	struct storage *eax_edx;
@@ -2686,11 +2689,15 @@ static struct storage *emit_divide(struct expression *expr, struct storage *left
 	/* perform binop */
 	insn("div", reg, REG_EAX, NULL);
 	put_reg(reg);
+	clear_reg_cache(REG_EAX->reg);
+	clear_reg_cache(REG_EDX->reg);
 
 	reg = REG_EAX;
 	if (expr->op == '%')
 		reg = REG_EDX;
 	emit_move(reg, new, NULL, NULL);
+	if (expr->ctype && expr->ctype->bit_size == 64)
+		emit_move(new_val(0), offset_storage(new, 4), &int_ctype, NULL);
 
 	put_reg(eax_edx);
 	emit_comment("end DIVIDE");
@@ -2714,6 +2721,41 @@ static struct storage *emit_binop(struct expression *expr)
 	/* Divides have special register constraints */
 	if ((expr->op == '/') || (expr->op == '%'))
 		return emit_divide(expr, left, right);
+
+	if (expr->op == '*' && expr->ctype && expr->ctype->bit_size == 64 &&
+	    left->type != STOR_REG && right->type != STOR_REG) {
+		struct storage *eax_edx = get_hardreg(hardreg_storage_table + EAX_EDX, 1);
+		struct storage *ecx = get_hardreg(hardreg_storage_table + ECX, 1);
+		struct storage *a_lo = select_half_64(left, 0);
+		struct storage *a_hi = select_half_64(left, 1);
+		struct storage *b_lo = select_half_64(right, 0);
+		struct storage *b_hi = select_half_64(right, 1);
+
+		new = stack_alloc(8);
+		new->ctype = expr->ctype;
+		emit_move(a_lo, REG_EAX, &int_ctype, "begin 64-bit mul");
+		emit_move(b_lo, REG_ECX, &int_ctype, NULL);
+		insn("mull", REG_ECX, NULL, NULL);
+		clear_reg_cache(REG_EAX->reg);
+		clear_reg_cache(REG_EDX->reg);
+		emit_move(REG_EAX, offset_storage(new, 0), &int_ctype, NULL);
+		emit_move(REG_EDX, REG_ECX, &int_ctype, NULL);
+		clear_reg_cache(REG_ECX->reg);
+		emit_move(a_lo, REG_EAX, &int_ctype, NULL);
+		insn("imull", b_hi, REG_EAX, NULL);
+		clear_reg_cache(REG_EAX->reg);
+		insn("addl", REG_EAX, REG_ECX, NULL);
+		emit_move(a_hi, REG_EAX, &int_ctype, NULL);
+		insn("imull", b_lo, REG_EAX, NULL);
+		clear_reg_cache(REG_EAX->reg);
+		insn("addl", REG_EAX, REG_ECX, NULL);
+		clear_reg_cache(REG_ECX->reg);
+		emit_norm_hi32_bitint(REG_ECX, expr->ctype);
+		emit_move(REG_ECX, offset_storage(new, 4), &int_ctype, "end 64-bit mul");
+		put_reg(ecx);
+		put_reg(eax_edx);
+		return new;
+	}
 
 	is_signed = is_signed_type(expr->ctype);
 
@@ -2925,6 +2967,44 @@ static struct storage *emit_inc_dec(struct expression *expr, int postop)
 	} else
 		retval = addr;
 
+	if (addr->reg && addr->reg->contains == addr)
+		addr->reg->contains = NULL;
+	addr->reg = NULL;
+
+	if (expr->ctype->bit_size >= 64 && is_mem_storage(addr)) {
+		unsigned int words = expr->ctype->bit_size / 32;
+		unsigned int max_words = addr->type == STOR_PSEUDO ?
+					 (unsigned int)addr->size / 4 : words;
+		unsigned int w;
+
+		if (words > max_words)
+			words = max_words;
+		if (words >= 2) {
+			const char *op0 = expr->op == SPECIAL_INCREMENT ? "addl" : "subl";
+			const char *op1 = expr->op == SPECIAL_INCREMENT ? "adcl" : "sbbl";
+
+			insn(op0, new_val(1), offset_storage(addr, 0), NULL);
+			for (w = 1; w < words; w++)
+				insn(op1, new_val(0), offset_storage(addr, w * 4), NULL);
+			if (expr->ctype->bit_size == 64 &&
+			    effective_int_width(expr->ctype) > 32 &&
+			    effective_int_width(expr->ctype) < 64) {
+				struct storage *hi = offset_storage(addr, 4);
+
+				emit_move(hi, REG_EAX, &int_ctype, NULL);
+				emit_norm_hi32_bitint(REG_EAX, expr->ctype);
+				emit_move(REG_EAX, hi, &int_ctype, NULL);
+			} else if (expr->ctype->bit_size == 128 && words == 4 &&
+				   effective_int_width(expr->ctype) > 64 &&
+				   effective_int_width(expr->ctype) < 128) {
+				emit_norm_128_bitint(addr, expr->ctype);
+			}
+			return retval;
+		}
+	}
+
+	if (expr->ctype->bit_size > 32)
+		strcpy(opname, expr->op == SPECIAL_INCREMENT ? "incl" : "decl");
 	insn(opname, addr, NULL, NULL);
 
 	return retval;
