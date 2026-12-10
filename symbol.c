@@ -1859,7 +1859,7 @@ static struct symbol_list *restr, *fouled;
 
 void create_fouled(struct symbol *type)
 {
-	if (type->bit_size < bits_in_int) {
+	if (!is_bitint_type(type) && type->bit_size < bits_in_int) {
 		struct symbol *new = alloc_symbol(type->pos, type->type);
 		*new = *type;
 		new->bit_size = bits_in_int;

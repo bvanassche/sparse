@@ -909,7 +909,7 @@ static int restricted_binop(int op, struct symbol *type, struct expression *left
 static int restricted_unop(int op, struct symbol **type)
 {
 	if (op == '~') {
-		if ((*type)->bit_size < bits_in_int)
+		if (!is_bitint_type(*type) && (*type)->bit_size < bits_in_int)
 			*type = befoul(*type);
 		return 0;
 	} if (op == '+')
@@ -3017,7 +3017,8 @@ static struct symbol *evaluate_type_information(struct expression *expr)
 		 * promoted - check that here
 		 */
 		if (is_restricted_type(sym)) {
-			if (sym->bit_size < bits_in_int && is_promoted(expr->cast_expression))
+			if (!is_bitint_type(sym) && sym->bit_size < bits_in_int &&
+			    is_promoted(expr->cast_expression))
 				sym = &int_ctype;
 		} else if (is_fouled_type(sym)) {
 			sym = &int_ctype;

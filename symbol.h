@@ -588,7 +588,7 @@ static inline int is_signed_type(struct symbol *sym)
 
 static inline int is_bitint_type(const struct symbol *sym)
 {
-	while (sym && sym->type == SYM_NODE)
+	while (sym && (sym->type == SYM_NODE || sym->type == SYM_RESTRICT))
 		sym = sym->ctype.base_type;
 	return sym && (sym->ctype.modifiers & MOD_BITINT);
 }
