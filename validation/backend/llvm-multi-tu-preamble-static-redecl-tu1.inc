@@ -1,4 +1,4 @@
 int f1(void)
 {
-	return s + *p;
+	return b.other->v + a.other->v + s + *p;
 }
