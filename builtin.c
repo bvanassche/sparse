@@ -807,7 +807,7 @@ static void declare_builtin(int stream, const struct builtin_fn *entry)
 	int i;
 
 	sym->ctype.base_type = fun;
-	sym->ctype.modifiers = MOD_TOPLEVEL;
+	sym->ctype.modifiers = MOD_TOPLEVEL | entry->mods;
 	sym->builtin = 1;
 	sym->op = entry->op;
 
@@ -867,7 +867,7 @@ static const struct builtin_fn builtins_common[] = {
 	{ "__builtin_safe_p", NULL, 1, .op = &safe_p_op },
 	{ "__builtin_warning", NULL, 1, .op = &warning_op },
 
-	{ "__builtin_abort", &void_ctype, 0 },
+	{ "__builtin_abort", &void_ctype, 0, .mods = MOD_NORETURN },
 	{ "__builtin_abs", &int_ctype , 0, { &int_ctype }},
 	{ "__builtin_add_overflow", &bool_ctype, 1, .op = &overflow_op },
 	{ "__builtin_add_overflow_p", &bool_ctype, 1, .op = &overflow_p_op },
@@ -891,7 +891,7 @@ static const struct builtin_fn builtins_common[] = {
 	{ "__builtin_ctzl", &int_ctype, 0, { &long_ctype }, .op = &ctz_op },
 	{ "__builtin_ctzll", &int_ctype, 0, { &llong_ctype }, .op = &ctz_op },
 	{ "__builtin_dynamic_object_size", size_t_ctype, 0, { &const_ptr_ctype, &int_ctype }, .op = &object_size_op},
-	{ "__builtin_exit", &void_ctype, 0, { &int_ctype }},
+	{ "__builtin_exit", &void_ctype, 0, { &int_ctype }, .mods = MOD_NORETURN },
 	{ "__builtin_extract_return_addr", &ptr_ctype, 0, { &ptr_ctype }},
 	{ "__builtin_fabs", &double_ctype, 0, { &double_ctype }},
 	{ "__builtin_ffs", &int_ctype, 0, { &int_ctype }, .op = &ffs_op },
@@ -986,14 +986,14 @@ static const struct builtin_fn builtins_common[] = {
 	{ "__builtin_sub_overflow", &bool_ctype, 1, .op = &overflow_op },
 	{ "__builtin_sub_overflow_p", &bool_ctype, 1, .op = &overflow_p_op },
 	{ "__builtin_thread_pointer", &ptr_ctype, 0 },
-	{ "__builtin_trap", &void_ctype, 0 },
+	{ "__builtin_trap", &void_ctype, 0, .mods = MOD_NORETURN },
 	{ "__builtin_uadd_overflow", &bool_ctype, 0, { &uint_ctype, &uint_ctype, &uint_ptr_ctype }},
 	{ "__builtin_uaddl_overflow", &bool_ctype, 0, { &ulong_ctype, &ulong_ctype, &ulong_ptr_ctype }},
 	{ "__builtin_uaddll_overflow", &bool_ctype, 0, { &ullong_ctype, &ullong_ctype, &ullong_ptr_ctype }},
 	{ "__builtin_umul_overflow", &bool_ctype, 0, { &uint_ctype, &uint_ctype, &uint_ptr_ctype }},
 	{ "__builtin_umull_overflow", &bool_ctype, 0, { &ulong_ctype, &ulong_ctype, &ulong_ptr_ctype }},
 	{ "__builtin_umulll_overflow", &bool_ctype, 0, { &ullong_ctype, &ullong_ctype, &ullong_ptr_ctype }},
-	{ "__builtin_unreachable", &void_ctype, 0 },
+	{ "__builtin_unreachable", &void_ctype, 0, .mods = MOD_NORETURN },
 	{ "__builtin_usub_overflow", &bool_ctype, 0, { &uint_ctype, &uint_ctype, &uint_ptr_ctype }},
 	{ "__builtin_usubl_overflow", &bool_ctype, 0, { &ulong_ctype, &ulong_ctype, &ulong_ptr_ctype }},
 	{ "__builtin_usubll_overflow", &bool_ctype, 0, { &ullong_ctype, &ullong_ctype, &ullong_ptr_ctype }},
