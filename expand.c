@@ -56,6 +56,28 @@ static int expand_statement(struct statement *);
 // without creating any side-effects (e.g.: is_zero_constant()).
 static int conservative;
 
+static int expand_symbol_initializer(struct symbol *sym)
+{
+	unsigned int want = conservative ? 1 : 2;
+
+	if (!sym->initializer)
+		return 0;
+	if (sym->expanding)
+		return UNSAFE;
+	if (sym->init_expanded < want) {
+		int cost;
+
+		sym->expanding = 1;
+		cost = expand_expression(sym->initializer);
+		sym->expanding = 0;
+		if (sym->init_expanded < want) {
+			sym->init_expanded = want;
+			sym->init_cost = cost;
+		}
+	}
+	return sym->init_cost;
+}
+
 static int expand_symbol_expression(struct expression *expr)
 {
 	struct symbol *sym = expr->symbol;
@@ -74,7 +96,7 @@ static int expand_symbol_expression(struct expression *expr)
 	//	All compound literals are anonymous but is
 	//	the reverse true?
 	if (sym->initializer && !expr->symbol_name)
-		return expand_expression(sym->initializer);
+		return expand_symbol_initializer(sym);
 
 	/* The cost of a symbol expression is lower for on-stack symbols */
 	return (sym->ctype.modifiers & (MOD_STATIC | MOD_EXTERN)) ? 2 : 1;
@@ -1763,9 +1785,7 @@ static struct expression *constant_symbol_value(struct symbol *sym, int offset,
 	value = sym->initializer;
 	if (!value)
 		return NULL;
-	sym->expanding = 1;
-	expand_expression(value);
-	sym->expanding = 0;
+	expand_symbol_initializer(sym);
 	if (value->type == EXPR_PREOP && value->op == '*' &&
 	    value->unop && value->unop->type == EXPR_SYMBOL &&
 	    (value->unop->symbol->ctype.modifiers & MOD_CONSTEXPR)) {
@@ -2825,7 +2845,10 @@ static int expand_expression(struct expression *expr)
 		return 0;
 
 	case EXPR_INITIALIZER:
-		sort_and_verify_initializer(expr);
+		if (!expr->init_sorted) {
+			sort_and_verify_initializer(expr);
+			expr->init_sorted = 1;
+		}
 		return expand_expression_list(expr->expr_list);
 
 	case EXPR_IDENTIFIER:
@@ -2869,7 +2892,7 @@ static void expand_const_expression(struct expression *expr, const char *where)
 
 int expand_symbol(struct symbol *sym)
 {
-	int retval;
+	int retval = 0;
 	struct symbol *base_type;
 
 	if (!sym)
@@ -2878,7 +2901,8 @@ int expand_symbol(struct symbol *sym)
 	if (!base_type)
 		return 0;
 
-	retval = expand_expression(sym->initializer);
+	if (sym->initializer && !sym->expanding)
+		retval = expand_symbol_initializer(sym);
 	expand_expression(sym->cleanup);
 	/* expand the body of the symbol */
 	if (base_type->type == SYM_FN) {

@@ -169,6 +169,7 @@ struct expression {
 	unsigned flags:8;
 	unsigned zero_init:1;
 	unsigned value_neg:1;
+	unsigned init_sorted:1;
 	unsigned init_unsorted:1;
 	int op;
 	struct position pos;

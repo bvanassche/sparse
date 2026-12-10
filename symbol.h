@@ -203,6 +203,7 @@ struct symbol {
 			unsigned long	offset;
 			int		bit_size;
 			int bitint_width;
+			int init_cost;
 			unsigned int explicit_alignment;
 			unsigned int bit_offset : 8;
 			unsigned int bogus_linear : 1;
@@ -210,6 +211,7 @@ struct symbol {
 			unsigned int initialized : 1;
 			unsigned int examined : 1;
 			unsigned int expanding : 1;
+			unsigned int init_expanded : 2;
 			unsigned int evaluated : 1;
 			unsigned int has_flex_array : 1;
 			unsigned int string : 1;

@@ -54,6 +54,22 @@ static struct statement * dup_statement(struct statement *stmt)
 	return dup;
 }
 
+static void clone_symbol_fields(struct symbol *dst, const struct symbol *src)
+{
+	*dst = *src;
+	dst->init_expanded = 0;
+	dst->expanding = 0;
+	dst->init_cost = 0;
+}
+
+static void clone_local_symbol(struct symbol *dst, const struct symbol *src)
+{
+	clone_symbol_fields(dst, src);
+	dst->bb_target = NULL;
+	dst->pseudo = NULL;
+	dst->cleanup_scope = NULL;
+}
+
 static struct symbol *copy_symbol(struct position pos, struct symbol *sym)
 {
 	if (!sym)
@@ -237,7 +253,7 @@ static struct expression * copy_expression(struct expression *expr)
 			expr = dup_expression(expr);
 			expr->cast_expression = copy_expression(cast);
 			expr->cast_type = alloc_symbol(sym->pos, sym->type);
-			*expr->cast_type = *sym;
+			clone_symbol_fields(expr->cast_type, sym);
 			break;
 		}
 	case EXPR_FORCE_CAST:
@@ -613,10 +629,7 @@ static struct symbol *create_copy_symbol(struct symbol *orig)
 	struct symbol *sym = orig;
 	if (orig) {
 		sym = alloc_symbol(orig->pos, orig->type);
-		*sym = *orig;
-		sym->bb_target = NULL;
-		sym->pseudo = NULL;
-		sym->cleanup_scope = NULL;
+		clone_local_symbol(sym, orig);
 		set_replace(orig, sym);
 		orig = sym;
 	}
@@ -867,16 +880,13 @@ int inline_function(struct expression *expr, struct symbol *sym)
 		struct symbol *a = alloc_symbol(arg->pos, SYM_NODE);
 
 		if (name && name->ident) {
-			*a = *name;
-			a->bb_target = NULL;
-			a->pseudo = NULL;
-			a->cleanup_scope = NULL;
+			clone_local_symbol(a, name);
 			set_replace(name, a);
 			add_symbol(&fn_symbol_list, a);
 			a->initializer = arg;
 			add_symbol(&arg_decl, a);
 		} else if (name) {
-			*a = *name;
+			clone_symbol_fields(a, name);
 			a->initializer = arg;
 			add_symbol(&arg_decl, a);
 		} else {
