@@ -235,6 +235,7 @@ struct symbol {
 			unsigned int reexam_visited : 1;
 			unsigned int expanding : 1;
 			unsigned int init_expanded : 2;
+			unsigned int init_has_wide_cast : 1;
 			unsigned int evaluated : 1;
 			unsigned int has_flex_array : 1;
 			unsigned int string : 1;
@@ -280,6 +281,7 @@ struct symbol {
 			struct expression *initializer;
 			unsigned int probe_init_gen;
 			struct expression *probe_initializer;
+			struct expression *folded_initializer;
 			struct symbol *typeof_target;
 			struct symbol_op *typeof_mode;
 			unsigned long deferred_f_modifiers;

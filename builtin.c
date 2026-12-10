@@ -1014,6 +1014,16 @@ bool is_uneval_builtin_call(struct expression *expr)
 	return sym->op == &object_size_op && expr->bos_uneval;
 }
 
+bool is_constant_p_call(struct expression *expr)
+{
+	struct symbol *sym;
+
+	if (!expr || expr->type != EXPR_CALL || !expr->fn)
+		return false;
+	sym = expr->fn->ctype;
+	return sym && sym->op == &constant_p_op;
+}
+
 void reexamine_uneval_builtin_args(struct expression *expr)
 {
 	struct symbol *sym, *fntype;

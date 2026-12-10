@@ -56,6 +56,8 @@ static int expand_statement(struct statement *);
 // without creating any side-effects (e.g.: is_zero_constant()).
 static int conservative;
 static int silent_override;
+static int fold_wide_neg_cast;
+static int saw_wide_neg_cast;
 
 static int expand_symbol_initializer(struct symbol *sym)
 {
@@ -66,11 +68,19 @@ static int expand_symbol_initializer(struct symbol *sym)
 	if (sym->expanding)
 		return UNSAFE;
 	if (sym->init_expanded < want) {
+		const int saved_fold = fold_wide_neg_cast;
+		const int saved_saw = saw_wide_neg_cast;
 		int cost;
 
+		fold_wide_neg_cast = 0;
+		saw_wide_neg_cast = 0;
 		sym->expanding = 1;
 		cost = expand_expression(sym->initializer);
 		sym->expanding = 0;
+		if (saw_wide_neg_cast)
+			sym->init_has_wide_cast = 1;
+		saw_wide_neg_cast = saved_saw | saw_wide_neg_cast;
+		fold_wide_neg_cast = saved_fold;
 		if (sym->init_expanded < want) {
 			sym->init_expanded = want;
 			sym->init_cost = cost;
@@ -155,9 +165,11 @@ static bool store_int128(struct expression *expr, struct symbol *ctype,
 	}
 	lo = (unsigned long long)uval;
 	hi = (unsigned long long)(uval >> 64);
-	if (!is_bitint_type(ctype) &&
-	    (hi != (neg ? ~0ULL : 0ULL) || (neg && !(lo & (1ULL << 63)))))
+	if (!fold_wide_neg_cast && !is_bitint_type(ctype) &&
+	    (hi != (neg ? ~0ULL : 0ULL) || (neg && !(lo & (1ULL << 63))))) {
+		saw_wide_neg_cast = 1;
 		return false;
+	}
 	expr->value = lo;
 	expr->value_hi = hi;
 	expr->value_neg = neg;
@@ -1825,6 +1837,7 @@ static struct expression *constant_symbol_value(struct symbol *sym, int offset,
 	/* Tag definitions may change the value of cached initializers. */
 	if (sym->probe_init_gen != tag_def_gen) {
 		sym->probe_initializer = NULL;
+		sym->folded_initializer = NULL;
 		sym->probe_init_gen = tag_def_gen;
 	}
 	/*
@@ -1839,7 +1852,10 @@ static struct expression *constant_symbol_value(struct symbol *sym, int offset,
 		return value;
 	}
 	if (conservative && sym->init_expanded < 2) {
-		if (!sym->probe_initializer) {
+		struct expression **cache = fold_wide_neg_cast ?
+			&sym->folded_initializer : &sym->probe_initializer;
+
+		if (!*cache) {
 			const int saved_override = silent_override;
 			struct expression *probe = clone_probe_expr(value);
 
@@ -1852,11 +1868,34 @@ static struct expression *constant_symbol_value(struct symbol *sym, int offset,
 			suppress_warnings--;
 			silent_override = saved_override;
 			sym->expanding = 0;
-			sym->probe_initializer = probe;
+			*cache = probe;
 		}
-		value = sym->probe_initializer;
+		value = *cache;
 	} else {
 		expand_symbol_initializer(sym);
+		if (sym->init_has_wide_cast)
+			saw_wide_neg_cast = 1;
+		if (fold_wide_neg_cast && sym->init_has_wide_cast) {
+			if (!sym->folded_initializer) {
+				const int saved_override = silent_override;
+				const int saved_conservative = conservative;
+				struct expression *folded = clone_probe_expr(value);
+
+				if (!folded)
+					return NULL;
+				sym->expanding = 1;
+				conservative = 1;
+				silent_override = 1;
+				suppress_warnings++;
+				expand_expression(folded);
+				suppress_warnings--;
+				silent_override = saved_override;
+				conservative = saved_conservative;
+				sym->expanding = 0;
+				sym->folded_initializer = folded;
+			}
+			value = sym->folded_initializer;
+		}
 	}
 	if (value->type == EXPR_PREOP && value->op == '*' &&
 	    value->unop && value->unop->type == EXPR_SYMBOL &&
@@ -2118,11 +2157,13 @@ static int expand_cast(struct expression *expr)
 
 	/* Simplify normal integer casts.. */
 	if (target->type == EXPR_VALUE || target->type == EXPR_FVALUE) {
-		if (target->type == EXPR_VALUE &&
+		if (!fold_wide_neg_cast && target->type == EXPR_VALUE &&
 		    effective_int_width(expr->ctype) > 64 &&
 		    (expr->ctype->ctype.modifiers & MOD_UNSIGNED) &&
-		    expr_is_neg_int(target))
+		    expr_is_neg_int(target)) {
+			saw_wide_neg_cast = 1;
 			return cost + 1;
+		}
 		cast_value(expr, expr->ctype, target);
 		if (expr->type == EXPR_VALUE || expr->type == EXPR_FVALUE)
 			return 0;
@@ -2247,7 +2288,15 @@ static int expand_call(struct expression *expr)
 	uneval = is_uneval_builtin_call(expr);
 	if (uneval)
 		unevaluated_expr_depth++;
-	cost = expand_arguments(expr->args);
+	if (is_constant_p_call(expr)) {
+		const int saved_fold = fold_wide_neg_cast;
+
+		fold_wide_neg_cast = 1;
+		cost = expand_arguments(expr->args);
+		fold_wide_neg_cast = saved_fold;
+	} else {
+		cost = expand_arguments(expr->args);
+	}
 	if (uneval)
 		unevaluated_expr_depth--;
 	if (!sym) {
@@ -3335,7 +3384,11 @@ static int expand_expression(struct expression *expr)
 static void expand_const_expression(struct expression *expr, const char *where)
 {
 	if (expr) {
+		const int saved_fold = fold_wide_neg_cast;
+
+		fold_wide_neg_cast = 1;
 		expand_expression(expr);
+		fold_wide_neg_cast = saved_fold;
 		if (expr->type != EXPR_VALUE) {
 			expression_error(expr, "Expected constant expression in %s", where);
 			expr->ctype = &int_ctype;
@@ -3563,7 +3616,13 @@ static long long __get_expression_value(struct expression *expr, int strict)
 		expression_error(expr, "bad constant expression type");
 		return 0;
 	}
-	expand_expression(expr);
+	{
+		const int saved_fold = fold_wide_neg_cast;
+
+		fold_wide_neg_cast = 1;
+		expand_expression(expr);
+		fold_wide_neg_cast = saved_fold;
+	}
 	if (expr->type != EXPR_VALUE) {
 		if (strict != 2)
 			expression_error(expr, "bad constant expression");
@@ -3628,7 +3687,6 @@ long long get_expression_value_conservative(struct expression *expr)
 
 int expr_truth_value(struct expression *expr)
 {
-	const int saved = conservative;
 	struct symbol *ctype;
 
 	if (!expr)
@@ -3638,9 +3696,22 @@ int expr_truth_value(struct expression *expr)
 	if (!ctype)
 		return -1;
 
-	conservative = 1;
-	expand_expression(expr);
-	conservative = saved;
+	if (expr->type != EXPR_VALUE && expr->type != EXPR_FVALUE) {
+		const int saved = conservative;
+		const int saved_override = silent_override;
+		const int saved_fold = fold_wide_neg_cast;
+
+		expr = clone_probe_expr_readonly(expr);
+		if (!expr)
+			return -1;
+		conservative = 1;
+		silent_override = 1;
+		fold_wide_neg_cast = 1;
+		expand_expression(expr);
+		fold_wide_neg_cast = saved_fold;
+		silent_override = saved_override;
+		conservative = saved;
+	}
 
 redo:
 	switch (expr->type) {
@@ -3659,8 +3730,22 @@ redo:
 int is_zero_constant(struct expression *expr)
 {
 	const int saved = conservative;
+	const int saved_override = silent_override;
+	const int saved_fold = fold_wide_neg_cast;
+
+	if (!expr)
+		return 0;
+	if (expr->type == EXPR_VALUE)
+		return !expr->value && !expr->value_hi;
+	expr = clone_probe_expr_readonly(expr);
+	if (!expr)
+		return 0;
 	conservative = 1;
+	silent_override = 1;
+	fold_wide_neg_cast = 1;
 	expand_expression(expr);
+	fold_wide_neg_cast = saved_fold;
+	silent_override = saved_override;
 	conservative = saved;
 	return expr->type == EXPR_VALUE && !expr->value && !expr->value_hi;
 }
@@ -3668,9 +3753,23 @@ int is_zero_constant(struct expression *expr)
 void expand_constexpr_initializer(struct expression *expr)
 {
 	const int saved = conservative;
+	const int saved_override = silent_override;
+	const int saved_fold = fold_wide_neg_cast;
+	struct expression *probe;
+
+	if (!expr || expr->type == EXPR_VALUE || expr->type == EXPR_FVALUE)
+		return;
+	probe = clone_probe_expr(expr);
+	if (!probe)
+		return;
 	conservative = 1;
-	expand_expression(expr);
+	silent_override = 1;
+	fold_wide_neg_cast = 1;
+	expand_expression(probe);
+	fold_wide_neg_cast = saved_fold;
+	silent_override = saved_override;
 	conservative = saved;
+	*expr = *probe;
 }
 
 int expand_expression_cost_conservative(struct expression *expr)

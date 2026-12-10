@@ -79,7 +79,9 @@ static void clone_symbol_fields(struct symbol *dst, const struct symbol *src)
 	*dst = *src;
 	dst->inline_clone = 1;
 	dst->init_expanded = 0;
+	dst->init_has_wide_cast = 0;
 	dst->probe_initializer = NULL;
+	dst->folded_initializer = NULL;
 	dst->expanding = 0;
 	dst->init_cost = 0;
 	dst->vla_freezes = NULL;
