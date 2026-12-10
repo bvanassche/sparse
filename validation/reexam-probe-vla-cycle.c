@@ -37,5 +37,13 @@ int f_mutual_vla(void)
  * check-name: reexam-probe-vla-cycle
  * check-command: sparse -std=gnu23 -Wno-decl $file
  *
- * check-error-ignore
+ * check-error-start
+reexam-probe-vla-cycle.c:8:41: error: recursive typeof
+reexam-probe-vla-cycle.c:8:28: error: cannot size expression
+reexam-probe-vla-cycle.c:18:28: error: recursive typeof
+reexam-probe-vla-cycle.c:18:56: error: bad constant expression type
+reexam-probe-vla-cycle.c:27:33: error: recursive typeof
+reexam-probe-vla-cycle.c:27:20: error: cannot size expression
+reexam-probe-vla-cycle.c:26:65: error: flexible array member 'a' is not last
+ * check-error-end
  */

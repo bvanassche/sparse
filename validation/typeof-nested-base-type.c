@@ -5,6 +5,7 @@
  */
 enum E { A = -1 } e;
 struct S {
+	typeof(e) a : 3;
 	typeof(typeof(e)) b : 3;
 };
 
@@ -16,6 +17,7 @@ void use_fv(void)
 	fv();
 }
 
+typeof(v) vx1;
 typeof(typeof(v)) vx2;
 
 /*
@@ -23,6 +25,7 @@ typeof(typeof(v)) vx2;
  * check-command: sparse -Wno-decl -Wdefault-bitfield-sign $file
  *
  * check-error-start
-typeof-nested-base-type.c:19:22: error: void declaration
+typeof-nested-base-type.c:21:22: error: void declaration
+typeof-nested-base-type.c:20:11: error: void declaration
  * check-error-end
  */

@@ -42,5 +42,4 @@ int f_self_vla_single_dissect(int n)
  * check-output-contains: def   m MutualDissect\\.b  *int \\[-4\\]$
  * check-output-contains: 29:58  f_self_vla_single_dissect -r- \\. v n  *int
  * check-output-excludes: int \\[-1\\]
- * check-error-ignore
  */
