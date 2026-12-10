@@ -2704,6 +2704,8 @@ static struct storage *emit_divide(struct expression *expr, struct storage *left
 	return new;
 }
 
+static struct storage *select_half_64(struct storage *s, int hi);
+
 static struct storage *emit_binop(struct expression *expr)
 {
 	struct storage *left = x86_expression(expr->left);
@@ -2754,6 +2756,43 @@ static struct storage *emit_binop(struct expression *expr)
 		emit_move(REG_ECX, offset_storage(new, 4), &int_ctype, "end 64-bit mul");
 		put_reg(ecx);
 		put_reg(eax_edx);
+		return new;
+	}
+
+	if (expr->ctype && expr->ctype->bit_size == 64 &&
+	    (expr->op == '+' || expr->op == '-' ||
+	     expr->op == '&' || expr->op == '|' || expr->op == '^')) {
+		const char *lo_op = NULL, *hi_op = NULL;
+		struct storage *r_lo, *r_hi, *r_rhs;
+
+		switch (expr->op) {
+		case '+': lo_op = "addl"; hi_op = "adcl"; break;
+		case '-': lo_op = "subl"; hi_op = "sbbl"; break;
+		case '&': lo_op = "andl"; hi_op = "andl"; break;
+		case '|': lo_op = "orl";  hi_op = "orl";  break;
+		case '^': lo_op = "xorl"; hi_op = "xorl"; break;
+		}
+		new = stack_alloc(8);
+		new->ctype = expr->ctype;
+
+		r_lo = get_reg(&regclass_32);
+		r_rhs = get_reg(&regclass_32);
+		emit_move(select_half_64(left, 0), r_lo, &int_ctype, NULL);
+		emit_move(select_half_64(right, 0), r_rhs, &int_ctype, NULL);
+		insn(lo_op, r_rhs, r_lo, NULL);
+		emit_move(r_lo, offset_storage(new, 0), &int_ctype, NULL);
+		put_reg(r_rhs);
+		put_reg(r_lo);
+
+		r_hi = get_reg(&regclass_32);
+		r_rhs = get_reg(&regclass_32);
+		emit_move(select_half_64(left, 1), r_hi, &int_ctype, NULL);
+		emit_move(select_half_64(right, 1), r_rhs, &int_ctype, NULL);
+		insn(hi_op, r_rhs, r_hi, NULL);
+		emit_norm_hi32_bitint(r_hi, expr->ctype);
+		emit_move(r_hi, offset_storage(new, 4), &int_ctype, "end EXPR_BINOP");
+		put_reg(r_rhs);
+		put_reg(r_hi);
 		return new;
 	}
 
