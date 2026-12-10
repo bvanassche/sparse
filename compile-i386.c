@@ -582,13 +582,41 @@ static bool is_rodata_string_sym(struct symbol *sym)
 	return true;
 }
 
+/*
+ * __func__, __FUNCTION__ and __PRETTY_FUNCTION__ are bound lazily by
+ * handle_func() as function-scope static char arrays with a string
+ * initializer. They never appear in a declaration list, so emit their
+ * string data on demand when a static initializer takes their address.
+ * Do not do that if function code already bound such a symbol to other
+ * storage than a static data label.
+ */
+static bool is_func_name_sym(struct symbol *sym)
+{
+	struct symbol_private *priv;
+
+	if (!sym || sym->string || !sym->initializer ||
+	    sym->initializer->type != EXPR_STRING ||
+	    !sym->initializer->string || !sym->initializer->string->length)
+		return false;
+	if (!(sym->ctype.modifiers & MOD_STATIC) ||
+	    (sym->ctype.modifiers & (MOD_TOPLEVEL | MOD_EXTERN)))
+		return false;
+	if (sym->ident != &__func___ident &&
+	    sym->ident != &__FUNCTION___ident &&
+	    sym->ident != &__PRETTY_FUNCTION___ident)
+		return false;
+	priv = sym->aux;
+	return !priv || (priv->addr && priv->addr->type == STOR_SYM &&
+			 priv->addr->sym_label);
+}
+
 static bool is_emitted_global_target(struct symbol *sym,
 				     struct symbol **visiting, int depth)
 {
 	struct symbol *base;
 	int i;
 
-	if (is_rodata_string_sym(sym))
+	if (is_rodata_string_sym(sym) || is_func_name_sym(sym))
 		return true;
 	if (!sym || !sym->ident || sym->string)
 		return false;
@@ -1421,7 +1449,8 @@ static int emit_local_static_scalar(struct symbol *sym)
 		return 1;
 	}
 
-	if (is_addr && is_rodata_string_sym(target))
+	if (is_addr && (is_rodata_string_sym(target) ||
+			is_func_name_sym(target)))
 		emit_unit_rodata_string(target);
 
 	textbuf_push(&unit_post_text, "\t.data\n");
