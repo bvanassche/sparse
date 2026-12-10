@@ -109,16 +109,22 @@ static const char *show_include_chain(int stream, const char *base)
 	return buffer;
 }
 
+/*
+ * Name of the included file for which the include chain has been shown
+ * last. Reset whenever a new input file is started, such that the include
+ * chain is shown again for each translation unit.
+ */
+static const char *last_stream_name;
+
 static const char *show_stream_name(struct position pos)
 {
 	const char *name = stream_name(pos.stream);
-	static const char *last;
 
 	if (name == base_filename)
 		return name;
-	if (name == last)
+	if (name == last_stream_name)
 		return name;
-	last = name;
+	last_stream_name = name;
 
 	fprintf(stderr, "%s: note: in included file%s:\n",
 		base_filename,
@@ -364,6 +370,7 @@ static struct symbol_list *sparse_file(const char *filename)
 			die("No such file: %s", filename);
 	}
 	base_filename = filename;
+	last_stream_name = NULL;
 
 	// Tokenize the input stream
 	token = tokenize(NULL, filename, fd, NULL, includepath);
