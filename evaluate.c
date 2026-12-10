@@ -54,6 +54,271 @@ struct ident bad_address_space = { .len = 6, .name = "bad AS", };
 static struct symbol *degenerate(struct expression *expr);
 static struct symbol *evaluate_symbol(struct symbol *sym);
 
+static void examine_fn_arguments(struct symbol *fn);
+
+static bool has_unprototyped_fn(struct symbol *sym, int depth)
+{
+	struct symbol *arg;
+
+	if (!sym || depth > 32)
+		return false;
+
+	switch (sym->type) {
+	case SYM_NODE:
+	case SYM_PTR:
+	case SYM_ARRAY:
+		return has_unprototyped_fn(sym->ctype.base_type, depth + 1);
+	case SYM_TYPEOF:
+	case SYM_TYPEOF_UNQUAL:
+		return true;
+	case SYM_FN:
+		if (sym->no_proto && !sym->kr_args)
+			return true;
+		if (has_unprototyped_fn(sym->ctype.base_type, depth + 1))
+			return true;
+		FOR_EACH_PTR(sym->arguments, arg) {
+			if (has_unprototyped_fn(arg, depth + 1))
+				return true;
+		} END_FOR_EACH_PTR(arg);
+		return false;
+	default:
+		return false;
+	}
+}
+
+static struct symbol *merge_composite_type(struct symbol *t1,
+					   struct symbol *t2,
+					   bool preserve_fn_args,
+					   int depth)
+{
+	struct symbol *res;
+
+	if (!t1 || !t2 || t1 == t2 || depth > 32)
+		return t1;
+
+	if (t1->type == SYM_NODE) {
+		struct symbol *nb = merge_composite_type(t1->ctype.base_type, t2,
+							 preserve_fn_args,
+							 depth + 1);
+		if (nb == t1->ctype.base_type)
+			return t1;
+		res = alloc_symbol(t1->pos, SYM_NODE);
+		*res = *t1;
+		res->expanding = 0;
+		res->ctype.base_type = nb;
+		return res;
+	}
+	if (t2->type == SYM_NODE)
+		return merge_composite_type(t1, t2->ctype.base_type,
+					    preserve_fn_args, depth + 1);
+	if (t1->type != t2->type)
+		return t1;
+
+	switch (t1->type) {
+	case SYM_PTR: {
+		struct symbol *b1 = examine_pointer_target(t1);
+		struct symbol *b2 = examine_pointer_target(t2);
+		struct symbol *nb = merge_composite_type(b1, b2, false,
+							 depth + 1);
+		if (nb == b1)
+			return t1;
+		res = alloc_symbol(t1->pos, SYM_PTR);
+		*res = *t1;
+		res->expanding = 0;
+		res->ctype.base_type = nb;
+		return res;
+	}
+	case SYM_ARRAY: {
+		struct symbol *b1 = t1->ctype.base_type;
+		struct symbol *b2 = t2->ctype.base_type;
+		struct symbol *nb = merge_composite_type(b1, b2, false,
+							 depth + 1);
+		if (nb == b1)
+			return t1;
+		res = alloc_symbol(t1->pos, SYM_ARRAY);
+		*res = *t1;
+		res->expanding = 0;
+		res->ctype.base_type = nb;
+		return res;
+	}
+	case SYM_FN: {
+		struct symbol *r1 = t1->ctype.base_type;
+		struct symbol *r2 = t2->ctype.base_type;
+		struct symbol *nr = merge_composite_type(r1, r2, false,
+							 depth + 1);
+
+		if (t1->no_proto && !t1->kr_args && !t2->no_proto) {
+			if (preserve_fn_args &&
+			    !ptr_list_empty((struct ptr_list *)t2->arguments)) {
+				if (nr == r1)
+					return t1;
+				res = alloc_symbol(t1->pos, SYM_FN);
+				*res = *t1;
+				res->expanding = 0;
+				res->ctype.base_type = nr;
+				return res;
+			}
+			res = alloc_symbol(t1->pos, SYM_FN);
+			*res = *t1;
+			res->expanding = 0;
+			res->ctype.base_type = nr;
+			res->arguments = preserve_fn_args ? t1->arguments
+							  : t2->arguments;
+			res->no_proto = 0;
+			return res;
+		}
+		if ((!t1->no_proto || t1->kr_args) &&
+		    (!t2->no_proto || t2->kr_args)) {
+			struct symbol_list *new_args = NULL;
+			struct symbol *a1, *a2;
+			unsigned int saved_exp1 = t1->expanding;
+			unsigned int saved_exp2 = t2->expanding;
+			bool args_changed = false;
+
+			t1->expanding = 1;
+			t2->expanding = 1;
+			examine_fn_arguments(t1);
+			examine_fn_arguments(t2);
+			PREPARE_PTR_LIST(t1->arguments, a1);
+			PREPARE_PTR_LIST(t2->arguments, a2);
+			while (a1 && a2) {
+				if (preserve_fn_args) {
+					struct symbol *nb =
+						merge_composite_type(
+							a1->ctype.base_type,
+							a2->ctype.base_type,
+							false, depth + 1);
+					if (nb != a1->ctype.base_type)
+						a1->ctype.base_type = nb;
+				} else {
+					struct symbol *na =
+						merge_composite_type(
+							a1, a2, false,
+							depth + 1);
+					if (na != a1)
+						args_changed = true;
+					add_symbol(&new_args, na);
+				}
+				NEXT_PTR_LIST(a1);
+				NEXT_PTR_LIST(a2);
+			}
+			FINISH_PTR_LIST(a2);
+			FINISH_PTR_LIST(a1);
+			t2->expanding = saved_exp2;
+			t1->expanding = saved_exp1;
+			if (!args_changed && nr == r1) {
+				free_ptr_list(&new_args);
+				return t1;
+			}
+			res = alloc_symbol(t1->pos, SYM_FN);
+			*res = *t1;
+			res->expanding = 0;
+			res->ctype.base_type = nr;
+			if (args_changed)
+				res->arguments = new_args;
+			else
+				free_ptr_list(&new_args);
+			return res;
+		}
+		if (nr == r1)
+			return t1;
+		res = alloc_symbol(t1->pos, SYM_FN);
+		*res = *t1;
+		res->expanding = 0;
+		res->ctype.base_type = nr;
+		return res;
+	}
+	default:
+		return t1;
+	}
+}
+
+/*
+ * Per C11 6.2.7p3-p5, if a declaration containing an unprototyped function
+ * type (directly or nested in pointers, arrays, return types, or parameters)
+ * redeclares visible compatible declarations, form the recursive composite
+ * type on fresh type nodes (so shared typedef nodes are not mutated) only
+ * when compatible, so check_duplicates() still reports incompatible
+ * redeclarations.
+ */
+struct symbol *inherit_composite_prototype(struct symbol *sym,
+					   struct symbol *base_type)
+{
+	struct symbol *cur = base_type;
+	struct symbol *prev;
+	unsigned int saved_expanding;
+	bool preserve_fn_args;
+	bool is_kr;
+
+	if (sym->type != SYM_NODE || sym->ctype.base_type != base_type ||
+	    !sym->visible_same)
+		return base_type;
+
+	is_kr = base_type->type == SYM_FN && base_type->kr_args;
+	if (!has_unprototyped_fn(base_type, 0) &&
+	    (!is_kr || (base_type->kr_proto &&
+			!has_unprototyped_fn(base_type->kr_proto, 0))))
+		return base_type;
+
+	saved_expanding = base_type->expanding;
+	preserve_fn_args = base_type->type == SYM_FN &&
+			   (base_type->stmt || base_type->inline_stmt);
+
+	for (prev = sym->visible_same; prev; prev = prev->visible_same) {
+		struct symbol *pbase, *merged;
+		struct ctype cur_ctype;
+		unsigned long ignore = 0;
+
+		if (in_earlier_translation_unit(prev))
+			continue;
+		examine_symbol_type(prev);
+		pbase = get_base_type(prev);
+		if (!pbase)
+			continue;
+		cur_ctype = sym->ctype;
+		cur_ctype.base_type = cur;
+		if (sym->namespace != NS_TYPEDEF && cur->type == SYM_FN)
+			ignore = MOD_FUN_ATTR;
+		if (type_difference(&cur_ctype, &prev->ctype, ignore, ignore))
+			break;
+		merged = merge_composite_type(cur, pbase, preserve_fn_args, 0);
+		if (merged != cur) {
+			if (saved_expanding) {
+				if (cur != base_type)
+					cur->expanding = 0;
+				merged->expanding = 1;
+			}
+			cur = merged;
+			sym->ctype.base_type = cur;
+		}
+		if (is_kr && pbase->type == SYM_FN &&
+		    (!pbase->no_proto || cur->kr_proto)) {
+			struct symbol *kp = cur->kr_proto;
+
+			if (!kp) {
+				kp = alloc_symbol(cur->pos, SYM_FN);
+				*kp = *cur;
+				kp->expanding = 0;
+				kp->arguments = pbase->arguments;
+				kp->variadic = pbase->variadic;
+				kp->no_proto = 0;
+				kp->kr_args = 0;
+				kp->stmt = NULL;
+				kp->inline_stmt = NULL;
+				kp->kr_proto = NULL;
+			}
+			cur->kr_proto = merge_composite_type(kp, pbase, false, 0);
+		}
+		if (!has_unprototyped_fn(cur, 0) &&
+		    (!is_kr || (cur->kr_proto &&
+				!has_unprototyped_fn(cur->kr_proto, 0))))
+			break;
+	}
+	if (cur != base_type)
+		cur->expanding = 0;
+	return cur;
+}
+
 static inline int valid_expr_type(struct expression *expr)
 {
 	return expr && valid_type(expr->ctype);
@@ -105,6 +370,7 @@ static struct symbol *evaluate_symbol_expression(struct expression *expr)
 		expression_error(expr, "identifier '%s' has no type", show_ident(expr->symbol_name));
 		return NULL;
 	}
+	base_type = inherit_composite_prototype(sym, base_type);
 
 	addr = alloc_expression(expr->pos, EXPR_SYMBOL);
 	addr->symbol = sym;
@@ -784,8 +1050,6 @@ static struct symbol *evaluate_ptr_add(struct expression *expr, struct symbol *i
  * Whether the default argument promotions change @type. Arguments of
  * such a type are not compatible with an unprototyped function type.
  */
-static void examine_fn_arguments(struct symbol *fn);
-
 static bool changed_by_default_promotions(struct symbol *type)
 {
 	while (type && (type->type == SYM_NODE || type->type == SYM_ENUM ||
@@ -4584,6 +4848,7 @@ static struct symbol *evaluate_symbol(struct symbol *sym)
 	base_type = get_base_type(sym);
 	if (!base_type)
 		return NULL;
+	base_type = inherit_composite_prototype(sym, base_type);
 
 	if ((sym->ctype.modifiers & MOD_CONSTEXPR) &&
 	    base_type->type != SYM_FN && !(sym->ctype.modifiers & MOD_USERTYPE)) {

@@ -31,5 +31,7 @@ void evaluate_symbol_list(struct symbol_list *list);
 // @argtypes: the list of the types in the prototype
 // @args: the list of the effective arguments
 int evaluate_arguments(struct symbol_list *argtypes, struct expression_list *args);
+struct symbol *inherit_composite_prototype(struct symbol *sym,
+					   struct symbol *base_type);
 
 #endif

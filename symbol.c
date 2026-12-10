@@ -859,6 +859,51 @@ struct symbol *strip_array_qualifiers(struct symbol *type)
 	return copy;
 }
 
+static struct symbol *strip_kr_fn_type(struct symbol *sym, int depth)
+{
+	struct symbol *res, *nb;
+
+	if (!sym || depth > 32)
+		return sym;
+	switch (sym->type) {
+	case SYM_NODE:
+	case SYM_PTR:
+	case SYM_ARRAY:
+		nb = strip_kr_fn_type(sym->ctype.base_type, depth + 1);
+		if (nb == sym->ctype.base_type)
+			return sym;
+		res = alloc_symbol(sym->pos, sym->type);
+		*res = *sym;
+		res->ctype.base_type = nb;
+		return res;
+	case SYM_FN:
+		if (sym->kr_args) {
+			if (sym->kr_proto)
+				return sym->kr_proto;
+			res = alloc_symbol(sym->pos, SYM_FN);
+			*res = *sym;
+			res->ctype.base_type = strip_kr_fn_type(
+				sym->ctype.base_type, depth + 1);
+			res->arguments = NULL;
+			res->stmt = NULL;
+			res->inline_stmt = NULL;
+			res->kr_args = 0;
+			res->no_proto = 1;
+			res->kr_proto = NULL;
+			return res;
+		}
+		nb = strip_kr_fn_type(sym->ctype.base_type, depth + 1);
+		if (nb == sym->ctype.base_type)
+			return sym;
+		res = alloc_symbol(sym->pos, SYM_FN);
+		*res = *sym;
+		res->ctype.base_type = nb;
+		return res;
+	default:
+		return sym;
+	}
+}
+
 static struct symbol *examine_typeof_helper(struct symbol *sym, bool qual)
 {
 	struct symbol *typeof_target =
@@ -880,6 +925,7 @@ static struct symbol *examine_typeof_helper(struct symbol *sym, bool qual)
 		base = strip_array_qualifiers(base);
 	}
 	base = unnull_type(base);
+	base = strip_kr_fn_type(base, 0);
 	if (base->type == SYM_BITFIELD)
 		warning(base->pos, "typeof applied to bitfield type");
 	sym->type = SYM_NODE;
@@ -1069,6 +1115,38 @@ static void inherit_declaration(struct symbol *sym, struct symbol *prev)
 		sym->explicit_alignment = prev->explicit_alignment;
 }
 
+static bool in_declaration_chain(struct symbol *head, struct symbol *target)
+{
+	struct symbol *p;
+
+	for (p = head; p; p = p->same_symbol)
+		if (p == target)
+			return true;
+	return false;
+}
+
+static void set_visible_same(struct symbol *sym)
+{
+	struct symbol *next;
+
+	if (sym->namespace != NS_SYMBOL || !sym->same_symbol)
+		return;
+	for (next = sym->next_id; next; next = next->next_id) {
+		if (next->namespace != NS_SYMBOL &&
+		    next->namespace != NS_TYPEDEF)
+			continue;
+		if (in_earlier_translation_unit(next))
+			continue;
+		if (next->namespace == NS_SYMBOL &&
+		    (in_declaration_chain(sym->same_symbol, next) ||
+		     (next->same_symbol &&
+		      in_declaration_chain(sym->same_symbol,
+					   next->same_symbol))))
+			sym->visible_same = next;
+		return;
+	}
+}
+
 void check_declaration(struct symbol *sym)
 {
 	int warned = 0;
@@ -1145,6 +1223,7 @@ void check_declaration(struct symbol *sym)
 		warning(sym->pos, "symbol '%s' shadows an earlier one", show_ident(sym->ident));
 		info(next->pos, "originally declared here");
 	}
+	set_visible_same(sym);
 }
 
 static void inherit_static(struct symbol *sym)

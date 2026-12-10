@@ -3804,6 +3804,8 @@ static struct token *parse_function_body(struct token *token, struct symbol *dec
 		}
 	}
 
+	check_declaration(decl);
+
 	stmt = start_function(decl);
 	*p = stmt;
 
@@ -3822,7 +3824,6 @@ static struct token *parse_function_body(struct token *token, struct symbol *dec
 
 	if (!(decl->ctype.modifiers & MOD_INLINE))
 		add_symbol(list, decl);
-	check_declaration(decl);
 	decl->definition = decl;
 	prev = decl->same_symbol;
 	if (prev && prev->definition) {

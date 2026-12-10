@@ -246,6 +246,8 @@ struct symbol {
 			struct range range;
 			struct entrypoint *ep;
 			struct symbol *definition;
+			struct symbol *visible_same;
+			struct symbol *kr_proto;
 		};
 	};
 	union /* backend */ {

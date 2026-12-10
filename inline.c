@@ -891,6 +891,17 @@ int inline_function(struct expression *expr, struct symbol *sym)
 	if (fn->expanding)
 		return 0;
 
+	{
+		struct symbol *orig_fn = fn;
+
+		orig_fn->expanding = 1;
+		examine_symbol_type(sym);
+		fn = inherit_composite_prototype(sym, sym->ctype.base_type);
+		orig_fn->expanding = 0;
+		if (fn != orig_fn)
+			fn->expanding = 0;
+	}
+
 	stmt = alloc_statement(expr->pos, STMT_COMPOUND);
 	expr->type = EXPR_STATEMENT;
 	expr->statement = stmt;
