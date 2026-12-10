@@ -2,8 +2,8 @@
  * Emit global and file-scope static structure and union objects as data
  * instead of printing a dump of the structure members, including designated
  * initializers, nested aggregates, address constants, compound literal
- * initializers and objects without an initializer. Warn instead of silently
- * dropping the initializer of a flexible array member.
+ * initializers, objects without an initializer and the initializer of a
+ * flexible array member.
  */
 struct s {
 	int a, b;
@@ -85,14 +85,10 @@ struct flex {
  * check-output-pattern(1): ^[[:space:]]*\\.long[[:space:]]*110$
  * check-output-pattern(1): ^[[:space:]]*\\.long[[:space:]]*112$
  * check-output-pattern(1): ^[[:space:]]*\\.long[[:space:]]*113$
- * check-output-pattern(1): ^[[:space:]]*\\.size[[:space:]]*gfl, 4$
+ * check-output-pattern(1): ^[[:space:]]*\\.size[[:space:]]*gfl, 8$
  * check-output-pattern(1): ^[[:space:]]*\\.long[[:space:]]*114$
- * check-output-excludes: ^[[:space:]]*\\.long[[:space:]]*115$
+ * check-output-pattern(1): ^[[:space:]]*\\.long[[:space:]]*115$
  * check-output-pattern(1): ^[[:space:]]*\\.comm[[:space:]]*z,8,4$
  * check-output-pattern(1): ^[[:space:]]*\\.local[[:space:]]*sz$
  * check-output-pattern(1): ^[[:space:]]*\\.comm[[:space:]]*sz,8,4$
- *
- * check-error-start
-backend/compile-i386-struct-data.c:41:18: warning: flexible array member initializer not implemented
- * check-error-end
  */

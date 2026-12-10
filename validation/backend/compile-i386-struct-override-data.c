@@ -52,6 +52,36 @@ struct anon_u {
 	};
 };
 
+union u2 {
+	struct {
+		unsigned int a:4, b:4;
+	} bf1;
+	struct {
+		unsigned int x:4, y:4;
+	} bf2;
+};
+
+union u3 {
+	int i;
+	struct {
+		unsigned int a:4, b:4;
+	} bf;
+};
+
+union ubf {
+	unsigned int a:8;
+	unsigned int b:4;
+};
+
+struct bf_sub {
+	unsigned int a:4, b:4;
+};
+
+struct outer_bf {
+	int k;
+	struct bf_sub s;
+};
+
 struct out g_sub = { .k = 101, .s = { 901, 902 }, .s = { .a = 102 } };
 struct out g_empty = { .k = 103, .s = { 903, 904 }, .s = {} };
 struct out g_sub_field = { .k = 104, .s = { 905, 105 }, .s.a = 106 };
@@ -75,6 +105,22 @@ struct out g_cl_c23 = { 122, (static constexpr struct in){ 123, 124 } };
 struct out g_cl_ovr = { .k = 125, .s = { 924, 925 }, .s = (struct in){ .a = 126 } };
 struct in garr[2] = { (struct in){ 127, 128 }, (struct in){ 129, 130 } };
 struct holder g_ptr_cl = { &(struct in){ 131, 132 }, (struct in){ 133, 134 } };
+union u2 gu2 = { .bf1 = { 3, 5 }, .bf2.x = 9 };
+union u3 gu3 = { .i = 0x12345678, .bf.a = 11 };
+union ubf gubf = { .a = 0x53, .b = 12 };
+struct outer_bf gobf1 = { .k = 135, .s = { 3, 5 }, .s = { .a = 13 } };
+struct outer_bf gobf2 = { .k = 136, .s = { 3, 5 }, .s = {} };
+
+int f_local_static(void)
+{
+	static struct out ls_sub = {
+		.k = 137, .s = { 926, 927 }, .s = { .a = 138 }
+	};
+	static struct out ls_cl = { 139, (struct in){ 140, 141 } };
+	static union u2 ls_u2 = { .bf1 = { 3, 5 }, .bf2.x = 14 };
+
+	return ls_sub.s.b + ls_cl.s.a + ls_u2.bf2.y;
+}
 
 /*
  * check-name: compile-i386-struct-override-data
@@ -83,6 +129,8 @@ struct holder g_ptr_cl = { &(struct in){ 131, 132 }, (struct in){ 133, 134 } };
  * check-output-ignore
  * check-output-excludes: unsupported
  * check-output-excludes: ^[[:space:]]*\\.long[[:space:]]*9[0-9][0-9]$
+ * check-output-excludes: ^[[:space:]]*\\.long[[:space:]]*305419896$
+ * check-output-excludes: ^[[:space:]]*\\.byte[[:space:]]*\\(83\\|89\\|92\\|93\\|94\\)$
  * check-output-pattern(1): ^[[:space:]]*\\.long[[:space:]]*101$
  * check-output-pattern(1): ^[[:space:]]*\\.long[[:space:]]*102$
  * check-output-pattern(1): ^[[:space:]]*\\.long[[:space:]]*103$
@@ -118,4 +166,16 @@ struct holder g_ptr_cl = { &(struct in){ 131, 132 }, (struct in){ 133, 134 } };
  * check-output-pattern(1): ^[[:space:]]*\\.long[[:space:]]*132$
  * check-output-pattern(1): ^[[:space:]]*\\.long[[:space:]]*133$
  * check-output-pattern(1): ^[[:space:]]*\\.long[[:space:]]*134$
+ * check-output-pattern(1): ^[[:space:]]*\\.byte[[:space:]]*9$
+ * check-output-pattern(1): ^[[:space:]]*\\.byte[[:space:]]*11$
+ * check-output-pattern(1): ^[[:space:]]*\\.byte[[:space:]]*12$
+ * check-output-pattern(1): ^[[:space:]]*\\.long[[:space:]]*135$
+ * check-output-pattern(1): ^[[:space:]]*\\.byte[[:space:]]*13$
+ * check-output-pattern(1): ^[[:space:]]*\\.long[[:space:]]*136$
+ * check-output-pattern(1): ^[[:space:]]*\\.long[[:space:]]*137$
+ * check-output-pattern(1): ^[[:space:]]*\\.long[[:space:]]*138$
+ * check-output-pattern(1): ^[[:space:]]*\\.long[[:space:]]*139$
+ * check-output-pattern(1): ^[[:space:]]*\\.long[[:space:]]*140$
+ * check-output-pattern(1): ^[[:space:]]*\\.long[[:space:]]*141$
+ * check-output-pattern(1): ^[[:space:]]*\\.byte[[:space:]]*14$
  */

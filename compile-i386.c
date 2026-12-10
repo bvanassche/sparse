@@ -2212,6 +2212,8 @@ struct array_span {
 	struct string *str;
 	unsigned int str_base;
 	unsigned int str_elem_bytes;
+	/* bytes of struct array_init.bf_data holding bit-field members */
+	bool bf;
 };
 
 static void array_spans_push(struct array_span **spans, unsigned int *nr,
@@ -2350,22 +2352,114 @@ struct array_init {
 	unsigned int total_bytes;
 	bool allow_addr;
 	bool warned_flex;
+	/* offset of the flexible array member of a structure, if any */
+	unsigned int flex_off;
+	unsigned int flex_elem_bytes;
+	/* end of the initialized elements of the flexible array member */
+	unsigned int flex_end;
+	/* packed bytes of the bit-field members initialized so far */
+	unsigned char *bf_data;
+	unsigned int bf_size;
 };
 
-/* Clamp @span to the array size and add it to @ai. */
-static void array_init_add(struct array_init *ai, struct array_span *span)
+/*
+ * Clamp @span to the array size, except for the elements of the flexible
+ * array member of a structure object (GNU extension), which extend the
+ * object instead. gcc rejects initializers of flexible array members of
+ * nested structures, so warn about these instead of extending the object.
+ */
+static void array_init_clamp(struct array_init *ai, struct array_span *span)
 {
+	if (ai->flex_elem_bytes) {
+		if (span->end > ai->flex_end && span->end > ai->flex_off)
+			ai->flex_end = span->end;
+		return;
+	}
 	if (ai->total_bytes && span->end > ai->total_bytes) {
 		if (is_agg_ctype(ai->sym->ctype.base_type) && span->expr &&
 		    !ai->warned_flex) {
 			warning(span->expr->pos,
-				"flexible array member initializer not implemented");
+				"nested flexible array member initializer not supported");
 			ai->warned_flex = true;
 		}
 		span->end = ai->total_bytes;
 	}
-	if (span->start < span->end)
-		array_spans_apply(&ai->spans, &ai->nr, &ai->cap, span);
+}
+
+/* Clamp @span and add it to @ai. */
+static void array_init_add(struct array_init *ai, struct array_span *span)
+{
+	array_init_clamp(ai, span);
+	if (span->start >= span->end)
+		return;
+	/*
+	 * Discard the bit-field bits overwritten by another member of a union
+	 * such that a later bit-field initializer that shares a byte with
+	 * that member does not resurrect them.
+	 */
+	if (!span->bf && span->start < ai->bf_size)
+		memset(ai->bf_data + span->start, 0,
+		       (span->end < ai->bf_size ? span->end : ai->bf_size) -
+		       span->start);
+	array_spans_apply(&ai->spans, &ai->nr, &ai->cap, span);
+}
+
+/*
+ * Store the value @val of the bit-field member @type of @cnt elements that
+ * are @stride bytes apart and that start at byte offset @lo in the packed
+ * bit-field bytes of @ai, and add spans that emit the bytes that the
+ * bit-field occupies. The bit-field members that share a byte with it are
+ * kept since they are stored in the same buffer.
+ */
+static void array_init_add_bitfield(struct array_init *ai,
+				    struct expression *val,
+				    struct symbol *type, unsigned int lo,
+				    unsigned int cnt, unsigned int stride)
+{
+	struct array_span span = { .expr = val, .type = type, .bytes = 1,
+				   .bf = true };
+	unsigned int width = type->bit_size, i, b;
+	unsigned long long hi = 0, lo_bits;
+	long long ll = 0;
+
+	if (!eval_scalar_init_val(val, &ll, &hi, 0)) {
+		warn_compound_literal_init(val);
+		return;
+	}
+	apply_scalar_cast_step(type, &ll, &hi);
+	lo_bits = ll;
+	for (i = 0; i < cnt; i++) {
+		unsigned long pos = bytes_to_bits(lo + i * stride) +
+				    type->bit_offset;
+
+		span.start = pos / 8;
+		span.end = bits_to_bytes(pos + width);
+		array_init_clamp(ai, &span);
+		if (span.start >= span.end)
+			continue;
+		if (span.end > ai->bf_size) {
+			unsigned char *buf = realloc(ai->bf_data, span.end);
+
+			if (!buf)
+				die("OOM in emit_array");
+			memset(buf + ai->bf_size, 0, span.end - ai->bf_size);
+			ai->bf_data = buf;
+			ai->bf_size = span.end;
+		}
+		for (b = 0; b < width && pos + b < bytes_to_bits(span.end);
+		     b++) {
+			unsigned long long word = b < 64 ? lo_bits : hi;
+			unsigned int shift = b < 64 ? b : b < 128 ? b - 64 : 63;
+			unsigned char mask = 1 << ((pos + b) % 8);
+			unsigned char *p = &ai->bf_data[(pos + b) / 8];
+
+			if ((word >> shift) & 1)
+				*p |= mask;
+			else
+				*p &= ~mask;
+		}
+		array_spans_apply(&ai->spans, &ai->nr, &ai->cap, &span);
+	}
 }
 
 /* Return the string literal of a character array initializer, if any. */
@@ -2379,12 +2473,15 @@ static struct string *array_init_string(struct expression *expr)
 	return expr->type == EXPR_STRING ? expr->string : NULL;
 }
 
-/* Clear spans in [@start, @end) so the overwritten bytes emit as zeroes. */
+/* Clear spans and bit-field bytes in [@start, @end). */
 static void array_init_clear(struct array_init *ai, unsigned int start,
 			     unsigned int end)
 {
 	if (start >= end)
 		return;
+	if (start < ai->bf_size)
+		memset(ai->bf_data + start, 0,
+		       (end < ai->bf_size ? end : ai->bf_size) - start);
 	array_spans_clear(&ai->spans, &ai->nr, &ai->cap, start, end);
 }
 
@@ -2523,16 +2620,31 @@ static void array_init_add_value(struct array_init *ai, struct expression *val,
 						       depth);
 			bool sub_seen = false;
 
-			if (zero_nested && val->ctype &&
-			    val->ctype->bit_size > 0) {
+			if (val->ctype && val->ctype->bit_size < 0 &&
+			    ai->flex_elem_bytes &&
+			    base + val->init_base_offset == ai->flex_off &&
+			    ai->flex_end > ai->flex_off &&
+			    !ptr_list_empty((struct ptr_list *)val->expr_list)) {
+				array_init_clear(ai, ai->flex_off, ai->flex_end);
+				array_init_drop_unions(ai, ai->flex_off,
+						       ai->flex_end,
+						       inner_depth);
+				ai->flex_end = ai->flex_off;
+			} else if (val->ctype && val->ctype->bit_size > 0) {
 				unsigned int z_start = base +
 						       val->init_base_offset;
 				unsigned int z_end = z_start +
 					bits_to_bytes(val->ctype->bit_size);
 
-				array_init_clear(ai, z_start, z_end);
-				array_init_drop_unions(ai, z_start, z_end,
-						       inner_depth);
+				if (zero_nested ||
+				    (ai->flex_elem_bytes &&
+				     z_start >= ai->flex_off &&
+				     z_start < ai->flex_end)) {
+					array_init_clear(ai, z_start, z_end);
+					array_init_drop_unions(ai, z_start,
+							       z_end,
+							       inner_depth);
+				}
 			}
 			FOR_EACH_PTR(val->expr_list, entry) {
 				array_init_add_value(ai, entry, NULL, base, 1,
@@ -2551,6 +2663,16 @@ static void array_init_add_value(struct array_init *ai, struct expression *val,
 		if (!span.str || !chr || chr->bit_size <= 0)
 			return;
 		span.str_elem_bytes = bits_to_bytes(chr->bit_size);
+		if (type->bit_size < 0) {
+			if (ai->flex_elem_bytes && lo == ai->flex_off &&
+			    ai->flex_end > ai->flex_off) {
+				array_init_clear(ai, ai->flex_off, ai->flex_end);
+				array_init_drop_unions(ai, ai->flex_off,
+						       ai->flex_end, depth);
+				ai->flex_end = ai->flex_off;
+			}
+			stride = span.str->length * span.str_elem_bytes;
+		}
 		for (i = 0; i < cnt; i++) {
 			span.start = span.str_base = lo + i * stride;
 			span.end = span.start + stride;
@@ -2569,8 +2691,9 @@ static void array_init_add_value(struct array_init *ai, struct expression *val,
 			return;
 		}
 		if (is_bitfield_type(type)) {
-			warning(val->pos,
-				"bit-field initializer not implemented");
+			if (type->bit_size > 0)
+				array_init_add_bitfield(ai, val, type, lo,
+							cnt, stride);
 			return;
 		}
 		if (type->bit_size <= 0)
@@ -2670,7 +2793,10 @@ static void emit_array_object_header(struct symbol *sym, bool to_post,
 /*
  * Return the initializer list of the compound literal that initializes a
  * structure or union object, e.g. 'struct s g = (struct s){ 1, 2 };', or
- * @expr itself otherwise.
+ * @expr itself otherwise. A compound literal in a function body has
+ * automatic storage duration, but its initializer list still describes the
+ * value of the function-local static object that it initializes, e.g.
+ * 'static struct s c = (struct s){ 1, 2 };', so accept it too.
  */
 static struct expression *compound_literal_init(struct expression *expr)
 {
@@ -2682,10 +2808,33 @@ static struct expression *compound_literal_init(struct expression *expr)
 	if (e->type != EXPR_SYMBOL)
 		return expr;
 	lit = e->symbol;
-	if (!is_compound_literal_sym(lit) || !is_agg_ctype(lit) ||
-	    lit->initializer->type != EXPR_INITIALIZER)
+	if (!lit || lit->ident || lit->string || !lit->initializer ||
+	    !is_agg_ctype(lit) || lit->initializer->type != EXPR_INITIALIZER)
 		return expr;
 	return lit->initializer;
+}
+
+/*
+ * Set the offset and the element size of the flexible array member of the
+ * structure type @type in @ai, if any.
+ */
+static void array_init_flex(struct array_init *ai, struct symbol *type)
+{
+	struct symbol *member, *last = NULL, *elem;
+
+	if (type->type != SYM_STRUCT || !has_flexible_array(type))
+		return;
+	FOR_EACH_PTR(type->symbol_list, member) {
+		last = member;
+	} END_FOR_EACH_PTR(member);
+	if (!last || !is_array_type(last))
+		return;
+	elem = get_base_type(last);
+	elem = elem ? get_base_type(elem) : NULL;
+	if (!elem || elem->bit_size <= 0)
+		return;
+	ai->flex_off = last->offset;
+	ai->flex_elem_bytes = bits_to_bytes(elem->bit_size);
 }
 
 static void emit_array_data(struct symbol *sym, bool to_post, const char *name)
@@ -2789,8 +2938,9 @@ static void emit_array_data(struct symbol *sym, bool to_post, const char *name)
 	ai.allow_addr = elem_type &&
 			elem_bits == (unsigned int)bits_in_pointer &&
 			is_addr_preserving_cast(elem_type);
+	array_init_flex(&ai, base_type);
 
-	if (elem_bytes) {
+	if (elem_bytes || ai.flex_elem_bytes) {
 		FOR_EACH_PTR(expr->expr_list, entry) {
 			bool zero_nested = expr->init_unsorted && seen;
 
@@ -2825,6 +2975,16 @@ static void emit_array_data(struct symbol *sym, bool to_post, const char *name)
 			emit_static_compound_literal(target);
 	}
 
+	/*
+	 * Like gcc, add the size of the initialized elements of a flexible
+	 * array member to the size of the structure.
+	 */
+	if (ai.flex_end > ai.flex_off) {
+		unsigned int n = ai.flex_end - ai.flex_off;
+
+		total_bytes += (n + ai.flex_elem_bytes - 1) /
+			       ai.flex_elem_bytes * ai.flex_elem_bytes;
+	}
 	emit_array_object_header(sym, to_post, name, total_bytes);
 
 	for (i = 0; i < ai.nr; i++) {
@@ -2839,6 +2999,15 @@ static void emit_array_data(struct symbol *sym, bool to_post, const char *name)
 		}
 		if (s->str) {
 			cur_off += emit_array_string_span(s, to_post);
+			continue;
+		}
+		if (s->bf) {
+			for (off = s->start; off < s->end; off++) {
+				snprintf(buf, sizeof(buf), "\t.byte\t%u\n",
+					 ai.bf_data[off]);
+				emit_data_str(to_post, buf);
+			}
+			cur_off = s->end;
 			continue;
 		}
 		for (off = s->start; off + s->bytes <= s->end;
@@ -2856,6 +3025,7 @@ static void emit_array_data(struct symbol *sym, bool to_post, const char *name)
 		}
 	}
 	free(ai.spans);
+	free(ai.bf_data);
 
 	if (cur_off < total_bytes) {
 		snprintf(buf, sizeof(buf), "\t.zero\t%u\n",
@@ -2881,7 +3051,9 @@ static int emit_local_static_array(struct symbol *sym)
 			return 0;
 	} else if (!(sym->ctype.modifiers & MOD_STATIC) ||
 		   (sym->ctype.modifiers & (MOD_TOPLEVEL | MOD_EXTERN)) ||
-		   !base || base->type != SYM_ARRAY) {
+		   !base || (base->type != SYM_ARRAY &&
+			     base->type != SYM_STRUCT &&
+			     base->type != SYM_UNION)) {
 		return 0;
 	}
 	if (sym->bit_size < 0)
