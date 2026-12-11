@@ -239,7 +239,12 @@ static LLVMTypeRef symbol_type(struct symbol *sym)
 		ret = LLVMIntTypeInContext(context, sym->bit_size);
 		break;
 	case SYM_RESTRICT:
+		ret = symbol_type(sym->ctype.base_type);
+		break;
 	case SYM_ENUM:
+		if (!sym->ctype.base_type ||
+		    sym->ctype.base_type == &incomplete_ctype)
+			return LLVMIntTypeInContext(context, bits_in_int);
 		ret = symbol_type(sym->ctype.base_type);
 		break;
 	case SYM_BASETYPE:
