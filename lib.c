@@ -499,6 +499,8 @@ struct symbol_list *sparse_initialize(int argc, char **argv, struct string_list 
 	 *	 Hence the evaluate_symbol_list() here under.
 	 */
 	first_file_stream = tu_first_stream = input_stream_nr;
+	if (has_error & ERROR_CURR_PHASE)
+		has_error = ERROR_PREV_PHASE;
 	evaluate_symbol_list(list);
 	/*
 	 * Inline definitions in the preamble that have been promoted to
