@@ -386,6 +386,36 @@ struct entrypoint {
 	struct cleanup_scope *cleanup_scope;
 };
 
+/*
+ * Return the sparse type of the value of @pseudo if it is known or NULL
+ * otherwise.
+ */
+static inline struct symbol *pseudo_src_type(pseudo_t pseudo)
+{
+	struct instruction *def = pseudo->def;
+	struct symbol *fn_type, *arg;
+	int nr = 1;
+
+	switch (pseudo->type) {
+	case PSEUDO_REG:
+	case PSEUDO_PHI:
+		return def ? def->type : NULL;
+	case PSEUDO_ARG:
+		if (!def || !def->bb || !def->bb->ep || !def->bb->ep->name)
+			return NULL;
+		fn_type = def->bb->ep->name->ctype.base_type;
+		if (!fn_type || fn_type->type != SYM_FN)
+			return NULL;
+		FOR_EACH_PTR(fn_type->arguments, arg) {
+			if (nr++ == pseudo->nr)
+				return arg;
+		} END_FOR_EACH_PTR(arg);
+		return NULL;
+	default:
+		return NULL;
+	}
+}
+
 extern void insert_select(struct basic_block *bb, struct instruction *br, struct instruction *phi, pseudo_t if_true, pseudo_t if_false);
 
 struct instruction *alloc_phisrc(pseudo_t pseudo, struct symbol *type);

@@ -2680,16 +2680,28 @@ static int simplify_select(struct instruction *insn)
 
 		/* The pair 0/1 is special - replace with SETNE/SETEQ */
 		if ((val1 | val2) == 1 && !is_subcontainer_bitint(insn->type)) {
+			struct symbol *ctype = pseudo_src_type(cond);
 			int opcode = OP_SET_EQ;
-			if (val1) {
-				src1 = src2;
-				opcode = OP_SET_NE;
+
+			if (!ctype && cond->type == PSEUDO_SYM)
+				ctype = &ptr_ctype;
+			if (ctype && (is_float_type(ctype) ||
+				      is_aggregate_type(ctype) ||
+				      ctype == &bad_ctype))
+				ctype = NULL;
+			if (!ctype) {
+				; /* Keep OP_SEL for float/aggregate/unknown cond */
+			} else {
+				if (val1) {
+					src1 = src2;
+					opcode = OP_SET_NE;
+				}
+				insn->opcode = opcode;
+				insn->itype = ctype;
+				/* insn->src1 is already cond */
+				insn->src2 = src1; /* Zero */
+				return REPEAT_CSE;
 			}
-			insn->opcode = opcode;
-			insn->itype = insn->type;
-			/* insn->src1 is already cond */
-			insn->src2 = src1; /* Zero */
-			return REPEAT_CSE;
 		}
 	}
 	if (cond == src2 && is_zero(src1))			// SEL(x, 0, x) --> 0

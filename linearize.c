@@ -1755,6 +1755,8 @@ static pseudo_t linearize_select(struct entrypoint *ep, struct expression *expr)
 	valt = linearize_expression(ep, expr->cond_true);
 	valf = linearize_expression(ep, expr->cond_false);
 	cond = linearize_expression(ep, expr->conditional);
+	if (expr->conditional && is_float_type(expr->conditional->ctype))
+		cond = add_convert_to_bool(ep, cond, expr->conditional->ctype);
 
 	insn = alloc_typed_instruction(OP_SEL, expr->ctype);
 	if (!expr->cond_true)

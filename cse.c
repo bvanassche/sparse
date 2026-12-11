@@ -124,6 +124,36 @@ static int cmp_bitint_type(struct symbol *t1, struct symbol *t2)
 }
 
 
+static unsigned long hash_cmp_type(struct symbol *type)
+{
+	unsigned long h;
+
+	if (!type)
+		return 0;
+	h = hash_bitint_type(type);
+	h += hashval(((unsigned long)type->bit_size << 1) |
+		     (is_float_type(type) ? 1UL : 0UL));
+	return h;
+}
+
+static int cmp_cmp_type(struct symbol *t1, struct symbol *t2)
+{
+	int cmp, f1, f2;
+
+	if (!t1 || !t2)
+		return t1 == t2 ? 0 : (t1 ? 1 : -1);
+	cmp = cmp_bitint_type(t1, t2);
+	if (cmp)
+		return cmp;
+	if (t1->bit_size != t2->bit_size)
+		return t1->bit_size < t2->bit_size ? -1 : 1;
+	f1 = is_float_type(t1) ? 1 : 0;
+	f2 = is_float_type(t2) ? 1 : 0;
+	if (f1 != f2)
+		return f1 < f2 ? -1 : 1;
+	return 0;
+}
+
 void cse_collect(struct instruction *insn)
 {
 	unsigned long hash;
@@ -132,7 +162,7 @@ void cse_collect(struct instruction *insn)
 	hash += hash_bitint_type(insn->type);
 	switch (insn->opcode) {
 	case OP_BINCMP ... OP_BINCMP_END:
-		hash += hash_bitint_type(insn->itype);
+		hash += hash_cmp_type(insn->itype);
 		hash += hashval(insn->src2);
 		hash += hashval(insn->src1);
 		break;
@@ -385,7 +415,7 @@ static int insn_compare(const void *_i1, const void *_i2)
 	if (cmp)
 		return cmp;
 	if (opcode_table[i1->opcode].flags & OPF_COMPARE)
-		return cmp_bitint_type(i1->itype, i2->itype);
+		return cmp_cmp_type(i1->itype, i2->itype);
 	return 0;
 }
 

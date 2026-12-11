@@ -1377,36 +1377,6 @@ static LLVMValueRef unwrap_single_agg_value(struct function *fn,
 }
 
 /*
- * Return the sparse type of the value of @pseudo if it is known or NULL
- * otherwise.
- */
-static struct symbol *pseudo_src_type(pseudo_t pseudo)
-{
-	struct instruction *def = pseudo->def;
-	struct symbol *fn_type, *arg;
-	int nr = 1;
-
-	switch (pseudo->type) {
-	case PSEUDO_REG:
-	case PSEUDO_PHI:
-		return def ? def->type : NULL;
-	case PSEUDO_ARG:
-		if (!def || !def->bb || !def->bb->ep || !def->bb->ep->name)
-			return NULL;
-		fn_type = def->bb->ep->name->ctype.base_type;
-		if (!fn_type || fn_type->type != SYM_FN)
-			return NULL;
-		FOR_EACH_PTR(fn_type->arguments, arg) {
-			if (nr++ == pseudo->nr)
-				return arg;
-		} END_FOR_EACH_PTR(arg);
-		return NULL;
-	default:
-		return NULL;
-	}
-}
-
-/*
  * Sub-container _BitInt(N) ABI arguments may contain unspecified upper padding
  * bits. Normalize them once on demand in the entry block so every use sees
  * canonical sign- or zero-extended values without emitting dead instructions
