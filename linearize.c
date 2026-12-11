@@ -1085,7 +1085,7 @@ static void taint_undefined_behaviour(struct instruction *insn)
 		src2 = insn->src2;
 		if (src2->type != PSEUDO_VAL)
 			break;
-		if ((unsigned long long)src2->value >= insn->size)
+		if ((unsigned long long)src2->value >= insn_effective_width(insn))
 			insn->tainted = 1;
 		break;
 	}
@@ -1423,8 +1423,25 @@ static int get_cast_opcode(struct symbol *dst, struct symbol *src)
 		case MTYPE_VPTR:
 		case MTYPE_UINT:
 		case MTYPE_SINT:
-			if (dst->bit_size ==src->bit_size)
+			if (dst->bit_size == src->bit_size) {
+				int dst_w = effective_int_width(dst);
+				int src_w = effective_int_width(src);
+
+				if ((is_bitint_type(dst) || is_bitint_type(src)) &&
+				    dst_w > 0 && src_w > 0) {
+					if (dst_w < src_w)
+						return OP_TRUNC;
+					if (dst_w > src_w)
+						return stype == MTYPE_SINT ?
+							OP_SEXT : OP_ZEXT;
+					if (dtype != stype &&
+					    is_bitint_type(dst) &&
+					    dst_w < dst->bit_size)
+						return dtype == MTYPE_SINT ?
+							OP_SEXT : OP_ZEXT;
+				}
 				return OP_NOP;
+			}
 			if (dst->bit_size  < src->bit_size)
 				return OP_TRUNC;
 			return stype == MTYPE_SINT ? OP_SEXT : OP_ZEXT;
@@ -4387,18 +4404,23 @@ static void check_tainted_insn(struct instruction *insn)
 		if (insn->src2 == value_pseudo(0))
 			warning(insn->pos, "divide by zero");
 		break;
-	case OP_SHL: case OP_LSR: case OP_ASR:
+	case OP_SHL: case OP_LSR: case OP_ASR: {
+		unsigned int width = insn_effective_width(insn);
+
 		src2 = insn->src2;
 		if (src2->type != PSEUDO_VAL)
 			break;
 		uval = src2->value;
-		if (uval < insn->size)
+		if (uval < width)
 			break;
-		sval = sign_extend(uval, insn->size);
+		sval = sign_extend(uval, width >= bits_in_int ?
+					 width : bits_in_int);
 		if (Wshift_count_negative && sval < 0)
 			warning(insn->pos, "shift count is negative (%lld)", sval);
 		else if (Wshift_count_overflow)
 			warning(insn->pos, "shift too big (%llu) for type %s", uval, show_typename(insn->type));
+		break;
+	}
 	}
 }
 

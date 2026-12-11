@@ -179,6 +179,36 @@ struct instruction {
 	};
 };
 
+static inline bool is_subcontainer_bitint(const struct symbol *type)
+{
+	int width;
+
+	if (!type || !is_bitint_type(type))
+		return false;
+	width = effective_int_width(type);
+	return width > 0 && width < type->bit_size;
+}
+
+static inline unsigned int type_effective_width(const struct symbol *type,
+						unsigned int size)
+{
+	if (is_subcontainer_bitint(type))
+		return effective_int_width(type);
+	return size;
+}
+
+static inline unsigned int insn_effective_width(const struct instruction *insn)
+{
+	if (opcode_table[insn->opcode].flags & OPF_COMPARE) {
+		struct symbol *itype = insn->itype;
+
+		if (itype && itype->bit_size > 0)
+			return type_effective_width(itype, itype->bit_size);
+		return insn->size;
+	}
+	return type_effective_width(insn->type, insn->size);
+}
+
 struct basic_block_list;
 struct instruction_list;
 

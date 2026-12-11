@@ -453,6 +453,9 @@ static inline pseudo_t is_same_op(pseudo_t src, int op, unsigned osize)
 	def = src->def;
 	if (def->opcode != op)
 		return NULL;
+	if (!def->orig_type || is_subcontainer_bitint(def->orig_type) ||
+	    is_subcontainer_bitint(def->type) || def->size <= osize)
+		return NULL;
 	if (def->orig_type->bit_size != osize)
 		return NULL;
 	return def->src;
@@ -584,13 +587,6 @@ static int swap_select(struct instruction *out, struct instruction *in, pseudo_t
 	return REPEAT_CSE;
 }
 
-static inline int def_opcode(pseudo_t p)
-{
-	if (!p || p->type != PSEUDO_REG)
-		return OP_BADOP;
-	return p->def->opcode;
-}
-
 static unsigned int value_size(long long value)
 {
 	value >>= 8;
@@ -612,12 +608,23 @@ static unsigned int value_size(long long value)
 // could look at things like AND instructions, etc.
 static unsigned int operand_size(struct instruction *insn, pseudo_t pseudo)
 {
-	unsigned int size = insn->size;
+	unsigned int size = insn_effective_width(insn);
 
 	if (pseudo->type == PSEUDO_REG) {
 		struct instruction *src = pseudo->def;
 		if (src && src->opcode == OP_ZEXT && src->orig_type) {
-			unsigned int orig_size = src->orig_type->bit_size;
+			unsigned int orig_size;
+
+			if (is_signed_type(src->orig_type))
+				orig_size = src->orig_type->bit_size;
+			else
+				orig_size = effective_int_width(src->orig_type);
+			if (src->type) {
+				unsigned int dst_size =
+					effective_int_width(src->type);
+				if (dst_size > 0 && dst_size < orig_size)
+					orig_size = dst_size;
+			}
 			if (orig_size < size)
 				size = orig_size;
 		}
@@ -769,9 +776,10 @@ undef:
 	return NULL;
 }
 
-static inline pseudo_t eval_unop(int op, unsigned size, pseudo_t src)
+static inline pseudo_t eval_insn_op(int op, struct symbol *type, unsigned size,
+				    pseudo_t src1, pseudo_t src2)
 {
-	return eval_op(op, size, src, VOID);
+	return eval_op(op, type_effective_width(type, size), src1, src2);
 }
 
 ///
@@ -866,7 +874,7 @@ static int simplify_mask_or(struct instruction *insn, unsigned long long mask, s
 // @return: 0 if no changes have been made, one or more REPEAT_* flags otherwise.
 static int simplify_mask_shift_or(struct instruction *sh, struct instruction *or, unsigned long long mask)
 {
-	unsigned long long smask = bits_mask(sh->size);
+	unsigned long long smask = bits_mask(insn_effective_width(sh));
 	int shift = sh->src2->value;
 
 	if (sh->opcode == OP_LSR)
@@ -893,16 +901,13 @@ static int simplify_mask_shift(struct instruction *sh, unsigned long long mask)
 
 static pseudo_t eval_insn(struct instruction *insn)
 {
-	unsigned size = insn->size;
-
-	if (opcode_table[insn->opcode].flags & OPF_COMPARE)
-		size = insn->itype->bit_size;
-	return eval_op(insn->opcode, size, insn->src1, insn->src2);
+	return eval_op(insn->opcode, insn_effective_width(insn),
+		       insn->src1, insn->src2);
 }
 
 static long long check_shift_count(struct instruction *insn, unsigned long long uval)
 {
-	unsigned int size = insn->size;
+	unsigned int size = insn_effective_width(insn);
 	long long sval = uval;
 
 	if (insn->tainted)
@@ -912,7 +917,8 @@ static long long check_shift_count(struct instruction *insn, unsigned long long 
 		return uval;
 
 	insn->tainted = 1;
-	sval = sign_extend_safe(sval, size);
+	if (size >= bits_in_int)
+		sval = sign_extend_safe(sval, size);
 	sval = sign_extend_safe(sval, bits_in_int);
 	if (sval < 0)
 		insn->src2 = value_pseudo(sval);
@@ -924,7 +930,7 @@ static int simplify_shift(struct instruction *insn, pseudo_t pseudo, long long v
 	struct instruction *def;
 	unsigned long long mask, omask, nmask;
 	unsigned long long nval;
-	unsigned int size;
+	unsigned int esize, size;
 	pseudo_t src2;
 
 	if (!value)
@@ -933,7 +939,7 @@ static int simplify_shift(struct instruction *insn, pseudo_t pseudo, long long v
 	if (value < 0)
 		return 0;
 
-	size = insn->size;
+	esize = size = insn_effective_width(insn);
 	switch (insn->opcode) {
 	case OP_ASR:
 		if (value >= size)
@@ -950,7 +956,7 @@ static int simplify_shift(struct instruction *insn, pseudo_t pseudo, long long v
 			if (src2->type != PSEUDO_VAL)
 				break;
 			nval = src2->value;
-			if (nval > insn->size || nval == 0)
+			if (nval > esize || nval == 0)
 				break;
 			value += nval;
 			if (def->opcode == OP_LSR)
@@ -978,9 +984,9 @@ static int simplify_shift(struct instruction *insn, pseudo_t pseudo, long long v
 		case OP_AND:
 			// replace (A & M) >> S
 			// by      (A >> S) & (M >> S)
-			if (!constant(def->src2) || insn->size > 64)
+			if (!constant(def->src2) || esize > 64)
 				break;
-			mask = bits_mask(insn->size - value) << value;
+			mask = bits_mask(esize - value) << value;
 			omask = def->src2->value;
 			nmask = omask & mask;
 			if (nmask == 0)
@@ -1002,9 +1008,9 @@ static int simplify_shift(struct instruction *insn, pseudo_t pseudo, long long v
 		case OP_SHL:
 			// replace ((x << S) >> S)
 			// by      (x & (-1 >> S))
-			if (def->src2 != insn->src2 || insn->size > 64)
+			if (def->src2 != insn->src2 || esize > 64)
 				break;
-			mask = bits_mask(insn->size - value);
+			mask = bits_mask(esize - value);
 			goto replace_mask;
 		}
 		break;
@@ -1014,9 +1020,9 @@ static int simplify_shift(struct instruction *insn, pseudo_t pseudo, long long v
 		switch(DEF_OPCODE(def, pseudo)) {
 		case OP_AND:
 			// simplify (A & M) << S
-			if (!constant(def->src2) || insn->size > 64)
+			if (!constant(def->src2) || esize > 64)
 				break;
-			mask = bits_mask(insn->size) >> value;
+			mask = bits_mask(esize) >> value;
 			omask = def->src2->value;
 			nmask = omask & mask;
 			if (nmask == 0)
@@ -1028,9 +1034,9 @@ static int simplify_shift(struct instruction *insn, pseudo_t pseudo, long long v
 		case OP_LSR:
 			// replace ((x >> S) << S)
 			// by      (x & (-1 << S))
-			if (def->src2 != insn->src2 || insn->size > 64)
+			if (def->src2 != insn->src2 || esize > 64)
 				break;
-			mask = bits_mask(insn->size - value) << value;
+			mask = bits_mask(esize - value) << value;
 			goto replace_mask;
 		case OP_OR:
 			mask = bits_mask(size);
@@ -1043,7 +1049,7 @@ static int simplify_shift(struct instruction *insn, pseudo_t pseudo, long long v
 			if (src2->type != PSEUDO_VAL)
 				break;
 			nval = src2->value;
-			if (nval > insn->size)
+			if (nval > esize)
 				break;
 			value += nval;
 			goto new_value;
@@ -1067,8 +1073,9 @@ replace_mask:
 
 static int simplify_mul_div(struct instruction *insn, long long value)
 {
-	unsigned long long sbit = sign_bit(insn->size);
-	unsigned long long bits = bits_mask(insn->size);
+	unsigned int size = insn_effective_width(insn);
+	unsigned long long sbit = sign_bit(size);
+	unsigned long long bits = bits_mask(size);
 
 	if (value == 1)
 		return replace_with_pseudo(insn, insn->src1);
@@ -1152,7 +1159,8 @@ static int simplify_seteq_setne(struct instruction *insn, long long value)
 			break;
 		/* Fall through */
 	case OP_ZEXT:
-		if (!def->orig_type)
+		if (!def->orig_type || is_subcontainer_bitint(def->type) ||
+		    def->size <= def->orig_type->bit_size)
 			break;
 		// Convert:
 		//	*ext.m	%s <- (1) %a
@@ -1164,7 +1172,11 @@ static int simplify_seteq_setne(struct instruction *insn, long long value)
 		return replace_pseudo(insn, &insn->src1, def->src);
 	case OP_TRUNC:
 		if (!one_use(old) || !def->orig_type ||
-		    def->orig_type->bit_size > 64 || def->size >= 64)
+		    def->orig_type->bit_size > 64)
+			break;
+		osize = def->type ? effective_int_width(def->type) : def->size;
+		if (osize <= 0 || osize >= 64 ||
+		    (osize == 1 && def->type && is_signed_type(def->type)))
 			break;
 		// convert
 		//	trunc.n	%s <- (o) %a
@@ -1173,7 +1185,6 @@ static int simplify_seteq_setne(struct instruction *insn, long long value)
 		//	and.o	%s <- %a, $((1 << o) - 1)
 		//	setne.m %r <- %s, $0
 		// and same for setne/eq ... 0/1
-		osize = def->size;
 		insn->itype = def->orig_type;
 		def->opcode = OP_AND;
 		def->type = def->orig_type;
@@ -1223,7 +1234,7 @@ static int simplify_unsigned_zero_compare(struct instruction *insn, int result)
 
 static int simplify_compare_constant(struct instruction *insn, long long value)
 {
-	unsigned size = insn->itype->bit_size;
+	unsigned size = insn_effective_width(insn);
 	unsigned long long bits;
 	struct instruction *def;
 	pseudo_t src1, src2;
@@ -1233,6 +1244,7 @@ static int simplify_compare_constant(struct instruction *insn, long long value)
 	if (!size || size > 64)
 		return 0;
 	bits = bits_mask(size);
+	value = zero_extend(value, size);
 
 	switch (insn->opcode) {
 	case OP_SET_LT:
@@ -1328,12 +1340,14 @@ static int simplify_compare_constant(struct instruction *insn, long long value)
 
 	src1 = insn->src1;
 	src2 = insn->src2;
-	value = src2->value;
+	value = zero_extend(src2->value, size);
 	switch (DEF_OPCODE(def, src1)) {
-	case OP_AND:
-		if (!constant(def->src2))
+	case OP_AND: {
+		unsigned int dsize = insn_effective_width(def);
+
+		if (!constant(def->src2) || !dsize || dsize > 64)
 			break;
-		bits = def->src2->value;
+		bits = zero_extend(def->src2->value, dsize);
 		switch (insn->opcode) {
 		case OP_SET_EQ:
 			if ((value & bits) != value)
@@ -1348,10 +1362,10 @@ static int simplify_compare_constant(struct instruction *insn, long long value)
 				return replace_binop_value(insn, OP_SET_EQ, 0);
 			break;
 		case OP_SET_LE: case OP_SET_LT:
-			value = sign_extend(value, def->size);
+			value = bits_extend(value, dsize, 1);
 			if (insn->opcode == OP_SET_LT)
 				value -= 1;
-			if (bits & sign_bit(def->size))
+			if (bits & sign_bit(dsize))
 				break;
 			if (value < 0)
 				return replace_with_value(insn, 0);
@@ -1361,10 +1375,10 @@ static int simplify_compare_constant(struct instruction *insn, long long value)
 				return replace_opcode(insn, OP_SET_EQ);
 			break;
 		case OP_SET_GT: case OP_SET_GE:
-			value = sign_extend(value, def->size);
+			value = bits_extend(value, dsize, 1);
 			if (insn->opcode == OP_SET_GE)
 				value -= 1;
-			if (bits & sign_bit(def->size))
+			if (bits & sign_bit(dsize))
 				break;
 			if (value < 0)
 				return replace_with_value(insn, 1);
@@ -1374,27 +1388,30 @@ static int simplify_compare_constant(struct instruction *insn, long long value)
 				return replace_opcode(insn, OP_SET_NE);
 			break;
 		case OP_SET_B:
-			if (value > bits)
+			if ((unsigned long long)value > bits)
 				return replace_with_value(insn, 1);
 			break;
 		case OP_SET_BE:
-			if (value >= bits)
+			if ((unsigned long long)value >= bits)
 				return replace_with_value(insn, 1);
 			break;
 		case OP_SET_AE:
-			if (value > bits)
+			if ((unsigned long long)value > bits)
 				return replace_with_value(insn, 0);
 			break;
 		case OP_SET_A:
-			if (value >= bits)
+			if ((unsigned long long)value >= bits)
 				return replace_with_value(insn, 0);
 			break;
 		}
 		break;
-	case OP_OR:
-		if (!constant(def->src2))
+	}
+	case OP_OR: {
+		unsigned int dsize = insn_effective_width(def);
+
+		if (!constant(def->src2) || !dsize || dsize > 64)
 			break;
-		bits = def->src2->value;
+		bits = zero_extend(def->src2->value, dsize);
 		switch (insn->opcode) {
 		case OP_SET_EQ:
 			if ((value & bits) != bits)
@@ -1405,42 +1422,51 @@ static int simplify_compare_constant(struct instruction *insn, long long value)
 				return replace_with_value(insn, 1);
 			break;
 		case OP_SET_B:
-			if (bits >= value)
+			if (bits >= (unsigned long long)value)
 				return replace_with_value(insn, 0);
 			break;
 		case OP_SET_BE:
-			if (bits > value)
+			if (bits > (unsigned long long)value)
 				return replace_with_value(insn, 0);
 			break;
 		case OP_SET_AE:
-			if (bits > value)
+			if (bits > (unsigned long long)value)
 				return replace_with_value(insn, 1);
 			break;
 		case OP_SET_A:
-			if (bits >= value)
+			if (bits >= (unsigned long long)value)
 				return replace_with_value(insn, 1);
 			break;
 		case OP_SET_LT:
-			value -= 1;
 		case OP_SET_LE:
-			if (bits & sign_bit(def->size)) {
-				value = sign_extend(value, def->size);
-				if (value >= -1)
+			if (bits & sign_bit(dsize)) {
+				long long sval = bits_extend(value, dsize, 1);
+				long long lim =
+					insn->opcode == OP_SET_LT ? 0 : -1;
+
+				if (sval >= lim)
 					return replace_with_value(insn, 1);
 			}
 			break;
 		case OP_SET_GE:
-			value -= 1;
 		case OP_SET_GT:
-			if (bits & sign_bit(def->size)) {
-				value = sign_extend(value, def->size);
-				if (value >= -1)
+			if (bits & sign_bit(dsize)) {
+				long long sval = bits_extend(value, dsize, 1);
+				long long lim =
+					insn->opcode == OP_SET_GE ? 0 : -1;
+
+				if (sval >= lim)
 					return replace_with_value(insn, 0);
 			}
 			break;
 		}
 		break;
+	}
 	case OP_SEXT:				// sext(x) cmp C --> x cmp trunc(C)
+		if (!def->orig_type || is_subcontainer_bitint(def->type) ||
+		    is_subcontainer_bitint(def->orig_type) ||
+		    def->size <= def->orig_type->bit_size)
+			break;
 		osize = def->orig_type->bit_size;
 		if (is_signed_constant(value, osize, size)) {
 			insn->itype = def->orig_type;
@@ -1477,7 +1503,8 @@ static int simplify_compare_constant(struct instruction *insn, long long value)
 		}
 		break;
 	case OP_TRUNC:
-		if (!def->orig_type || def->orig_type->bit_size > 64 || size >= 64)
+		if (!def->orig_type || def->orig_type->bit_size > 64 ||
+		    size >= 64 || is_subcontainer_bitint(def->type))
 			break;
 		osize = def->orig_type->bit_size;
 		switch (insn->opcode) {
@@ -1492,10 +1519,18 @@ static int simplify_compare_constant(struct instruction *insn, long long value)
 			break;
 		}
 		break;
-	case OP_ZEXT:
-		osize = def->orig_type->bit_size;
+	case OP_ZEXT: {
+		unsigned long long uval;
+
+		if (!def->orig_type || is_subcontainer_bitint(def->type) ||
+		    is_signed_type(def->orig_type))
+			break;
+		osize = effective_int_width(def->orig_type);
+		if (osize <= 0 || osize >= size || def->size <= osize)
+			break;
 		bits = bits_mask(osize);
-		if (value <= bits) {
+		uval = zero_extend(value, size);
+		if (uval <= bits) {
 			const struct opcode_table *op = &opcode_table[insn->opcode];
 			if (op->flags & OPF_SIGNED)
 				insn->opcode = op->sign;
@@ -1503,14 +1538,18 @@ static int simplify_compare_constant(struct instruction *insn, long long value)
 			return replace_pseudo(insn, &insn->src1, def->src);
 		}
 		switch (insn->opcode) {
+		case OP_SET_EQ:
+			return replace_with_value(insn, 0);
+		case OP_SET_NE:
+			return replace_with_value(insn, 1);
 		case OP_SET_LT: case OP_SET_LE:
-			if (sign_extend(value, size) > (long long)bits)
+			if (bits_extend(value, size, 1) > (long long)bits)
 				return replace_with_value(insn, 1);
 			else
 				return replace_with_value(insn, 0);
 			break;
 		case OP_SET_GE: case OP_SET_GT:
-			if (sign_extend(value, size) > (long long)bits)
+			if (bits_extend(value, size, 1) > (long long)bits)
 				return replace_with_value(insn, 0);
 			else
 				return replace_with_value(insn, 1);
@@ -1521,6 +1560,7 @@ static int simplify_compare_constant(struct instruction *insn, long long value)
 			return replace_with_value(insn, 0);
 		}
 		break;
+	}
 	}
 	return changed;
 }
@@ -1542,9 +1582,20 @@ static int simplify_constant_mask(struct instruction *insn, unsigned long long m
 	case OP_LSR:
 	case OP_SHL:
 		return simplify_mask_shift(def, mask);
-	case OP_ZEXT:
-		osize = def->orig_type->bit_size;
+	case OP_ZEXT: {
+		int orig_w;
+
+		if (!def->orig_type)
+			return 0;
+		osize = def->type ? effective_int_width(def->type) : def->size;
+		orig_w = effective_int_width(def->orig_type);
+		if (!is_signed_type(def->orig_type) && orig_w > 0 &&
+		    orig_w < osize)
+			osize = orig_w;
+		if (osize <= 0 || osize > 64)
+			return 0;
 		/* fall through */
+	}
 	oldsize:
 		omask = bits_mask(osize);
 		nmask = mask & omask;
@@ -1563,16 +1614,17 @@ static int simplify_constant_mask(struct instruction *insn, unsigned long long m
 
 static int simplify_const_rightadd(struct instruction *def, struct instruction *insn)
 {
-	unsigned size = insn->size;
+	unsigned size = insn_effective_width(insn);
 	pseudo_t src2 = insn->src2;
 
 	switch (def->opcode) {
 	case OP_SUB:
 		if (constant(def->src1)) { // (C - y) + D --> eval(C+D) - y
 			pseudo_t val;
-			if (size > 64)
+			if (!size || size > 64)
 				break;
-			val = eval_op(OP_ADD, size, def->src1, src2);
+			val = eval_insn_op(OP_ADD, insn->type, insn->size,
+					   def->src1, src2);
 			if (!val)
 				break;
 			insn->opcode = OP_SUB;
@@ -1586,13 +1638,14 @@ static int simplify_const_rightadd(struct instruction *def, struct instruction *
 
 static int simplify_constant_rightside(struct instruction *insn)
 {
+	unsigned int size = insn_effective_width(insn);
 	long long value = insn->src2->value;
 	unsigned long long bits;
 	int changed = 0;
 
-	if (insn->size > 64)
+	if (!size || size > 64)
 		return 0;
-	bits = bits_mask(insn->size);
+	bits = bits_mask(size);
 
 	switch (insn->opcode) {
 	case OP_OR:
@@ -1607,17 +1660,18 @@ static int simplify_constant_rightside(struct instruction *insn)
 		}
 		/* fallthrough */
 	case_neutral_zero:
-		if (!value)
+		if (!(value & bits))
 			return replace_with_pseudo(insn, insn->src1);
 		return 0;
 
 	case OP_SUB:
 		insn->opcode = OP_ADD;
-		insn->src2 = eval_unop(OP_NEG, insn->size, insn->src2);
+		insn->src2 = eval_insn_op(OP_NEG, insn->type, insn->size,
+					  insn->src2, VOID);
 		changed = REPEAT_CSE;
 		/* fallthrough */
 	case OP_ADD:
-		if (!value)
+		if (!(value & bits))
 			return replace_with_pseudo(insn, insn->src1);
 		if (insn->src1->type == PSEUDO_REG)	// (x # y) + z
 			changed |= simplify_const_rightadd(insn->src1->def, insn);
@@ -1637,8 +1691,8 @@ static int simplify_constant_rightside(struct instruction *insn)
 		return simplify_mul_div(insn, value);
 
 	case OP_AND:
-		if (!value)
-			return replace_with_pseudo(insn, insn->src2);
+		if (!(value & bits))
+			return replace_with_value(insn, 0);
 		if ((value & bits) == bits)
 			return replace_with_pseudo(insn, insn->src1);
 		return simplify_constant_mask(insn, value);
@@ -1657,16 +1711,17 @@ static int simplify_constant_rightside(struct instruction *insn)
 
 static int simplify_const_leftsub(struct instruction *insn, struct instruction *def)
 {
-	unsigned size = insn->size;
+	unsigned size = insn_effective_width(insn);
 	pseudo_t src1 = insn->src1;
 
 	switch (def->opcode) {
 	case OP_ADD:
 		if (constant(def->src2)) { // C - (y + D) --> eval(C-D) - y
 			pseudo_t val;
-			if (size > 64)
+			if (!size || size > 64)
 				break;
-			val = eval_op(OP_SUB, size, src1, def->src2);
+			val = eval_insn_op(OP_SUB, insn->type, insn->size,
+					   src1, def->src2);
 			if (!val)
 				break;
 			insn->src1 = val;
@@ -1676,9 +1731,10 @@ static int simplify_const_leftsub(struct instruction *insn, struct instruction *
 	case OP_SUB:
 		if (constant(def->src1)) { // C - (D - z) --> z + eval(C-D)
 			pseudo_t val;
-			if (size > 64)
+			if (!size || size > 64)
 				break;
-			val = eval_op(OP_SUB, size, src1, def->src1);
+			val = eval_insn_op(OP_SUB, insn->type, insn->size,
+					   src1, def->src1);
 			if (!val)
 				break;
 			insn->opcode = OP_ADD;
@@ -1692,9 +1748,10 @@ static int simplify_const_leftsub(struct instruction *insn, struct instruction *
 
 static int simplify_constant_leftside(struct instruction *insn)
 {
+	unsigned int size = insn_effective_width(insn);
 	long long value;
 
-	if (!insn->src1 || !insn->src2 || insn->size > 64)
+	if (!insn->src1 || !insn->src2 || !size || size > 64)
 		return 0;
 	value = insn->src1->value;
 
@@ -1904,9 +1961,11 @@ static int simplify_associative_binop(struct instruction *insn)
 		return 0;
 	if (constant(def->src2) && constant(insn->src2)) {
 		pseudo_t val;
-		if (insn->size > 64)
+		unsigned int size = insn_effective_width(insn);
+		if (!size || size > 64)
 			return 0;
-		val = eval_op(insn->opcode, insn->size, insn->src2, def->src2);
+		val = eval_insn_op(insn->opcode, insn->type, insn->size,
+				   insn->src2, def->src2);
 		if (!val)
 			return 0;
 		// (x # C) # K --> x # eval(C # K)
@@ -2006,6 +2065,10 @@ static int simplify_compare(struct instruction *insn)
 
 	switch (DEF_OPCODE(def, src1)) {
 	case OP_SEXT: case OP_ZEXT:
+		if (!def->orig_type || is_subcontainer_bitint(def->type) ||
+		    is_subcontainer_bitint(def->orig_type) ||
+		    def->size <= def->orig_type->bit_size)
+			break;
 		osize = def->orig_type->bit_size;
 		if ((src = is_same_op(src2, def->opcode, osize))) {
 			const struct opcode_table *op = &opcode_table[insn->opcode];
@@ -2038,7 +2101,8 @@ static int simplify_and_one_side(struct instruction *insn, pseudo_t *p1, pseudo_
 		if (def->opcode == OP_SET_GE && is_zero(def->src2)) {
 			switch (DEF_OPCODE(defr, *p2)) {
 			case OP_SET_LE:
-				if (!is_positive(defr->src2, defr->itype->bit_size))
+				if (!is_positive(defr->src2,
+						 insn_effective_width(defr)))
 					break;
 				// (x >= 0) && (x <= C) --> (x u<= C)
 				insn->itype = defr->itype;
@@ -2110,12 +2174,14 @@ static int simplify_ior_one_side(struct instruction *insn, pseudo_t *p1, pseudo_
 			}
 		}
 		break;
-	case OP_NOT:
-		if (insn->size > 64)
+	case OP_NOT: {
+		unsigned int size = insn_effective_width(insn);
+		if (!size || size > 64)
 			break;
 		if (def->src == *p2)
-			return replace_with_value(insn, bits_mask(insn->size));
+			return replace_with_value(insn, bits_mask(size));
 		break;
+	}
 	case OP_BINCMP ... OP_BINCMP_END:
 		if (DEF_OPCODE(defr, *p2) == opcode_negate(def->opcode)) {
 			if (def->src1 == defr->src1 && def->src2 == defr->src2)
@@ -2166,12 +2232,14 @@ static int simplify_xor_one_side(struct instruction *insn, pseudo_t *p1, pseudo_
 			}
 		}
 		break;
-	case OP_NOT:
-		if (insn->size > 64)
+	case OP_NOT: {
+		unsigned int size = insn_effective_width(insn);
+		if (!size || size > 64)
 			break;
 		if (def->src == *p2)
-			return replace_with_value(insn, bits_mask(insn->size));
+			return replace_with_value(insn, bits_mask(size));
 		break;
+	}
 	case OP_BINCMP ... OP_BINCMP_END:
 		if (DEF_OPCODE(defr, *p2) == opcode_negate(def->opcode)) {
 			if (def->src1 == defr->src1 && def->src2 == defr->src2)
@@ -2212,17 +2280,30 @@ static int simplify_constant_unop(struct instruction *insn)
 	case OP_NEG:
 		res = -(unsigned long long)val;
 		break;
-	case OP_SEXT:
+	case OP_SEXT: {
+		int src_w;
+
 		if (!insn->orig_type || insn->orig_type->bit_size > 64)
 			return 0;
-		res = sign_extend(val, insn->orig_type->bit_size);
+		src_w = effective_int_width(insn->orig_type);
+		res = sign_extend(val, src_w);
 		break;
-	case OP_ZEXT:
+	}
+	case OP_ZEXT: {
+		int src_w;
+
 		if (!insn->orig_type || insn->orig_type->bit_size > 64)
 			return 0;
-		val = zero_extend(val, insn->orig_type->bit_size);
-		/* fall through */
+		src_w = effective_int_width(insn->orig_type);
+		if (is_signed_type(insn->orig_type))
+			val = sign_extend(val, src_w);
+		else
+			val = zero_extend(val, src_w);
+		res = val;
+		break;
+	}
 	case OP_TRUNC:
+	case OP_PTRTU:
 		if (!insn->orig_type || insn->orig_type->bit_size > 64)
 			return 0;
 		res = val;
@@ -2230,6 +2311,9 @@ static int simplify_constant_unop(struct instruction *insn)
 	default:
 		return 0;
 	}
+	if (is_subcontainer_bitint(insn->type))
+		res = bits_extend(res, effective_int_width(insn->type),
+				  is_signed_type(insn->type));
 	res = zero_extend(res, insn->size);
 	
 	return replace_with_value(insn, res);
@@ -2239,6 +2323,7 @@ static int simplify_unop(struct instruction *insn)
 {
 	struct instruction *def;
 	pseudo_t src = insn->src;
+	unsigned int size = insn_effective_width(insn);
 
 	if (constant(src))
 		return simplify_constant_unop(insn);
@@ -2247,10 +2332,11 @@ static int simplify_unop(struct instruction *insn)
 	case OP_NOT:
 		switch (DEF_OPCODE(def, src)) {
 		case OP_ADD:
-			if (insn->size > 64 || !constant(def->src2))
+			if (!size || size > 64 || !constant(def->src2))
 				break;
 			insn->opcode = OP_SUB;	// ~(x + C) --> ~C - x
-			src = eval_unop(OP_NOT, insn->size, def->src2);
+			src = eval_insn_op(OP_NOT, insn->type, insn->size,
+					   def->src2, VOID);
 			use_pseudo(insn, def->src1, &insn->src2);
 			return replace_pseudo(insn, &insn->src1, src);
 		case OP_NEG:
@@ -2260,26 +2346,29 @@ static int simplify_unop(struct instruction *insn)
 		case OP_NOT:			// ~(~x) --> x
 			return replace_with_pseudo(insn, def->src);
 		case OP_SUB:
-			if (insn->size > 64 || !constant(def->src1))
+			if (!size || size > 64 || !constant(def->src1))
 				break;
 			insn->opcode = OP_ADD;	// ~(C - x) --> x + ~C
-			insn->src2 = eval_unop(OP_NOT, insn->size, def->src1);
+			insn->src2 = eval_insn_op(OP_NOT, insn->type,
+						  insn->size, def->src1, VOID);
 			return replace_pseudo(insn, &insn->src1, def->src2);
 		case OP_XOR:
-			if (insn->size > 64 || !constant(def->src2))
+			if (!size || size > 64 || !constant(def->src2))
 				break;
 			insn->opcode = OP_XOR;	// ~(x ^ C) --> x ^ ~C
-			insn->src2 = eval_unop(OP_NOT, insn->size, def->src2);
+			insn->src2 = eval_insn_op(OP_NOT, insn->type,
+						  insn->size, def->src2, VOID);
 			return replace_pseudo(insn, &insn->src1, def->src1);
 		}
 		break;
 	case OP_NEG:
 		switch (DEF_OPCODE(def, src)) {
 		case OP_ADD:
-			if (insn->size > 64 || !constant(def->src2))
+			if (!size || size > 64 || !constant(def->src2))
 				break;
 			insn->opcode = OP_SUB;	// -(x + C) --> (-C - x)
-			src = eval_unop(OP_NEG, insn->size, def->src2);
+			src = eval_insn_op(OP_NEG, insn->type, insn->size,
+					   def->src2, VOID);
 			use_pseudo(insn, def->src1, &insn->src2);
 			return replace_pseudo(insn, &insn->src1, src);
 		case OP_NEG:			// -(-x) --> x
@@ -2374,18 +2463,23 @@ static int simplify_cast(struct instruction *insn)
 	pseudo_t val;
 	int osize;
 	int size;
+	bool dst_sub;
+	bool def_sub;
 
 	/* A cast of a constant? */
 	if (constant(src))
 		return simplify_constant_unop(insn);
 
 	// can merge with the previous instruction?
+	if (!src || src->type != PSEUDO_REG || !(def = src->def))
+		return 0;
 	size = insn->size;
-	def = src->def;
-	switch (def_opcode(src)) {
+	dst_sub = is_subcontainer_bitint(insn->type);
+	def_sub = is_subcontainer_bitint(def->type);
+	switch (def->opcode) {
 	case OP_AND:
 		val = def->src2;
-		if (!constant(val) || size > 64 || def->size > 64)
+		if (!constant(val) || size > 64 || def->size > 64 || dst_sub)
 			break;
 		/* A cast of a AND might be a no-op.. */
 		switch (insn->opcode) {
@@ -2404,11 +2498,12 @@ static int simplify_cast(struct instruction *insn)
 			return REPEAT_CSE;
 
 		case OP_SEXT:
-			if (val->value & sign_bit(def->size))
+			if (val->value & sign_bit(insn_effective_width(def)))
 				break;
 			// OK, sign bit is 0
 		case OP_ZEXT:
-			if (!one_use(src))
+			if (!one_use(src) || size <= def->size ||
+			    (def_sub && is_signed_type(def->type)))
 				break;
 			// transform:
 			//	and.n	%b <- %a, M
@@ -2431,11 +2526,17 @@ static int simplify_cast(struct instruction *insn)
 	case OP_FPCMP ... OP_BINCMP_END:
 		switch (insn->opcode) {
 		case OP_SEXT:
-			if (insn->size == 1)
+			if (insn->size == 1 ||
+			    (dst_sub && effective_int_width(insn->type) == 1))
 				break;
 			/* fall through */
 		case OP_ZEXT:
+			goto fold_cmp_cast;
 		case OP_TRUNC:
+			if (dst_sub && effective_int_width(insn->type) == 1 &&
+			    is_signed_type(insn->type))
+				break;
+		fold_cmp_cast:
 			// simplify:
 			//	setcc.n	%t <- %a, %b
 			//	zext.m	%r <- (n) %t
@@ -2451,7 +2552,7 @@ static int simplify_cast(struct instruction *insn)
 	case OP_NOT:
 		switch (insn->opcode) {
 		case OP_TRUNC:
-			if (one_use(src)) {
+			if (one_use(src) && !dst_sub) {
 				// TRUNC(NOT(x)) --> NOT(TRUNC(x))
 				insn->opcode = OP_NOT;
 				def->orig_type = def->type;
@@ -2466,7 +2567,7 @@ static int simplify_cast(struct instruction *insn)
 	case OP_OR:
 		switch (insn->opcode) {
 		case OP_TRUNC:
-			if (size > 64 || def->size > 64)
+			if (size > 64 || def->size > 64 || dst_sub)
 				break;
 			mask = bits_mask(insn->size);
 			return simplify_mask_or(insn, mask, def);
@@ -2474,17 +2575,22 @@ static int simplify_cast(struct instruction *insn)
 		break;
 	case OP_LSR:
 	case OP_SHL:
-		if (insn->opcode != OP_TRUNC || size > 64 || def->size > 64)
+		if (insn->opcode != OP_TRUNC || size > 64 || def->size > 64 ||
+		    dst_sub)
 			break;
 		mask = bits_mask(insn->size);
 		return simplify_mask_shift(def, mask);
 	case OP_TRUNC:
 		switch (insn->opcode) {
 		case OP_TRUNC:
+			if (def_sub && size > effective_int_width(def->type))
+				break;
 			insn->orig_type = def->orig_type;
 			return replace_pseudo(insn, &insn->src1, def->src);
 		case OP_SEXT:
-			if (!def->orig_type || size > 64 || size != def->orig_type->bit_size)
+			if (!def->orig_type || size > 64 ||
+			    size != def->orig_type->bit_size ||
+			    def_sub || dst_sub)
 				break;
 			if (DEF_OPCODE(def2, def->src) != OP_LSR)
 				break;
@@ -2496,7 +2602,8 @@ static int simplify_cast(struct instruction *insn)
 			return replace_pseudo(insn, &insn->src1, def2->src1);
 		case OP_ZEXT:
 			if (!def->orig_type || size > 64 || def->size >= 64 ||
-			    size != def->orig_type->bit_size)
+			    size != def->orig_type->bit_size ||
+			    def_sub || dst_sub)
 				break;
 			insn->opcode = OP_AND;
 			insn->src2 = value_pseudo(bits_mask(def->size));
@@ -2504,18 +2611,30 @@ static int simplify_cast(struct instruction *insn)
 		}
 		break;
 	case OP_ZEXT:
+		if (def_sub || (def->orig_type &&
+				def->size <= def->orig_type->bit_size))
+			break;
 		switch (insn->opcode) {
 		case OP_SEXT:
+			if (dst_sub)
+				break;
 			insn->opcode = OP_ZEXT;
 			/* fall through */
 		case OP_ZEXT:
+			if (dst_sub)
+				break;
 			insn->orig_type = def->orig_type;
 			return replace_pseudo(insn, &insn->src, def->src);
 		}
 		/* fall through */
 	case OP_SEXT:
+		if (def_sub || (def->orig_type &&
+				def->size <= def->orig_type->bit_size))
+			break;
 		switch (insn->opcode) {
 		case OP_TRUNC:
+			if (dst_sub)
+				break;
 			osize = def->orig_type->bit_size;
 			if (size == osize)
 				return replace_with_pseudo(insn, def->src);
@@ -2530,6 +2649,8 @@ static int simplify_cast(struct instruction *insn)
 				break;
 			/* fall through */
 		case OP_SEXT:
+			if (dst_sub)
+				break;
 			insn->orig_type = def->orig_type;
 			return replace_pseudo(insn, &insn->src, def->src);
 		}
@@ -2558,7 +2679,7 @@ static int simplify_select(struct instruction *insn)
 		long long val2 = src2->value;
 
 		/* The pair 0/1 is special - replace with SETNE/SETEQ */
-		if ((val1 | val2) == 1) {
+		if ((val1 | val2) == 1 && !is_subcontainer_bitint(insn->type)) {
 			int opcode = OP_SET_EQ;
 			if (val1) {
 				src1 = src2;
@@ -2625,7 +2746,10 @@ static int simplify_select(struct instruction *insn)
 			return replace_with_pseudo(insn, src1);
 		}
 	case OP_AND:
-		if (is_pow2(def->src2) && is_pow2(src1) && is_zero(src2) && insn->size == def->size && one_use(cond)) {
+		if (is_pow2(def->src2) && is_pow2(src1) && is_zero(src2) &&
+		    insn->size == def->size &&
+		    insn_effective_width(insn) == insn_effective_width(def) &&
+		    one_use(cond)) {
 			unsigned s1 = log2_exact(def->src2->value);
 			unsigned s2 = log2_exact(insn->src2->value);
 			unsigned shift;
@@ -2754,7 +2878,9 @@ static int simplify_branch(struct instruction *insn)
 				return replace_pseudo(insn, &insn->cond, def->src1);
 			}
 		}
-		if (def->opcode == OP_SEXT || def->opcode == OP_ZEXT)
+		if ((def->opcode == OP_SEXT || def->opcode == OP_ZEXT) &&
+		    !is_subcontainer_bitint(def->type) &&
+		    (!def->orig_type || def->size > def->orig_type->bit_size))
 			return replace_pseudo(insn, &insn->cond, def->src);
 	}
 	return 0;
@@ -2971,7 +3097,13 @@ int simplify_instruction(struct instruction *insn)
 	case OP_PTRCAST:
 		break;
 	case OP_UTPTR:
+		return replace_with_pseudo(insn, insn->src);
 	case OP_PTRTU:
+		if (is_subcontainer_bitint(insn->type)) {
+			if (constant(insn->src))
+				return simplify_constant_unop(insn);
+			break;
+		}
 		return replace_with_pseudo(insn, insn->src);
 	case OP_SLICE:
 		break;

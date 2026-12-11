@@ -95,8 +95,7 @@ and1_16:
 and1_40:
 .L12:
 	<entry-point>
-	and.64      %r25 <- %arg1, $0xffffffffff
-	ret.64      %r25
+	ret.64      %arg1
 
 
  * check-output-end

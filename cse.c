@@ -74,12 +74,69 @@ static int phi_compare(pseudo_t phi1, pseudo_t phi2)
 }
 
 
+static struct symbol *unwrap_bitint_type(struct symbol *type, int *width)
+{
+	int w;
+
+	if (!type || !is_bitint_type(type))
+		return NULL;
+	while (type && (type->type == SYM_NODE || type->type == SYM_RESTRICT))
+		type = type->ctype.base_type;
+	if (!type)
+		return NULL;
+	w = effective_int_width(type);
+	if (w <= 0 || w >= type->bit_size)
+		return NULL;
+	if (width)
+		*width = w;
+	return type;
+}
+
+static unsigned long hash_bitint_type(struct symbol *type)
+{
+	struct symbol *base;
+	int w;
+
+	base = unwrap_bitint_type(type, &w);
+	if (!base)
+		return 0;
+	return hashval((w << 1) + is_signed_type(base));
+}
+
+static int cmp_bitint_type(struct symbol *t1, struct symbol *t2)
+{
+	int w1 = 0, w2 = 0;
+	struct symbol *b1 = unwrap_bitint_type(t1, &w1);
+	struct symbol *b2 = unwrap_bitint_type(t2, &w2);
+	int s1, s2;
+
+	if (!!b1 != !!b2)
+		return b1 ? 1 : -1;
+	if (!b1)
+		return 0;
+	if (w1 != w2)
+		return w1 < w2 ? -1 : 1;
+	s1 = !!is_signed_type(b1);
+	s2 = !!is_signed_type(b2);
+	if (s1 != s2)
+		return s1 < s2 ? -1 : 1;
+	return 0;
+}
+
+
 void cse_collect(struct instruction *insn)
 {
 	unsigned long hash;
 
 	hash = (insn->opcode << 3) + (insn->size >> 3);
+	hash += hash_bitint_type(insn->type);
 	switch (insn->opcode) {
+	case OP_BINCMP ... OP_BINCMP_END:
+		hash += hash_bitint_type(insn->itype);
+		hash += hashval(insn->src2);
+		hash += hashval(insn->src1);
+		break;
+
 	case OP_SEL:
 		hash += hashval(insn->src3);
 		/* Fall through */	
@@ -95,13 +152,6 @@ void cse_collect(struct instruction *insn)
 
 	/* Binary logical */
 	case OP_XOR:
-
-	/* Binary comparison */
-	case OP_SET_EQ: case OP_SET_NE:
-	case OP_SET_LE: case OP_SET_GE:
-	case OP_SET_LT: case OP_SET_GT:
-	case OP_SET_B:  case OP_SET_A:
-	case OP_SET_BE: case OP_SET_AE:
 
 	/* floating-point arithmetic & comparison */
 	case OP_FPCMP ... OP_FPCMP_END:
@@ -147,6 +197,8 @@ void cse_collect(struct instruction *insn)
 
 		// Note: see corresponding line in insn_compare()
 		hash += hashval(insn->orig_type->bit_size);
+		hash += hashval(effective_int_width(insn->orig_type));
+		hash += hash_bitint_type(insn->orig_type);
 		break;
 
 	/* Other */
@@ -209,7 +261,7 @@ static int insn_compare(const void *_i1, const void *_i2)
 {
 	const struct instruction *i1 = _i1;
 	const struct instruction *i2 = _i2;
-	int size1, size2;
+	int size1, size2, cmp;
 
 	if (i1->opcode != i2->opcode)
 		return i1->opcode < i2->opcode ? -1 : 1;
@@ -223,7 +275,7 @@ static int insn_compare(const void *_i1, const void *_i2)
 	case OP_XOR:
 	case OP_SET_EQ: case OP_SET_NE:
 		if (i1->src1 == i2->src2 && i1->src2 == i2->src1)
-			return 0;
+			break;
 		goto case_binops;
 
 	case OP_SEL:
@@ -291,12 +343,17 @@ static int insn_compare(const void *_i1, const void *_i2)
 
 	/* Other */
 	case OP_PHI:
-		return phi_list_compare(i1->phi_list, i2->phi_list);
+		cmp = phi_list_compare(i1->phi_list, i2->phi_list);
+		if (cmp)
+			return cmp;
+		break;
 
 	case OP_SEXT: case OP_ZEXT:
 	case OP_TRUNC:
 	case OP_PTRCAST:
-	case OP_UTPTR: case OP_PTRTU:
+	case OP_UTPTR: case OP_PTRTU: {
+		int ew1, ew2;
+
 		if (i1->src != i2->src)
 			return (uintptr_t)i1->src < (uintptr_t)i2->src ? -1 : 1;
 
@@ -309,13 +366,26 @@ static int insn_compare(const void *_i1, const void *_i2)
 		size2 = i2->orig_type->bit_size;
 		if (size1 != size2)
 			return size1 < size2 ? -1 : 1;
+		ew1 = effective_int_width(i1->orig_type);
+		ew2 = effective_int_width(i2->orig_type);
+		if (ew1 != ew2)
+			return ew1 < ew2 ? -1 : 1;
+		cmp = cmp_bitint_type(i1->orig_type, i2->orig_type);
+		if (cmp)
+			return cmp;
 		break;
+	}
 
 	default:
 		warning(i1->pos, "bad instruction on hash chain");
 	}
 	if (i1->size != i2->size)
 		return i1->size < i2->size ? -1 : 1;
+	cmp = cmp_bitint_type(i1->type, i2->type);
+	if (cmp)
+		return cmp;
+	if (opcode_table[i1->opcode].flags & OPF_COMPARE)
+		return cmp_bitint_type(i1->itype, i2->itype);
 	return 0;
 }
 
