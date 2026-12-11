@@ -3988,13 +3988,18 @@ static struct token *parse_one_label(struct token *token,
 				     struct statement **stmtp,
 				     bool *is_case)
 {
+	struct token *label = skip_c23_attributes(token);
 	struct decl_state attr_state = { };
 	struct statement *stmt;
 
 	*stmtp = NULL;
 	*is_case = false;
-	if (match_c23_attribute(token))
-		token = handle_attributes(token, &attr_state);
+	while (match_c23_attribute(token))
+		token = c23_attribute_specifier(token, &attr_state);
+	if (token != label)
+		token = label;
+	if (token_type(token) != TOKEN_IDENT)
+		return token;
 
 	if (token->ident == &case_ident) {
 		stmt = alloc_statement(token->pos, STMT_CASE);
