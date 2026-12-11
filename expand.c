@@ -46,6 +46,7 @@
 #include "evaluate.h"
 #include "expand.h"
 #include "simplify.h"
+#include "utils.h"
 
 
 static int expand_expression(struct expression *);
@@ -1255,9 +1256,8 @@ static void active_union_set_push(struct active_union_set *set,
 {
 	if (set->nr == set->cap) {
 		unsigned int new_cap = set->cap * 2;
-		struct active_union *buf = calloc(new_cap, sizeof(*buf));
-		if (!buf)
-			die("out of memory");
+		struct active_union *buf = xcalloc(new_cap, sizeof(*buf));
+
 		memcpy(buf, set->items, set->nr * sizeof(*buf));
 		if (set->items != set->inline_buf)
 			free(set->items);
@@ -2544,9 +2544,8 @@ static void seen_union_set_push(struct seen_union_set *set,
 {
 	if (set->nr == set->cap) {
 		unsigned int new_cap = set->cap * 2;
-		struct seen_union_item *buf = calloc(new_cap, sizeof(*buf));
-		if (!buf)
-			die("out of memory");
+		struct seen_union_item *buf = xcalloc(new_cap, sizeof(*buf));
+
 		memcpy(buf, set->items, set->nr * sizeof(*buf));
 		if (set->items != set->inline_buf)
 			free(set->items);
@@ -3046,9 +3045,7 @@ static void sort_and_verify_initializer(struct expression *init)
 		return;
 	}
 
-	arr = calloc(n, sizeof(*arr));
-	if (!arr)
-		die("out of memory");
+	arr = xcalloc(n, sizeof(*arr));
 
 	FOR_EACH_PTR(init->expr_list, e) {
 		unsigned long off, end;

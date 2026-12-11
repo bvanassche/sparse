@@ -24,6 +24,7 @@
 #include "linearize.h"
 #include "evaluate.h"
 #include "flow.h"
+#include "utils.h"
 
 #define MAX_ARGS	64
 
@@ -117,7 +118,7 @@ static LLVMTypeRef sym_func_type(struct symbol *sym)
 	if (is_polymorphic_fn(sym))
 		return LLVMFunctionType(ret_type, NULL, 0, 1);
 
-	arg_type = calloc(n_arg, sizeof(LLVMTypeRef));
+	arg_type = xcalloc(n_arg, sizeof(LLVMTypeRef));
 
 	FOR_EACH_PTR(sym->arguments, arg) {
 		struct symbol *arg_sym = arg->ctype.base_type;
@@ -223,7 +224,7 @@ static void sym_struct_set_body(struct symbol *sym, LLVMTypeRef ret)
 		return;
 	}
 
-	elem_types = n_memb ? calloc(n_memb, sizeof(LLVMTypeRef)) : NULL;
+	elem_types = n_memb ? xcalloc(n_memb, sizeof(LLVMTypeRef)) : NULL;
 	struct_fill_stack = &frame;
 	FOR_EACH_PTR(sym->symbol_list, member) {
 		LLVMTypeRef member_type = symbol_type(member);
@@ -420,7 +421,7 @@ static void complete_by_value_structs(LLVMModuleRef module)
 		complete_opaque_struct(LLVMGetReturnType(fn_type));
 		if (!n)
 			continue;
-		params = calloc(n, sizeof(*params));
+		params = xcalloc(n, sizeof(*params));
 		LLVMGetParamTypes(fn_type, params);
 		for (i = 0; i < n; i++)
 			complete_opaque_struct(params[i]);
@@ -1985,13 +1986,13 @@ static void output_op_call(struct function *fn, struct instruction *insn)
 	char name[64];
 
 	n_arg = pseudo_list_size(insn->arguments);
-	args = calloc(n_arg, sizeof(LLVMValueRef));
+	args = xcalloc(n_arg, sizeof(LLVMValueRef));
 
 	PREPARE_PTR_LIST(insn->fntypes, ctype);
 	fntype = ctype;			// first symbol in the list is the function 'true' type
 	poly = is_polymorphic_fn(fntype);
 	if (poly)
-		arg_types = calloc(n_arg, sizeof(LLVMTypeRef));
+		arg_types = xcalloc(n_arg, sizeof(LLVMTypeRef));
 
 	i = 0;
 	FOR_EACH_PTR(insn->arguments, arg) {
@@ -2649,7 +2650,7 @@ struct agg_node {
 
 static struct agg_node *agg_node_new(struct symbol *sym, LLVMTypeRef dtype)
 {
-	struct agg_node *node = calloc(1, sizeof(*node));
+	struct agg_node *node = xcalloc(1, sizeof(*node));
 
 	node->sym = sym;
 	node->dtype = dtype;
@@ -2686,7 +2687,7 @@ static void agg_set_byte_string(struct agg_node *node, const char *s, size_t len
 {
 	unsigned int arr_len = node->is_flex_array ? (unsigned int)len :
 			       LLVMGetArrayLength(node->dtype);
-	char *buf = calloc(arr_len ? arr_len : 1, 1);
+	char *buf = xcalloc(arr_len ? arr_len : 1, 1);
 	size_t copy = len < arr_len ? len : arr_len;
 	bool flex = node->is_flex_array;
 
@@ -2717,9 +2718,7 @@ static bool agg_flex_grow(struct agg_node *node, unsigned int new_nr)
 		unsigned int old_nr = node->nr;
 		unsigned int alloc_nr = new_nr > old_nr ? new_nr : old_nr;
 
-		elems = calloc(alloc_nr, sizeof(*elems));
-		if (!elems)
-			return false;
+		elems = xcalloc(alloc_nr, sizeof(*elems));
 		for (i = 0; i < old_nr; i++) {
 			unsigned char ch = (unsigned char)node->str_buf[i];
 
@@ -2798,7 +2797,7 @@ static bool agg_node_ensure_children(LLVMModuleRef module, struct agg_node *node
 			return true;
 		if (!nr)
 			return true;
-		node->elems = calloc(nr, sizeof(*node->elems));
+		node->elems = xcalloc(nr, sizeof(*node->elems));
 		node->nr = nr;
 		for (i = 0; i < nr; i++) {
 			node->elems[i] = agg_node_new(elem_sym, elem_type);
@@ -2827,7 +2826,7 @@ static bool agg_node_ensure_children(LLVMModuleRef module, struct agg_node *node
 			return false;
 		if (!nr)
 			return true;
-		node->elems = calloc(nr, sizeof(*node->elems));
+		node->elems = xcalloc(nr, sizeof(*node->elems));
 		node->nr = nr;
 		i = 0;
 		FOR_EACH_PTR(base->symbol_list, member) {
@@ -2862,7 +2861,7 @@ static LLVMValueRef agg_node_to_llvm(struct agg_node *node)
 		return node->leaf;
 	if (!node->elems || !node->nr)
 		return LLVMConstNull(node->dtype);
-	vals = calloc(node->nr, sizeof(*vals));
+	vals = xcalloc(node->nr, sizeof(*vals));
 	for (i = 0; i < node->nr; i++) {
 		vals[i] = agg_node_to_llvm(node->elems[i]);
 		if (base->type == SYM_STRUCT &&
@@ -3444,7 +3443,7 @@ static LLVMValueRef expr_to_const_val(LLVMModuleRef module, struct symbol *sym,
 				return NULL;
 			}
 			if (arr_len != len) {
-				char *buf = calloc(arr_len ? arr_len : 1, 1);
+				char *buf = xcalloc(arr_len ? arr_len : 1, 1);
 				size_t copy = len < arr_len ? len : arr_len;
 				LLVMValueRef res;
 

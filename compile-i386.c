@@ -1572,9 +1572,7 @@ static void stor_sym_init(struct symbol *sym)
 	if (sym->aux)
 		return;
 
-	priv = calloc(1, sizeof(*priv) + sizeof(*stor));
-	if (!priv)
-		die("OOM in stor_sym_init");
+	priv = xcalloc(1, sizeof(*priv) + sizeof(*stor));
 
 	stor = (struct storage *) (priv + 1);
 
@@ -1645,9 +1643,7 @@ static struct atom *new_atom(enum atom_type type)
 {
 	struct atom *atom;
 
-	atom = calloc(1, sizeof(*atom));	/* TODO: chunked alloc */
-	if (!atom)
-		die("nuclear OOM");
+	atom = xcalloc(1, sizeof(*atom));	/* TODO: chunked alloc */
 
 	atom->type = type;
 
@@ -1686,9 +1682,7 @@ static struct storage *new_storage(enum storage_type type)
 {
 	struct storage *stor;
 
-	stor = calloc(1, sizeof(*stor));
-	if (!stor)
-		die("OOM in new_storage");
+	stor = xcalloc(1, sizeof(*stor));
 
 	stor->type = type;
 	if (current_func)
@@ -1750,9 +1744,7 @@ static void textbuf_push(struct textbuf **buf_p, const char *text)
 	unsigned int text_len = strlen(text);
 	unsigned int alloc_len = text_len + 1 + sizeof(*list);
 
-	tmp = calloc(1, alloc_len);
-	if (!tmp)
-		die("OOM on textbuf alloc");
+	tmp = xcalloc(1, alloc_len);
 
 	tmp->text = ((void *) tmp) + sizeof(*tmp);
 	memcpy(tmp->text, text, text_len + 1);
@@ -2052,9 +2044,7 @@ static void emit_func_pre(struct symbol *sym)
 		(argc * sizeof(struct symbol *)) +
 		(argc * sizeof(struct symbol_private)) +
 		((argc + (has_sret ? 1 : 0)) * sizeof(struct storage));
-	mem = calloc(1, alloc_len);
-	if (!mem)
-		die("OOM on func info");
+	mem = xcalloc(1, alloc_len);
 
 	f		=  (struct function *) mem;
 	mem		+= sizeof(*f);
@@ -2194,9 +2184,7 @@ static struct common_sym *find_common_sym(const char *name)
 	for (c = common_syms; c; c = c->next)
 		if (strcmp(c->name, name) == 0)
 			return c;
-	c = calloc(1, sizeof(*c));
-	if (!c)
-		die("OOM in find_common_sym");
+	c = xcalloc(1, sizeof(*c));
 	c->name = strdup(name);
 	if (!c->name)
 		die("OOM in find_common_sym");
@@ -5484,9 +5472,7 @@ static struct storage *emit_symbol_expr_init(struct symbol *sym)
 		}
 
 		expr = sym->initializer;
-		priv = calloc(1, sizeof(*priv));
-		if (!priv)
-			die("OOM in emit_symbol_expr_init");
+		priv = xcalloc(1, sizeof(*priv));
 		sym->aux = priv;
 		add_ptr_list(&current_func->sym_list, sym);
 
@@ -6782,8 +6768,8 @@ static struct storage *x86_call_expression(struct expression *expr)
 	} END_FOR_EACH_PTR(arg);
 
 	if (nargs > 0) {
-		arg_exprs = calloc((size_t)nargs, sizeof(*arg_exprs));
-		arg_stors = calloc((size_t)nargs, sizeof(*arg_stors));
+		arg_exprs = xcalloc((size_t)nargs, sizeof(*arg_exprs));
+		arg_stors = xcalloc((size_t)nargs, sizeof(*arg_stors));
 		i = 0;
 		FOR_EACH_PTR(expr->args, arg) {
 			struct storage *st = x86_expression(arg);
@@ -7540,9 +7526,7 @@ static void x86_symbol_init(struct symbol *sym)
 	if (priv && priv->addr)
 		return;
 	if (!priv) {
-		priv = calloc(1, sizeof(*priv));
-		if (!priv)
-			die("OOM in x86_symbol_init");
+		priv = xcalloc(1, sizeof(*priv));
 		sym->aux = priv;
 		add_ptr_list(&current_func->sym_list, sym);
 	}

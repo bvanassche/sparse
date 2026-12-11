@@ -8,6 +8,7 @@
 #include "flowgraph.h"
 #include "linearize.h"
 #include "flow.h"			// for bb_generation
+#include "utils.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -130,7 +131,7 @@ void domtree_build(struct entrypoint *ep)
 	size = cfg_postorder(ep);
 
 	// initialize the dominators array
-	doms = calloc(size, sizeof(*doms));
+	doms = xcalloc(size, sizeof(*doms));
 	assert(entry->postorder_nr == size-1);
 	doms[size-1] = entry;
 

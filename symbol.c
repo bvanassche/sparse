@@ -39,6 +39,7 @@
 #include "evaluate.h"
 
 #include "target.h"
+#include "utils.h"
 
 /*
  * Secondary symbol list for stuff that needs to be output because it
@@ -3459,11 +3460,9 @@ bool sym_visit_insert(struct sym_visit_set *set, struct symbol *sym)
 		return false;
 	if (set->count * 2 >= set->cap) {
 		unsigned int new_cap = set->cap * 2;
-		struct symbol **new_slots = calloc(new_cap, sizeof(*new_slots));
+		struct symbol **new_slots = xcalloc(new_cap, sizeof(*new_slots));
 		unsigned int i, new_mask = new_cap - 1;
 
-		if (!new_slots)
-			die("out of memory");
 		for (i = 0; i < set->cap; i++) {
 			struct symbol *s = set->slots[i];
 

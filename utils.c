@@ -99,3 +99,15 @@ char *xmalloc_printf(const char *fmt, ...)
 
 	return str;
 }
+
+void *xcalloc(size_t nmemb, size_t size)
+{
+	void *ptr;
+
+	if (nmemb && size > SIZE_MAX / nmemb)
+		die("out of memory");
+	ptr = calloc(nmemb, size);
+	if (!ptr && nmemb && size)
+		die("out of memory");
+	return ptr;
+}

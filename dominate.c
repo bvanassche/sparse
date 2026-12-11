@@ -13,6 +13,7 @@
 #include "flowgraph.h"
 #include "linearize.h"
 #include "flow.h"
+#include "utils.h"
 #include <assert.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -26,7 +27,7 @@ struct piggy {
 static struct piggy *bank_init(unsigned levels)
 {
 	struct piggy *bank;
-	bank = calloc(1, sizeof(*bank) + levels * sizeof(bank->lists[0]));
+	bank = xcalloc(1, sizeof(*bank) + levels * sizeof(bank->lists[0]));
 	bank->max = levels - 1;
 	return bank;
 }

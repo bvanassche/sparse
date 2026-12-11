@@ -46,6 +46,7 @@
 #include "symbol.h"
 #include "target.h"
 #include "expression.h"
+#include "utils.h"
 
 struct symbol *current_fn;
 
@@ -4706,10 +4707,8 @@ static bool probe_visit_add(struct probe_visit *v, struct symbol *sym)
 	}
 	if (v->nr == v->cap) {
 		unsigned int new_cap = v->cap * 2;
-		struct symbol **buf = calloc(new_cap, sizeof(*buf));
+		struct symbol **buf = xcalloc(new_cap, sizeof(*buf));
 
-		if (!buf)
-			return false;
 		memcpy(buf, v->items, v->nr * sizeof(*buf));
 		if (v->items != v->inline_buf)
 			free(v->items);
@@ -4765,11 +4764,8 @@ static void probe_sym_map_add(struct probe_sym_map *map,
 {
 	if (map->nr == map->cap) {
 		unsigned int new_cap = map->cap * 2;
-		struct probe_sym_pair *buf = calloc(new_cap, sizeof(*buf));
-		if (!buf) {
-			map->failed = true;
-			return;
-		}
+		struct probe_sym_pair *buf = xcalloc(new_cap, sizeof(*buf));
+
 		memcpy(buf, map->items, map->nr * sizeof(*buf));
 		if (map->items != map->inline_buf)
 			free(map->items);

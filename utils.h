@@ -45,6 +45,13 @@ char *xasprintf(const char *fmt, ...);
 char *xvasprintf(const char *fmt, va_list ap);
 
 ///
+// allocate zero-initialized heap memory via calloc(), dying on OOM
+// @nmemb: number of elements
+// @size: size of each element
+// @return: pointer to allocated zero-initialized buffer, freed via free().
+void *xcalloc(size_t nmemb, size_t size);
+
+///
 // printf/vprintf to heap-allocated string via malloc(), dying on OOM or
 // format error; caller owns and frees via free().
 char *xmalloc_printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

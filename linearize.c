@@ -22,6 +22,7 @@
 #include "optimize.h"
 #include "flow.h"
 #include "target.h"
+#include "utils.h"
 
 static pseudo_t linearize_statement(struct entrypoint *ep, struct statement *stmt);
 static pseudo_t linearize_expression(struct entrypoint *ep, struct expression *expr);
@@ -2079,9 +2080,7 @@ static bool lin_box_ensure_cap(struct lin_union_box *b, unsigned int need)
 	new_cap = b->cap ? b->cap * 2 : LIN_UNION_INLINE_DIMS * 2;
 	while (new_cap < need)
 		new_cap *= 2;
-	buf = calloc(new_cap, sizeof(*buf));
-	if (!buf)
-		return false;
+	buf = xcalloc(new_cap, sizeof(*buf));
 	if (b->ndims)
 		memcpy(buf, lin_box_dims_const(b), b->ndims * sizeof(*buf));
 	free(b->heap_dims);
@@ -2183,9 +2182,8 @@ static void lin_box_list_push(struct lin_box_list *list,
 {
 	if (list->nr == list->cap) {
 		unsigned int new_cap = list->cap * 2;
-		struct lin_union_box *buf = calloc(new_cap, sizeof(*buf));
-		if (!buf)
-			return;
+		struct lin_union_box *buf = xcalloc(new_cap, sizeof(*buf));
+
 		memcpy(buf, list->items, list->nr * sizeof(*buf));
 		if (list->items != list->inline_buf)
 			free(list->items);
@@ -2242,9 +2240,8 @@ static void lin_union_set_push(struct lin_union_set *set,
 {
 	if (set->nr == set->cap) {
 		unsigned int new_cap = set->cap * 2;
-		struct lin_active_union *buf = calloc(new_cap, sizeof(*buf));
-		if (!buf)
-			return;
+		struct lin_active_union *buf = xcalloc(new_cap, sizeof(*buf));
+
 		memcpy(buf, set->items, set->nr * sizeof(*buf));
 		if (set->items != set->inline_buf)
 			free(set->items);
@@ -2608,11 +2605,8 @@ static void lin_box_subtract_list(const struct lin_union_box *root,
 	struct lin_box_list cur, next;
 	unsigned int s, c;
 
-	if (ndims > LIN_UNION_INLINE_DIMS) {
-		coords = calloc(8 * (size_t)ndims, sizeof(*coords));
-		if (!coords)
-			return;
-	}
+	if (ndims > LIN_UNION_INLINE_DIMS)
+		coords = xcalloc(8 * (size_t)ndims, sizeof(*coords));
 	slo = coords;
 	shi = slo + ndims;
 	clo = shi + ndims;
@@ -2756,11 +2750,8 @@ static void emit_union_zero_box(struct entrypoint *ep,
 	struct access_data zad = *ad;
 	unsigned int d;
 
-	if (box->ndims > LIN_UNION_INLINE_DIMS) {
-		reps = calloc(box->ndims, sizeof(*reps));
-		if (!reps)
-			return;
-	}
+	if (box->ndims > LIN_UNION_INLINE_DIMS)
+		reps = xcalloc(box->ndims, sizeof(*reps));
 	for (d = 0; d < box->ndims; d++) {
 		reps[d].nr = dims[d].nr;
 		reps[d].stride = dims[d].stride;
