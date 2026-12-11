@@ -1169,6 +1169,14 @@ static LLVMValueRef val_to_value(unsigned long long val, struct symbol *ctype)
 	result = constant_value(extend_const_value(val, ctype), dtype);
 	if (result)
 		return result;
+	if (is_aggregate_type(ctype) && ctype->bit_size > 0 &&
+	    ctype->bit_size <= 128) {
+		unsigned int bytes = bits_to_bytes(ctype->bit_size);
+		LLVMTypeRef itype = LLVMIntTypeInContext(context,
+						bytes_to_bits(bytes));
+
+		return LLVMConstInt(itype, val, 0);
+	}
 	sparse_error(ctype->pos, "no value possible for %s", show_typename(ctype));
 	return LLVMGetUndef(dtype);
 }
@@ -1235,8 +1243,14 @@ static inline bool is_llvm_int_type(struct symbol *type)
 		return false;
 	if (type->type == SYM_NODE)
 		type = type->ctype.base_type;
-	if (type->type == SYM_ENUM)
+	if (type && type->type == SYM_ENUM) {
+		if (!type->ctype.base_type ||
+		    type->ctype.base_type == &incomplete_ctype)
+			return true;
 		type = type->ctype.base_type;
+	}
+	if (!type)
+		return false;
 	return is_int_type(type) || is_restricted_type(type) || is_fouled_type(type);
 }
 
@@ -1379,6 +1393,140 @@ static LLVMValueRef normalize_arg_value(struct function *fn, pseudo_t pseudo,
 	return res;
 }
 
+static bool is_llvm_fp_type(LLVMTypeRef type)
+{
+	switch (LLVMGetTypeKind(type)) {
+	case LLVMHalfTypeKind:
+#if LLVM_VERSION_MAJOR >= 11
+	case LLVMBFloatTypeKind:
+#endif
+	case LLVMFloatTypeKind:
+	case LLVMDoubleTypeKind:
+	case LLVMX86_FP80TypeKind:
+	case LLVMFP128TypeKind:
+	case LLVMPPC_FP128TypeKind:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static inline bool is_llvm_agg_type(LLVMTypeRef type)
+{
+	LLVMTypeKind kind = LLVMGetTypeKind(type);
+
+	return kind == LLVMStructTypeKind || kind == LLVMArrayTypeKind;
+}
+
+static bool is_unsized_llvm_type(LLVMTypeRef type)
+{
+	LLVMTypeKind kind = LLVMGetTypeKind(type);
+
+	if (kind == LLVMVoidTypeKind || kind == LLVMFunctionTypeKind)
+		return true;
+	return kind == LLVMStructTypeKind && LLVMIsOpaqueStruct(type);
+}
+
+static LLVMValueRef build_entry_alloca(struct function *fn, LLVMTypeRef type,
+				       unsigned int align)
+{
+	LLVMValueRef first = fn->entry_bb ?
+			     LLVMGetFirstInstruction(fn->entry_bb) : NULL;
+	LLVMBuilderRef b;
+	LLVMValueRef slot;
+
+	if (!fn->entry_bb ||
+	    (!first && LLVMGetInsertBlock(fn->builder) == fn->entry_bb)) {
+		slot = LLVMBuildAlloca(fn->builder, type, "");
+		if (align)
+			LLVMSetAlignment(slot, align);
+		return slot;
+	}
+	b = create_builder(fn->module);
+	if (first)
+		LLVMPositionBuilderBefore(b, first);
+	else
+		LLVMPositionBuilderAtEnd(b, fn->entry_bb);
+	slot = LLVMBuildAlloca(b, type, "");
+	if (align)
+		LLVMSetAlignment(slot, align);
+	LLVMDisposeBuilder(b);
+	return slot;
+}
+
+static LLVMValueRef build_load_typed(LLVMBuilderRef builder, LLVMTypeRef type,
+				     LLVMValueRef ptr, const char *name)
+{
+#if LLVM_VERSION_MAJOR > 14
+	return LLVMBuildLoad2(builder, type, ptr, name);
+#else
+	LLVMValueRef cast = ptr;
+	LLVMTypeRef ptype = LLVMPointerType(type, 0);
+
+	if (LLVMTypeOf(ptr) != ptype)
+		cast = LLVMBuildBitCast(builder, ptr, ptype, "");
+	return LLVMBuildLoad(builder, cast, name);
+#endif
+}
+
+/*
+ * Reinterpret @val as @dtype via a stack slot in @fn->entry_bb when @val and
+ * @dtype differ across aggregate or floating-point representations.
+ */
+static LLVMValueRef alloca_cast_value(struct function *fn, LLVMValueRef val,
+				      LLVMTypeRef dtype)
+{
+	LLVMTypeRef stype = LLVMTypeOf(val);
+	LLVMTargetDataRef td;
+	unsigned long long src_bytes, dst_bytes, slot_bytes;
+	unsigned int src_align, dst_align, align;
+	LLVMTypeRef slot_type;
+	LLVMValueRef slot, sptr, st, ld;
+
+	if (stype == dtype)
+		return val;
+	if (is_unsized_llvm_type(stype) || is_unsized_llvm_type(dtype))
+		return LLVMGetTypeKind(dtype) == LLVMVoidTypeKind ?
+		       val : LLVMGetUndef(dtype);
+
+	td = LLVMGetModuleDataLayout(fn->module);
+	src_bytes = LLVMABISizeOfType(td, stype);
+	dst_bytes = LLVMABISizeOfType(td, dtype);
+	if (dst_bytes == 0)
+		return LLVMConstNull(dtype);
+	slot_bytes = src_bytes > dst_bytes ? src_bytes : dst_bytes;
+	src_align = LLVMABIAlignmentOfType(td, stype);
+	dst_align = LLVMABIAlignmentOfType(td, dtype);
+	align = src_align > dst_align ? src_align : dst_align;
+	if (align < 1)
+		align = 1;
+
+	slot_type = LLVMArrayType(LLVMInt8TypeInContext(context),
+				  (unsigned int)slot_bytes);
+	slot = build_entry_alloca(fn, slot_type, align);
+	if (src_bytes < slot_bytes) {
+		LLVMValueRef zero;
+
+		zero = LLVMBuildStore(fn->builder, LLVMConstNull(slot_type),
+				      slot);
+		LLVMSetAlignment(zero, align);
+	}
+	sptr = slot;
+#if LLVM_VERSION_MAJOR <= 14
+	{
+		LLVMTypeRef sptype = LLVMPointerType(stype, 0);
+
+		if (LLVMTypeOf(sptr) != sptype)
+			sptr = LLVMBuildBitCast(fn->builder, sptr, sptype, "");
+	}
+#endif
+	st = LLVMBuildStore(fn->builder, val, sptr);
+	LLVMSetAlignment(st, src_align ? src_align : 1);
+	ld = build_load_typed(fn->builder, dtype, slot, LLVMGetValueName(val));
+	LLVMSetAlignment(ld, dst_align ? dst_align : 1);
+	return ld;
+}
+
 /*
  * Convert @val into a value of the integer type @ctype. @src_type is the
  * sparse type of @val or NULL if it is not known, in which case @val is
@@ -1389,23 +1537,48 @@ static LLVMValueRef value_to_ivalue(struct function *fn, struct symbol *ctype,
 				    LLVMValueRef val, struct symbol *src_type)
 {
 	const char *name = LLVMGetValueName(val);
-	LLVMTypeRef dtype = symbol_type(ctype);
+	LLVMTypeRef dtype = ctype ? symbol_type(ctype) : NULL;
 	bool is_signed;
 
+	if (is_llvm_agg_type(LLVMTypeOf(val)) ||
+	    is_llvm_fp_type(LLVMTypeOf(val))) {
+		LLVMTargetDataRef td = LLVMGetModuleDataLayout(fn->module);
+		unsigned long long bytes;
+		unsigned int abits, dbits;
+		LLVMTypeRef cast_type;
+
+		bytes = LLVMABISizeOfType(td, LLVMTypeOf(val));
+		abits = bytes ? bytes_to_bits(bytes) : 0;
+		dbits = (dtype &&
+			 LLVMGetTypeKind(dtype) == LLVMIntegerTypeKind) ?
+			LLVMGetIntTypeWidth(dtype) : 0;
+
+		if (abits && (!dbits || dbits < abits))
+			cast_type = LLVMIntTypeInContext(context, abits);
+		else if (dtype && LLVMGetTypeKind(dtype) == LLVMIntegerTypeKind)
+			cast_type = dtype;
+		else
+			cast_type = LLVMIntTypeInContext(context,
+					abits ? abits : bits_in_int);
+		val = alloca_cast_value(fn, val, cast_type);
+		src_type = NULL;
+	}
 	if (LLVMGetTypeKind(LLVMTypeOf(val)) == LLVMPointerTypeKind) {
 		LLVMTypeRef itype = LLVMIntTypeInContext(context, bits_in_pointer);
 		val = LLVMBuildPtrToInt(fn->builder, val, itype, name);
 		src_type = uintptr_ctype;
 	}
-	if (src_type)
+	if (src_type && !is_aggregate_type(src_type))
 		val = normalize_bitint_value(fn, src_type, val);
-	if (ctype && is_llvm_int_type(ctype)) {
+	if (ctype && is_llvm_int_type(ctype) &&
+	    LLVMGetTypeKind(LLVMTypeOf(val)) == LLVMIntegerTypeKind) {
 		if (LLVMTypeOf(val) != dtype) {
-			if (LLVMGetTypeKind(LLVMTypeOf(val)) == LLVMIntegerTypeKind &&
-			    LLVMGetIntTypeWidth(LLVMTypeOf(val)) == 1)
+			if (LLVMGetIntTypeWidth(LLVMTypeOf(val)) == 1)
 				is_signed = false;
+			else if (src_type && !is_aggregate_type(src_type))
+				is_signed = is_signed_type(src_type);
 			else
-				is_signed = is_signed_type(src_type ? src_type : ctype);
+				is_signed = is_signed_type(ctype);
 			val = LLVMBuildIntCast2(fn->builder, val, dtype, is_signed,
 						name);
 		}
@@ -1436,6 +1609,8 @@ static LLVMValueRef value_to_pvalue(struct function *fn, struct symbol *ctype, L
 			val = LLVMBuildBitCast(fn->builder, val, dtype, name);
 		break;
 	default:
+		if (LLVMTypeOf(val) != dtype)
+			val = alloca_cast_value(fn, val, dtype);
 		break;
 	}
 	return val;
@@ -1444,25 +1619,35 @@ static LLVMValueRef value_to_pvalue(struct function *fn, struct symbol *ctype, L
 static LLVMValueRef adjust_type(struct function *fn, struct symbol *ctype,
 				LLVMValueRef val, struct symbol *src_type)
 {
+	LLVMTypeRef dtype;
+
+	if (!ctype || is_void_type(ctype))
+		return val;
+	if (is_aggregate_type(ctype)) {
+		dtype = symbol_type(ctype);
+		if (LLVMTypeOf(val) == dtype)
+			return val;
+		return alloca_cast_value(fn, val, dtype);
+	}
 	if (is_llvm_int_type(ctype))
 		return value_to_ivalue(fn, ctype, val, src_type);
 	if (is_llvm_ptr_type(ctype))
 		return value_to_pvalue(fn, ctype, val);
-	return val;
+	dtype = symbol_type(ctype);
+	if (LLVMGetTypeKind(dtype) == LLVMFunctionTypeKind)
+		dtype = LLVMPointerType(dtype, 0);
+	if (LLVMTypeOf(val) == dtype)
+		return val;
+	return alloca_cast_value(fn, val, dtype);
 }
 
-static LLVMValueRef pseudo_to_rvalue(struct function *fn, struct symbol *ctype, pseudo_t pseudo)
-{
-	LLVMValueRef val = pseudo_to_value(fn, ctype, pseudo);
-	LLVMTypeRef dtype = symbol_type(ctype);
-	char name[MAX_PSEUDO_NAME];
+static LLVMValueRef get_operand(struct function *fn, struct symbol *ctype,
+				pseudo_t pseudo);
 
-	if (LLVMTypeOf(val) == dtype || !ctype || is_void_type(ctype))
-		return val;
-	if (is_llvm_int_type(ctype) || is_llvm_ptr_type(ctype))
-		return adjust_type(fn, ctype, val, pseudo_src_type(pseudo));
-	pseudo_name(pseudo, name);
-	return LLVMBuildBitCast(fn->builder, val, dtype, name);
+static LLVMValueRef pseudo_to_rvalue(struct function *fn, struct symbol *ctype,
+				     pseudo_t pseudo)
+{
+	return get_operand(fn, ctype, pseudo);
 }
 
 /*
@@ -1553,8 +1738,13 @@ static void output_op_binary(struct function *fn, struct instruction *insn)
 	LLVMValueRef lhs, rhs, target;
 	char target_name[64];
 
-	lhs = get_ioperand(fn, insn->type, insn->src1);
-	rhs = get_ioperand(fn, insn->type, insn->src2);
+	if (insn->opcode >= OP_FADD && insn->opcode <= OP_FDIV) {
+		lhs = get_operand(fn, insn->type, insn->src1);
+		rhs = get_operand(fn, insn->type, insn->src2);
+	} else {
+		lhs = get_ioperand(fn, insn->type, insn->src1);
+		rhs = get_ioperand(fn, insn->type, insn->src2);
+	}
 
 	pseudo_name(insn->target, target_name);
 
@@ -1634,18 +1824,35 @@ static void output_op_binary(struct function *fn, struct instruction *insn)
 	insn->target->priv = target;
 }
 
+static LLVMValueRef cmp_adjust_operand(struct function *fn,
+				       struct symbol *itype,
+				       struct symbol *stype, pseudo_t p)
+{
+	LLVMValueRef val = pseudo_to_value(fn, itype, p);
+
+	if (is_llvm_agg_type(LLVMTypeOf(val)) ||
+	    (itype && is_float_type(itype) != is_llvm_fp_type(LLVMTypeOf(val))))
+		return itype ? adjust_type(fn, itype, val, stype) :
+			       value_to_ivalue(fn, NULL, val, stype);
+	return val;
+}
+
 static void output_op_compare(struct function *fn, struct instruction *insn)
 {
+	struct symbol *itype = insn->itype;
+	struct symbol *ltype = pseudo_src_type(insn->src1);
+	struct symbol *rtype = pseudo_src_type(insn->src2);
 	LLVMValueRef lhs, rhs, target;
 	char target_name[64];
 
-	lhs = pseudo_to_value(fn, insn->itype, insn->src1);
+	lhs = cmp_adjust_operand(fn, itype, ltype, insn->src1);
 	if (insn->src2->type == PSEUDO_VAL)
-		rhs = constant_value(extend_const_value(insn->src2->value,
-							insn->itype),
-				     LLVMTypeOf(lhs));
+		rhs = constant_value_sign(extend_const_value(insn->src2->value,
+							     itype),
+					  LLVMTypeOf(lhs),
+					  itype ? is_signed_type(itype) : true);
 	else
-		rhs = pseudo_to_value(fn, insn->itype, insn->src2);
+		rhs = cmp_adjust_operand(fn, itype, rtype, insn->src2);
 	if (!rhs)
 		rhs = LLVMGetUndef(LLVMTypeOf(lhs));
 
@@ -1662,9 +1869,31 @@ static void output_op_compare(struct function *fn, struct instruction *insn)
 	case LLVMIntegerTypeKind: {
 		LLVMIntPredicate op = translate_op(insn->opcode);
 
+		if (LLVMGetTypeKind(LLVMTypeOf(lhs)) == LLVMIntegerTypeKind) {
+			if (ltype)
+				lhs = normalize_bitint_value(fn, ltype, lhs);
+			lhs = normalize_bitint_value(fn, itype, lhs);
+		}
 		if (LLVMGetTypeKind(LLVMTypeOf(rhs)) == LLVMPointerTypeKind) {
-			LLVMTypeRef ltype = LLVMTypeOf(lhs);
-			rhs = LLVMBuildPtrToInt(fn->builder, rhs, ltype, "");
+			LLVMTypeRef ltype_llvm = LLVMTypeOf(lhs);
+			rhs = LLVMBuildPtrToInt(fn->builder, rhs, ltype_llvm, "");
+		} else if (LLVMGetTypeKind(LLVMTypeOf(rhs)) == LLVMIntegerTypeKind &&
+			   LLVMGetTypeKind(LLVMTypeOf(lhs)) == LLVMIntegerTypeKind) {
+			if (rtype)
+				rhs = normalize_bitint_value(fn, rtype, rhs);
+			rhs = normalize_bitint_value(fn, itype, rhs);
+		}
+		if (LLVMGetTypeKind(LLVMTypeOf(lhs)) == LLVMIntegerTypeKind &&
+		    LLVMTypeOf(lhs) != LLVMTypeOf(rhs)) {
+			if (itype && is_llvm_int_type(itype)) {
+				lhs = value_to_ivalue(fn, itype, lhs, ltype);
+				rhs = value_to_ivalue(fn, itype, rhs, rtype);
+			} else {
+				rhs = LLVMBuildIntCast2(fn->builder, rhs,
+							LLVMTypeOf(lhs),
+							itype && is_signed_type(itype),
+							"");
+			}
 		}
 		target = LLVMBuildICmp(fn->builder, op, lhs, rhs, target_name);
 		break;
@@ -1804,34 +2033,29 @@ static void output_op_store(struct function *fn, struct instruction *insn)
 			       insn->offset);
 }
 
-static bool is_llvm_fp_type(LLVMTypeRef type)
-{
-	switch (LLVMGetTypeKind(type)) {
-	case LLVMHalfTypeKind:
-#if LLVM_VERSION_MAJOR >= 11
-	case LLVMBFloatTypeKind:
-#endif
-	case LLVMFloatTypeKind:
-	case LLVMDoubleTypeKind:
-	case LLVMX86_FP80TypeKind:
-	case LLVMFP128TypeKind:
-	case LLVMPPC_FP128TypeKind:
-		return true;
-	default:
-		return false;
-	}
-}
-
 static LLVMValueRef bool_value(struct function *fn, LLVMValueRef value)
 {
 	LLVMTypeRef type = LLVMTypeOf(value);
 
+	if (is_llvm_agg_type(type)) {
+		LLVMTargetDataRef td = LLVMGetModuleDataLayout(fn->module);
+		unsigned long long bytes = LLVMABISizeOfType(td, type);
+		LLVMTypeRef itype;
+
+		if (bytes == 0)
+			return LLVMConstInt(LLVMInt1TypeInContext(context),
+					    0, 0);
+		itype = LLVMIntTypeInContext(context, bytes_to_bits(bytes));
+		value = alloca_cast_value(fn, value, itype);
+		type = itype;
+	}
 	if (is_llvm_fp_type(type))
 		return LLVMBuildFCmp(fn->builder, LLVMRealUNE, value,
 				     LLVMConstNull(type),
 				     LLVMGetValueName(value));
 	if (type != LLVMInt1TypeInContext(context))
-		value = LLVMBuildIsNotNull(fn->builder, value, LLVMGetValueName(value));
+		value = LLVMBuildIsNotNull(fn->builder, value,
+					   LLVMGetValueName(value));
 
 	return value;
 }
@@ -1843,6 +2067,8 @@ static LLVMValueRef bool_pseudo_value(struct function *fn,
 	struct symbol *ctype = src_type ? src_type : fallback;
 	LLVMValueRef val = pseudo_to_value(fn, ctype, p);
 
+	if (ctype && is_float_type(ctype) && !is_llvm_fp_type(LLVMTypeOf(val)))
+		val = adjust_type(fn, ctype, val, src_type);
 	if (ctype)
 		val = normalize_bitint_value(fn, ctype, val);
 	return bool_value(fn, val);
@@ -2563,11 +2789,7 @@ static void output_fn(LLVMModuleRef module, struct entrypoint *ep)
 	LLVMSetFunctionCallConv(function.fn, LLVMCCallConv);
 	LLVMSetLinkage(function.fn, function_linkage(sym));
 
-#if LLVM_VERSION_MAJOR > 23
-	function.builder = LLVMCreateBuilderForModule(module);
-#else
-	function.builder = LLVMCreateBuilderInContext(context);
-#endif
+	function.builder = create_builder(module);
 
 	/* give a name to each argument */
 	for (i = 0; i < nr_args && i < (int)LLVMCountParams(function.fn); i++) {

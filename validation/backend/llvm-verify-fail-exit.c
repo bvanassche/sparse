@@ -1,17 +1,20 @@
 /*
  * sparse-llvm must exit with a non-zero status without writing any
- * bitcode if LLVM module verification fails. Returning a member of a union
- * that is passed by value currently triggers such a verification failure.
- * Replace this test case if that verification failure gets fixed.
+ * bitcode if LLVM module verification fails. An unreachable switch branch
+ * directly targeting an OP_PHI merge block omits the incoming PHI entry.
  */
-union u {
-	int i;
-	float f;
-};
-
-float f(union u x)
+int f(int x)
 {
-	return x.f;
+	int y = 0;
+
+	switch (x) {
+	case 0 ... 1:
+		break;
+	default:
+		y = 1;
+		break;
+	}
+	return y;
 }
 
 /*
