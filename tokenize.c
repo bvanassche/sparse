@@ -912,7 +912,7 @@ static int get_one_special(int c, stream_t *stream)
 #define ident_hash_end(hash)		((((hash) >> IDENT_HASH_BITS) + (hash)) & IDENT_HASH_MASK)
 
 static struct ident *hash_table[IDENT_HASH_SIZE];
-static int ident_hit, ident_miss, idents;
+static int ident_hit, ident_miss;
 
 void show_identifier_stats(void)
 {
@@ -984,7 +984,6 @@ next:
 	*p = ident;
 	ident->next = NULL;
 	ident_miss++;
-	idents++;
 	return ident;
 }
 
