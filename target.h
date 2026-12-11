@@ -151,7 +151,7 @@ static inline long bytes_to_bits(long bytes)
 	return (unsigned long)bytes * bits_in_char;
 }
 
-static inline unsigned long array_element_offset(unsigned long base_bits, int idx)
+static inline unsigned long array_element_offset(unsigned long base_bits, long long idx)
 {
 	int fragment = base_bits % bits_in_char;
 	if (fragment)

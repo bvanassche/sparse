@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <assert.h>
+#include <limits.h>
 
 #include "lib.h"
 #include "allocate.h"
@@ -89,7 +90,7 @@ struct symbol *alloc_symbol(struct position pos, int type)
 
 struct struct_union_info {
 	unsigned long max_align;
-	unsigned long bit_size;
+	unsigned long long bit_size;
 	int align_size;
 	char has_flex_array;
 	bool packed;
@@ -107,7 +108,7 @@ static void lay_out_union(struct symbol *sym, struct struct_union_info *info)
 		info->has_error = true;
 	}
 
-	if (sym->bit_size > info->bit_size)
+	if (sym->bit_size > 0 && (unsigned long long)sym->bit_size > info->bit_size)
 		info->bit_size = sym->bit_size;
 
 	sym->offset = 0;
@@ -129,7 +130,7 @@ static int bitfield_base_size(struct symbol *sym)
  */
 static void lay_out_struct(struct symbol *sym, struct struct_union_info *info)
 {
-	unsigned long bit_size, align_bit_mask;
+	unsigned long long bit_size, align_bit_mask;
 	unsigned long alignment;
 	int base_size;
 
@@ -150,7 +151,7 @@ static void lay_out_struct(struct symbol *sym, struct struct_union_info *info)
 	bool packed = info->packed || sym->packed;
 
 	alignment = packed ? (sym->explicit_alignment ? : 1) : sym->ctype.alignment;
-	align_bit_mask = bytes_to_bits(alignment) - 1;
+	align_bit_mask = (unsigned long long)bytes_to_bits(alignment) - 1;
 
 	/*
 	 * Bitfields have some very special rules..
@@ -167,6 +168,12 @@ static void lay_out_struct(struct symbol *sym, struct struct_union_info *info)
 			bit_size = (bit_size + align_bit_mask) & ~align_bit_mask;
 			bit_offset = 0;
 		}
+		if (bit_size > (unsigned long long)INT_MAX - width) {
+			info->has_error = true;
+			sym->offset = 0;
+			info->bit_size = bit_size;
+			return;
+		}
 		sym->offset = bits_to_bytes(bit_size - bit_offset);
 		sym->bit_offset = bit_offset;
 		sym->ctype.base_type->bit_offset = bit_offset;
@@ -182,6 +189,12 @@ static void lay_out_struct(struct symbol *sym, struct struct_union_info *info)
 	 * Otherwise, just align it right and add it up..
 	 */
 	bit_size = (bit_size + align_bit_mask) & ~align_bit_mask;
+	if (bit_size > (unsigned long long)INT_MAX - base_size) {
+		info->has_error = true;
+		sym->offset = 0;
+		info->bit_size = bit_size + base_size;
+		return;
+	}
 	sym->offset = bits_to_bytes(bit_size);
 
 	info->bit_size = bit_size + base_size;
@@ -584,7 +597,7 @@ static struct symbol * examine_struct_union_type(struct symbol *sym, int advance
 		.bit_size = 0,
 		.align_size = 1
 	};
-	unsigned long bit_size, bit_align;
+	unsigned long bit_size;
 	void (*fn)(struct symbol *, struct struct_union_info *);
 	struct symbol *member;
 	bool unexamined_member = false;
@@ -632,10 +645,21 @@ static struct symbol * examine_struct_union_type(struct symbol *sym, int advance
 
 	if (sym->ctype.alignment < info.max_align)
 		sym->ctype.alignment = info.max_align;
-	bit_size = info.bit_size;
-	if (info.align_size) {
-		bit_align = bytes_to_bits(sym->ctype.alignment)-1;
-		bit_size = (bit_size + bit_align) & ~bit_align;
+	{
+		unsigned long long total_bits = info.bit_size;
+
+		if (info.align_size) {
+			unsigned long long align_mask =
+				(unsigned long long)bytes_to_bits(sym->ctype.alignment) - 1;
+			total_bits = (total_bits + align_mask) & ~align_mask;
+		}
+		if (total_bits > INT_MAX) {
+			sparse_error(sym->pos, "%s is too large",
+				     is_union_type(sym) ? "union" : "struct");
+			total_bits = 0;
+			info.has_error = true;
+		}
+		bit_size = total_bits;
 	}
 	if (info.flex_array) {
 		info.has_flex_array = 1;
@@ -758,6 +782,27 @@ static struct symbol *examine_base_type(struct symbol *sym)
 	return base_type;
 }
 
+static unsigned long array_total_bits(struct symbol *sym, int base_bits,
+				      unsigned long count, bool *valid_size)
+{
+	unsigned long long elem_bits = base_bits;
+	unsigned int fragment;
+
+	if ((long long)count < 0)
+		return array_element_offset(base_bits, count);
+	if (!elem_bits || !count)
+		return 0;
+	fragment = elem_bits % bits_in_char;
+	if (fragment)
+		elem_bits += bits_in_char - fragment;
+	if (count > (unsigned long long)INT_MAX / elem_bits) {
+		sparse_error(sym->pos, "array is too large");
+		*valid_size = false;
+		return 0;
+	}
+	return elem_bits * count;
+}
+
 static struct symbol * examine_array_type(struct symbol *sym)
 {
 	struct symbol *base_type = examine_base_type(sym);
@@ -804,7 +849,11 @@ static struct symbol * examine_array_type(struct symbol *sym)
 					valid_size = false;
 				}
 				has_error |= saved_error;
-				if (base_type->bit_size >= 0)
+				if (valid_size && base_type->bit_size >= 0 &&
+				    probe->type == EXPR_VALUE)
+					bit_size = array_total_bits(sym, base_type->bit_size,
+								    count, &valid_size);
+				else if (base_type->bit_size >= 0)
 					bit_size = array_element_offset(base_type->bit_size, count);
 				if (valid_type(probe->ctype) &&
 				    !is_int_type(probe->ctype) &&
@@ -843,6 +892,7 @@ static struct symbol * examine_array_type(struct symbol *sym)
 			struct symbol_list *vla_freezes = NULL;
 			struct expression *eval_expr = array_size;
 			bool reexam_expr = expr_has_reexam_type(array_size);
+			int saved_error = has_error;
 			unsigned long count;
 
 			if (reexam_expr && array_size->type != EXPR_VALUE) {
@@ -850,6 +900,7 @@ static struct symbol * examine_array_type(struct symbol *sym)
 				if (probe)
 					eval_expr = probe;
 			}
+			has_error &= ~ERROR_CURR_PHASE;
 			unevaluated_expr_depth++;
 			vla_freeze_capture_list = &vla_freezes;
 			vla_freeze_capture_depth = unevaluated_expr_depth;
@@ -857,7 +908,14 @@ static struct symbol * examine_array_type(struct symbol *sym)
 			vla_freeze_capture_list = saved_list;
 			vla_freeze_capture_depth = saved_depth;
 			unevaluated_expr_depth--;
-			if (base_type->bit_size >= 0)
+			if (has_error & ERROR_CURR_PHASE)
+				valid_size = false;
+			has_error |= saved_error;
+			if (valid_size && base_type->bit_size >= 0 &&
+			    eval_expr->type == EXPR_VALUE)
+				bit_size = array_total_bits(sym, base_type->bit_size,
+							    count, &valid_size);
+			else if (base_type->bit_size >= 0)
 				bit_size = array_element_offset(base_type->bit_size, count);
 			if (valid_type(eval_expr->ctype) &&
 			    !is_int_type(eval_expr->ctype) &&
