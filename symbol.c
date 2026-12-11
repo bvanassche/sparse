@@ -1347,6 +1347,8 @@ done_size:
 			     "size of array element is not a multiple of its alignment");
 		valid_size = false;
 	}
+	if (sym->explicit_alignment > sym->ctype.alignment)
+		sym->ctype.alignment = sym->explicit_alignment;
 	sym->bit_size = bit_size;
 	if (valid_size &&
 	    (needs_reexamination(base_type) ||

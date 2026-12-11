@@ -3097,8 +3097,19 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 		array->endpos = token->pos;
 		ctype = &array->ctype;
 		saw_array = true;
-		if (match_c23_attribute(token))
-			token = handle_attributes(token, ctx);
+		if (match_c23_attribute(token)) {
+			struct decl_state attr = { };
+
+			while (match_c23_attribute(token))
+				token = c23_attribute_specifier(token, &attr);
+			if (attr.explicit_alignment >
+			    array->explicit_alignment)
+				array->explicit_alignment =
+					attr.explicit_alignment;
+			attr.ctype.alignment = 0;
+			attr.ctype.modifiers &= ~MOD_DECLARE;
+			apply_ctype(token->pos, ctype, &attr.ctype);
+		}
 	}
 	if (saw_array && elem_td_align > ctype->alignment)
 		ctype->alignment = elem_td_align;
