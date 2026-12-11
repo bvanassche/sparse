@@ -306,24 +306,14 @@ static LLVMTypeRef sym_basetype_type(struct symbol *sym)
 		case 1:
 			ret = LLVMInt1TypeInContext(context);
 			break;
-		case 8:
-			ret = LLVMInt8TypeInContext(context);
-			break;
-		case 16:
-			ret = LLVMInt16TypeInContext(context);
-			break;
-		case 32:
-			ret = LLVMInt32TypeInContext(context);
-			break;
-		case 64:
-			ret = LLVMInt64TypeInContext(context);
-			break;
-		case 96:	/* _BitInt(65..96) on i386 */
-		case 128:	/* __int128 and _BitInt(65..128) */
-			ret = LLVMIntTypeInContext(context, sym->bit_size);
-			break;
 		default:
-			die("invalid bit size %d for type %d", sym->bit_size, sym->type);
+			if (sym->bit_size >= 8 && sym->bit_size <= 128 &&
+			    (sym->bit_size & 7) == 0)
+				ret = LLVMIntTypeInContext(context,
+							   sym->bit_size);
+			else
+				die("invalid bit size %d for type %d",
+				    sym->bit_size, sym->type);
 			break;
 		}
 	}
@@ -496,6 +486,10 @@ static LLVMTypeRef insn_symbol_type(struct instruction *insn)
 		case 128:	return LLVMIntTypeInContext(context, insn->size);
 
 		default:
+			if (insn->size >= 8 && insn->size <= 128 &&
+			    (insn->size & 7) == 0)
+				return LLVMIntTypeInContext(context,
+							    insn->size);
 			die("invalid bit size %d", insn->size);
 			break;
 	}
