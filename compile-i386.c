@@ -181,6 +181,7 @@ struct atom {
 		struct {
 			struct string *string;
 			int label;
+			unsigned int wide_bytes;
 		};
 	};
 };
@@ -759,14 +760,28 @@ static struct atom *new_atom(enum atom_type type)
 	return atom;
 }
 
+static unsigned int wide_string_elem_bytes(struct symbol *ctype)
+{
+	while (ctype && ctype->type == SYM_NODE)
+		ctype = ctype->ctype.base_type;
+	if (ctype && (ctype->type == SYM_ARRAY || ctype->type == SYM_PTR))
+		ctype = ctype->ctype.base_type;
+	while (ctype && ctype->type == SYM_NODE)
+		ctype = ctype->ctype.base_type;
+	if (ctype && ctype->bit_size > 0)
+		return bits_to_bytes(ctype->bit_size);
+	return 0;
+}
+
 static inline void push_cstring(struct function *f, struct string *str,
-				int label)
+				int label, unsigned int wide_bytes)
 {
 	struct atom *atom;
 
 	atom = new_atom(ATOM_CSTR);
 	atom->string = str;
 	atom->label = label;
+	atom->wide_bytes = wide_bytes;
 
 	add_ptr_list(&f->str_list, atom);	/* note: _not_ atom_list */
 }
@@ -1049,9 +1064,21 @@ static void emit_string_list(struct function *f)
 	emit_section(".section\t.rodata");
 
 	FOR_EACH_PTR(f->str_list, atom) {
-		/* FIXME: escape " in string */
-		printf(".L%d:\n", atom->label);
-		printf("\t.string\t%s\n", show_string(atom->string));
+		if (atom->wide_bytes) {
+			const char *dir = atom->wide_bytes == 2 ?
+					  ".short" : ".long";
+			unsigned int i;
+
+			printf("\t.align %u\n.L%d:\n",
+			       atom->wide_bytes, atom->label);
+			for (i = 0; i < atom->string->length; i++)
+				printf("\t%s\t%u\n", dir,
+				       (unsigned char)atom->string->data[i]);
+		} else {
+			/* FIXME: escape " in string */
+			printf(".L%d:\n", atom->label);
+			printf("\t.string\t%s\n", show_string(atom->string));
+		}
 
 		free(atom);
 	} END_FOR_EACH_PTR(atom);
@@ -2135,7 +2162,11 @@ static struct storage *emit_string_expr(struct expression *expr)
 	int label = new_label();
 	struct storage *new;
 
-	push_cstring(f, expr->string, label);
+	unsigned int wide_bytes = 0;
+
+	if (expr->wide)
+		wide_bytes = wide_string_elem_bytes(expr->ctype) ?: 4;
+	push_cstring(f, expr->string, label, wide_bytes);
 
 	new = new_storage(STOR_LABEL);
 	new->label = label;
