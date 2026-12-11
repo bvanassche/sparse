@@ -3081,7 +3081,8 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 		fn->endpos = token->pos;
 		if (match_c23_attribute(token)) {
 			struct decl_state attr = { };
-			token = handle_attributes(token, &attr);
+			while (match_c23_attribute(token))
+				token = c23_attribute_specifier(token, &attr);
 			ctype->modifiers |= attr.f_modifiers;
 			apply_ctype(token->pos, ctype, &attr.ctype);
 		}
