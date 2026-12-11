@@ -2355,7 +2355,7 @@ static struct token *attribute_force(struct token *token, struct symbol *attr, s
 
 static struct token *alignas_specifier(struct token *token, struct symbol *sym, struct decl_state *ctx)
 {
-	int alignment = 0;
+	long long alignment = 0;
 
 	ctx->has_alignas = 1;
 	if (!match_op(token, '(')) {
@@ -2383,8 +2383,12 @@ static struct token *alignas_specifier(struct token *token, struct symbol *sym, 
 		warning(token->pos, "non-positive alignment");
 		return token;
 	}
-	if (alignment & (alignment-1)) {
+	if (alignment & (alignment - 1)) {
 		warning(token->pos, "non-power-of-2 alignment");
+		return token;
+	}
+	if (alignment > INT_MAX) {
+		warning(token->pos, "requested alignment is too large");
 		return token;
 	}
 	if (alignment > 0) {
