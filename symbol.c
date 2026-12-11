@@ -1033,14 +1033,6 @@ static struct symbol *unnull_type(struct symbol *type)
 	return type == &null_ctype ? &ptr_ctype : type;
 }
 
-static unsigned int node_typedef_alignment(const struct symbol *sym)
-{
-	if (sym->packed)
-		return sym->explicit_alignment;
-	return sym->explicit_alignment > sym->typedef_alignment ?
-	       sym->explicit_alignment : sym->typedef_alignment;
-}
-
 static struct symbol *examine_base_type(struct symbol *sym)
 {
 	struct symbol *base_type;
@@ -1140,7 +1132,7 @@ static struct symbol *examine_base_type(struct symbol *sym)
 			sym->ctype.modifiers |=
 				base_type->ctype.modifiers &
 				~(MOD_STORAGE | MOD_ACCESS | MOD_USERTYPE);
-			if (node_align && !sym->packed &&
+			if (node_align && !node_allows_reduced_align(sym) &&
 			    node_align > sym->ctype.alignment)
 				sym->ctype.alignment = node_align;
 			if (node_align > sym->typedef_alignment)
@@ -1337,7 +1329,7 @@ done_size:
 		warning(sym->pos, "array of flexible structures");
 		sym->flex_array_warned = 1;
 	}
-	alignment = base_type->ctype.alignment;
+	alignment = sym->typedef_alignment ? : base_type->ctype.alignment;
 	if (!sym->ctype.alignment || sym->ctype.alignment < alignment)
 		sym->ctype.alignment = alignment;
 	elem_size = bits_to_bytes(base_type->bit_size);
@@ -1400,7 +1392,7 @@ static struct symbol *examine_bitfield_type(struct symbol *sym)
 			warning(wpos, "dubious bitfield without explicit `signed' or `unsigned'");
 	}
 
-	alignment = base_type->ctype.alignment;
+	alignment = sym->typedef_alignment ? : base_type->ctype.alignment;
 	if (!sym->ctype.alignment || sym->ctype.alignment < alignment)
 		sym->ctype.alignment = alignment;
 	modifiers = base_type->ctype.modifiers;
@@ -1888,8 +1880,10 @@ static struct symbol * examine_node_type(struct symbol *sym)
 		sym->ctype.base_type = ptr;
 		sym->ctype.as = NULL;
 		sym->ctype.modifiers &= ~MOD_PTRINHERIT;
-		if (!sym->explicit_alignment)
+		if (!sym->explicit_alignment) {
 			sym->ctype.alignment = 0;
+			sym->typedef_alignment = 0;
+		}
 		base_type = examine_symbol_type(ptr);
 		if (!base_type)
 			return sym;
@@ -1915,12 +1909,15 @@ static struct symbol * examine_node_type(struct symbol *sym)
 	}
 
 	bit_size = base_type->bit_size;
-	alignment = base_type->ctype.alignment;
+	alignment = sym->typedef_alignment ? : base_type->ctype.alignment;
 
 	/* Pick up signedness information into the node */
 	sym->ctype.modifiers |= (MOD_SIGNEDNESS & base_type->ctype.modifiers);
 
-	if (!sym->ctype.alignment || (!sym->packed && sym->ctype.alignment < alignment))
+	if (!sym->packed && sym->has_aligned && !sym->is_member &&
+	    !sym->has_alignas && sym->explicit_alignment)
+		sym->ctype.alignment = sym->explicit_alignment;
+	else if (!sym->packed && sym->ctype.alignment < alignment)
 		sym->ctype.alignment = alignment;
 
 	/* Unsized array? The size might come from the initializer.. */
@@ -2225,7 +2222,7 @@ static struct symbol *examine_typeof_helper(struct symbol *sym, bool qual)
 			if (base->ctype.contexts)
 				concat_ptr_list((struct ptr_list *)base->ctype.contexts,
 						(struct ptr_list **)&sym->ctype.contexts);
-			if (node_align && !sym->packed &&
+			if (node_align && !node_allows_reduced_align(sym) &&
 			    node_align > sym->ctype.alignment)
 				sym->ctype.alignment = node_align;
 			if (node_align > sym->typedef_alignment)
@@ -2543,6 +2540,8 @@ static void inherit_declaration(struct symbol *sym, struct symbol *prev)
 		sym->ctype.alignment = prev->ctype.alignment;
 	if (prev->explicit_alignment > sym->explicit_alignment)
 		sym->explicit_alignment = prev->explicit_alignment;
+	if (prev->has_aligned)
+		sym->has_aligned = 1;
 }
 
 /*

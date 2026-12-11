@@ -1844,10 +1844,8 @@ static struct token *typeof_specifier_helper(struct token *token, struct symbol 
 			apply_ctype(token->pos, &ctx->ctype, &sym->ctype);
 		}
 		{
-			unsigned int td_align = sym->packed ?
-				sym->explicit_alignment :
-				(sym->explicit_alignment > sym->typedef_alignment ?
-				 sym->explicit_alignment : sym->typedef_alignment);
+			unsigned int td_align =
+				node_specifier_typedef_alignment(sym);
 			if (td_align > ctx->typedef_alignment)
 				ctx->typedef_alignment = td_align;
 		}
@@ -2541,8 +2539,12 @@ static struct token *declaration_specifiers(struct token *token, struct decl_sta
 			}
 			ctx->typedef_mods |= (s->ctype.modifiers & ~prev_mods) &
 					     (MOD_ALIGNED | MOD_WEAK | MOD_NONSTRING);
-			if (s->ctype.alignment > ctx->typedef_alignment)
-				ctx->typedef_alignment = s->ctype.alignment;
+			{
+				unsigned int td_align =
+					node_specifier_typedef_alignment(s);
+				if (td_align > ctx->typedef_alignment)
+					ctx->typedef_alignment = td_align;
+			}
 			if (s->context_dependent)
 				context_dependent_exprs++;
 			token = token->next;
@@ -3094,6 +3096,7 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 	}
 
 	bool saw_array = false;
+	struct symbol *innermost_array = NULL;
 	while (match_op(token, '[') && !match_c23_attribute(token)) {
 		struct symbol *array;
 		array = alloc_indirect_symbol(token->pos, ctype, SYM_ARRAY);
@@ -3101,6 +3104,7 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 		token = expect(token, ']', "in abstract_array_declarator");
 		array->endpos = token->pos;
 		ctype = &array->ctype;
+		innermost_array = array;
 		saw_array = true;
 		if (match_c23_attribute(token)) {
 			struct decl_state attr = { };
@@ -3116,9 +3120,33 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 			apply_ctype(token->pos, ctype, &attr.ctype);
 		}
 	}
-	if (saw_array && elem_td_align > ctype->alignment)
-		ctype->alignment = elem_td_align;
+	if (saw_array && elem_td_align) {
+		innermost_array->typedef_alignment = elem_td_align;
+		if (elem_td_align > ctype->alignment)
+			ctype->alignment = elem_td_align;
+	}
 	return token;
+}
+
+static void apply_decl_alignment(struct symbol *decl, const struct decl_state *ctx,
+				 bool is_member)
+{
+	decl->packed = ctx->packed;
+	decl->has_aligned = ctx->has_aligned;
+	decl->has_alignas = ctx->has_alignas;
+	decl->is_member = is_member;
+	decl->explicit_alignment = ctx->explicit_alignment;
+	decl->typedef_alignment = ctx->typedef_alignment;
+	if (ctx->packed) {
+		decl->ctype.alignment = ctx->explicit_alignment ? : 1;
+	} else if (ctx->has_aligned && !is_member && !ctx->has_alignas) {
+		decl->ctype.alignment = ctx->explicit_alignment;
+	} else {
+		if (ctx->explicit_alignment > decl->ctype.alignment)
+			decl->ctype.alignment = ctx->explicit_alignment;
+		if (ctx->typedef_alignment > decl->ctype.alignment)
+			decl->ctype.alignment = ctx->typedef_alignment;
+	}
 }
 
 static struct token *pointer(struct token *token, struct decl_state *ctx)
@@ -3136,6 +3164,8 @@ static struct token *pointer(struct token *token, struct decl_state *ctx)
 		ctx->ctype.alignment = 0;
 		ctx->explicit_alignment = 0;
 		ctx->typedef_alignment = 0;
+		ctx->has_aligned = 0;
+		ctx->has_alignas = 0;
 
 		token = handle_qualifiers(token->next, ctx);
 		ctx->ctype.base_type->endpos = token->pos;
@@ -3274,7 +3304,7 @@ static struct token *declaration_list(struct token *token, struct symbol_list **
 	unsigned long mod, saved_f_modifiers;
 	struct symbol_op *saved_mode;
 	unsigned int saved_explicit_alignment, saved_td_align;
-	unsigned char saved_packed;
+	unsigned char saved_packed, saved_has_aligned, saved_has_alignas;
 	unsigned int ctx_exprs = context_dependent_exprs;
 	bool spec_ctx_dep;
 
@@ -3287,6 +3317,8 @@ static struct token *declaration_list(struct token *token, struct symbol_list **
 	saved = ctx.ctype;
 	saved_type_accessed = ctx.type_accessed_syms;
 	saved_packed = ctx.packed;
+	saved_has_aligned = ctx.has_aligned;
+	saved_has_alignas = ctx.has_alignas;
 	saved_explicit_alignment = ctx.explicit_alignment;
 	saved_td_align = ctx.typedef_alignment;
 	saved_f_modifiers = ctx.f_modifiers;
@@ -3296,6 +3328,8 @@ static struct token *declaration_list(struct token *token, struct symbol_list **
 		ctx.cleanup = NULL;
 		ctx.ident_modifiers = 0;
 		ctx.packed = saved_packed;
+		ctx.has_aligned = saved_has_aligned;
+		ctx.has_alignas = saved_has_alignas;
 		ctx.explicit_alignment = saved_explicit_alignment;
 		ctx.typedef_alignment = saved_td_align;
 		ctx.f_modifiers = saved_f_modifiers;
@@ -3321,9 +3355,7 @@ static struct token *declaration_list(struct token *token, struct symbol_list **
 					   &decl->type_accessed_syms);
 		if (ctx.cleanup)
 			sparse_error(decl->pos, "cleanup attribute may only be applied to local variables");
-		decl->packed = ctx.packed;
-		decl->explicit_alignment = ctx.explicit_alignment;
-		decl->typedef_alignment = ctx.typedef_alignment;
+		apply_decl_alignment(decl, &ctx, true);
 		apply_fn_ptr_modifiers(decl, ctx.f_modifiers);
 		decl->endpos = token->pos;
 		if (!decl->context_dependent && !in_preamble(decl))
@@ -3400,9 +3432,7 @@ static struct token *parameter_declaration(struct token *token, struct symbol *s
 				   &sym->type_accessed_syms);
 		free_ptr_list(&ctx.type_accessed_syms);
 	}
-	sym->packed = ctx.packed;
-	sym->explicit_alignment = ctx.explicit_alignment;
-	sym->typedef_alignment = ctx.typedef_alignment;
+	apply_decl_alignment(sym, &ctx, false);
 	apply_fn_ptr_modifiers(sym, ctx.f_modifiers);
 	sym->endpos = token->pos;
 	sym->forced_arg = ctx.forced;
@@ -3480,15 +3510,11 @@ struct token *typename(struct token *token, struct symbol **p, int *forced)
 				   &sym->type_accessed_syms);
 		free_ptr_list(&ctx.type_accessed_syms);
 	}
-	sym->packed = ctx.packed;
+	apply_decl_alignment(sym, &ctx, false);
 	sym->c23_auto = ctx.autotype && ctx.has_auto;
-	sym->explicit_alignment = ctx.explicit_alignment;
-	sym->typedef_alignment = ctx.typedef_alignment;
 	sym->endpos = token->pos;
 	if (ctx.storage_class == MOD_USERTYPE)
 		sym->explicit_typedef = 1;
-	if (ctx.has_alignas)
-		sym->has_alignas = 1;
 	if (ctx.is_constexpr) {
 		apply_constexpr_const(sym);
 		sym->ctype.modifiers |= MOD_CONSTEXPR;
@@ -4747,6 +4773,8 @@ match:
 		type->used = 1;
 		arg->ctype = type->ctype;
 		arg->packed = type->packed;
+		arg->has_aligned = type->has_aligned;
+		arg->has_alignas = type->has_alignas;
 		arg->explicit_alignment = type->explicit_alignment;
 		arg->typedef_alignment = type->typedef_alignment;
 		arg->deferred_f_modifiers |= type->deferred_f_modifiers;
@@ -5067,11 +5095,8 @@ static struct token *finish_declarator(struct token *token, struct symbol *decl,
 	if (ctx->storage_class & MOD_EXTERN)
 		decl->explicit_extern = 1;
 	decl->cleanup = ctx->cleanup;
-	decl->packed = ctx->packed;
+	apply_decl_alignment(decl, ctx, false);
 	decl->c23_auto = ctx->autotype && ctx->has_auto;
-	decl->has_alignas = ctx->has_alignas;
-	decl->explicit_alignment = ctx->explicit_alignment;
-	decl->typedef_alignment = ctx->typedef_alignment;
 	apply_fn_ptr_modifiers(decl, ctx->f_modifiers);
 	decl->endpos = token->pos;
 	return token;
@@ -5090,7 +5115,7 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 	unsigned long mod, saved_f_modifiers;
 	struct symbol_op *saved_mode;
 	unsigned int saved_explicit_alignment, saved_td_align;
-	unsigned char saved_packed;
+	unsigned char saved_packed, saved_has_aligned, saved_has_alignas;
 	int is_typedef;
 	bool delay_bind = false;
 	unsigned int ctx_exprs = context_dependent_exprs;
@@ -5131,6 +5156,8 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 			     "'enum' underlying type may not be specified here");
 
 	saved_packed = ctx.packed;
+	saved_has_aligned = ctx.has_aligned;
+	saved_has_alignas = ctx.has_alignas;
 	saved_explicit_alignment = ctx.explicit_alignment;
 	saved_td_align = ctx.typedef_alignment;
 	saved_f_modifiers = ctx.f_modifiers;
@@ -5445,6 +5472,8 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 		ident = NULL;
 		decl = alloc_symbol(token->pos, SYM_NODE);
 		ctx.packed = saved_packed;
+		ctx.has_aligned = saved_has_aligned;
+		ctx.has_alignas = saved_has_alignas;
 		ctx.explicit_alignment = saved_explicit_alignment;
 		ctx.typedef_alignment = saved_td_align;
 		ctx.f_modifiers = saved_f_modifiers;

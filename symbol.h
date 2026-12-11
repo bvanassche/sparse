@@ -257,6 +257,7 @@ struct symbol {
 			unsigned int c23_auto : 1;
 			unsigned int has_mode : 1;
 			unsigned int has_aligned : 1;
+			unsigned int is_member : 1;
 			unsigned int explicit_extern : 1;
 			unsigned int extern_def : 1;
 			unsigned int typeof_resolved : 1;
@@ -575,6 +576,34 @@ extern void run_deferred_duplicate_checks(void);
 static inline int valid_type(const struct symbol *ctype)
 {
 	return ctype && ctype != &bad_ctype;
+}
+
+static inline bool node_allows_reduced_align(const struct symbol *sym)
+{
+	return sym->packed ||
+	       (sym->has_aligned && !sym->is_member && !sym->has_alignas);
+}
+
+static inline unsigned int node_typedef_alignment(const struct symbol *sym)
+{
+	if (node_allows_reduced_align(sym))
+		return sym->explicit_alignment;
+	return sym->explicit_alignment > sym->typedef_alignment ?
+	       sym->explicit_alignment : sym->typedef_alignment;
+}
+
+static inline unsigned int node_specifier_typedef_alignment(const struct symbol *sym)
+{
+	if (sym->packed)
+		return sym->explicit_alignment;
+	return sym->ctype.alignment ? : node_typedef_alignment(sym);
+}
+
+static inline unsigned int node_init_alignment(const struct symbol *sym)
+{
+	if (sym->packed)
+		return sym->explicit_alignment ? : 1;
+	return node_typedef_alignment(sym);
 }
 
 static inline struct symbol *get_base_type(const struct symbol *sym)

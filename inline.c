@@ -941,12 +941,7 @@ static struct symbol *copy_type(struct symbol *type)
 		r->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
 		if (!copy_allow_unreplaced) {
 			r->bit_size = 0;
-			r->ctype.alignment = r->packed ?
-					     (r->explicit_alignment ? : 1) :
-					     (r->explicit_alignment >
-					      r->typedef_alignment ?
-					      r->explicit_alignment :
-					      r->typedef_alignment);
+			r->ctype.alignment = node_init_alignment(r);
 			r->examined = 0;
 			r->examined_once = 0;
 			r->deferred_typeof_check = 0;
@@ -986,10 +981,7 @@ static struct symbol *copy_type(struct symbol *type)
 			nm->ctype.base_type = copy_type(m->ctype.base_type);
 			nm->type_accessed_syms = dup_symbol_list(m->type_accessed_syms);
 			nm->bit_size = 0;
-			nm->ctype.alignment = m->packed ?
-					      (m->explicit_alignment ? : 1) :
-					      (m->explicit_alignment > m->typedef_alignment ?
-					       m->explicit_alignment : m->typedef_alignment);
+			nm->ctype.alignment = node_init_alignment(m);
 			nm->examined = 0;
 			nm->examined_once = 0;
 			nm->needs_reexam = 0;
@@ -1153,10 +1145,7 @@ static struct symbol *tu_shared_static_cl(struct symbol *orig)
 		clone->layout_frozen = 0;
 		clone->bit_size = 0;
 		clone->initializer = NULL;
-		clone->ctype.alignment = orig->packed ?
-					 (orig->explicit_alignment ? : 1) :
-					 (orig->explicit_alignment > orig->typedef_alignment ?
-					  orig->explicit_alignment : orig->typedef_alignment);
+		clone->ctype.alignment = node_init_alignment(orig);
 		add_symbol(&static_cl_orig, orig);
 		add_symbol(&static_cl_clone, clone);
 		return clone;

@@ -5896,10 +5896,7 @@ static struct symbol *evaluate_compound_literal(struct expression *expr, struct 
 			sym->evaluated = 0;
 			sym->examined = 0;
 			sym->bit_size = 0;
-			sym->ctype.alignment = sym->packed ?
-				(sym->explicit_alignment ? : 1) :
-				(sym->explicit_alignment > sym->typedef_alignment ?
-				 sym->explicit_alignment : sym->typedef_alignment);
+			sym->ctype.alignment = node_init_alignment(sym);
 			if (sym->raw_initializer)
 				source = clone_probe_expr(sym->raw_initializer);
 		}
