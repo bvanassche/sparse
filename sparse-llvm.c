@@ -2080,8 +2080,18 @@ static void output_op_ptrcast(struct function *fn, struct instruction *insn)
 
 	dtype = symbol_type(insn->type);
 	switch (insn->opcode) {
+	case OP_SEXT:
+		assert(is_llvm_int_type(otype));
+		assert(is_llvm_ptr_type(insn->type));
+		if (LLVMGetTypeKind(LLVMTypeOf(src)) == LLVMIntegerTypeKind &&
+		    LLVMGetIntTypeWidth(LLVMTypeOf(src)) < insn->size) {
+			LLVMTypeRef puint = LLVMIntTypeInContext(context,
+								 insn->size);
+			src = LLVMBuildSExt(fn->builder, src, puint, "");
+		}
+		op = LLVMIntToPtr;
+		break;
 	case OP_UTPTR:
-	case OP_SEXT:			// FIXME
 	case OP_TRUNC:
 		assert(is_llvm_int_type(otype));
 		assert(is_llvm_ptr_type(insn->type));
