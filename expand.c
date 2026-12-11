@@ -190,14 +190,76 @@ static long long get_longlong(struct expression *expr)
 	return bits_extend(expr->value, w, is_signed);
 }
 
+static void check_cast_truncate(const struct expression *old, int old_size,
+				int new_size, unsigned long long new_hi,
+				unsigned long long new_lo, long long old_val)
+{
+	unsigned long long old_hi, old_lo, old_mhi, old_mlo;
+	unsigned long long new_mhi, new_mlo, drop_hi, drop_lo;
+	unsigned long long dropped_hi, dropped_lo;
+	bool old_sign, new_sign;
+
+	if (!Wcast_truncate || conservative || old_size <= 0 || new_size <= 0)
+		return;
+	if (old->type != EXPR_VALUE) {
+		old_hi = 0;
+		old_lo = (unsigned long long)old_val;
+		old_size = 64;
+	} else if (old_size > 64) {
+		old_lo = old->value;
+		old_hi = (old->value_neg && !old->value_hi) ?
+			 ~0ULL : old->value_hi;
+		if (old_size < 128)
+			old_hi &= bits_mask(old_size - 64);
+	} else {
+		old_hi = 0;
+		old_lo = (unsigned long long)old_val & bits_mask(old_size);
+	}
+	if (old_size <= new_size)
+		return;
+	old_mhi = old_size > 64 ?
+		  (old_size >= 128 ? ~0ULL : bits_mask(old_size - 64)) : 0;
+	old_mlo = old_size >= 64 ? ~0ULL : bits_mask(old_size);
+	new_mhi = new_size > 64 ?
+		  (new_size >= 128 ? ~0ULL : bits_mask(new_size - 64)) : 0;
+	new_mlo = new_size >= 64 ? ~0ULL : bits_mask(new_size);
+	new_hi &= new_mhi;
+	drop_hi = old_mhi & ~new_mhi;
+	drop_lo = old_mlo & ~new_mlo;
+	dropped_hi = old_hi & drop_hi;
+	dropped_lo = old_lo & drop_lo;
+	if (!dropped_hi && !dropped_lo)
+		return;
+	old_sign = old_size > 64 ?
+		   (old_hi & sign_bit(old_size - 64)) != 0 :
+		   (old_lo & sign_bit(old_size)) != 0;
+	new_sign = new_size > 64 ?
+		   (new_hi & sign_bit(new_size - 64)) != 0 :
+		   (new_lo & sign_bit(new_size)) != 0;
+	if (old_sign && new_sign &&
+	    dropped_hi == drop_hi && dropped_lo == drop_lo)
+		return;
+	if (old_hi && new_hi)
+		warning(old->pos,
+			"cast truncates bits from constant value (%llx%016llx becomes %llx%016llx)",
+			old_hi, old_lo, new_hi, new_lo);
+	else if (old_hi)
+		warning(old->pos,
+			"cast truncates bits from constant value (%llx%016llx becomes %llx)",
+			old_hi, old_lo, new_lo);
+	else
+		warning(old->pos,
+			"cast truncates bits from constant value (%llx becomes %llx)",
+			old_lo, new_lo);
+}
+
 void cast_value(struct expression *expr, struct symbol *newtype, struct expression *old)
 {
 	struct symbol *oldtype = old->ctype;
 	int old_size = effective_int_width(oldtype);
 	int new_size = effective_int_width(newtype);
 	long long value;
-	unsigned long long mask, signmask;
-	unsigned long long oldmask, oldsignmask, dropped;
+	unsigned long long mask;
 
 	if (is_float_type(newtype) || is_float_type(oldtype))
 		goto Float;
@@ -215,6 +277,8 @@ void cast_value(struct expression *expr, struct symbol *newtype, struct expressi
 		expr->value_neg = tmp.value_neg;
 		expr->fvalue_b128 = 0;
 		expr->fvalue_dd = 0;
+		check_cast_truncate(old, old_size, new_size,
+				    tmp.value_hi, tmp.value, 0);
 #endif
 		return;
 	}
@@ -236,14 +300,29 @@ void cast_value(struct expression *expr, struct symbol *newtype, struct expressi
 		bool non_zero = old->value != 0 || old->value_hi != 0;
 		bool is_one = old->value == 1 && old->value_hi == 0 &&
 			      !expr_is_neg_int(old);
+		unsigned long long old_hi = 0;
 		unsigned long long oval = old->value;
+
+		if (old_size > 64) {
+			old_hi = (old->value_neg && !old->value_hi) ?
+				 ~0ULL : old->value_hi;
+			if (old_size < 128)
+				old_hi &= bits_mask(old_size - 64);
+		}
 		expr->ctype = newtype;
 		expr->value = non_zero;
 		expr->value_hi = 0;
 		expr->value_neg = 0;
-		if (!conservative && non_zero && !is_one)
-			warning(old->pos, "odd constant _Bool cast (%llx becomes 1)",
-				oval);
+		if (!conservative && non_zero && !is_one) {
+			if (old_hi)
+				warning(old->pos,
+					"odd constant _Bool cast (%llx%016llx becomes 1)",
+					old_hi, oval);
+			else
+				warning(old->pos,
+					"odd constant _Bool cast (%llx becomes 1)",
+					oval);
+		}
 		return;
 	}
 
@@ -254,50 +333,15 @@ void cast_value(struct expression *expr, struct symbol *newtype, struct expressi
 Int:
 	expr->value_hi = 0;
 	expr->value_neg = 0;
-	// _Bool requires a zero test rather than truncation.
-	if (is_bool_type(newtype)) {
-		expr->value = !!value;
-		if (!conservative && value != 0 && value != 1)
-			warning(old->pos, "odd constant _Bool cast (%llx becomes 1)", value);
-		return;
-	}
-
 	if (new_size <= 0) {
 		expr->value = 0;
 		return;
 	}
 
-	if (new_size > 64) {
-		expr->value = value;
-		expr->value_neg = !(newtype->ctype.modifiers & MOD_UNSIGNED) &&
-				  value < 0;
-		expr->value_hi = expr->value_neg ? ~0ULL : 0ULL;
-		return;
-	}
-
 	// Truncate it to the new size
-	signmask = sign_bit(new_size);
 	mask = bits_mask(new_size);
 	expr->value = value & mask;
-
-	// Stop here unless checking for truncation
-	if (!Wcast_truncate || conservative || old_size <= 0)
-		return;
-	if (old_size > 64 && !old->value_neg && !old->value_hi && new_size == 64)
-		return;
-	
-	// Check if we dropped any bits..
-	oldsignmask = sign_bit(old_size);
-	oldmask = bits_mask(old_size);
-	dropped = oldmask & ~mask;
-
-	// OK if the bits were (and still are) purely sign bits
-	if (value & dropped) {
-		if (!(value & oldsignmask) || !(value & signmask) || (value & dropped) != dropped)
-			warning(old->pos, "cast truncates bits from constant value (%llx becomes %llx)",
-				value & oldmask,
-				value & mask);
-	}
+	check_cast_truncate(old, old_size, new_size, 0, expr->value, value);
 	return;
 
 Float:
@@ -2470,9 +2514,14 @@ static int expand_arguments(struct expression_list *head)
 static int expand_cast(struct expression *expr)
 {
 	int cost;
+	int saved_wide = saw_wide_neg_cast;
+	int target_wide;
 	struct expression *target = expr->cast_expression;
 
+	saw_wide_neg_cast = 0;
 	cost = expand_expression(target);
+	target_wide = saw_wide_neg_cast;
+	saw_wide_neg_cast |= saved_wide;
 
 	/* Simplify normal integer casts.. */
 	if (target->type == EXPR_VALUE || target->type == EXPR_FVALUE) {
@@ -2480,12 +2529,34 @@ static int expand_cast(struct expression *expr)
 		    effective_int_width(expr->ctype) > 64 &&
 		    (expr->ctype->ctype.modifiers & MOD_UNSIGNED) &&
 		    expr_is_neg_int(target)) {
+			if (Wcast_truncate && !conservative) {
+				struct expression tmp = *expr;
+				fold_wide_neg_cast = 1;
+				cast_value(&tmp, expr->ctype, target);
+				fold_wide_neg_cast = 0;
+			}
 			saw_wide_neg_cast = 1;
 			return cost + 1;
 		}
 		cast_value(expr, expr->ctype, target);
 		if (expr->type == EXPR_VALUE || expr->type == EXPR_FVALUE)
 			return 0;
+	} else if (Wcast_truncate && !conservative &&
+		   !fold_wide_neg_cast && target_wide) {
+		struct expression *probe = clone_probe_expr(target);
+
+		if (probe) {
+			struct expression tmp = *expr;
+
+			probe->pos = target->pos;
+			fold_wide_neg_cast = 1;
+			suppress_warnings++;
+			expand_expression(probe);
+			suppress_warnings--;
+			if (probe->type == EXPR_VALUE)
+				cast_value(&tmp, expr->ctype, probe);
+			fold_wide_neg_cast = 0;
+		}
 	}
 	return cost + 1;
 }
