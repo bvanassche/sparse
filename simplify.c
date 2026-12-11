@@ -1257,7 +1257,7 @@ static int simplify_compare_constant(struct instruction *insn, long long value)
 		if (value == sign_bit(size) + 1)// (x < SMIN + 1) --> (x == SMIN)
 			return replace_binop_value(insn, OP_SET_EQ, sign_bit(size));
 		if (!(value & sign_bit(size)))
-			changed |= replace_binop_value(insn, OP_SET_LE, (value - 1) & bits);
+			changed |= replace_binop_value(insn, OP_SET_LE, ((unsigned long long)value - 1) & bits);
 		break;
 	case OP_SET_LE:
 		if (!value)
@@ -1269,7 +1269,7 @@ static int simplify_compare_constant(struct instruction *insn, long long value)
 		if (value == sign_mask(size) - 1) // (x <= SMAX - 1) --> (x != SMAX)
 			return replace_binop_value(insn, OP_SET_NE, sign_mask(size));
 		if (value & sign_bit(size))
-			changed |= replace_binop_value(insn, OP_SET_LT, (value + 1) & bits);
+			changed |= replace_binop_value(insn, OP_SET_LT, ((unsigned long long)value + 1) & bits);
 		break;
 	case OP_SET_GE:
 		if (!value)
@@ -1281,7 +1281,7 @@ static int simplify_compare_constant(struct instruction *insn, long long value)
 		if (value == sign_bit(size) + 1)// (x >= SMIN + 1) --> (x != SMIN)
 			return replace_binop_value(insn, OP_SET_NE, sign_bit(size));
 		if (!(value & sign_bit(size)))
-			changed |= replace_binop_value(insn, OP_SET_GT, (value - 1) & bits);
+			changed |= replace_binop_value(insn, OP_SET_GT, ((unsigned long long)value - 1) & bits);
 		break;
 	case OP_SET_GT:
 		if (!value)
@@ -1293,7 +1293,7 @@ static int simplify_compare_constant(struct instruction *insn, long long value)
 		if (value == sign_mask(size) - 1) // (x > SMAX - 1) --> (x == SMAX)
 			return replace_binop_value(insn, OP_SET_EQ, sign_mask(size));
 		if (value & sign_bit(size))
-			changed |= replace_binop_value(insn, OP_SET_GE, (value + 1) & bits);
+			changed |= replace_binop_value(insn, OP_SET_GE, ((unsigned long long)value + 1) & bits);
 		break;
 
 	case OP_SET_B:
@@ -1304,7 +1304,7 @@ static int simplify_compare_constant(struct instruction *insn, long long value)
 		else if (value == bits)		// (x < ~0) --> (x != ~0)
 			return replace_binop_value(insn, OP_SET_NE, value);
 		else				// (x < y) --> (x <= (y-1))
-			changed |= replace_binop_value(insn, OP_SET_BE, (value - 1) & bits);
+			changed |= replace_binop_value(insn, OP_SET_BE, ((unsigned long long)value - 1) & bits);
 		break;
 	case OP_SET_AE:
 		if (!value)			// (x >= 0) --> 1
@@ -1314,7 +1314,7 @@ static int simplify_compare_constant(struct instruction *insn, long long value)
 		else if (value == bits)		// (x >= ~0) --> (x == ~0)
 			return replace_binop_value(insn, OP_SET_EQ, value);
 		else				// (x >= y) --> (x > (y-1)
-			changed |= replace_binop_value(insn, OP_SET_A, (value - 1) & bits);
+			changed |= replace_binop_value(insn, OP_SET_A, ((unsigned long long)value - 1) & bits);
 		break;
 	case OP_SET_BE:
 		if (!value)			// (x <= 0) --> (x == 0)
@@ -1362,31 +1362,23 @@ static int simplify_compare_constant(struct instruction *insn, long long value)
 				return replace_binop_value(insn, OP_SET_EQ, 0);
 			break;
 		case OP_SET_LE: case OP_SET_LT:
-			value = bits_extend(value, dsize, 1);
-			if (insn->opcode == OP_SET_LT)
-				value -= 1;
+		case OP_SET_GT: case OP_SET_GE: {
+			bool is_le = insn->opcode == OP_SET_LE || insn->opcode == OP_SET_LT;
+			bool strict_adj = insn->opcode == OP_SET_LT || insn->opcode == OP_SET_GE;
+
 			if (bits & sign_bit(dsize))
 				break;
-			if (value < 0)
-				return replace_with_value(insn, 0);
-			if (value >= (long long)bits)
-				return replace_with_value(insn, 1);
-			if (value == 0)
-				return replace_opcode(insn, OP_SET_EQ);
-			break;
-		case OP_SET_GT: case OP_SET_GE:
 			value = bits_extend(value, dsize, 1);
-			if (insn->opcode == OP_SET_GE)
+			if (value < 0 || (strict_adj && value == 0))
+				return replace_with_value(insn, is_le ? 0 : 1);
+			if (strict_adj)
 				value -= 1;
-			if (bits & sign_bit(dsize))
-				break;
-			if (value < 0)
-				return replace_with_value(insn, 1);
 			if (value >= (long long)bits)
-				return replace_with_value(insn, 0);
+				return replace_with_value(insn, is_le ? 1 : 0);
 			if (value == 0)
-				return replace_opcode(insn, OP_SET_NE);
+				return replace_opcode(insn, is_le ? OP_SET_EQ : OP_SET_NE);
 			break;
+		}
 		case OP_SET_B:
 			if ((unsigned long long)value > bits)
 				return replace_with_value(insn, 1);
