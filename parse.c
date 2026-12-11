@@ -4641,7 +4641,8 @@ static struct token *parse_function_body(struct token *token, struct symbol *dec
 			queue_promoted_inline_def(decl);
 		}
 		while (prev) {
-			if ((prev->ctype.modifiers & MOD_TOPLEVEL) &&
+			if ((decl->ctype.modifiers & MOD_TOPLEVEL) &&
+			    (prev->ctype.modifiers & MOD_TOPLEVEL) &&
 			    !in_preamble(prev) &&
 			    !in_earlier_translation_unit(prev)) {
 				if (decl->extern_def &&
@@ -4653,7 +4654,9 @@ static struct token *parse_function_body(struct token *token, struct symbol *dec
 					 (prev->ctype.modifiers & MOD_INLINE))
 					rebind_scope(prev, decl->scope);
 			}
-			if (!in_earlier_translation_unit(prev) &&
+			if (((decl->ctype.modifiers & MOD_TOPLEVEL) ||
+			     !(prev->ctype.modifiers & MOD_TOPLEVEL)) &&
+			    !in_earlier_translation_unit(prev) &&
 			    !preserve_earlier_tu_non_inline_def(prev, decl) &&
 			    !(in_preamble(prev) && !in_preamble(decl) &&
 			      (decl->ctype.modifiers & MOD_STATIC) &&
