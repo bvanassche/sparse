@@ -2763,22 +2763,43 @@ static int simplify_branch(struct instruction *insn)
 static int simplify_switch(struct instruction *insn)
 {
 	pseudo_t cond = insn->cond;
-	long long val;
+	long long val_lo;
+	unsigned long long val_hi = 0;
+	bool is_signed = false;
 	struct multijmp *jmp;
+	int width;
 
 	if (!constant(cond))
 		return 0;
-	val = insn->cond->value;
-	if (insn->type && insn->size > 0) {
-		bool is_signed = !(insn->type->ctype.modifiers & MOD_UNSIGNED);
-		val = bits_extend(val, insn->size, is_signed);
+	val_lo = insn->cond->value;
+	width = insn->type ? effective_int_width(insn->type) : (int)insn->size;
+	if (insn->type)
+		is_signed = is_signed_type(insn->type);
+	if (width > 64) {
+		val_hi = (is_signed && val_lo < 0) ? ~0ULL : 0ULL;
+		if (width < 128)
+			val_hi = (unsigned long long)
+				bits_extend((long long)val_hi, width - 64,
+					    is_signed);
+	} else if (width > 0) {
+		val_lo = bits_extend(val_lo, width, is_signed);
+		val_hi = (is_signed && val_lo < 0) ? ~0ULL : 0ULL;
 	}
 
 	FOR_EACH_PTR(insn->multijmp_list, jmp) {
+		bool cmp_signed = insn->type ? is_signed : jmp->is_signed;
+
 		/* Default case */
-		if (jmp->begin > jmp->end)
+		if (jmp->is_default ||
+		    multijmp_cmp_128(jmp->begin_hi, jmp->begin,
+				     jmp->end_hi, jmp->end, cmp_signed) > 0)
 			goto found;
-		if (val >= jmp->begin && val <= jmp->end)
+		if (multijmp_cmp_128(val_hi, val_lo,
+				     jmp->begin_hi, jmp->begin,
+				     cmp_signed) >= 0 &&
+		    multijmp_cmp_128(val_hi, val_lo,
+				     jmp->end_hi, jmp->end,
+				     cmp_signed) <= 0)
 			goto found;
 	} END_FOR_EACH_PTR(jmp);
 	warning(insn->pos, "Impossible case statement");

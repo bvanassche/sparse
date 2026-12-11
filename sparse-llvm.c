@@ -1822,37 +1822,105 @@ static void output_op_sel(struct function *fn, struct instruction *insn)
 	insn->target->priv = adjust_type(fn, insn->type, target, insn->type);
 }
 
+static void extend_int128(unsigned long long *lo, unsigned long long *hi,
+			  int width, bool is_signed);
+
+static bool multijmp_is_default(const struct multijmp *jmp)
+{
+	if (jmp->is_default)
+		return true;
+	return multijmp_cmp_128(jmp->begin_hi, jmp->begin,
+				jmp->end_hi, jmp->end, jmp->is_signed) > 0;
+}
+
+static bool multijmp_span(const struct multijmp *jmp, unsigned long long *span)
+{
+	unsigned long long lo1 = (unsigned long long)jmp->begin;
+	unsigned long long lo2 = (unsigned long long)jmp->end;
+	unsigned long long hi1 = jmp->begin_hi;
+	unsigned long long hi2 = jmp->end_hi;
+	unsigned long long dlo, dhi;
+
+	if (multijmp_cmp_128(hi1, jmp->begin, hi2, jmp->end, jmp->is_signed) > 0)
+		return false;
+	dlo = lo2 - lo1;
+	dhi = hi2 - hi1 - (lo2 < lo1 ? 1ULL : 0ULL);
+	if (dhi != 0 || dlo >= (1ULL << 16))
+		return false;
+	*span = dlo + 1;
+	return true;
+}
+
 static void output_op_switch(struct function *fn, struct instruction *insn)
 {
 	LLVMValueRef sw_val, target;
+	LLVMTypeRef dtype;
 	struct basic_block *def = NULL;
 	struct multijmp *jmp;
-	int n_jmp = 0;
+	unsigned long long n_jmp = 0;
+	unsigned int width;
+	bool too_large = false;
 
 	FOR_EACH_PTR(insn->multijmp_list, jmp) {
-		if (jmp->begin <= jmp->end) {
-			n_jmp += (jmp->end - jmp->begin) + 1;
-		} else					/* default case */
+		unsigned long long span;
+
+		if (multijmp_is_default(jmp)) {
 			def = jmp->target;
+			continue;
+		}
+		if (!multijmp_span(jmp, &span) ||
+		    n_jmp > (1ULL << 20) - span) {
+			too_large = true;
+			continue;
+		}
+		n_jmp += span;
 	} END_FOR_EACH_PTR(jmp);
 
 	sw_val = get_ioperand(fn, insn->type, insn->cond);
+	if (too_large) {
+		sparse_error(insn->pos, "switch case range too large");
+		if (def)
+			LLVMBuildBr(fn->builder, def->priv);
+		return;
+	}
+
+	dtype = LLVMTypeOf(sw_val);
+	width = LLVMGetIntTypeWidth(dtype);
 	target = LLVMBuildSwitch(fn->builder, sw_val,
-				 def ? def->priv : NULL, n_jmp);
+				 def ? def->priv : NULL, (unsigned int)n_jmp);
 
 	FOR_EACH_PTR(insn->multijmp_list, jmp) {
-		long long val;
+		unsigned long long lo = (unsigned long long)jmp->begin;
+		unsigned long long hi = jmp->begin_hi;
+		unsigned long long span, i;
 
-		for (val = jmp->begin; val <= jmp->end; val++) {
+		if (multijmp_is_default(jmp) || !multijmp_span(jmp, &span))
+			continue;
+		for (i = 0; i < span; i++) {
 			LLVMValueRef Val;
 
-			if (insn->type && !is_signed_type(insn->type) &&
-			    LLVMGetIntTypeWidth(symbol_type(insn->type)) > 64)
-				Val = constant_value_sign(extend_const_value(val, insn->type),
-							  symbol_type(insn->type), false);
-			else
-				Val = val_to_value(val, insn->type);
+			if (width > 64) {
+				unsigned long long clo = lo, chi = hi;
+				uint64_t words[2];
+
+				if (insn->type)
+					extend_int128(&clo, &chi,
+						      effective_int_width(insn->type),
+						      is_signed_type(insn->type));
+				words[0] = clo;
+				words[1] = chi;
+				Val = LLVMConstIntOfArbitraryPrecision(dtype, 2,
+								       words);
+			} else if (insn->type) {
+				Val = val_to_value(lo, insn->type);
+			} else {
+				Val = constant_value_sign(lo, dtype,
+							  jmp->is_signed);
+			}
 			LLVMAddCase(target, Val, jmp->target->priv);
+			lo++;
+			if (lo == 0)
+				hi++;
 		}
 	} END_FOR_EACH_PTR(jmp);
 }

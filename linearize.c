@@ -74,12 +74,20 @@ static struct basic_block *alloc_basic_block(struct entrypoint *ep, struct posit
 	return bb;
 }
 
-static struct multijmp *alloc_multijmp(struct basic_block *target, long long begin, long long end)
+static struct multijmp *alloc_multijmp(struct basic_block *target,
+				       long long begin, long long end,
+				       unsigned long long begin_hi,
+				       unsigned long long end_hi,
+				       bool is_default, bool is_signed)
 {
 	struct multijmp *multijmp = __alloc_multijmp(0);
 	multijmp->target = target;
 	multijmp->begin = begin;
 	multijmp->end = end;
+	multijmp->begin_hi = begin_hi;
+	multijmp->end_hi = end_hi;
+	multijmp->is_default = is_default;
+	multijmp->is_signed = is_signed;
 	return multijmp;
 }
 
@@ -304,6 +312,17 @@ static char *show_asm(char *buf, struct instruction *insn)
 	return buf;
 }
 
+static int show_multijmp_val(char *buf, unsigned long long hi, long long lo)
+{
+	unsigned long long sxt = lo < 0 ? ~0ULL : 0ULL;
+
+	if (hi == sxt)
+		return sprintf(buf, "%lld", lo);
+	if (!hi)
+		return sprintf(buf, "0x%llx", (unsigned long long)lo);
+	return sprintf(buf, "0x%llx%016llx", hi, (unsigned long long)lo);
+}
+
 const char *show_instruction(struct instruction *insn)
 {
 	int opcode = insn->opcode;
@@ -386,12 +405,26 @@ const char *show_instruction(struct instruction *insn)
 		struct multijmp *jmp;
 		buf += sprintf(buf, "%s", show_pseudo(insn->cond));
 		FOR_EACH_PTR(insn->multijmp_list, jmp) {
-			if (jmp->begin == jmp->end)
-				buf += sprintf(buf, ", %lld -> %s", jmp->begin, show_label(jmp->target));
-			else if (jmp->begin < jmp->end)
-				buf += sprintf(buf, ", %lld ... %lld -> %s", jmp->begin, jmp->end, show_label(jmp->target));
-			else
-				buf += sprintf(buf, ", default -> %s", show_label(jmp->target));
+			if (jmp->is_default) {
+				buf += sprintf(buf, ", default -> %s",
+					       show_label(jmp->target));
+			} else if (jmp->begin == jmp->end &&
+				   jmp->begin_hi == jmp->end_hi) {
+				buf += sprintf(buf, ", ");
+				buf += show_multijmp_val(buf, jmp->begin_hi,
+							 jmp->begin);
+				buf += sprintf(buf, " -> %s",
+					       show_label(jmp->target));
+			} else {
+				buf += sprintf(buf, ", ");
+				buf += show_multijmp_val(buf, jmp->begin_hi,
+							 jmp->begin);
+				buf += sprintf(buf, " ... ");
+				buf += show_multijmp_val(buf, jmp->end_hi,
+							 jmp->end);
+				buf += sprintf(buf, " -> %s",
+					       show_label(jmp->target));
+			}
 		} END_FOR_EACH_PTR(jmp);
 		break;
 	}
@@ -3856,21 +3889,53 @@ static int multijmp_cmp(const void *_a, const void *_b)
 {
 	const struct multijmp *a = _a;
 	const struct multijmp *b = _b;
+	int cmp;
 
-	// "default" case?
-	if (a->begin > a->end) {
-		if (b->begin > b->end)
-			return 0;
-		return 1;
-	}
-	if (b->begin > b->end)
+	if (a->is_default)
+		return b->is_default ? 0 : 1;
+	if (b->is_default)
 		return -1;
-	if (a->begin == b->begin) {
-		if (a->end == b->end)
-			return 0;
-		return (a->end < b->end) ? -1 : 1;
+	cmp = multijmp_cmp_128(a->begin_hi, a->begin, b->begin_hi, b->begin,
+			       a->is_signed);
+	if (cmp)
+		return cmp;
+	return multijmp_cmp_128(a->end_hi, a->end, b->end_hi, b->end,
+				a->is_signed);
+}
+
+static void case_expr_to_128(const struct expression *e, struct symbol *ctype,
+			     long long *lo, unsigned long long *hi)
+{
+	int ew = effective_int_width(e->ctype);
+	bool esigned = e->ctype ? is_signed_type(e->ctype) : true;
+	int cw = effective_int_width(ctype);
+	bool csigned = is_signed_type(ctype);
+	unsigned long long elo, ehi;
+
+	if (ew > 64) {
+		elo = e->value;
+		ehi = (e->value_neg && !e->value_hi) ? ~0ULL : e->value_hi;
+		if (ew < 128)
+			ehi = (unsigned long long)bits_extend((long long)ehi,
+							      ew - 64, esigned);
+	} else {
+		elo = ew > 0 ?
+		      (unsigned long long)bits_extend(e->value, ew, esigned) :
+		      0ULL;
+		ehi = (esigned && (long long)elo < 0) ? ~0ULL : 0ULL;
 	}
-	return a->begin < b->begin ? -1 : 1;
+	if (cw <= 0 && ctype->bit_size > 0)
+		cw = ctype->bit_size;
+	if (cw > 64) {
+		if (cw < 128)
+			ehi = (unsigned long long)bits_extend((long long)ehi,
+							      cw - 64, csigned);
+	} else if (cw > 0) {
+		elo = (unsigned long long)bits_extend(elo, cw, csigned);
+		ehi = (csigned && (long long)elo < 0) ? ~0ULL : 0ULL;
+	}
+	*lo = (long long)elo;
+	*hi = ehi;
 }
 
 static void sort_switch_cases(struct instruction *insn)
@@ -3965,21 +4030,25 @@ static pseudo_t linearize_switch(struct entrypoint *ep, struct statement *stmt)
 		} else {
 			struct expression *case_to = case_stmt->case_to;
 			struct symbol *ctype = expr->ctype;
+			bool is_signed = is_signed_type(ctype);
 			long long begin, end;
+			unsigned long long begin_hi, end_hi;
 
-			begin = end = case_stmt->case_expression->value;
-			if (case_to && case_to->type == EXPR_VALUE)
-				end = case_to->value;
-			if (ctype->bit_size > 0) {
-				bool is_signed = !(ctype->ctype.modifiers & MOD_UNSIGNED);
-				begin = bits_extend(begin, ctype->bit_size, is_signed);
-				end = bits_extend(end, ctype->bit_size, is_signed);
+			case_expr_to_128(case_stmt->case_expression, ctype,
+					 &begin, &begin_hi);
+			if (case_to && case_to->type == EXPR_VALUE) {
+				case_expr_to_128(case_to, ctype,
+						 &end, &end_hi);
+			} else {
+				end = begin;
+				end_hi = begin_hi;
 			}
-			if (begin > end)
-				jmp = alloc_multijmp(bb_case, end, begin);
-			else
-				jmp = alloc_multijmp(bb_case, begin, end);
-
+			if (multijmp_cmp_128(begin_hi, begin, end_hi, end,
+					     is_signed) > 0)
+				continue;
+			jmp = alloc_multijmp(bb_case, begin, end,
+					     begin_hi, end_hi,
+					     false, is_signed);
 		}
 		add_multijmp(&switch_ins->multijmp_list, jmp);
 		add_bb(&bb_case->parents, active);
@@ -3996,7 +4065,7 @@ static pseudo_t linearize_switch(struct entrypoint *ep, struct statement *stmt)
 	if (!default_case)
 		default_case = switch_end;
 
-	jmp = alloc_multijmp(default_case, 1, 0);
+	jmp = alloc_multijmp(default_case, 1, 0, 0, 0, true, false);
 	add_multijmp(&switch_ins->multijmp_list, jmp);
 	add_bb(&default_case->parents, active);
 	add_bb(&active->children, default_case);
@@ -4194,7 +4263,9 @@ static pseudo_t linearize_statement(struct entrypoint *ep, struct statement *stm
 
 		FOR_EACH_PTR(stmt->target_list, sym) {
 			struct basic_block *bb_computed = get_bound_block(ep, sym);
-			struct multijmp *jmp = alloc_multijmp(bb_computed, 1, 0);
+			struct multijmp *jmp = alloc_multijmp(bb_computed, 1,
+							      0, 0, 0, true,
+							      false);
 			add_multijmp(&goto_ins->multijmp_list, jmp);
 			add_bb(&bb_computed->parents, active);
 			add_bb(&active->children, bb_computed);
