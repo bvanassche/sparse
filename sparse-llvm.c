@@ -28,12 +28,20 @@
 
 #define MAX_ARGS	64
 
+struct dead_label {
+	struct basic_block		*bb;
+	LLVMBasicBlockRef		bbr;
+};
+
 struct function {
 	LLVMBuilderRef			builder;
 	LLVMValueRef			fn;
 	LLVMModuleRef			module;
+	struct entrypoint		*ep;
 	LLVMBasicBlockRef		entry_bb;
 	LLVMValueRef			norm_args[MAX_ARGS];
+	struct dead_label		*dead_labels;
+	unsigned int			nr_dead_labels;
 	struct position			pos;	/* of the current instruction */
 };
 
@@ -2195,9 +2203,66 @@ static void output_op_fpcast(struct function *fn, struct instruction *insn)
 	insn->target->priv = target;
 }
 
+static bool bb_in_ep(struct entrypoint *ep, const struct basic_block *bb)
+{
+	struct basic_block *cur;
+
+	if (!ep || !bb)
+		return false;
+	FOR_EACH_PTR(ep->bbs, cur) {
+		if (cur == bb)
+			return true;
+	} END_FOR_EACH_PTR(cur);
+	return false;
+}
+
+static LLVMBasicBlockRef get_label_bb(struct function *fn,
+				      struct basic_block *bb)
+{
+	struct dead_label *tmp;
+	LLVMBasicBlockRef dead;
+	LLVMBuilderRef b;
+	unsigned int i;
+
+	if (!bb)
+		return NULL;
+	if (bb_in_ep(fn->ep, bb))
+		return bb->priv;
+	for (i = 0; i < fn->nr_dead_labels; i++) {
+		if (fn->dead_labels[i].bb == bb)
+			return fn->dead_labels[i].bbr;
+	}
+
+	dead = LLVMAppendBasicBlockInContext(context, fn->fn, "label.dead");
+	b = create_builder(fn->module);
+	LLVMPositionBuilderAtEnd(b, dead);
+	LLVMBuildUnreachable(b);
+	LLVMDisposeBuilder(b);
+
+	tmp = realloc(fn->dead_labels,
+		      (fn->nr_dead_labels + 1) * sizeof(*tmp));
+	if (!tmp)
+		die("out of memory allocating dead label block");
+	fn->dead_labels = tmp;
+	fn->dead_labels[fn->nr_dead_labels].bb = bb;
+	fn->dead_labels[fn->nr_dead_labels].bbr = dead;
+	fn->nr_dead_labels++;
+	return dead;
+}
+
+static LLVMValueRef block_address_value(struct function *fn,
+					struct basic_block *bb)
+{
+	LLVMBasicBlockRef bbr = get_label_bb(fn, bb);
+
+	if (bbr)
+		return LLVMBlockAddress(fn->fn, bbr);
+	return LLVMConstPointerNull(LLVMPointerType(LLVMInt8TypeInContext(context), 0));
+}
+
 static void output_op_label(struct function *fn, struct instruction *insn)
 {
-	insn->target->priv = LLVMBlockAddress(fn->fn, insn->bb_true->priv);
+	insn->target->priv = block_address_value(fn, insn->bb_true);
 }
 
 static void output_op_setval(struct function *fn, struct instruction *insn)
@@ -2207,7 +2272,7 @@ static void output_op_setval(struct function *fn, struct instruction *insn)
 
 	switch (val->type) {
 	case EXPR_LABEL:
-		target = LLVMBlockAddress(fn->fn, val->label_symbol->bb_target->priv);
+		target = block_address_value(fn, val->label_symbol->bb_target);
 		break;
 	default:
 		assert(0);
@@ -2424,7 +2489,7 @@ static void output_fn(LLVMModuleRef module, struct entrypoint *ep)
 {
 	struct symbol *sym = ep->name;
 	struct symbol *base_type = sym->ctype.base_type;
-	struct function function = { .module = module };
+	struct function function = { .module = module, .ep = ep };
 	struct basic_block *bb;
 	int nr_args = 0;
 	int i;
@@ -2517,6 +2582,7 @@ static void output_fn(LLVMModuleRef module, struct entrypoint *ep)
 		} END_FOR_EACH_PTR(insn);
 	} END_FOR_EACH_PTR(bb);
 
+	free(function.dead_labels);
 	LLVMDisposeBuilder(function.builder);
 }
 
