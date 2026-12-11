@@ -365,8 +365,56 @@ Float:
 			expr->ctype = newtype;
 			return;
 		}
-		if (new_size <= 0 || new_size > 64)
+		if (new_size <= 0 || new_size > 128)
 			return;
+		if (new_size > 64) {
+#ifdef __SIZEOF_INT128__
+			bool uns = newtype->ctype.modifiers & MOD_UNSIGNED;
+			struct expression tmp = *expr;
+			unsigned __int128 uval;
+
+			if (old->fvalue_b128) {
+				unsigned long long rhi, rlo;
+
+				if (!binary128_to_int128(old->fvalue_b128_hi,
+							 old->fvalue_b128_lo,
+							 new_size, uns,
+							 &rhi, &rlo))
+					return;
+				uval = ((unsigned __int128)rhi << 64) | rlo;
+			} else if (old->fvalue_dd) {
+				unsigned long long rhi, rlo;
+
+				if (!ibm_dd_to_int128(old->fvalue_b128_hi,
+						      old->fvalue_b128_lo,
+						      new_size, uns,
+						      &rhi, &rlo))
+					return;
+				uval = ((unsigned __int128)rhi << 64) | rlo;
+			} else if (!__builtin_isfinite(fval)) {
+				return;
+			} else {
+				unsigned long long fhi, flo, rhi, rlo;
+
+				encode_binary128(fval, &fhi, &flo);
+				if (!binary128_to_int128(fhi, flo, new_size,
+							 uns, &rhi, &rlo))
+					return;
+				uval = ((unsigned __int128)rhi << 64) | rlo;
+			}
+			if (!store_int128(&tmp, newtype, uval))
+				return;
+			expr->type = EXPR_VALUE;
+			expr->taint = old->taint;
+			expr->ctype = newtype;
+			expr->value = tmp.value;
+			expr->value_hi = tmp.value_hi;
+			expr->value_neg = tmp.value_neg;
+			expr->fvalue_b128 = 0;
+			expr->fvalue_dd = 0;
+#endif
+			return;
+		}
 		if (old->fvalue_b128) {
 			bool uns = newtype->ctype.modifiers & MOD_UNSIGNED;
 

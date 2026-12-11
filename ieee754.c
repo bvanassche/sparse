@@ -910,6 +910,90 @@ bool binary128_arith(int op, unsigned long long hi1, unsigned long long lo1,
 	return true;
 }
 
+static bool fit_mag_to_int128(bool neg, unsigned long long uhi,
+			       unsigned long long ulo, int size,
+			       bool is_unsigned, unsigned long long *rhi,
+			       unsigned long long *rlo)
+{
+	if (is_unsigned) {
+		if (neg && (uhi || ulo))
+			return false;
+		if (size <= 64) {
+			if (uhi)
+				return false;
+			if (size < 64 && ulo >= (1ULL << size))
+				return false;
+		} else if (size < 128 && uhi >= (1ULL << (size - 64))) {
+			return false;
+		}
+		*rhi = uhi;
+		*rlo = ulo;
+	} else {
+		unsigned long long lim_hi = 0, lim_lo = 0;
+
+		if (size <= 64)
+			lim_lo = 1ULL << (size - 1);
+		else
+			lim_hi = 1ULL << (size - 65);
+		if (neg) {
+			if (uhi > lim_hi || (uhi == lim_hi && ulo > lim_lo))
+				return false;
+			*rlo = 0ULL - ulo;
+			*rhi = 0ULL - uhi - (ulo != 0 ? 1ULL : 0ULL);
+		} else {
+			if (uhi > lim_hi || (uhi == lim_hi && ulo >= lim_lo))
+				return false;
+			*rhi = uhi;
+			*rlo = ulo;
+		}
+	}
+	return true;
+}
+
+/*
+ * Convert the IEEE 754 binary128 value (@hi, @lo) to an integer with @size
+ * (1..128) bits by truncating toward zero and store the result in (@rhi, @rlo).
+ * Return false if the value is not finite or if the truncated value is not
+ * representable in the integer type.
+ */
+bool binary128_to_int128(unsigned long long hi, unsigned long long lo,
+			 int size, bool is_unsigned,
+			 unsigned long long *rhi, unsigned long long *rlo)
+{
+	bool neg = (hi >> 63) != 0;
+	unsigned long long nhi, nlo, uhi = 0, ulo = 0;
+	int exp;
+
+	if (size <= 0 || size > 128 || ((hi >> 48) & 0x7fff) == 0x7fff)
+		return false;
+	if (is_zero_binary128(hi, lo)) {
+		*rhi = 0;
+		*rlo = 0;
+		return true;
+	}
+	unpack_binary128(hi, lo, &exp, &nhi, &nlo);
+	if (exp < 0) {
+		uhi = 0;
+		ulo = 0;
+	} else if (exp >= 128) {
+		return false;
+	} else {
+		int sh = 127 - exp;
+
+		if (sh == 0) {
+			uhi = nhi;
+			ulo = nlo;
+		} else if (sh < 64) {
+			uhi = nhi >> sh;
+			ulo = (nlo >> sh) | (nhi << (64 - sh));
+		} else {
+			uhi = 0;
+			ulo = nhi >> (sh - 64);
+		}
+	}
+	return fit_mag_to_int128(neg, uhi, ulo, size, is_unsigned, rhi, rlo);
+}
+
 /*
  * Convert the IEEE 754 binary128 value (@hi, @lo) to an integer with @size
  * (1..64) bits by truncating toward zero and store the result in *@val.
@@ -919,36 +1003,12 @@ bool binary128_arith(int op, unsigned long long hi1, unsigned long long lo1,
 bool binary128_to_int64(unsigned long long hi, unsigned long long lo,
 			int size, bool is_unsigned, long long *val)
 {
-	bool neg = (hi >> 63) != 0;
-	unsigned long long nhi, nlo, mag;
-	int exp;
+	unsigned long long rhi, rlo;
 
-	if (((hi >> 48) & 0x7fff) == 0x7fff)
+	if (size > 64 ||
+	    !binary128_to_int128(hi, lo, size, is_unsigned, &rhi, &rlo))
 		return false;
-	if (is_zero_binary128(hi, lo)) {
-		*val = 0;
-		return true;
-	}
-	unpack_binary128(hi, lo, &exp, &nhi, &nlo);
-	if (exp < 0)
-		mag = 0;
-	else if (exp >= 64)
-		return false;
-	else
-		mag = nhi >> (63 - exp);
-	if (is_unsigned) {
-		if (neg && mag)
-			return false;
-		if (size < 64 && mag >= (1ULL << size))
-			return false;
-		*val = (long long)mag;
-	} else {
-		unsigned long long lim = 1ULL << (size - 1);
-
-		if (neg ? mag > lim : mag >= lim)
-			return false;
-		*val = (long long)(neg ? 0ULL - mag : mag);
-	}
+	*val = (long long)rlo;
 	return true;
 }
 
@@ -1404,20 +1464,21 @@ static bool split_b64_int_frac(unsigned long long d, bool *neg,
 		*frac_b64 = d;
 		return true;
 	}
-	if (exp >= 65)
+	if (exp >= 128)
 		return false;
 	sig = (1ULL << 52) | frac;
 	if (exp >= 52) {
-		int shift = exp - 52;
+		int sh = exp - 52;
 
-		if (shift == 12) {
-			if (frac != 0)
-				return false;
-			*uhi = 1;
-			*ulo = 0;
-		} else {
+		if (sh == 0) {
 			*uhi = 0;
-			*ulo = sig << shift;
+			*ulo = sig;
+		} else if (sh < 64) {
+			*uhi = sig >> (64 - sh);
+			*ulo = sig << sh;
+		} else {
+			*uhi = sig << (sh - 64);
+			*ulo = 0;
 		}
 		*frac_b64 = 0;
 		return true;
@@ -1441,51 +1502,57 @@ static bool split_b64_int_frac(unsigned long long d, bool *neg,
 	}
 }
 
-static void add_s128(long long *shi, unsigned long long *slo,
-		     long long ahi, unsigned long long alo)
+static void add_s192(long long *stop, unsigned long long *shi,
+		     unsigned long long *slo, long long atop,
+		     unsigned long long ahi, unsigned long long alo)
 {
 	unsigned long long nlo = *slo + alo;
-	long long carry = nlo < *slo ? 1 : 0;
+	unsigned long long c1 = nlo < *slo ? 1ULL : 0ULL;
+	unsigned long long nhi = *shi + ahi + c1;
+	long long c2 = (nhi < *shi || (c1 && nhi == *shi)) ? 1LL : 0LL;
 
 	*slo = nlo;
-	*shi += ahi + carry;
+	*shi = nhi;
+	*stop += atop + c2;
 }
 
-static void add_mag_s128(long long *shi, unsigned long long *slo,
-		       bool neg, unsigned long long uhi,
-		       unsigned long long ulo)
+static void add_mag_s192(long long *stop, unsigned long long *shi,
+			 unsigned long long *slo, bool neg,
+			 unsigned long long uhi, unsigned long long ulo)
 {
 	if (!neg) {
-		add_s128(shi, slo, (long long)uhi, ulo);
+		add_s192(stop, shi, slo, 0, uhi, ulo);
 	} else {
 		unsigned long long nlo = 0ULL - ulo;
-		long long nhi = (long long)(0ULL - uhi - !!ulo);
+		unsigned long long nhi = 0ULL - uhi - (ulo != 0 ? 1ULL : 0ULL);
+		long long ntop = (uhi || ulo) ? -1LL : 0LL;
 
-		add_s128(shi, slo, nhi, nlo);
+		add_s192(stop, shi, slo, ntop, nhi, nlo);
 	}
 }
 
 /*
  * Convert the IBM double-double value (@dhi, @dlo) to an integer with @size
- * (1..64) bits by truncating toward zero and store the result in *@val.
+ * (1..128) bits by truncating toward zero and store the result in (@rhi, @rlo).
  */
-bool ibm_dd_to_int64(unsigned long long dhi, unsigned long long dlo,
-		     int size, bool is_unsigned, long long *val)
+bool ibm_dd_to_int128(unsigned long long dhi, unsigned long long dlo,
+		      int size, bool is_unsigned,
+		      unsigned long long *rhi, unsigned long long *rlo)
 {
-	bool neg1, neg2;
+	bool neg1, neg2, neg;
 	unsigned long long uhi1, ulo1, f1, uhi2, ulo2, f2;
-	long long shi = 0;
-	unsigned long long slo = 0;
+	long long stop = 0;
+	unsigned long long shi = 0, slo = 0;
 	int carry = 0, rem_sign = 0;
 
-	if (is_nan_b64(dhi) || is_inf_b64(dhi))
+	if (size <= 0 || size > 128 || is_nan_b64(dhi) || is_inf_b64(dhi))
 		return false;
 	if (!split_b64_int_frac(dhi, &neg1, &uhi1, &ulo1, &f1))
 		return false;
 	if (!split_b64_int_frac(dlo, &neg2, &uhi2, &ulo2, &f2))
 		return false;
-	add_mag_s128(&shi, &slo, neg1, uhi1, ulo1);
-	add_mag_s128(&shi, &slo, neg2, uhi2, ulo2);
+	add_mag_s192(&stop, &shi, &slo, neg1, uhi1, ulo1);
+	add_mag_s192(&stop, &shi, &slo, neg2, uhi2, ulo2);
 
 	if (is_zero_b64(f1)) {
 		rem_sign = is_zero_b64(f2) ? 0 : ((f2 >> 63) ? -1 : 1);
@@ -1526,38 +1593,44 @@ bool ibm_dd_to_int64(unsigned long long dhi, unsigned long long dlo,
 		}
 	}
 	if (carry > 0)
-		add_s128(&shi, &slo, 0, 1);
+		add_s192(&stop, &shi, &slo, 0, 0, 1);
 	else if (carry < 0)
-		add_s128(&shi, &slo, -1, ~0ULL);
-	if (shi || slo) {
-		if (shi >= 0 && rem_sign < 0)
-			add_s128(&shi, &slo, -1, ~0ULL);
-		else if (shi < 0 && rem_sign > 0)
-			add_s128(&shi, &slo, 0, 1);
+		add_s192(&stop, &shi, &slo, -1, ~0ULL, ~0ULL);
+	if (stop || shi || slo) {
+		if (stop >= 0 && rem_sign < 0)
+			add_s192(&stop, &shi, &slo, -1, ~0ULL, ~0ULL);
+		else if (stop < 0 && rem_sign > 0)
+			add_s192(&stop, &shi, &slo, 0, 0, 1);
 	}
-	if (is_unsigned) {
-		if (shi != 0)
-			return false;
-		if (size < 64 && slo >= (1ULL << size))
-			return false;
-		*val = (long long)slo;
-	} else {
-		unsigned long long lim = 1ULL << (size - 1);
+	neg = stop < 0;
+	if (neg) {
+		unsigned long long nlo = 0ULL - slo;
+		unsigned long long nhi = 0ULL - shi - (slo != 0 ? 1ULL : 0ULL);
+		long long ntop = -stop - ((shi || slo) ? 1LL : 0LL);
 
-		if (shi == 0) {
-			if (slo >= lim)
-				return false;
-			*val = (long long)slo;
-		} else if (shi == -1LL) {
-			unsigned long long mag = 0ULL - slo;
-
-			if (slo == 0 || mag > lim)
-				return false;
-			*val = (long long)slo;
-		} else {
+		if (ntop != 0)
 			return false;
-		}
+		shi = nhi;
+		slo = nlo;
+	} else if (stop != 0) {
+		return false;
 	}
+	return fit_mag_to_int128(neg, shi, slo, size, is_unsigned, rhi, rlo);
+}
+
+/*
+ * Convert the IBM double-double value (@dhi, @dlo) to an integer with @size
+ * (1..64) bits by truncating toward zero and store the result in *@val.
+ */
+bool ibm_dd_to_int64(unsigned long long dhi, unsigned long long dlo,
+		     int size, bool is_unsigned, long long *val)
+{
+	unsigned long long rhi, rlo;
+
+	if (size > 64 ||
+	    !ibm_dd_to_int128(dhi, dlo, size, is_unsigned, &rhi, &rlo))
+		return false;
+	*val = (long long)rlo;
 	return true;
 }
 

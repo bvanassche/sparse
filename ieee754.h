@@ -31,6 +31,10 @@ extern bool binary128_arith(int op, unsigned long long hi1,
 			    unsigned long long *lo);
 extern bool binary128_to_int64(unsigned long long hi, unsigned long long lo,
 			       int size, bool is_unsigned, long long *val);
+extern bool binary128_to_int128(unsigned long long hi, unsigned long long lo,
+				int size, bool is_unsigned,
+				unsigned long long *rhi,
+				unsigned long long *rlo);
 extern int compare_binary128(unsigned long long hi1, unsigned long long lo1,
 			     unsigned long long hi2, unsigned long long lo2,
 			     bool *unordered);
@@ -48,6 +52,10 @@ extern void int128_to_ibm_dd(long long lo, unsigned long long hi,
 			     unsigned long long *dlo);
 extern bool ibm_dd_to_int64(unsigned long long dhi, unsigned long long dlo,
 			    int size, bool is_unsigned, long long *val);
+extern bool ibm_dd_to_int128(unsigned long long dhi, unsigned long long dlo,
+			     int size, bool is_unsigned,
+			     unsigned long long *rhi,
+			     unsigned long long *rlo);
 extern bool ibm_dd_arith(int op, unsigned long long hi1,
 			 unsigned long long lo1, unsigned long long hi2,
 			 unsigned long long lo2, unsigned long long *hi,
