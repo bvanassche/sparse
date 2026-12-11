@@ -2763,6 +2763,22 @@ static struct token *skip_c23_attributes(struct token *token)
 	return token;
 }
 
+static struct token *skip_gnu_and_c23_attributes(struct token *token)
+{
+	for (;;) {
+		if (match_attribute(token)) {
+			token = token->next;
+			if (match_op(token, '('))
+				token = skip_parens(token);
+		} else if (match_c23_attribute(token)) {
+			token = skip_c23_attributes(token);
+		} else {
+			break;
+		}
+	}
+	return token;
+}
+
 static struct token *c23_attribute_specifier(struct token *token,
 					     struct decl_state *ctx)
 {
@@ -3757,9 +3773,7 @@ static struct token *parse_for_statement(struct token *token, struct statement *
 	syms = NULL;
 	e1 = NULL;
 	/* C99 variable declaration? */
-	struct token *next = token;
-	if (match_c23_attribute(token))
-		next = skip_c23_attributes(token);
+	struct token *next = skip_gnu_and_c23_attributes(token);
 	if (lookup_type(next)) {
 		token = external_declaration(token, &syms, validate_for_loop_decl);
 	} else {
@@ -4033,8 +4047,8 @@ static struct token *statement(struct token *token, struct statement **tree)
 		return statement(token, tree);
 	}
 
-	if (match_c23_attribute(token)) {
-		struct token *next = skip_c23_attributes(token);
+	if (match_attribute(token) || match_c23_attribute(token)) {
+		struct token *next = skip_gnu_and_c23_attributes(token);
 		if (lookup_type(next)) {
 			sparse_error(token->pos, "declaration is not a statement");
 			stmt = alloc_statement(token->pos, STMT_DECLARATION);
@@ -4138,9 +4152,7 @@ static struct token * statement_list(struct token *token, struct statement_list 
 				add_statement(list, label_head);
 				break;
 			}
-			next = match_c23_attribute(token) ?
-				       skip_c23_attributes(token) :
-				       token;
+			next = skip_gnu_and_c23_attributes(token);
 			if (match_ident(token, &_Static_assert_ident) ||
 			    (standard >= STANDARD_C23 &&
 			     match_ident(token, &static_assert_ident)) ||
@@ -4168,9 +4180,7 @@ static struct token * statement_list(struct token *token, struct statement_list 
 			token = parse_static_assert(token, NULL);
 			continue;
 		}
-		next = token;
-		if (match_c23_attribute(token))
-			next = skip_c23_attributes(token);
+		next = skip_gnu_and_c23_attributes(token);
 		if (lookup_type(next)) {
 			if (seen_statement) {
 				warning(token->pos, "mixing declarations and code");
