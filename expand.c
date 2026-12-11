@@ -2513,6 +2513,19 @@ int early_simplify_preop(struct expression *expr)
 			expr->taint = op->taint;
 			return 1;
 		case '-':
+			if (!(expr->ctype->ctype.modifiers & MOD_UNSIGNED)) {
+				unsigned __int128 mask =
+					raw_bits >= 128 ?
+						~(unsigned __int128)0 :
+						(((unsigned __int128)1 <<
+						  raw_bits) -
+						 1);
+				unsigned __int128 sign =
+					(unsigned __int128)1 << (raw_bits - 1);
+
+				if ((u & mask) == sign)
+					return -1;
+			}
 			u = -u;
 			break;
 		case '~':
