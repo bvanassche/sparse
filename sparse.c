@@ -287,10 +287,14 @@ static int check_bb_context(struct entrypoint *ep, struct basic_block *bb,
 static void check_cast_instruction(struct instruction *insn)
 {
 	struct symbol *orig_type = insn->orig_type;
-	if (orig_type) {
-		int old = orig_type->bit_size;
-		int new = insn->size;
-		int oldsigned = (orig_type->ctype.modifiers & MOD_SIGNED) != 0;
+	if (orig_type && orig_type->bit_size >= 0) {
+		int old = is_bitint_type(orig_type) ?
+			  effective_int_width(orig_type) : orig_type->bit_size;
+		int new = (insn->type && is_bitint_type(insn->type)) ?
+			  effective_int_width(insn->type) : insn->size;
+		int oldsigned = is_bitint_type(orig_type) ?
+				is_signed_type(orig_type) :
+				(orig_type->ctype.modifiers & MOD_SIGNED) != 0;
 		int newsigned = insn->opcode == OP_SEXT;
 
 		if (new > old) {
