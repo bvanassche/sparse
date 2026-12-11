@@ -44,4 +44,10 @@ char *xasprintf(const char *fmt, ...);
 // is allocated with __alloc_bytes().
 char *xvasprintf(const char *fmt, va_list ap);
 
+///
+// printf/vprintf to heap-allocated string via malloc(), dying on OOM or
+// format error; caller owns and frees via free().
+char *xmalloc_printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+char *xmalloc_vprintf(const char *fmt, va_list ap);
+
 #endif

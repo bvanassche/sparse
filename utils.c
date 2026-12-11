@@ -4,7 +4,9 @@
 #include "utils.h"
 #include "lib.h"
 #include "allocate.h"
+#include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -37,25 +39,36 @@ char *xstrdup(const char *src)
 	return xmemdup(src, strlen(src) + 1);
 }
 
-char *xvasprintf(const char *fmt, va_list ap)
+static char *alloc_vprintf(bool heap, const char *fmt, va_list ap)
 {
 	va_list ap2;
 	char *str;
 	int n;
 
 	if (!fmt)
-		die("xvasprintf: NULL format");
+		die("alloc_vprintf: NULL format");
 
 	va_copy(ap2, ap);
 	n = vsnprintf(NULL, 0, fmt, ap2);
 	va_end(ap2);
 	if (n < 0 || (size_t)n >= SIZE_MAX)
-		die("xvasprintf: failed to format string");
+		die("alloc_vprintf: failed to format string");
 
-	str = __alloc_bytes((size_t)n + 1);
+	if (heap) {
+		str = malloc((size_t)n + 1);
+		if (!str)
+			die("out of memory");
+	} else {
+		str = __alloc_bytes((size_t)n + 1);
+	}
 	vsnprintf(str, (size_t)n + 1, fmt, ap);
 
 	return str;
+}
+
+char *xvasprintf(const char *fmt, va_list ap)
+{
+	return alloc_vprintf(false, fmt, ap);
 }
 
 char *xasprintf(const char *fmt, ...)
@@ -65,6 +78,23 @@ char *xasprintf(const char *fmt, ...)
 
 	va_start(ap, fmt);
 	str = xvasprintf(fmt, ap);
+	va_end(ap);
+
+	return str;
+}
+
+char *xmalloc_vprintf(const char *fmt, va_list ap)
+{
+	return alloc_vprintf(true, fmt, ap);
+}
+
+char *xmalloc_printf(const char *fmt, ...)
+{
+	va_list ap;
+	char *str;
+
+	va_start(ap, fmt);
+	str = xmalloc_vprintf(fmt, ap);
 	va_end(ap);
 
 	return str;
