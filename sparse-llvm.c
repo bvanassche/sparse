@@ -2080,11 +2080,15 @@ static void output_op_cast(struct function *fn, struct instruction *insn, LLVMOp
 	} else if (is_float_type(otype)) {
 		assert(op == LLVMFPToUI || op == LLVMFPToSI);
 	} else if (is_llvm_int_type(otype)) {
-		unsigned int width = otype->bit_size;
-		if (insn->size < width)
+		unsigned int dst_width = LLVMGetIntTypeWidth(dtype);
+		unsigned int src_width = LLVMGetIntTypeWidth(LLVMTypeOf(src));
+
+		if (dst_width < src_width)
 			op = LLVMTrunc;
-		else if (insn->size == width)
+		else if (dst_width == src_width)
 			op = LLVMBitCast;
+		else if (op != LLVMZExt && op != LLVMSExt)
+			op = is_signed_type(otype) ? LLVMSExt : LLVMZExt;
 	} else {
 		assert(0);
 	}
