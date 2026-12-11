@@ -3958,11 +3958,17 @@ static struct token *parse_range_statement(struct token *token, struct statement
 	return expect(token, ';', "after range statement");
 }
 
-static struct token *handle_label_attributes(struct token *token, struct symbol *label)
+static struct token *handle_label_attributes(struct token *token,
+					     struct symbol *label)
 {
 	struct decl_state ctx = { };
 
-	token = handle_attributes(token, &ctx);
+	/*
+	 * Standard C23 [[...]] attributes after a label belong to the
+	 * following declaration or statement, not the label itself.
+	 */
+	while (match_attribute(token))
+		token = attribute_specifier(token->next, NULL, &ctx);
 	label->label_modifiers |= ctx.ctype.modifiers;
 	return token;
 }
