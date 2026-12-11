@@ -1645,6 +1645,10 @@ static unsigned long bit_range(const struct expression *expr);
 static struct expression *constant_symbol_value(struct symbol *sym, int offset,
 						struct symbol *target);
 static struct expression *
+resolve_constexpr_subobject(struct expression *expr, unsigned int rel_offset,
+			    struct symbol *target);
+
+static struct expression *
 lookup_initializer_offset_rec(struct expression *value, unsigned int offset,
 			      const struct init_lookup_ctx *ctx,
 			      bool *inactive_union, unsigned int delta);
@@ -1768,6 +1772,18 @@ static bool lookup_pos_entry(struct expression *entry, unsigned int offset,
 						  delta, ctx->root_target_start,
 						  ctx->root_target_end, found,
 						  inactive_union);
+		}
+		if (ctx->recurse && offset >= entry->init_offset &&
+		    e_start <= target_start && e_end >= target_end) {
+			struct expression *sub = resolve_constexpr_subobject(
+				entry->init_expr, offset - entry->init_offset,
+				ctx->target);
+
+			if (sub) {
+				*found = sub;
+				*inactive_union = false;
+				return true;
+			}
 		}
 		if (e_start == target_start && e_end == target_end)
 			*found = entry->init_expr;
@@ -1909,6 +1925,15 @@ static bool lookup_pos_entry(struct expression *entry, unsigned int offset,
 						  inactive_union);
 		}
 		if (ctx->recurse) {
+			struct expression *res = resolve_constexpr_subobject(
+				entry->init_expr, (unsigned int)sub,
+				ctx->target);
+
+			if (res) {
+				*found = res;
+				*inactive_union = false;
+				return true;
+			}
 		}
 		if (sub == 0 && entry->ctype->bit_offset == 0 &&
 		    elem_bits == ctx->bit_size)
@@ -2044,6 +2069,18 @@ lookup_initializer_offset_rec(struct expression *value, unsigned int offset,
 						ctx->au, 0,
 						bytes_to_bits((unsigned long long)delta),
 						bytes_to_bits((unsigned long long)delta) + e_bits);
+				if (ctx->recurse && e_bits >= target_end) {
+					struct expression *sub =
+						resolve_constexpr_subobject(
+							entry, offset,
+							ctx->target);
+
+					if (sub) {
+						found = sub;
+						*inactive_union = false;
+						continue;
+					}
+				}
 				found = entry;
 				*inactive_union = false;
 			}
@@ -2203,48 +2240,38 @@ static struct expression *constant_symbol_value(struct symbol *sym, int offset,
 			value = sym->folded_initializer;
 		}
 	}
-	if (value->type == EXPR_PREOP && value->op == '*' &&
-	    value->unop && value->unop->type == EXPR_SYMBOL &&
-	    (value->unop->symbol->ctype.modifiers & MOD_CONSTEXPR)) {
+	{
+		struct expression *sub;
+
 		sym->expanding = 1;
-		value = constant_symbol_value(value->unop->symbol, offset, target);
+		sub = resolve_constexpr_subobject(value, (unsigned int)offset,
+						  target);
 		sym->expanding = 0;
-		return value;
+		if (sub)
+			return sub;
 	}
 	if (value->type == EXPR_INITIALIZER) {
 		bool recurse = (sym->ctype.modifiers & (MOD_CONST | MOD_CONSTEXPR)) != 0;
+
+		sym->expanding = 1;
 		value = lookup_initializer_offset(sym, value, offset, target,
 						  recurse);
+		sym->expanding = 0;
+	} else if (offset != 0 || sym->bit_size < 0 ||
+		   bit_size > (unsigned int)sym->bit_size) {
+		return NULL;
 	}
 	return value;
 }
 
-static int expand_dereference(struct expression *expr)
+static struct symbol *extract_deref_symbol_offset(struct expression *unop,
+						  long long *offset_out,
+						  bool *bad_offset_out)
 {
-	struct expression *unop = expr->unop;
-	long long offset;
+	long long offset = 0;
 	bool bad_offset = false;
 
-	expand_expression(unop);
-
-	/*
-	 * NOTE! We get a bogus warning right now for some special
-	 * cases: apparently I've screwed up the optimization of
-	 * a zero-offset dereference, and the ctype is wrong.
-	 *
-	 * Leave the warning in anyway, since this is also a good
-	 * test for me to get the type evaluation right..
-	 */
-	if (expr->ctype->ctype.modifiers & MOD_NODEREF)
-		warning(unop->pos, "dereference of noderef expression");
-	if (expr->ctype->ctype.modifiers & MOD_VOLATILE)
-		return SIDE_EFFECTS;
-
-	/*
-	 * Is it "symbol" or "symbol + offset"?
-	 */
-	offset = 0;
-	while (unop->type == EXPR_BINOP && unop->op == '+') {
+	while (unop && unop->type == EXPR_BINOP && unop->op == '+') {
 		struct expression *right = unop->right;
 		long long step = 0;
 
@@ -2288,9 +2315,64 @@ static int expand_dereference(struct expression *expr)
 			offset += step;
 		unop = unop->left;
 	}
+	if (!unop || unop->type != EXPR_SYMBOL)
+		return NULL;
+	*offset_out = offset;
+	*bad_offset_out = bad_offset;
+	return unop->symbol;
+}
 
-	if (unop->type == EXPR_SYMBOL) {
-		struct symbol *sym = unop->symbol;
+static struct expression *
+resolve_constexpr_subobject(struct expression *expr, unsigned int rel_offset,
+			    struct symbol *target)
+{
+	struct symbol *sym;
+	long long base_offset = 0;
+	unsigned long long total_offset;
+	bool bad_offset = false;
+
+	while (expr && expr->type == EXPR_PREOP && expr->op == '(')
+		expr = expr->unop;
+	if (!expr || expr->type != EXPR_PREOP || expr->op != '*')
+		return NULL;
+	sym = extract_deref_symbol_offset(expr->unop, &base_offset,
+					  &bad_offset);
+	if (!sym || bad_offset || !(sym->ctype.modifiers & MOD_CONSTEXPR) ||
+	    sym->expanding || base_offset < 0)
+		return NULL;
+	total_offset = (unsigned long long)base_offset + rel_offset;
+	if (total_offset > (unsigned long long)(INT_MAX / bits_in_char))
+		return NULL;
+	return constant_symbol_value(sym, (int)total_offset, target);
+}
+
+static int expand_dereference(struct expression *expr)
+{
+	struct expression *unop = expr->unop;
+	long long offset = 0;
+	bool bad_offset = false;
+	struct symbol *sym;
+
+	expand_expression(unop);
+
+	/*
+	 * NOTE! We get a bogus warning right now for some special
+	 * cases: apparently I've screwed up the optimization of
+	 * a zero-offset dereference, and the ctype is wrong.
+	 *
+	 * Leave the warning in anyway, since this is also a good
+	 * test for me to get the type evaluation right..
+	 */
+	if (expr->ctype->ctype.modifiers & MOD_NODEREF)
+		warning(unop->pos, "dereference of noderef expression");
+	if (expr->ctype->ctype.modifiers & MOD_VOLATILE)
+		return SIDE_EFFECTS;
+
+	/*
+	 * Is it "symbol" or "symbol + offset"?
+	 */
+	sym = extract_deref_symbol_offset(unop, &offset, &bad_offset);
+	if (sym) {
 		struct symbol *ctype = expr->ctype;
 		struct expression *value =
 			(!bad_offset && offset >= 0 &&
