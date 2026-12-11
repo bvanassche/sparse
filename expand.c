@@ -190,7 +190,18 @@ static long long get_longlong(struct expression *expr)
 	return bits_extend(expr->value, w, is_signed);
 }
 
-static void check_cast_truncate(const struct expression *old, int old_size,
+static bool is_unfouling_cast(struct symbol *oldtype, struct symbol *newtype)
+{
+	while (oldtype && oldtype->type == SYM_NODE)
+		oldtype = oldtype->ctype.base_type;
+	while (newtype && newtype->type == SYM_NODE)
+		newtype = newtype->ctype.base_type;
+	return oldtype && oldtype->type == SYM_FOULED &&
+	       oldtype->ctype.base_type == newtype;
+}
+
+static void check_cast_truncate(const struct expression *old,
+				struct symbol *newtype, int old_size,
 				int new_size, unsigned long long new_hi,
 				unsigned long long new_lo, long long old_val)
 {
@@ -236,8 +247,8 @@ static void check_cast_truncate(const struct expression *old, int old_size,
 	new_sign = new_size > 64 ?
 		   (new_hi & sign_bit(new_size - 64)) != 0 :
 		   (new_lo & sign_bit(new_size)) != 0;
-	if (old_sign && new_sign &&
-	    dropped_hi == drop_hi && dropped_lo == drop_lo)
+	if (old_sign && dropped_hi == drop_hi && dropped_lo == drop_lo &&
+	    (new_sign || is_unfouling_cast(old->ctype, newtype)))
 		return;
 	if (old_hi && new_hi)
 		warning(old->pos,
@@ -277,7 +288,7 @@ void cast_value(struct expression *expr, struct symbol *newtype, struct expressi
 		expr->value_neg = tmp.value_neg;
 		expr->fvalue_b128 = 0;
 		expr->fvalue_dd = 0;
-		check_cast_truncate(old, old_size, new_size,
+		check_cast_truncate(old, newtype, old_size, new_size,
 				    tmp.value_hi, tmp.value, 0);
 #endif
 		return;
@@ -341,7 +352,8 @@ Int:
 	// Truncate it to the new size
 	mask = bits_mask(new_size);
 	expr->value = value & mask;
-	check_cast_truncate(old, old_size, new_size, 0, expr->value, value);
+	check_cast_truncate(old, newtype, old_size, new_size, 0,
+			    expr->value, value);
 	return;
 
 Float:
