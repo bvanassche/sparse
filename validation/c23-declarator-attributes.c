@@ -1,8 +1,23 @@
 /*
- * C23 [[]] attributes after array brackets:
- * aligned attributes after an array dimension apply to that array type
- * rather than leaking to an outer pointer declarator or the element type.
+ * C23 [[]] attributes after declarator identifiers and array brackets:
+ * - mode and force attributes after an identifier apply to the declaration.
+ * - aligned attributes after an array dimension apply to that array type
+ *   rather than leaking to an outer pointer declarator or the element type.
  */
+static int a_qi [[gnu::mode(QI)]];
+static_assert(sizeof(a_qi) == 1, "gnu::mode(QI) after identifier");
+
+typedef unsigned int __attribute__((bitwise)) bw_u32_t;
+static void take_forced(bw_u32_t x [[gnu::force]])
+{
+	(void)x;
+}
+
+static void call_forced(void)
+{
+	take_forced(1u);
+}
+
 static int a_arr[2] [[gnu::aligned(16)]];
 static_assert(_Alignof(a_arr) == 16 && sizeof(a_arr) == 8, "1D array align");
 

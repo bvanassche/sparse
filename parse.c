@@ -2987,6 +2987,10 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 				ctx->cleanup = attr.cleanup;
 			if (attr.packed)
 				ctx->packed = attr.packed;
+			if (attr.mode)
+				ctx->mode = attr.mode;
+			if (attr.forced)
+				ctx->forced = 1;
 			if (attr.transparent_union)
 				ctx->transparent_union = attr.transparent_union;
 			if (attr.designated_init)
