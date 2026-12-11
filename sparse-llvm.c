@@ -1317,6 +1317,65 @@ static LLVMValueRef normalize_bitint_value(struct function *fn,
 	return normalize_bitint_builder(fn->builder, type, val);
 }
 
+
+static struct symbol *unwrap_single_agg_ctype(struct symbol *ctype)
+{
+	int depth = 0;
+
+	while (ctype && depth++ < 64) {
+		struct symbol *base = ctype;
+
+		while (base && base->type == SYM_NODE)
+			base = base->ctype.base_type;
+		if (!base)
+			break;
+		if (base->type == SYM_STRUCT &&
+		    !struct_has_bitfield(base) &&
+		    symbol_list_size(base->symbol_list) == 1) {
+			ctype = first_ptr_list((struct ptr_list *)base->symbol_list);
+			continue;
+		}
+		if (base->type == SYM_ARRAY && base->ctype.base_type &&
+		    base->bit_size > 0 && base->ctype.base_type->bit_size > 0) {
+			unsigned int ebits = bits_to_bytes(
+				base->ctype.base_type->bit_size);
+
+			if ((unsigned int)base->bit_size ==
+			    bytes_to_bits(ebits)) {
+				ctype = base->ctype.base_type;
+				continue;
+			}
+		}
+		break;
+	}
+	return ctype;
+}
+
+static LLVMValueRef unwrap_single_agg_value(struct function *fn,
+					  LLVMValueRef val)
+{
+	int depth = 0;
+
+	while (val && depth++ < 64) {
+		LLVMTypeRef type = LLVMTypeOf(val);
+		LLVMTypeKind kind = LLVMGetTypeKind(type);
+
+		if (kind == LLVMStructTypeKind &&
+		    !LLVMIsOpaqueStruct(type) &&
+		    LLVMCountStructElementTypes(type) == 1) {
+			val = LLVMBuildExtractValue(fn->builder, val, 0, "");
+			continue;
+		}
+		if (kind == LLVMArrayTypeKind &&
+		    LLVMGetArrayLength(type) == 1) {
+			val = LLVMBuildExtractValue(fn->builder, val, 0, "");
+			continue;
+		}
+		break;
+	}
+	return val;
+}
+
 /*
  * Return the sparse type of the value of @pseudo if it is known or NULL
  * otherwise.
@@ -1528,6 +1587,71 @@ static LLVMValueRef alloca_cast_value(struct function *fn, LLVMValueRef val,
 }
 
 /*
+ * Wrap a scalar (or nested inner) @val into a single-element struct or array
+ * @dtype using insertvalue when possible; return NULL if @dtype cannot be
+ * constructed by single-element wrapping.
+ */
+static LLVMValueRef wrap_single_agg_value(struct function *fn,
+					  LLVMTypeRef dtype, LLVMValueRef val,
+					  struct symbol *src_type)
+{
+	LLVMTypeKind kind = LLVMGetTypeKind(dtype);
+	LLVMTypeRef elem_type, vtype;
+	LLVMValueRef inner;
+
+	if (LLVMTypeOf(val) == dtype)
+		return val;
+	if (kind == LLVMStructTypeKind && !LLVMIsOpaqueStruct(dtype) &&
+	    LLVMCountStructElementTypes(dtype) == 1)
+		LLVMGetStructElementTypes(dtype, &elem_type);
+	else if (kind == LLVMArrayTypeKind && LLVMGetArrayLength(dtype) == 1)
+		elem_type = LLVMGetElementType(dtype);
+	else
+		return NULL;
+
+	if (is_llvm_agg_type(elem_type)) {
+		inner = wrap_single_agg_value(fn, elem_type, val, src_type);
+		if (!inner)
+			return NULL;
+		return LLVMBuildInsertValue(fn->builder, LLVMGetUndef(dtype),
+					    inner, 0, "");
+	}
+
+	vtype = LLVMTypeOf(val);
+	if (vtype != elem_type) {
+		if (LLVMGetTypeKind(elem_type) == LLVMIntegerTypeKind &&
+		    LLVMGetTypeKind(vtype) == LLVMIntegerTypeKind) {
+			bool is_signed = LLVMGetIntTypeWidth(vtype) != 1 &&
+					 src_type &&
+					 !is_aggregate_type(src_type) &&
+					 is_signed_type(src_type);
+
+			val = LLVMBuildIntCast2(fn->builder, val, elem_type,
+						is_signed,
+						LLVMGetValueName(val));
+		} else if (LLVMGetTypeKind(elem_type) == LLVMPointerTypeKind &&
+			   !is_llvm_agg_type(vtype)) {
+			if (LLVMGetTypeKind(vtype) == LLVMIntegerTypeKind)
+				val = LLVMBuildIntToPtr(fn->builder, val,
+							elem_type,
+							LLVMGetValueName(val));
+			else if (LLVMGetTypeKind(vtype) == LLVMPointerTypeKind)
+				val = LLVMBuildBitCast(fn->builder, val,
+						       elem_type,
+						       LLVMGetValueName(val));
+			else
+				val = alloca_cast_value(fn, val, elem_type);
+		} else if (!is_llvm_agg_type(vtype)) {
+			val = alloca_cast_value(fn, val, elem_type);
+		} else {
+			return NULL;
+		}
+	}
+	return LLVMBuildInsertValue(fn->builder, LLVMGetUndef(dtype), val, 0,
+				    "");
+}
+
+/*
  * Convert @val into a value of the integer type @ctype. @src_type is the
  * sparse type of @val or NULL if it is not known, in which case @val is
  * extended according to the signedness of @ctype. Pointers and _Bool
@@ -1540,6 +1664,10 @@ static LLVMValueRef value_to_ivalue(struct function *fn, struct symbol *ctype,
 	LLVMTypeRef dtype = ctype ? symbol_type(ctype) : NULL;
 	bool is_signed;
 
+	if (!ctype || !is_aggregate_type(ctype)) {
+		val = unwrap_single_agg_value(fn, val);
+		src_type = unwrap_single_agg_ctype(src_type);
+	}
 	if (is_llvm_agg_type(LLVMTypeOf(val)) ||
 	    is_llvm_fp_type(LLVMTypeOf(val))) {
 		LLVMTargetDataRef td = LLVMGetModuleDataLayout(fn->module);
@@ -1598,6 +1726,7 @@ static LLVMValueRef value_to_pvalue(struct function *fn, struct symbol *ctype, L
 	LLVMTypeRef dtype = symbol_type(ctype);
 
 	assert(is_llvm_ptr_type(ctype));
+	val = unwrap_single_agg_value(fn, val);
 	if (LLVMGetTypeKind(dtype) == LLVMFunctionTypeKind)
 		dtype = LLVMPointerType(dtype, 0);
 	switch (LLVMGetTypeKind(LLVMTypeOf(val))) {
@@ -1624,15 +1753,21 @@ static LLVMValueRef adjust_type(struct function *fn, struct symbol *ctype,
 	if (!ctype || is_void_type(ctype))
 		return val;
 	if (is_aggregate_type(ctype)) {
+		LLVMValueRef wrapped;
+
 		dtype = symbol_type(ctype);
 		if (LLVMTypeOf(val) == dtype)
 			return val;
+		wrapped = wrap_single_agg_value(fn, dtype, val, src_type);
+		if (wrapped)
+			return wrapped;
 		return alloca_cast_value(fn, val, dtype);
 	}
 	if (is_llvm_int_type(ctype))
 		return value_to_ivalue(fn, ctype, val, src_type);
 	if (is_llvm_ptr_type(ctype))
 		return value_to_pvalue(fn, ctype, val);
+	val = unwrap_single_agg_value(fn, val);
 	dtype = symbol_type(ctype);
 	if (LLVMGetTypeKind(dtype) == LLVMFunctionTypeKind)
 		dtype = LLVMPointerType(dtype, 0);
@@ -1828,7 +1963,8 @@ static LLVMValueRef cmp_adjust_operand(struct function *fn,
 				       struct symbol *itype,
 				       struct symbol *stype, pseudo_t p)
 {
-	LLVMValueRef val = pseudo_to_value(fn, itype, p);
+	LLVMValueRef val = unwrap_single_agg_value(fn,
+				pseudo_to_value(fn, itype, p));
 
 	if (is_llvm_agg_type(LLVMTypeOf(val)) ||
 	    (itype && is_float_type(itype) != is_llvm_fp_type(LLVMTypeOf(val))))
@@ -1840,8 +1976,8 @@ static LLVMValueRef cmp_adjust_operand(struct function *fn,
 static void output_op_compare(struct function *fn, struct instruction *insn)
 {
 	struct symbol *itype = insn->itype;
-	struct symbol *ltype = pseudo_src_type(insn->src1);
-	struct symbol *rtype = pseudo_src_type(insn->src2);
+	struct symbol *ltype = unwrap_single_agg_ctype(pseudo_src_type(insn->src1));
+	struct symbol *rtype = unwrap_single_agg_ctype(pseudo_src_type(insn->src2));
 	LLVMValueRef lhs, rhs, target;
 	char target_name[64];
 
@@ -2035,8 +2171,10 @@ static void output_op_store(struct function *fn, struct instruction *insn)
 
 static LLVMValueRef bool_value(struct function *fn, LLVMValueRef value)
 {
-	LLVMTypeRef type = LLVMTypeOf(value);
+	LLVMTypeRef type;
 
+	value = unwrap_single_agg_value(fn, value);
+	type = LLVMTypeOf(value);
 	if (is_llvm_agg_type(type)) {
 		LLVMTargetDataRef td = LLVMGetModuleDataLayout(fn->module);
 		unsigned long long bytes = LLVMABISizeOfType(td, type);
@@ -2063,10 +2201,11 @@ static LLVMValueRef bool_value(struct function *fn, LLVMValueRef value)
 static LLVMValueRef bool_pseudo_value(struct function *fn,
 				      struct symbol *fallback, pseudo_t p)
 {
-	struct symbol *src_type = pseudo_src_type(p);
+	struct symbol *src_type = unwrap_single_agg_ctype(pseudo_src_type(p));
 	struct symbol *ctype = src_type ? src_type : fallback;
 	LLVMValueRef val = pseudo_to_value(fn, ctype, p);
 
+	val = unwrap_single_agg_value(fn, val);
 	if (ctype && is_float_type(ctype) && !is_llvm_fp_type(LLVMTypeOf(val)))
 		val = adjust_type(fn, ctype, val, src_type);
 	if (ctype)
@@ -2414,6 +2553,7 @@ static void output_op_fpcast(struct function *fn, struct instruction *insn)
 
 	pseudo_name(insn->target, name);
 	src = get_operand(fn, otype, insn->src);
+	src = unwrap_single_agg_value(fn, src);
 	switch (insn->opcode) {
 	case OP_FCVTF:
 		target = LLVMBuildFPCast(fn->builder, src, dtype, name);
