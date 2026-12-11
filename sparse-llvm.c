@@ -1778,7 +1778,8 @@ static void output_op_load(struct function *fn, struct instruction *insn)
 	/* perform load */
 	pseudo_name(insn->target, name);
 #if LLVM_VERSION_MAJOR > 14
-	target = LLVMBuildLoad2(fn->builder, symbol_type(insn->type), addr, name);
+	target = LLVMBuildLoad2(fn->builder, insn_symbol_type(insn), addr,
+				name);
 #else
 	target = LLVMBuildLoad(fn->builder, addr, name);
 #endif
