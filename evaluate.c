@@ -1582,6 +1582,7 @@ const char *type_difference(struct ctype *c1, struct ctype *c2,
 				     type);
 			return "bad types";
 		case SYM_RESTRICT:
+		case SYM_FOULED:
 			return "different base types";
 		case SYM_UNION:
 		case SYM_STRUCT:
