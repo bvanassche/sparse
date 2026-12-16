@@ -144,6 +144,7 @@ again:
 	}
 }
 
+static void promote_kr_arg(struct ctype *c);
 static struct symbol *cond_ptr_composite_align(struct symbol *ltype,
 					       struct symbol *rtype,
 					       struct symbol *lbase,
@@ -251,8 +252,9 @@ static struct symbol *merge_composite_type(struct symbol *t1,
 		unsigned int td_locked = td_align ?
 			(t1->typedef_align_locked || t2->typedef_align_locked) : 0;
 
-		if (t1->no_proto && !t1->kr_args && !t2->no_proto) {
-			if (preserve_fn_args &&
+		if (t1->no_proto && !t1->kr_args &&
+		    (!t2->no_proto || (!preserve_fn_args && t2->kr_args))) {
+			if (!t2->no_proto && preserve_fn_args &&
 			    !ptr_list_empty((struct ptr_list *)t2->arguments)) {
 				if (nr == r1 &&
 				    td_align == t1->typedef_alignment &&
@@ -274,9 +276,17 @@ static struct symbol *merge_composite_type(struct symbol *t1,
 			res->ctype.base_type = nr;
 			res->typedef_alignment = td_align;
 			res->typedef_align_locked = td_locked;
-			res->arguments = preserve_fn_args ? t1->arguments
-							  : t2->arguments;
-			res->no_proto = 0;
+			if (t2->no_proto && t2->kr_args) {
+				res->arguments = t2->arguments;
+				res->variadic = t2->variadic;
+				res->no_proto = 1;
+				res->kr_args = 1;
+				res->kr_proto = t2->kr_proto;
+			} else {
+				res->arguments = preserve_fn_args ? t1->arguments
+								  : t2->arguments;
+				res->no_proto = 0;
+			}
 			return res;
 		}
 		if ((!t1->no_proto || t1->kr_args) &&
@@ -285,6 +295,15 @@ static struct symbol *merge_composite_type(struct symbol *t1,
 			struct symbol *a1, *a2;
 			unsigned int saved_exp1 = t1->expanding;
 			unsigned int saved_exp2 = t2->expanding;
+			bool force_proto = !preserve_fn_args &&
+				(!t1->no_proto || !t2->no_proto) &&
+				(t1->no_proto || t1->kr_args ||
+				 t2->no_proto || t2->kr_args);
+			bool promote_1 = !preserve_fn_args &&
+				(!t1->no_proto || !t2->no_proto) &&
+				t1->kr_args;
+			bool promote_2 = (!t1->no_proto || !t2->no_proto) &&
+				t2->kr_args;
 			bool args_changed = false;
 
 			t1->expanding = 1;
@@ -294,18 +313,48 @@ static struct symbol *merge_composite_type(struct symbol *t1,
 			PREPARE_PTR_LIST(t1->arguments, a1);
 			PREPARE_PTR_LIST(t2->arguments, a2);
 			while (a1 && a2) {
+				struct symbol *ma1 = a1, *ma2 = a2;
+
+				if (promote_1) {
+					struct ctype c1 = a1->ctype;
+
+					promote_kr_arg(&c1);
+					if (c1.base_type != a1->ctype.base_type ||
+					    c1.modifiers != a1->ctype.modifiers ||
+					    c1.as != a1->ctype.as) {
+						ma1 = alloc_symbol(a1->pos, SYM_NODE);
+						*ma1 = *a1;
+						ma1->ctype = c1;
+						ma1->examined = 0;
+						examine_symbol_type(ma1);
+					}
+				}
+				if (promote_2) {
+					struct ctype c2 = a2->ctype;
+
+					promote_kr_arg(&c2);
+					if (c2.base_type != a2->ctype.base_type ||
+					    c2.modifiers != a2->ctype.modifiers ||
+					    c2.as != a2->ctype.as) {
+						ma2 = alloc_symbol(a2->pos, SYM_NODE);
+						*ma2 = *a2;
+						ma2->ctype = c2;
+						ma2->examined = 0;
+						examine_symbol_type(ma2);
+					}
+				}
 				if (preserve_fn_args) {
 					struct symbol *nb =
 						merge_composite_type(
-							a1->ctype.base_type,
-							a2->ctype.base_type,
+							ma1->ctype.base_type,
+							ma2->ctype.base_type,
 							false, depth + 1);
-					if (nb != a1->ctype.base_type)
+					if (ma1 == a1 && nb != a1->ctype.base_type)
 						a1->ctype.base_type = nb;
 				} else {
 					struct symbol *na =
 						merge_composite_type(
-							a1, a2, false,
+							ma1, ma2, false,
 							depth + 1);
 					if (na != a1)
 						args_changed = true;
@@ -320,7 +369,8 @@ static struct symbol *merge_composite_type(struct symbol *t1,
 			t1->expanding = saved_exp1;
 			if (!args_changed && nr == r1 &&
 			    td_align == t1->typedef_alignment &&
-			    td_locked == t1->typedef_align_locked) {
+			    td_locked == t1->typedef_align_locked &&
+			    !force_proto) {
 				free_ptr_list(&new_args);
 				return t1;
 			}
@@ -331,6 +381,11 @@ static struct symbol *merge_composite_type(struct symbol *t1,
 			res->ctype.base_type = nr;
 			res->typedef_alignment = td_align;
 			res->typedef_align_locked = td_locked;
+			if (force_proto) {
+				res->no_proto = 0;
+				res->kr_args = 0;
+				res->kr_proto = NULL;
+			}
 			if (args_changed)
 				res->arguments = new_args;
 			else
@@ -509,6 +564,7 @@ struct symbol *inherit_composite_prototype(struct symbol *sym,
 			}
 			cur = merged;
 			sym->ctype.base_type = cur;
+			is_kr = cur->type == SYM_FN && cur->kr_args;
 		}
 		if (cur->type == SYM_ARRAY ||
 		    cur->type == SYM_BASETYPE ||
