@@ -618,7 +618,8 @@ static struct symbol *base_type(struct symbol *node, unsigned long *modp, struct
 
 	while (node) {
 		mod |= node->ctype.modifiers;
-		combine_address_space(node->pos, &as, node->ctype.as);
+		if (node->type != SYM_PTR)
+			combine_address_space(node->pos, &as, node->ctype.as);
 		if (node->type == SYM_NODE) {
 			node = node->ctype.base_type;
 			continue;
