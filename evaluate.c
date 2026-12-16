@@ -6104,6 +6104,295 @@ static struct symbol *evaluate_compound_literal(struct expression *expr, struct 
 	return sym;
 }
 
+struct bw_pair_entry {
+	struct symbol *a;
+	struct symbol *b;
+	int min_depth;
+	bool cutoff;
+};
+
+struct bw_pair_set {
+	struct bw_pair_entry *slots;
+	struct bw_pair_entry inline_buf[64];
+	unsigned int cap;
+	unsigned int count;
+};
+
+static void bw_pair_init(struct bw_pair_set *set)
+{
+	set->slots = set->inline_buf;
+	set->cap = ARRAY_SIZE(set->inline_buf);
+	set->count = 0;
+	memset(set->inline_buf, 0, sizeof(set->inline_buf));
+}
+
+static void bw_pair_free(struct bw_pair_set *set)
+{
+	if (set->slots != set->inline_buf)
+		free(set->slots);
+}
+
+static unsigned int bw_pair_hash(const struct symbol *a, const struct symbol *b)
+{
+	unsigned long ha = (unsigned long)a;
+	unsigned long hb = (unsigned long)b;
+
+	ha = (ha >> 4) ^ (ha >> 16);
+	hb = (hb >> 4) ^ (hb >> 16);
+	return (unsigned int)(ha ^ (hb * 2654435761U));
+}
+
+static bool bw_pair_enter(struct bw_pair_set *set, struct symbol *a,
+			  struct symbol *b, int depth, bool *hit_cutoff)
+{
+	unsigned int mask, idx;
+
+	if ((set->count + 1) * 2 > set->cap) {
+		unsigned int new_cap = set->cap * 2;
+		struct bw_pair_entry *nslots =
+			calloc(new_cap, sizeof(*nslots));
+		unsigned int i;
+
+		if (!nslots)
+			return false;
+		for (i = 0; i < set->cap; i++) {
+			if (!set->slots[i].a)
+				continue;
+			idx = bw_pair_hash(set->slots[i].a, set->slots[i].b) &
+			      (new_cap - 1);
+			while (nslots[idx].a)
+				idx = (idx + 1) & (new_cap - 1);
+			nslots[idx] = set->slots[i];
+		}
+		if (set->slots != set->inline_buf)
+			free(set->slots);
+		set->slots = nslots;
+		set->cap = new_cap;
+	}
+	mask = set->cap - 1;
+	idx = bw_pair_hash(a, b) & mask;
+	while (set->slots[idx].a) {
+		if (set->slots[idx].a == a && set->slots[idx].b == b) {
+			if (set->slots[idx].cutoff) {
+				if (depth < set->slots[idx].min_depth) {
+					set->slots[idx].min_depth = depth;
+					set->slots[idx].cutoff = false;
+					return true;
+				}
+				*hit_cutoff = true;
+			}
+			return false;
+		}
+		idx = (idx + 1) & mask;
+	}
+	set->slots[idx].a = a;
+	set->slots[idx].b = b;
+	set->slots[idx].min_depth = depth;
+	set->slots[idx].cutoff = false;
+	set->count++;
+	return true;
+}
+
+static void bw_pair_mark_cutoff(struct bw_pair_set *set, struct symbol *a,
+				struct symbol *b)
+{
+	unsigned int mask = set->cap - 1;
+	unsigned int idx = bw_pair_hash(a, b) & mask;
+
+	while (set->slots[idx].a) {
+		if (set->slots[idx].a == a && set->slots[idx].b == b) {
+			set->slots[idx].cutoff = true;
+			return;
+		}
+		idx = (idx + 1) & mask;
+	}
+}
+
+static bool ptr_or_array_has_restricted(struct symbol *sym, int depth,
+					struct bw_pair_set *vis,
+					bool *hit_cutoff)
+{
+	int class = classify_type(sym, &sym);
+
+	while (sym) {
+		struct symbol *arg;
+
+		if (depth++ >= 64) {
+			*hit_cutoff = true;
+			return false;
+		}
+		if (class & TYPE_RESTRICT)
+			return true;
+		if (sym->type == SYM_FN) {
+			bool sub_cutoff = false;
+
+			if (!bw_pair_enter(vis, sym, NULL, depth, hit_cutoff))
+				return false;
+			if (ptr_or_array_has_restricted(sym->ctype.base_type,
+							depth, vis,
+							&sub_cutoff))
+				return true;
+			FOR_EACH_PTR(sym->arguments, arg) {
+				if (ptr_or_array_has_restricted(arg, depth,
+								vis,
+								&sub_cutoff))
+					return true;
+			} END_FOR_EACH_PTR(arg);
+			if (sub_cutoff) {
+				bw_pair_mark_cutoff(vis, sym, NULL);
+				*hit_cutoff = true;
+			}
+			return false;
+		}
+		if (sym->type != SYM_PTR && sym->type != SYM_ARRAY)
+			break;
+		class = classify_type(sym->ctype.base_type, &sym);
+	}
+	return false;
+}
+
+static int bitwise_ptr_mismatch_rec(struct symbol *ttype, struct symbol *stype,
+				    int ptr_depth, bool allow_scalar, int depth,
+				    struct bw_pair_set *pairs,
+				    struct bw_pair_set *vis,
+				    bool *hit_cutoff)
+{
+	struct symbol *t, *s;
+	int tclass, sclass;
+
+	if (depth > 64) {
+		*hit_cutoff = true;
+		return 0;
+	}
+
+	tclass = classify_type(ttype, &t);
+	sclass = classify_type(stype, &s);
+
+	for (;;) {
+		if (!t || !s || t == s)
+			return 0;
+		if (ptr_depth == 0) {
+			if ((tclass & TYPE_PTR) && (sclass & TYPE_PTR) &&
+			    (t->type == SYM_PTR || s->type == SYM_PTR ||
+			     (allow_scalar &&
+			      (t->type == SYM_ARRAY || s->type == SYM_ARRAY)))) {
+				if (t->type == SYM_PTR || t->type == SYM_ARRAY)
+					tclass = classify_type(t->ctype.base_type, &t);
+				if (s->type == SYM_PTR || s->type == SYM_ARRAY)
+					sclass = classify_type(s->ctype.base_type, &s);
+				ptr_depth = 1;
+				allow_scalar = true;
+				continue;
+			}
+			if (!allow_scalar)
+				return 0;
+		}
+		if (ptr_depth > 0) {
+			while (t && t->type == SYM_ARRAY)
+				tclass = classify_type(t->ctype.base_type, &t);
+			while (s && s->type == SYM_ARRAY)
+				sclass = classify_type(s->ctype.base_type, &s);
+		}
+		if (!t || !s || t == s)
+			return 0;
+		if (t->type == SYM_PTR && s->type == SYM_PTR) {
+			ptr_depth++;
+			tclass = classify_type(t->ctype.base_type, &t);
+			sclass = classify_type(s->ctype.base_type, &s);
+			continue;
+		}
+		if (t->type == SYM_FN && s->type == SYM_FN) {
+			struct symbol *ta, *sa;
+			bool sub_cutoff = false;
+			int r;
+
+			if (!bw_pair_enter(pairs, t, s, depth, hit_cutoff))
+				return 0;
+			r = bitwise_ptr_mismatch_rec(t->ctype.base_type,
+						     s->ctype.base_type,
+						     0, true, depth + 1,
+						     pairs, vis, &sub_cutoff);
+			if (r)
+				return r;
+			PREPARE_PTR_LIST(s->arguments, sa);
+			FOR_EACH_PTR(t->arguments, ta) {
+				if (!sa) {
+					if (!s->no_proto &&
+					    ptr_or_array_has_restricted(ta,
+							depth + 1, vis,
+							&sub_cutoff)) {
+						r = 1;
+						break;
+					}
+					continue;
+				}
+				r = bitwise_ptr_mismatch_rec(ta, sa,
+							     0, true, depth + 1,
+							     pairs, vis,
+							     &sub_cutoff);
+				if (r)
+					break;
+				NEXT_PTR_LIST(sa);
+			} END_FOR_EACH_PTR(ta);
+			if (!r && !t->no_proto) {
+				while (sa) {
+					if (ptr_or_array_has_restricted(sa,
+							depth + 1, vis,
+							&sub_cutoff)) {
+						r = -1;
+						break;
+					}
+					NEXT_PTR_LIST(sa);
+				}
+			}
+			FINISH_PTR_LIST(sa);
+			if (!r && sub_cutoff) {
+				bw_pair_mark_cutoff(pairs, t, s);
+				*hit_cutoff = true;
+			}
+			return r;
+		}
+		if (t == &void_ctype || s == &void_ctype) {
+			if (ptr_depth == 1)
+				return 0;
+			if (t == &void_ctype &&
+			    ptr_or_array_has_restricted(s, depth, vis,
+							hit_cutoff))
+				return -1;
+			if (s == &void_ctype &&
+			    ptr_or_array_has_restricted(t, depth, vis,
+							hit_cutoff))
+				return 1;
+			return 0;
+		}
+		if ((tclass & TYPE_RESTRICT) ||
+		    ((tclass & TYPE_PTR) &&
+		     ptr_or_array_has_restricted(t, depth, vis, hit_cutoff)))
+			return 1;
+		if ((sclass & TYPE_RESTRICT) ||
+		    ((sclass & TYPE_PTR) &&
+		     ptr_or_array_has_restricted(s, depth, vis, hit_cutoff)))
+			return -1;
+		return 0;
+	}
+}
+
+static int bitwise_ptr_mismatch(struct symbol *ttype, struct symbol *stype,
+				int ptr_depth, bool allow_scalar, int depth)
+{
+	struct bw_pair_set pairs, vis;
+	bool hit_cutoff = false;
+	int r;
+
+	bw_pair_init(&pairs);
+	bw_pair_init(&vis);
+	r = bitwise_ptr_mismatch_rec(ttype, stype, ptr_depth, allow_scalar,
+				     depth, &pairs, &vis, &hit_cutoff);
+	bw_pair_free(&vis);
+	bw_pair_free(&pairs);
+	return r;
+}
+
 static struct symbol *evaluate_cast_expr(struct expression *expr,
 					 bool suppress_warn, bool suppress_err)
 {
@@ -6273,23 +6562,14 @@ static struct symbol *evaluate_cast_expr(struct expression *expr,
 		cast_to_bool(expr);
 
 	// checks pointers to restricted
-	while (Wbitwise_pointer && tclass == TYPE_PTR && sclass == TYPE_PTR) {
-		tclass = classify_type(ttype->ctype.base_type, &ttype);
-		sclass = classify_type(stype->ctype.base_type, &stype);
-		if (ttype == stype)
-			break;
-		if (!ttype || !stype)
-			break;
-		if (ttype == &void_ctype || stype == &void_ctype)
-			break;
-		if (tclass & TYPE_RESTRICT) {
+	if (Wbitwise_pointer) {
+		int mismatch = bitwise_ptr_mismatch(ttype, stype, 0, false, 0);
+
+		if (mismatch > 0)
 			warning(expr->pos, "cast to %s", show_typename(ctype));
-			break;
-		}
-		if (sclass & TYPE_RESTRICT) {
-			warning(expr->pos, "cast from %s", show_typename(source->ctype));
-			break;
-		}
+		else if (mismatch < 0)
+			warning(expr->pos, "cast from %s",
+				show_typename(source->ctype));
 	}
 out:
 	return ctype;
