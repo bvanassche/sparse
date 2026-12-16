@@ -413,8 +413,7 @@ Float:
 			return;
 		if (new_size > 64) {
 #ifdef __SIZEOF_INT128__
-			bool uns = newtype->ctype.modifiers & MOD_UNSIGNED;
-			struct expression tmp = *expr;
+			bool uns = !is_signed_type(newtype);
 			unsigned __int128 uval;
 
 			if (old->fvalue_b128) {
@@ -446,16 +445,10 @@ Float:
 					return;
 				uval = ((unsigned __int128)rhi << 64) | rlo;
 			}
-			if (!store_int128(&tmp, newtype, uval))
-				return;
-			expr->type = EXPR_VALUE;
+			expr_set_value(expr, 0);
+			set_int128_value(expr, newtype, uval);
 			expr->taint = taint;
 			expr->ctype = newtype;
-			expr->value = tmp.value;
-			expr->value_hi = tmp.value_hi;
-			expr->value_neg = tmp.value_neg;
-			expr->fvalue_b128 = 0;
-			expr->fvalue_dd = 0;
 #endif
 			return;
 		}
