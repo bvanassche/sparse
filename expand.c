@@ -149,25 +149,45 @@ static unsigned __int128 get_uint128(const struct expression *e)
 	return (unsigned __int128)(__int128)bits_extend(e->value, w, 1);
 }
 
-static bool store_int128(struct expression *expr, struct symbol *ctype,
-			 unsigned __int128 uval)
+static void normalize_int128(struct symbol *ctype, unsigned __int128 uval,
+			     unsigned long long *lo, unsigned long long *hi,
+			     int *neg)
 {
 	int w = effective_int_width(ctype);
-	int is_signed = !(ctype->ctype.modifiers & MOD_UNSIGNED);
+	int is_signed = is_signed_type(ctype);
 	unsigned __int128 mask = w >= 128 ? ~(unsigned __int128)0 :
 					    (((unsigned __int128)1 << w) - 1);
-	unsigned long long lo, hi;
-	int neg;
 
 	uval &= mask;
 	if (is_signed && (uval & ((unsigned __int128)1 << (w - 1)))) {
 		uval |= ~mask;
-		neg = 1;
+		*neg = 1;
 	} else {
-		neg = 0;
+		*neg = 0;
 	}
-	lo = (unsigned long long)uval;
-	hi = (unsigned long long)(uval >> 64);
+	*lo = (unsigned long long)uval;
+	*hi = (unsigned long long)(uval >> 64);
+}
+
+static void set_int128_value(struct expression *expr, struct symbol *ctype,
+			   unsigned __int128 uval)
+{
+	unsigned long long lo, hi;
+	int neg;
+
+	normalize_int128(ctype, uval, &lo, &hi, &neg);
+	expr->value = lo;
+	expr->value_hi = hi;
+	expr->value_neg = neg;
+}
+
+static bool store_int128(struct expression *expr, struct symbol *ctype,
+			 unsigned __int128 uval)
+{
+	unsigned long long lo, hi;
+	int neg;
+
+	normalize_int128(ctype, uval, &lo, &hi, &neg);
 	if (!fold_wide_neg_cast && !is_bitint_type(ctype) &&
 	    (hi != (neg ? ~0ULL : 0ULL) || (neg && !(lo & (1ULL << 63))))) {
 		saw_wide_neg_cast = 1;
@@ -2443,17 +2463,29 @@ static int expand_dereference(struct expression *expr)
 			    effective_int_width(ctype) != effective_int_width(value->ctype))
 				return UNSAFE;
 			if (value->type == EXPR_VALUE) {
+				int w = effective_int_width(ctype);
+
 				if (!is_integral_type(ctype))
 					return UNSAFE;
 				if (is_bitfield_type(ctype) || is_bitfield_type(value->ctype))
 					return UNSAFE;
-				expr->type = EXPR_VALUE;
-				expr->value = value->value;
-				expr->value_hi = value->value_hi;
-				expr->value_neg = value->value_neg;
-				expr->fvalue_b128 = 0;
-				expr->fvalue_dd = 0;
-				expr->taint = 0;
+				if (w <= 0)
+					return UNSAFE;
+				if (is_bool_type(ctype) &&
+				    (value->value_hi || value->value > 1))
+					return UNSAFE;
+				if (w > 64) {
+#ifdef __SIZEOF_INT128__
+					unsigned __int128 uval = get_uint128(value);
+					expr_set_value(expr, 0);
+					set_int128_value(expr, ctype, uval);
+#else
+					return UNSAFE;
+#endif
+				} else {
+					expr_set_value(expr,
+						       value->value & bits_mask(clamp_mask_bits(w)));
+				}
 				if (sym->ctype.modifiers & MOD_CONSTEXPR)
 					expr->flags = is_int_or_restricted_type(ctype) ? CEF_SET_ICE : CEF_ADDR;
 				return 0;
