@@ -780,6 +780,11 @@ static inline int classify_type(struct symbol *type, struct symbol **base)
 	}
 	if (type->type == SYM_ENUM)
 		type = type->ctype.base_type;
+	if ((type->type == SYM_RESTRICT || type->type == SYM_FOULED) &&
+	    (!type->ctype.base_type || type->ctype.base_type == &bad_ctype)) {
+		*base = &bad_ctype;
+		return 0;
+	}
 	*base = type;
 	if (type->type == SYM_BASETYPE) {
 		if (type->ctype.base_type == &int_type)
@@ -1212,8 +1217,12 @@ static int restricted_binop(int op, struct symbol *type, struct expression *left
 static int restricted_unop(int op, struct symbol **type)
 {
 	if (op == '~') {
-		if (!is_bitint_type(*type) && (*type)->bit_size < bits_in_int)
-			*type = befoul(*type);
+		if (!is_bitint_type(*type) && (*type)->bit_size < bits_in_int) {
+			struct symbol *fouled = befoul(*type);
+			if (!fouled)
+				return -1;
+			*type = fouled;
+		}
 		return 0;
 	} if (op == '+')
 		return 0;
@@ -3142,10 +3151,14 @@ Normal:
 	 */
 	early_simplify_preop(expr);
 	return ctype;
-Restr:
-	if (restricted_unop(expr->op, &ctype))
+Restr: {
+	int r = restricted_unop(expr->op, &ctype);
+	if (r < 0)
+		return bad_expr_type(expr);
+	if (r)
 		unrestrict(expr, class, &ctype);
 	goto Normal;
+}
 }
 
 static struct symbol *evaluate_preop(struct expression *expr)
