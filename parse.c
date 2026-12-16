@@ -844,9 +844,7 @@ static void apply_bitwise(struct position pos, struct decl_state *ctx)
 	if (ctx->ctype.base_type && ctx->ctype.base_type->type == SYM_ENUM &&
 	    ctx->ctype.base_type->ctype.base_type &&
 	    ctx->ctype.base_type->ctype.base_type->type == SYM_RESTRICT &&
-	    (!ctx->ctype.base_type->ctype.base_type->ident ||
-	     ctx->ctype.base_type->ctype.base_type->ident ==
-		     ctx->ctype.base_type->ident))
+	    ctx->ctype.base_type->ctype.base_type->enum_tag_restrict)
 		return;
 	if (!ctx->ctype.base_type || !is_int_type(ctx->ctype.base_type)) {
 		sparse_error(pos, "invalid modifier");
@@ -1176,7 +1174,7 @@ void reset_tu_preamble_enums(void)
 
 		if (!esym->defined && esym->ctype.base_type &&
 		    esym->ctype.base_type->type == SYM_RESTRICT &&
-		    esym->ctype.base_type->ident == esym->ident) {
+		    esym->ctype.base_type->enum_tag_restrict) {
 			esym->ctype.base_type = tu_bitwise_enums[i].orig_base;
 			esym->examined = 0;
 			reverted = true;
@@ -1190,11 +1188,12 @@ void reset_tu_preamble_enums(void)
 		bump_tag_def_gen();
 }
 
-static bool apply_enum_tag_bitwise(struct symbol *esym)
+static bool apply_enum_tag_bitwise(struct symbol *esym, bool allow_wrap)
 {
 	struct symbol *orig, *r, *m;
 
-	if (!esym || esym->type != SYM_ENUM || !esym->ctype.base_type ||
+	if (!allow_wrap || !esym || esym->type != SYM_ENUM ||
+	    !esym->ctype.base_type ||
 	    !is_int_type(esym->ctype.base_type) ||
 	    is_restricted_type(esym->ctype.base_type) ||
 	    is_fouled_type(esym->ctype.base_type))
@@ -1207,6 +1206,7 @@ static bool apply_enum_tag_bitwise(struct symbol *esym)
 	r->aux = NULL;
 	r->ctype.base_type = orig;
 	r->type = SYM_RESTRICT;
+	r->enum_tag_restrict = 1;
 	r->ident = esym->ident;
 	r->scope = esym->scope;
 	r->examined = 0;
@@ -1233,7 +1233,7 @@ static struct token *struct_union_enum_specifier(enum type type,
 	struct decl_state attr = { };
 	struct symbol *sym;
 	struct position *repos;
-	unsigned long bitwise_mod;
+	unsigned long pre_bitwise, bitwise_mod;
 
 	token = handle_attributes(token, &attr);
 	if (token_type(token) == TOKEN_IDENT) {
@@ -1312,12 +1312,14 @@ static struct token *struct_union_enum_specifier(enum type type,
 				if (!(input_stream_tu_gen > 0 &&
 				      in_preamble(sym) &&
 				      (!match_op(token, ';') || sym->defined)) &&
-				    !apply_enum_tag_bitwise(sym) &&
+				    !apply_enum_tag_bitwise(sym,
+							    !sym->enum_mix_bitwise) &&
 				    (!sym->ctype.base_type ||
 				     sym->ctype.base_type == &incomplete_ctype))
 					sym->enum_bitwise = 1;
 			}
-			if (!(type == SYM_ENUM && sym->enum_bitwise))
+			if (!(type == SYM_ENUM &&
+			      (sym->enum_bitwise || sym->enum_mix_bitwise)))
 				propagate_or_reject_tag_bitwise(token->pos, type, ctx,
 								attr.ctype.modifiers);
 			return token;
@@ -1361,9 +1363,10 @@ static struct token *struct_union_enum_specifier(enum type type,
 
 	sym->packed |= attr.packed;
 	sym->has_aligned |= attr.has_aligned;
-	if (sym->type == SYM_ENUM && sym->fixed_type &&
-	    (attr.ctype.modifiers & MOD_BITWISE))
-		apply_enum_tag_bitwise(sym);
+	pre_bitwise = attr.ctype.modifiers & MOD_BITWISE;
+	attr.ctype.modifiers &= ~MOD_BITWISE;
+	if (sym->type == SYM_ENUM && sym->fixed_type && pre_bitwise)
+		apply_enum_tag_bitwise(sym, true);
 	{
 		unsigned int ctx_exprs = context_dependent_exprs;
 
@@ -1375,12 +1378,21 @@ static struct token *struct_union_enum_specifier(enum type type,
 	}
 	token = expect(token, '}', "at end of specifier");
 	attr.ctype.base_type = sym;
-	token = handle_attributes(token, &attr);
-	bitwise_mod = attr.ctype.modifiers & MOD_BITWISE;
-	attr.ctype.modifiers &= ~MOD_BITWISE;
+	{
+		struct position post_pos = token->pos;
+
+		token = handle_attributes(token, &attr);
+		bitwise_mod = attr.ctype.modifiers & MOD_BITWISE;
+		attr.ctype.modifiers &= ~MOD_BITWISE;
+		if (pre_bitwise && bitwise_mod)
+			warning(post_pos, "duplicate [bitwise]");
+	}
 	apply_ctype(token->pos, &sym->ctype, &attr.ctype);
-	propagate_or_reject_tag_bitwise(token->pos, sym->type, ctx,
-					bitwise_mod);
+	if (sym->type != SYM_ENUM && pre_bitwise)
+		sparse_error(token->pos, "invalid modifier");
+	else if (!(sym->type == SYM_ENUM && sym->enum_mix_bitwise))
+		propagate_or_reject_tag_bitwise(token->pos, sym->type, ctx,
+						bitwise_mod);
 	sym->packed |= attr.packed;
 	sym->has_aligned |= attr.has_aligned;
 	if (attr.explicit_alignment > sym->explicit_alignment)
@@ -1424,9 +1436,17 @@ static struct token *struct_union_enum_specifier(enum type type,
 			sym->ctype.modifiers |= (base->ctype.modifiers & MOD_SIGNEDNESS);
 		}
 	}
-	if (sym->type == SYM_ENUM && (bitwise_mod || sym->enum_bitwise)) {
+	if (sym->type == SYM_ENUM && (pre_bitwise || bitwise_mod || sym->enum_bitwise)) {
+		bool had_deferred = sym->enum_bitwise || (pre_bitwise != 0);
+
 		sym->enum_bitwise = 0;
-		apply_enum_tag_bitwise(sym);
+		if (!apply_enum_tag_bitwise(sym, !sym->enum_mix_bitwise) &&
+		    had_deferred && !bitwise_mod && !sym->enum_mix_bitwise) {
+			if (!sym->ctype.base_type ||
+			    sym->ctype.base_type->type != SYM_RESTRICT ||
+			    !sym->ctype.base_type->enum_tag_restrict)
+				sparse_error(token->pos, "invalid modifier");
+		}
 	}
 
 	sym->defined = 1;
@@ -1644,11 +1664,56 @@ static void cast_enum_list(struct symbol_list *list, struct symbol *base_type,
 			    val.lo <= irange.max.lo)
 				etype = &int_ctype;
 		}
-		if (!is_int_type(ctype) && etype == &int_ctype)
+		if (!is_int_type(ctype) && is_int_type(etype))
 			continue;
 		cast_value_const(expr, etype, expr);
 		expr->ctype = etype;
 	} END_FOR_EACH_PTR(sym);
+}
+
+static struct symbol *enum_member_base_type(struct symbol *ctype,
+					    struct symbol *parent,
+					    struct symbol *base_type)
+{
+	if (!ctype)
+		return NULL;
+	if (ctype->type == SYM_NODE)
+		ctype = ctype->ctype.base_type;
+	if (ctype && (ctype->type == SYM_RESTRICT ||
+		      ctype->type == SYM_FOULED)) {
+		struct symbol *inner = ctype->ctype.base_type;
+		int depth = 0;
+
+		if (parent->ctype.base_type &&
+		    parent->ctype.base_type->type == SYM_RESTRICT &&
+		    parent->ctype.base_type->enum_tag_restrict &&
+		    (ctype == parent->ctype.base_type ||
+		     (ctype->type == SYM_FOULED &&
+		      ctype->ctype.base_type == parent->ctype.base_type))) {
+			if (!parent->defined && !parent->fixed_type)
+				return NULL;
+			return base_type;
+		}
+		while (inner && depth++ < 64 &&
+		       (inner->type == SYM_NODE ||
+			inner->type == SYM_RESTRICT ||
+			inner->type == SYM_FOULED))
+			inner = inner->ctype.base_type;
+		if (inner == parent) {
+			if (!parent->defined && !parent->fixed_type)
+				return NULL;
+		}
+	}
+	if (ctype && ctype->type == SYM_ENUM) {
+		if (ctype == parent) {
+			if (!parent->defined && !parent->fixed_type)
+				return NULL;
+			ctype = base_type;
+		} else {
+			ctype = ctype->ctype.base_type;
+		}
+	}
+	return ctype;
 }
 
 static struct token *parse_enum_declaration(struct token *token, struct symbol *parent)
@@ -1657,6 +1722,7 @@ static struct token *parse_enum_declaration(struct token *token, struct symbol *
 	bool last_overflow = false;
 	struct symbol *ctype = NULL, *base_type = NULL;
 	struct symbol *tag_restrict = NULL;
+	struct symbol *first_restrict = NULL;
 	struct range range = { };
 	int mix_bitwise = 0;
 
@@ -1664,8 +1730,9 @@ static struct token *parse_enum_declaration(struct token *token, struct symbol *
 	if (parent->fixed_type) {
 		if (parent->ctype.base_type &&
 		    parent->ctype.base_type->type == SYM_RESTRICT &&
-		    parent->ctype.base_type->ident == parent->ident) {
+		    parent->ctype.base_type->enum_tag_restrict) {
 			tag_restrict = parent->ctype.base_type;
+			first_restrict = tag_restrict;
 			base_type = tag_restrict->ctype.base_type;
 		} else {
 			base_type = parent->ctype.base_type;
@@ -1693,8 +1760,15 @@ static struct token *parse_enum_declaration(struct token *token, struct symbol *
 			last_overflow = !parent->fixed_type && wide_overflow;
 			context_dependent_exprs = saved;
 			ctype = &void_ctype;
-			if (expr && expr->ctype)
-				ctype = expr->ctype;
+			if (expr && expr->ctype) {
+				ctype = enum_member_base_type(expr->ctype,
+							      parent, base_type);
+				if (!ctype) {
+					sparse_error(expr->pos,
+						     "conversion to incomplete type");
+					ctype = &bad_ctype;
+				}
+			}
 			if (is_nullptr_type(ctype)) {
 				sparse_error(expr->pos,
 					     "enumerator value for '%s' is not an integer constant",
@@ -1762,7 +1836,8 @@ static struct token *parse_enum_declaration(struct token *token, struct symbol *
 			if (!overflowed)
 				enum_val_inc(&lastval);
 		} else {
-			error_die(token->pos, "can't increment the last enum member");
+			sparse_error(token->pos, "can't increment the last enum member");
+			ctype = parent->fixed_type ? base_type : &int_ctype;
 		}
 
 		if (!expr) {
@@ -1779,19 +1854,36 @@ static struct token *parse_enum_declaration(struct token *token, struct symbol *
 			expr->ctype = ctype;
 		}
 
+		struct symbol *enum_ctype = ctype;
+
 		if (parent->fixed_type) {
 			struct enum_range urange = enum_type_range(base_type);
 
-			if (!overflowed && !enum_val_in_range(&urange, lastval))
-				sparse_error(
-					token->pos,
-					"enumerator value outside the range of underlying type");
-			if (expr) {
-				cast_value_const(expr, base_type, expr);
-				if (tag_restrict)
-					expr->ctype = tag_restrict;
+			if ((is_int_type(enum_ctype) ||
+			     is_restricted_type(enum_ctype) ||
+			     is_fouled_type(enum_ctype))) {
+				if (!overflowed &&
+				    !enum_val_in_range(&urange, lastval))
+					sparse_error(
+						token->pos,
+						"enumerator value outside the range of underlying type");
 			}
-			ctype = base_type;
+			if (is_restricted_type(enum_ctype) ||
+			    is_fouled_type(enum_ctype)) {
+				struct symbol *saved_ctype = enum_ctype;
+
+				if (expr) {
+					cast_value_const(expr, base_type, expr);
+					expr->ctype = saved_ctype;
+				}
+			} else if (is_int_type(enum_ctype)) {
+				if (expr) {
+					cast_value_const(expr, base_type, expr);
+					if (tag_restrict)
+						expr->ctype = tag_restrict;
+				}
+				ctype = base_type;
+			}
 		}
 
 		sym = alloc_symbol(token->pos, SYM_NODE);
@@ -1804,15 +1896,29 @@ static struct token *parse_enum_declaration(struct token *token, struct symbol *
 		sym->ctype.base_type = parent;
 		add_ptr_list(&parent->symbol_list, sym);
 
-		if (!parent->fixed_type && base_type != &bad_ctype) {
-			if (ctype->type == SYM_NODE)
-				ctype = ctype->ctype.base_type;
-			if (ctype->type == SYM_ENUM) {
-				if (ctype == parent)
-					ctype = base_type;
-				else 
-					ctype = ctype->ctype.base_type;
-			}
+		if (base_type != &bad_ctype) {
+			struct symbol *enum_restrict = NULL;
+			struct symbol *first_unfouled = NULL;
+			bool ctype_bw, base_bw;
+
+			enum_ctype = enum_member_base_type(enum_ctype, parent,
+							   tag_restrict ?: base_type);
+			ctype_bw = enum_ctype &&
+				   (is_restricted_type(enum_ctype) ||
+				    is_fouled_type(enum_ctype));
+			if (ctype_bw)
+				enum_restrict = is_fouled_type(enum_ctype) ?
+						enum_ctype->ctype.base_type :
+						enum_ctype;
+			base_bw = base_type &&
+				  (is_restricted_type(base_type) ||
+				   is_fouled_type(base_type));
+			if (ctype_bw && !first_restrict)
+				first_restrict = enum_ctype;
+			if (first_restrict)
+				first_unfouled = is_fouled_type(first_restrict) ?
+						 first_restrict->ctype.base_type :
+						 first_restrict;
 			/*
 			 * base_type rules:
 			 *  - if all enums are of the same type, then
@@ -1823,28 +1929,58 @@ static struct token *parse_enum_declaration(struct token *token, struct symbol *
 			 *    base type is at least "int_ctype".
 			 *  - otherwise the base_type is "bad_ctype".
 			 */
-			if (!base_type || ctype == &bad_ctype) {
-				base_type = ctype;
-			} else if (ctype == base_type) {
+			if (enum_restrict && first_unfouled &&
+			    enum_restrict != first_unfouled) {
+				struct position pos =
+					expr ? expr->pos : token->pos;
+
+				sparse_error(pos, "incompatible restricted type");
+				info(pos, "   expected: %s",
+				     show_typename(first_restrict));
+				info(pos, "        got: %s",
+				     show_typename(enum_ctype));
+				if (!parent->fixed_type)
+					base_type = &bad_ctype;
+			} else if (parent->fixed_type) {
+				if (ctype_bw && enum_restrict != tag_restrict &&
+				    !mix_bitwise++)
+					warning(expr ? expr->pos : token->pos,
+						"mixed bitwiseness");
+				else if (!ctype_bw &&
+					 !is_int_type(enum_ctype) &&
+					 enum_ctype != &bad_ctype)
+					sparse_error(expr ? expr->pos : token->pos,
+						     "enumerator value for '%s' is not an integer constant",
+						     show_ident(token->ident));
+			} else if (!base_type || enum_ctype == &bad_ctype) {
+				base_type = enum_ctype;
+			} else if (enum_ctype == base_type) {
 				/* nothing */
-			} else if (is_int_type(base_type) && is_int_type(ctype)) {
+			} else if (base_bw && ctype_bw) {
+				if (is_fouled_type(enum_ctype))
+					base_type = enum_ctype;
+			} else if (is_int_type(base_type) &&
+				   is_int_type(enum_ctype)) {
 				base_type = &int_ctype;
-			} else if (is_restricted_type(base_type) != is_restricted_type(ctype)) {
-				if (!mix_bitwise++) {
-					warning(expr->pos, "mixed bitwiseness");
-				}
-			} else if (is_restricted_type(base_type) && base_type != ctype) {
-				sparse_error(expr->pos, "incompatible restricted type");
-				info(expr->pos, "   expected: %s", show_typename(base_type));
-				info(expr->pos, "        got: %s", show_typename(ctype));
-				base_type = &bad_ctype;
+			} else if (base_bw != ctype_bw &&
+				   (ctype_bw ? is_int_type(base_type) :
+					       is_int_type(enum_ctype))) {
+				if (!mix_bitwise++)
+					warning(expr ? expr->pos : token->pos,
+						"mixed bitwiseness");
+				if (base_bw)
+					base_type = &int_ctype;
 			} else if (base_type != &bad_ctype) {
 				sparse_error(token->pos, "bad enum definition");
 				base_type = &bad_ctype;
 			}
-			parent->ctype.base_type = base_type;
+			if (!parent->fixed_type)
+				parent->ctype.base_type = base_type;
 		}
-		if (!parent->fixed_type && is_int_type(base_type) &&
+		if (!parent->fixed_type &&
+		    base_type &&
+		    (is_int_type(base_type) || is_restricted_type(base_type) ||
+		     is_fouled_type(base_type)) &&
 		    !last_overflow) {
 			update_range(&range, lastval.lo, lastval.neg);
 		}
@@ -1870,13 +2006,17 @@ static struct token *parse_enum_declaration(struct token *token, struct symbol *
 			(base_type->ctype.modifiers & MOD_UNSIGNED);
 		parent->examined = 0;
 
-		if (mix_bitwise)
+		if (mix_bitwise) {
+			parent->enum_mix_bitwise = 1;
 			return token;
+		}
 		cast_enum_list(parent->symbol_list, base_type, range);
 	} else {
+		if (mix_bitwise)
+			parent->enum_mix_bitwise = 1;
 		if (!parent->symbol_list) {
 			sparse_error(token->pos, "empty enum definition");
-		} else if (tag_restrict) {
+		} else if (tag_restrict && !mix_bitwise) {
 			struct symbol *m;
 
 			FOR_EACH_PTR(parent->symbol_list, m) {
@@ -6222,7 +6362,10 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 
 			if (!(input_stream_tu_gen > 0 && esym &&
 			      in_preamble(esym) && esym->defined)) {
-				if (!apply_enum_tag_bitwise(esym) && esym &&
+				if (!apply_enum_tag_bitwise(esym,
+							    !esym ||
+							    !esym->enum_mix_bitwise) &&
+				    esym &&
 				    (!esym->ctype.base_type ||
 				     esym->ctype.base_type == &incomplete_ctype))
 					esym->enum_bitwise = 1;

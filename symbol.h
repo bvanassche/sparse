@@ -271,6 +271,8 @@ struct symbol {
 			unsigned int transparent_union : 1;
 			unsigned int fixed_type : 1;
 			unsigned int enum_bitwise : 1;
+			unsigned int enum_mix_bitwise : 1;
+			unsigned int enum_tag_restrict : 1;
 			unsigned int explicit_typedef : 1;
 			unsigned int has_alignas : 1;
 			unsigned int kr_args : 1;

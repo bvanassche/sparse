@@ -9070,6 +9070,12 @@ struct symbol *evaluate_expression(struct expression *expr)
 		    !is_restricted_type(expr->ctype) &&
 		    !is_fouled_type(expr->ctype))
 			expr->ctype = expr->enum_sym->initializer->ctype;
+		if (expr->type == EXPR_VALUE &&
+		    (expr->ctype->type == SYM_RESTRICT ||
+		     expr->ctype->type == SYM_FOULED ||
+		     expr->ctype->type == SYM_ENUM) &&
+		    sym_will_reexamine(expr->ctype))
+			examine_symbol_type(expr->ctype);
 		if (expr->needs_reeval)
 			reevaluate_pending_calls(expr);
 		return expr->ctype;

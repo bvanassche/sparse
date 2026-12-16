@@ -1721,7 +1721,13 @@ static struct symbol *examine_base_type(struct symbol *sym)
 	}
 
 	/* Check the base type */
-	base_type = examine_symbol_type(sym->ctype.base_type);
+	{
+		enum type orig_type = sym->type;
+
+		base_type = examine_symbol_type(sym->ctype.base_type);
+		if (orig_type == SYM_FOULED && sym->type == SYM_NODE)
+			return sym->ctype.base_type;
+	}
 	if (!base_type || base_type->type == SYM_PTR)
 		return base_type;
 	combine_address_space(sym->pos, &sym->ctype.as, base_type->ctype.as);
@@ -2907,6 +2913,8 @@ static struct symbol *examine_enum_type(struct symbol *sym)
 	if (sym->ctype.alignment < alignment)
 		sym->ctype.alignment = alignment;
 	sym->rank = base_type->rank;
+	if (needs_reexamination(base_type))
+		sym->needs_reexam = 1;
 	return sym;
 }
 
@@ -3301,9 +3309,18 @@ static struct symbol *__examine_symbol_type(struct symbol *sym)
 	case SYM_RESTRICT:
 	case SYM_FOULED: {
 		struct symbol *base = examine_base_type(sym);
+		if (sym->type == SYM_NODE) {
+			sym->examined = 1;
+			return examine_node_type(sym);
+		}
 		if (base) {
 			struct symbol *ubase = base;
 			int udepth = 0;
+			bool enum_restrict_base =
+				base->type == SYM_ENUM &&
+				base->ctype.base_type &&
+				base->ctype.base_type->type == SYM_RESTRICT &&
+				base->ctype.base_type->enum_tag_restrict;
 			bool incomplete_enum_base =
 				base->type == SYM_ENUM &&
 				(!base->ctype.base_type ||
@@ -3314,6 +3331,35 @@ static struct symbol *__examine_symbol_type(struct symbol *sym)
 				sym->examined = 0;
 				sym->needs_reexam = 1;
 				return sym;
+			}
+			if (sym->type == SYM_RESTRICT &&
+			    !sym->enum_tag_restrict && enum_restrict_base) {
+				struct symbol *f = befoul(sym);
+				struct symbol *tag_r = base->ctype.base_type;
+
+				if (f) {
+					struct symbol *tag_f = befoul(tag_r);
+
+					if (!tag_f && !is_bitint_type(tag_r) &&
+					    tag_r->bit_size < bits_in_int) {
+						create_fouled(tag_r);
+						tag_f = befoul(tag_r);
+					}
+					if (tag_f && tag_f != f) {
+						f->ident = NULL;
+						f->type = SYM_NODE;
+						f->ctype.base_type = tag_f;
+						f->examined = 0;
+					} else {
+						f->ctype.base_type = tag_r;
+						f->ident = tag_r->ident;
+						f->examined = 0;
+					}
+				}
+				sym->ident = NULL;
+				sym->type = SYM_NODE;
+				sym->ctype.base_type = base;
+				return examine_node_type(sym);
 			}
 			if (sym->type == SYM_RESTRICT &&
 			    base != &bad_ctype && !is_int_type(base)) {
@@ -3327,6 +3373,10 @@ static struct symbol *__examine_symbol_type(struct symbol *sym)
 				ubase->type == SYM_RESTRICT) &&
 			       ubase->ctype.base_type && udepth++ < 64)
 				ubase = ubase->ctype.base_type;
+			if (needs_reexamination(base) ||
+			    (sym->type == SYM_RESTRICT &&
+			     base->type == SYM_ENUM))
+				sym->needs_reexam = 1;
 			if (sym->type == SYM_RESTRICT) {
 				if (!sym->ctype.alignment ||
 				    sym->ctype.alignment < base->ctype.alignment)
@@ -3345,8 +3395,6 @@ static struct symbol *__examine_symbol_type(struct symbol *sym)
 				sym->ctype.modifiers &= ~MOD_SIGNEDNESS;
 				sym->ctype.modifiers |= MOD_SIGNED;
 			}
-			if (needs_reexamination(base))
-				sym->needs_reexam = 1;
 		}
 		return sym;
 	}
