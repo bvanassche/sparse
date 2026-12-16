@@ -50,6 +50,9 @@ static struct symbol_list **function_symbol_list;
 struct symbol_list *function_computed_target_list;
 struct statement_list *function_computed_goto_list;
 unsigned int parse_uneval_depth;
+static struct statement *current_decl_stmt;
+static bool current_defer_is_member;
+static void defer_typeof_check_sym(struct symbol *sym);
 
 static struct token *statement(struct token *token, struct statement **tree);
 static struct token *handle_attributes(struct token *token, struct decl_state *ctx);
@@ -2375,9 +2378,13 @@ static struct token *typeof_specifier_helper(struct token *token, struct symbol 
 		inherit_array_typedef_alignment(token->pos, ctx, sym);
 	} else {
 		struct symbol *typeof_sym = alloc_symbol(token->pos, qual? SYM_TYPEOF : SYM_TYPEOF_UNQUAL);
+		struct statement *saved_decl_stmt = current_decl_stmt;
+
+		current_decl_stmt = NULL;
 		parse_uneval_depth++;
 		token = parse_expression(token->next, &typeof_sym->initializer);
 		parse_uneval_depth--;
+		current_decl_stmt = saved_decl_stmt;
 
 		typeof_sym->endpos = token->pos;
 		if (!typeof_sym->initializer) {
@@ -4846,11 +4853,15 @@ static struct token *statement(struct token *token, struct statement **tree)
 	if (match_attribute(token) || match_c23_attribute(token)) {
 		struct token *next = skip_gnu_and_c23_attributes(token);
 		if (lookup_type(next)) {
+			struct statement *saved_decl_stmt = current_decl_stmt;
+
 			sparse_error(token->pos, "declaration is not a statement");
 			stmt = alloc_statement(token->pos, STMT_DECLARATION);
 			*tree = stmt;
 			start_block_scope();
+			current_decl_stmt = stmt;
 			token = external_declaration(token, &stmt->declaration, NULL);
+			current_decl_stmt = saved_decl_stmt;
 			end_block_scope();
 			return token;
 		}
@@ -4885,10 +4896,14 @@ static struct token *statement(struct token *token, struct statement **tree)
 	}
 
 	if (lookup_type(token)) {
+		struct statement *saved_decl_stmt = current_decl_stmt;
+
 		sparse_error(token->pos, "declaration is not a statement");
 		stmt->type = STMT_DECLARATION;
 		start_block_scope();
+		current_decl_stmt = stmt;
 		token = external_declaration(token, &stmt->declaration, NULL);
+		current_decl_stmt = saved_decl_stmt;
 		end_block_scope();
 		return token;
 	}
@@ -4978,12 +4993,16 @@ static struct token * statement_list(struct token *token, struct statement_list 
 		}
 		next = skip_gnu_and_c23_attributes(token);
 		if (lookup_type(next)) {
+			struct statement *saved_decl_stmt = current_decl_stmt;
+
 			if (seen_statement) {
 				warning(token->pos, "mixing declarations and code");
 				seen_statement = 0;
 			}
 			stmt = alloc_statement(token->pos, STMT_DECLARATION);
+			current_decl_stmt = stmt;
 			token = external_declaration(token, &stmt->declaration, NULL);
+			current_decl_stmt = saved_decl_stmt;
 		} else {
 			seen_statement = Wdeclarationafterstatement;
 			token = statement(token, &stmt);
@@ -5076,10 +5095,14 @@ static struct token *parameter_type_list(struct token *token, struct symbol *fn)
 
 struct token *compound_statement(struct token *token, struct statement *stmt)
 {
+	struct statement *saved_decl_stmt = current_decl_stmt;
+
 	stmt->type = STMT_COMPOUND;
+	current_decl_stmt = NULL;
 	start_block_scope();
 	token = statement_list(token, &stmt->stmts);
 	end_block_scope();
+	current_decl_stmt = saved_decl_stmt;
 	return token;
 }
 
@@ -5678,14 +5701,38 @@ static void push_deferred_typeof_sym(struct symbol ***stack, size_t *nr,
 	(*stack)[(*nr)++] = sym;
 }
 
+static void defer_typeof_check_sym(struct symbol *sym)
+{
+	if (current_decl_stmt && !toplevel(block_scope)) {
+		struct symbol_list **list = current_defer_is_member ?
+			&current_decl_stmt->deferred_member_checks :
+			&current_decl_stmt->deferred_checks;
+		struct symbol *s;
+
+		FOR_EACH_PTR(*list, s) {
+			if (s == sym)
+				return;
+		} END_FOR_EACH_PTR(s);
+		add_symbol(list, sym);
+		return;
+	}
+	if (!sym->deferred_typeof_check) {
+		sym->deferred_typeof_check = 1;
+		defer_check_duplicates(sym);
+	}
+}
+
 static void queue_deferred_typeof_checks(struct symbol *sym)
 {
 	struct sym_visit_set visited;
 	struct symbol **stack = NULL;
 	size_t nr = 0, cap = 0;
+	bool saved_is_member;
 
 	if (!sym)
 		return;
+	saved_is_member = current_defer_is_member;
+	current_defer_is_member = sym->is_member;
 	sym_visit_init(&visited);
 	push_deferred_typeof_sym(&stack, &nr, &cap, sym);
 	while (nr > 0) {
@@ -5707,20 +5754,15 @@ static void queue_deferred_typeof_checks(struct symbol *sym)
 							 cur->ctype.base_type);
 			break;
 		case SYM_RESTRICT:
-			if (needs_deferred_typeof_mode(cur->ctype.base_type) &&
-			    !cur->deferred_typeof_check) {
-				cur->deferred_typeof_check = 1;
-				defer_check_duplicates(cur);
-			}
+			if (needs_deferred_typeof_mode(cur->ctype.base_type))
+				defer_typeof_check_sym(cur);
 			push_deferred_typeof_sym(&stack, &nr, &cap,
 						 cur->ctype.base_type);
 			break;
 		case SYM_TYPEOF:
 		case SYM_TYPEOF_UNQUAL:
-			if (cur->typeof_mode && !cur->deferred_typeof_check) {
-				cur->deferred_typeof_check = 1;
-				defer_check_duplicates(cur);
-			}
+			if (cur->typeof_mode)
+				defer_typeof_check_sym(cur);
 			if (!cur->initializer)
 				push_deferred_typeof_sym(&stack, &nr, &cap,
 							 cur->ctype.base_type);
@@ -5736,10 +5778,8 @@ static void queue_deferred_typeof_checks(struct symbol *sym)
 				push_deferred_typeof_sym(&stack, &nr, &cap,
 							 arg);
 			} END_FOR_EACH_PTR(arg);
-			if (has_typeof && !cur->deferred_typeof_check) {
-				cur->deferred_typeof_check = 1;
-				defer_check_duplicates(cur);
-			}
+			if (has_typeof)
+				defer_typeof_check_sym(cur);
 			break;
 		}
 		default:
@@ -5748,6 +5788,7 @@ static void queue_deferred_typeof_checks(struct symbol *sym)
 	}
 	free(stack);
 	sym_visit_free(&visited);
+	current_defer_is_member = saved_is_member;
 }
 
 static void check_declarator_type(struct symbol *decl, struct decl_state *ctx,
@@ -6049,11 +6090,14 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 			decl->uneval_decl = 1;
 		if (!is_typedef && match_op(token, '=')) {
 			struct token *next = token->next;
+			struct statement *saved_decl_stmt = current_decl_stmt;
 			bool mark_underspec = decl->c23_auto || ctx.is_constexpr;
 			unsigned int init_ctx_exprs = context_dependent_exprs;
 			if (mark_underspec)
 				decl->underspecified = 1;
+			current_decl_stmt = NULL;
 			token = initializer(&decl->initializer, next);
+			current_decl_stmt = saved_decl_stmt;
 			if (mark_underspec)
 				decl->underspecified = 0;
 			if ((decl->ctype.base_type == &autotype_ctype ||

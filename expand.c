@@ -68,6 +68,8 @@ static int saw_wide_neg_cast;
 static int expand_symbol_initializer(struct symbol *sym)
 {
 	unsigned int want = conservative ? 1 : 2;
+	bool suppress_shared = suppress_warnings > 0 &&
+		(sym->ctype.modifiers & (MOD_STATIC | MOD_TLS));
 
 	if (!sym->initializer)
 		return 0;
@@ -76,21 +78,34 @@ static int expand_symbol_initializer(struct symbol *sym)
 	if (sym->init_expanded < want) {
 		const int saved_fold = fold_wide_neg_cast;
 		const int saved_saw = saw_wide_neg_cast;
+		struct expression *init = sym->initializer;
 		int cost;
 
+		if (suppress_shared) {
+			struct expression *cloned =
+				clone_probe_expr_readonly(init);
+
+			if (!cloned)
+				return UNSAFE;
+			init = cloned;
+		}
 		fold_wide_neg_cast = 0;
 		saw_wide_neg_cast = 0;
 		sym->expanding = 1;
-		cost = expand_expression(sym->initializer);
+		cost = expand_expression(init);
 		sym->expanding = 0;
-		if (saw_wide_neg_cast)
-			sym->init_has_wide_cast = 1;
+		if (!suppress_shared) {
+			if (saw_wide_neg_cast)
+				sym->init_has_wide_cast = 1;
+			if (sym->init_expanded < want) {
+				sym->init_expanded = want;
+				sym->init_cost = cost;
+			}
+		}
 		saw_wide_neg_cast = saved_saw | saw_wide_neg_cast;
 		fold_wide_neg_cast = saved_fold;
-		if (sym->init_expanded < want) {
-			sym->init_expanded = want;
-			sym->init_cost = cost;
-		}
+		if (suppress_shared)
+			return cost;
 	}
 	return sym->init_cost;
 }
@@ -305,6 +320,13 @@ static void check_cast_truncate(const struct expression *old,
 			old_lo, new_lo);
 }
 
+static inline bool is_bool_value_type(struct symbol *type)
+{
+	while (type && type->type == SYM_RESTRICT)
+		type = type->ctype.base_type;
+	return is_bool_type(type);
+}
+
 void cast_value(struct expression *expr, struct symbol *newtype, struct expression *old)
 {
 	struct symbol *oldtype = old->ctype;
@@ -316,7 +338,7 @@ void cast_value(struct expression *expr, struct symbol *newtype, struct expressi
 	if (is_float_type(newtype) || is_float_type(oldtype))
 		goto Float;
 
-	if (!is_bool_type(newtype) && new_size > 64) {
+	if (!is_bool_value_type(newtype) && new_size > 64) {
 #ifdef __SIZEOF_INT128__
 		struct expression tmp = *expr;
 		if (!store_int128(&tmp, newtype, get_uint128(old)))
@@ -341,7 +363,7 @@ void cast_value(struct expression *expr, struct symbol *newtype, struct expressi
 	expr->fvalue_b128 = 0;
 	expr->fvalue_dd = 0;
 	if (old_size == new_size && old_size > 0 && old_size <= 64 &&
-	    !is_bool_type(newtype)) {
+	    !is_bool_value_type(newtype)) {
 		expr->value = old->value & bits_mask(new_size);
 		expr->value_hi = 0;
 		expr->value_neg = 0;
@@ -349,7 +371,7 @@ void cast_value(struct expression *expr, struct symbol *newtype, struct expressi
 		return;
 	}
 
-	if (is_bool_type(newtype)) {
+	if (is_bool_value_type(newtype)) {
 		bool non_zero = old->value != 0 || old->value_hi != 0;
 		bool is_one = old->value == 1 && old->value_hi == 0 &&
 			      !expr_is_neg_int(old);
@@ -405,7 +427,7 @@ Float:
 	if (!is_float_type(newtype)) {
 		long double fval = old->fvalue;
 
-		if (is_bool_type(newtype)) {
+		if (is_bool_value_type(newtype)) {
 			expr_set_value(expr, !fvalue_is_zero(old));
 			expr->taint = taint;
 			expr->ctype = newtype;
@@ -2395,10 +2417,16 @@ static struct symbol *extract_deref_symbol_offset(struct expression *unop,
 	long long offset = 0;
 	bool bad_offset = false;
 
-	while (unop && unop->type == EXPR_BINOP && unop->op == '+') {
-		struct expression *right = unop->right;
+	for (;;) {
+		struct expression *right;
 		long long step = 0;
 
+		while (unop && unop->type == EXPR_PREOP && unop->op == '(')
+			unop = unop->unop;
+		if (!unop || unop->type != EXPR_BINOP ||
+		    (unop->op != '+' && unop->op != '-'))
+			break;
+		right = unop->right;
 		if (right->type != EXPR_VALUE)
 			break;
 		if (right->ctype && is_signed_type(right->ctype)) {
@@ -2430,6 +2458,12 @@ static struct symbol *extract_deref_symbol_offset(struct expression *unop,
 				bad_offset = true;
 			else
 				step = (long long)right->value;
+		}
+		if (!bad_offset && unop->op == '-') {
+			if (step == LLONG_MIN)
+				bad_offset = true;
+			else
+				step = -step;
 		}
 		if (!bad_offset &&
 		    ((step > 0 && offset > LLONG_MAX - step) ||
@@ -2518,7 +2552,7 @@ static int expand_dereference(struct expression *expr)
 					return UNSAFE;
 				if (w <= 0)
 					return UNSAFE;
-				if (is_bool_type(ctype) &&
+				if (is_bool_value_type(ctype) &&
 				    (value->value_hi || value->value > 1))
 					return UNSAFE;
 				if (w > 64) {
@@ -2857,6 +2891,8 @@ static bool is_static_inline_redecl(struct symbol *sym)
  * expand a call expression with a symbol. This
  * should expand builtins.
  */
+static unsigned int dead_arm_depth;
+
 static void mark_mode2_const_inline_args(struct statement *stmt)
 {
 	struct symbol *a;
@@ -2870,6 +2906,7 @@ static void mark_mode2_const_inline_args(struct statement *stmt)
 			a->ctype.modifiers |= MOD_CONST;
 	} END_FOR_EACH_PTR(a);
 }
+
 static int expand_symbol_call(struct expression *expr, int cost)
 {
 	struct expression *fn = expr->fn;
@@ -2886,7 +2923,7 @@ static int expand_symbol_call(struct expression *expr, int cost)
 	     is_static_inline_redecl(ctype))) {
 		struct symbol *def;
 		bool probe_only = conservative_const_only == 2 ||
-				  expand_uneval_depth;
+				  dead_arm_depth || expand_uneval_depth;
 
 		def = current_tu_definition(ctype);
 		if (!def)
@@ -2914,6 +2951,8 @@ static int expand_symbol_call(struct expression *expr, int cost)
 			if (!probe_only && in_preamble(ctype))
 				record_call_frames(ctype);
 			isolate_access_frames(&saved);
+			if (dead_arm_depth)
+				suppress_warnings++;
 			if (probe_only)
 				expand_uneval_depth++;
 			ok = inline_function(expr, def);
@@ -2946,6 +2985,8 @@ static int expand_symbol_call(struct expression *expr, int cost)
 			}
 			if (probe_only)
 				expand_uneval_depth--;
+			if (dead_arm_depth)
+				suppress_warnings--;
 			restore_access_frames(&saved);
 			if (ok)
 				return cost;
@@ -2974,7 +3015,7 @@ static int expand_symbol_call(struct expression *expr, int cost)
 		 * emitted unless we are in an unevaluated expression or the
 		 * definition is inline-only.
 		 */
-		if (!unevaluated_expr_depth &&
+		if (!unevaluated_expr_depth && !probe_only &&
 		    def->ctype.base_type->expanding &&
 		    def->ctype.base_type->inline_stmt &&
 		    !is_inline_only_in_current_tu(def))
@@ -4097,10 +4138,11 @@ static int expand_expression(struct expression *expr)
 
 	case EXPR_INITIALIZER:
 		if (!expr->init_sorted ||
-		    (!silent_override && !expr->init_override_checked)) {
+		    (!silent_override && !suppress_warnings &&
+		     !expr->init_override_checked)) {
 			sort_and_verify_initializer(expr);
 			expr->init_sorted = 1;
-			if (!silent_override)
+			if (!silent_override && !suppress_warnings)
 				expr->init_override_checked = 1;
 		}
 		return expand_expression_list(expr->expr_list);
@@ -4190,11 +4232,16 @@ static void expand_return_expression(struct statement *stmt)
 static int expand_if_statement(struct statement *stmt)
 {
 	struct expression *expr = stmt->if_conditional;
+	int cond = -1;
+	bool dead_true, dead_false;
 
 	if (!expr || !expr->ctype || expr->ctype == &bad_ctype)
 		return UNSAFE;
 
 	expand_expression(expr);
+	cond = probe_const_truth(expr);
+	dead_true = (cond == 0) && is_unreachable_branch_arm(stmt->if_true);
+	dead_false = (cond == 1) && is_unreachable_branch_arm(stmt->if_false);
 
 /* This is only valid if nobody jumps into the "dead" side */
 #if 0
@@ -4213,8 +4260,16 @@ static int expand_if_statement(struct statement *stmt)
 		return SIDE_EFFECTS;
 	}
 #endif
+	if (dead_true)
+		dead_arm_depth++;
 	expand_statement(stmt->if_true);
+	if (dead_true)
+		dead_arm_depth--;
+	if (dead_false)
+		dead_arm_depth++;
 	expand_statement(stmt->if_false);
+	if (dead_false)
+		dead_arm_depth--;
 	return SIDE_EFFECTS;
 }
 
@@ -4300,8 +4355,15 @@ static int expand_compound(struct statement *stmt)
 
 static int expand_statement(struct statement *stmt)
 {
+	bool dead;
+	int ret = SIDE_EFFECTS;
+
 	if (!stmt)
 		return 0;
+
+	dead = stmt->dead_const_switch;
+	if (dead)
+		dead_arm_depth++;
 
 	switch (stmt->type) {
 	case STMT_DECLARATION: {
@@ -4309,21 +4371,24 @@ static int expand_statement(struct statement *stmt)
 		FOR_EACH_PTR(stmt->declaration, sym) {
 			expand_symbol(sym);
 		} END_FOR_EACH_PTR(sym);
-		return SIDE_EFFECTS;
+		break;
 	}
 
 	case STMT_RETURN:
 		expand_return_expression(stmt);
-		return SIDE_EFFECTS;
+		break;
 
 	case STMT_EXPRESSION:
-		return expand_expression(stmt->expression);
+		ret = expand_expression(stmt->expression);
+		break;
 
 	case STMT_COMPOUND:
-		return expand_compound(stmt);
+		ret = expand_compound(stmt);
+		break;
 
 	case STMT_IF:
-		return expand_if_statement(stmt);
+		ret = expand_if_statement(stmt);
+		break;
 
 	case STMT_ITERATOR: {
 		struct symbol *sym;
@@ -4335,27 +4400,27 @@ static int expand_statement(struct statement *stmt)
 		expand_statement(stmt->iterator_pre_statement);
 		expand_statement(stmt->iterator_statement);
 		expand_statement(stmt->iterator_post_statement);
-		return SIDE_EFFECTS;
+		break;
 	}
 
 	case STMT_SWITCH:
 		expand_expression(stmt->switch_expression);
 		expand_statement(stmt->switch_statement);
-		return SIDE_EFFECTS;
+		break;
 
 	case STMT_CASE:
 		expand_const_expression(stmt->case_expression, "case statement");
 		expand_const_expression(stmt->case_to, "case statement");
 		expand_statement(stmt->case_statement);
-		return SIDE_EFFECTS;
+		break;
 
 	case STMT_LABEL:
 		expand_statement(stmt->label_statement);
-		return SIDE_EFFECTS;
+		break;
 
 	case STMT_GOTO:
 		expand_expression(stmt->goto_expression);
-		return SIDE_EFFECTS;
+		break;
 
 	case STMT_NONE:
 		break;
@@ -4371,7 +4436,9 @@ static int expand_statement(struct statement *stmt)
 		expand_expression(stmt->range_high);
 		break;
 	}
-	return SIDE_EFFECTS;
+	if (dead)
+		dead_arm_depth--;
+	return ret;
 }
 
 static inline int bad_integer_constant_expression(struct expression *expr)

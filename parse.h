@@ -48,11 +48,14 @@ struct cleanup_scope;
 
 struct statement {
 	enum statement_type type;
+	unsigned int dead_const_switch : 1;
 	struct position pos;
 	struct cleanup_scope *cleanup_scope;
 	union {
 		struct /* declaration */ {
 			struct symbol_list *declaration;
+			struct symbol_list *deferred_checks;
+			struct symbol_list *deferred_member_checks;
 		};
 		struct /* context */ {
 			struct expression *expression;

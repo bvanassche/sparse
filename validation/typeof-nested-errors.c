@@ -115,6 +115,7 @@ typeof-nested-errors.c:37:19: error: void declaration
 typeof-nested-errors.c:38:19: error: void declaration
 typeof-nested-errors.c:52:34: error: function 'f_ce' cannot be declared constexpr
 typeof-nested-errors.c:53:34: error: function 'f_ce_init' cannot be declared constexpr
+typeof-nested-errors.c:72:26: error: 'void' must be the only parameter
 typeof-nested-errors.c:102:64: error: don't know how to apply mode to restricted int
 typeof-nested-errors.c:8:28: error: symbol 'h_blk' redeclared with different type (different argument counts):
 typeof-nested-errors.c:8:28:    void extern h_blk( ... )
@@ -161,7 +162,6 @@ typeof-nested-errors.c:64:32: error: 'void' must be the only parameter
 typeof-nested-errors.c:65:38: error: 'void' must be the only parameter
 typeof-nested-errors.c:66:29: error: 'void' must be the only parameter
 typeof-nested-errors.c:68:20: error: 'void' must be the only parameter
-typeof-nested-errors.c:72:26: error: 'void' must be the only parameter
 typeof-nested-errors.c:81:33: error: symbol 'td_bad_redecl1' redeclared with different type (different base types):
 typeof-nested-errors.c:81:33:    int [usertype] td_bad_redecl1
 typeof-nested-errors.c:80:16: note: previously declared as:

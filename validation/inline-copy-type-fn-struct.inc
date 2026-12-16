@@ -7,11 +7,11 @@ static inline int check_fn_hasattr(int sub)
 	return 100 / ((int)sizeof(*fp()) - sub);
 }
 
-static inline int check_fn_param_choose(void)
+static inline int check_fn_param_choose(int call)
 {
 	void (*fp)(typeof(__builtin_choose_expr(__builtin_has_attribute(struct sf, address_space), 0, (short)0)) *p) = (void *)0;
 	int x = 0;
-	if (0)
+	if (call)
 		fp(&x);
 	return 0;
 }

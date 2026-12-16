@@ -5641,6 +5641,9 @@ static void probe_collect_local_labels_type(struct probe_sym_map *map,
 		break;
 	case SYM_STRUCT:
 	case SYM_UNION:
+		if ((type->examined && !type->needs_reexam) ||
+		    (type->scope && toplevel(type->scope)))
+			break;
 		FOR_EACH_PTR(type->symbol_list, m) {
 			probe_collect_local_labels_type(map, m, depth + 1);
 		} END_FOR_EACH_PTR(m);
@@ -6109,8 +6112,18 @@ static struct statement *clone_probe_stmt_rec(struct probe_sym_map *map,
 	case STMT_DECLARATION: {
 		struct symbol *s;
 		dup->declaration = NULL;
+		dup->deferred_checks = NULL;
+		dup->deferred_member_checks = NULL;
 		FOR_EACH_PTR(stmt->declaration, s) {
 			add_symbol(&dup->declaration,
+				   probe_clone_sym(map, s, depth + 1));
+		} END_FOR_EACH_PTR(s);
+		FOR_EACH_PTR(stmt->deferred_checks, s) {
+			add_symbol(&dup->deferred_checks,
+				   probe_clone_sym(map, s, depth + 1));
+		} END_FOR_EACH_PTR(s);
+		FOR_EACH_PTR(stmt->deferred_member_checks, s) {
+			add_symbol(&dup->deferred_member_checks,
 				   probe_clone_sym(map, s, depth + 1));
 		} END_FOR_EACH_PTR(s);
 		break;
@@ -9210,6 +9223,92 @@ static struct symbol *evaluate_return_expression(struct statement *stmt)
 	return NULL;
 }
 
+static bool stmt_contains(struct statement *stmt, enum statement_type target,
+			  int depth);
+
+static bool expr_contains_stmt(struct expression *expr,
+			       enum statement_type target, int depth)
+{
+	struct expression *sub;
+
+	if (!expr)
+		return false;
+	if (depth > 256)
+		return true;
+
+	switch (expr->type) {
+	case EXPR_STATEMENT:
+		return stmt_contains(expr->statement, target, depth + 1);
+	case EXPR_PREOP:
+	case EXPR_POSTOP:
+		return expr_contains_stmt(expr->unop, target, depth + 1);
+	case EXPR_BINOP:
+	case EXPR_COMMA:
+	case EXPR_COMPARE:
+	case EXPR_LOGICAL:
+	case EXPR_ASSIGNMENT:
+		return expr_contains_stmt(expr->left, target, depth + 1) ||
+		       expr_contains_stmt(expr->right, target, depth + 1);
+	case EXPR_DEREF:
+		return expr_contains_stmt(expr->deref, target, depth + 1);
+	case EXPR_SLICE:
+		return expr_contains_stmt(expr->base, target, depth + 1);
+	case EXPR_CAST:
+	case EXPR_FORCE_CAST:
+	case EXPR_IMPLIED_CAST:
+	case EXPR_SIZEOF:
+	case EXPR_ALIGNOF:
+	case EXPR_PTRSIZEOF:
+		return expr_contains_stmt(expr->cast_expression, target,
+					  depth + 1);
+	case EXPR_CONDITIONAL:
+	case EXPR_SELECT:
+		return expr_contains_stmt(expr->conditional, target, depth + 1) ||
+		       expr_contains_stmt(expr->cond_true, target, depth + 1) ||
+		       expr_contains_stmt(expr->cond_false, target, depth + 1);
+	case EXPR_CALL:
+		if (expr_contains_stmt(expr->fn, target, depth + 1))
+			return true;
+		FOR_EACH_PTR(expr->args, sub) {
+			if (expr_contains_stmt(sub, target, depth + 1))
+				return true;
+		} END_FOR_EACH_PTR(sub);
+		return false;
+	case EXPR_INITIALIZER:
+		FOR_EACH_PTR(expr->expr_list, sub) {
+			if (expr_contains_stmt(sub, target, depth + 1))
+				return true;
+		} END_FOR_EACH_PTR(sub);
+		return false;
+	case EXPR_IDENTIFIER:
+		return expr_contains_stmt(expr->ident_expression, target,
+					  depth + 1);
+	case EXPR_INDEX:
+		return expr_contains_stmt(expr->idx_expression, target,
+					  depth + 1);
+	case EXPR_POS:
+		return expr_contains_stmt(expr->init_expr, target, depth + 1);
+	case EXPR_OFFSETOF:
+		return expr_contains_stmt(expr->down, target, depth + 1) ||
+		       (expr->op == '[' &&
+			expr_contains_stmt(expr->index, target, depth + 1));
+	case EXPR_GENERIC: {
+		struct type_expression *map;
+
+		if (expr_contains_stmt(expr->control, target, depth + 1) ||
+		    expr_contains_stmt(expr->def, target, depth + 1))
+			return true;
+		for (map = expr->map; map; map = map->next) {
+			if (expr_contains_stmt(map->expr, target, depth + 1))
+				return true;
+		}
+		return false;
+	}
+	default:
+		return false;
+	}
+}
+
 /*
  * Recursively check whether @stmt contains @target (STMT_LABEL or STMT_CASE).
  * When looking for STMT_CASE, nested STMT_SWITCH statements own their cases.
@@ -9218,6 +9317,7 @@ static bool stmt_contains(struct statement *stmt, enum statement_type target,
 			  int depth)
 {
 	struct statement *s;
+	struct symbol *sym;
 
 	if (!stmt)
 		return false;
@@ -9227,6 +9327,17 @@ static bool stmt_contains(struct statement *stmt, enum statement_type target,
 		return true;
 
 	switch (stmt->type) {
+	case STMT_DECLARATION:
+		FOR_EACH_PTR(stmt->declaration, sym) {
+			if (expr_contains_stmt(sym->initializer, target,
+					       depth + 1))
+				return true;
+		} END_FOR_EACH_PTR(sym);
+		return false;
+	case STMT_EXPRESSION:
+		return expr_contains_stmt(stmt->expression, target, depth + 1);
+	case STMT_RETURN:
+		return expr_contains_stmt(stmt->ret_value, target, depth + 1);
 	case STMT_COMPOUND:
 		if (stmt_contains(stmt->args, target, depth + 1))
 			return true;
@@ -9236,13 +9347,30 @@ static bool stmt_contains(struct statement *stmt, enum statement_type target,
 		} END_FOR_EACH_PTR(s);
 		return false;
 	case STMT_IF:
-		return stmt_contains(stmt->if_true, target, depth + 1) ||
+		return expr_contains_stmt(stmt->if_conditional, target,
+					  depth + 1) ||
+		       stmt_contains(stmt->if_true, target, depth + 1) ||
 		       stmt_contains(stmt->if_false, target, depth + 1);
 	case STMT_ITERATOR:
-		return stmt_contains(stmt->iterator_pre_statement, target, depth + 1) ||
-		       stmt_contains(stmt->iterator_statement, target, depth + 1) ||
-		       stmt_contains(stmt->iterator_post_statement, target, depth + 1);
+		FOR_EACH_PTR(stmt->iterator_syms, sym) {
+			if (expr_contains_stmt(sym->initializer, target,
+					       depth + 1))
+				return true;
+		} END_FOR_EACH_PTR(sym);
+		return expr_contains_stmt(stmt->iterator_pre_condition, target,
+					  depth + 1) ||
+		       expr_contains_stmt(stmt->iterator_post_condition, target,
+					  depth + 1) ||
+		       stmt_contains(stmt->iterator_pre_statement, target,
+				     depth + 1) ||
+		       stmt_contains(stmt->iterator_statement, target,
+				     depth + 1) ||
+		       stmt_contains(stmt->iterator_post_statement, target,
+				     depth + 1);
 	case STMT_SWITCH:
+		if (expr_contains_stmt(stmt->switch_expression, target,
+				       depth + 1))
+			return true;
 		if (target == STMT_CASE)
 			return false;
 		return stmt_contains(stmt->switch_statement, target, depth + 1);
@@ -9255,14 +9383,247 @@ static bool stmt_contains(struct statement *stmt, enum statement_type target,
 	}
 }
 
+static bool expr_may_fold_const(const struct expression *expr, int depth);
+
+static bool ptr_base_may_fold_const(const struct expression *p, int depth)
+{
+	int steps = 0;
+
+	if (!p || depth > 64)
+		return false;
+	while (p && steps++ < 64) {
+		if (p->type == EXPR_BINOP && p->op == '+') {
+			bool left_sym = p->left &&
+					p->left->type == EXPR_SYMBOL;
+			bool right_sym = p->right &&
+					 p->right->type == EXPR_SYMBOL;
+			bool right_checked = false;
+			bool left_checked = false;
+
+			if (left_sym) {
+				right_checked = true;
+				if (expr_may_fold_const(p->right, depth + 1)) {
+					p = p->left;
+					continue;
+				}
+			}
+			if (right_sym) {
+				left_checked = true;
+				if (expr_may_fold_const(p->left, depth + 1)) {
+					p = p->right;
+					continue;
+				}
+			}
+			if (p->left && p->left->type == EXPR_VALUE) {
+				p = p->right;
+				continue;
+			}
+			if (p->right && p->right->type == EXPR_VALUE) {
+				p = p->left;
+				continue;
+			}
+			if (!right_sym && !right_checked && p->right &&
+			    expr_may_fold_const(p->right, depth + 1)) {
+				p = p->left;
+				continue;
+			}
+			if (!left_sym && !left_checked && p->left &&
+			    expr_may_fold_const(p->left, depth + 1)) {
+				p = p->right;
+				continue;
+			}
+			return false;
+		}
+		if (p->type == EXPR_BINOP && p->op == '-') {
+			if (p->right &&
+			    (p->right->type == EXPR_VALUE ||
+			     expr_may_fold_const(p->right, depth + 1))) {
+				p = p->left;
+				continue;
+			}
+			return false;
+		}
+		if (p->type == EXPR_PREOP && p->op == '(') {
+			p = p->unop;
+			continue;
+		}
+		if (p->type == EXPR_CAST || p->type == EXPR_IMPLIED_CAST ||
+		    p->type == EXPR_FORCE_CAST) {
+			p = p->cast_expression;
+			continue;
+		}
+		if (p->type == EXPR_COMMA) {
+			p = p->right;
+			continue;
+		}
+		if (p->type == EXPR_CONDITIONAL || p->type == EXPR_SELECT) {
+			if (!expr_may_fold_const(p->conditional, depth + 1))
+				return false;
+			if (p->cond_true ?
+			    ptr_base_may_fold_const(p->cond_true, depth + 1) :
+			    ptr_base_may_fold_const(p->conditional, depth + 1))
+				return true;
+			return ptr_base_may_fold_const(p->cond_false,
+						       depth + 1);
+		}
+		if (p->type == EXPR_PREOP && p->op == '&')
+			return expr_may_fold_const(p->unop, depth + 1);
+		return p->type == EXPR_SYMBOL &&
+		       expr_may_fold_const(p, depth + 1);
+	}
+	return false;
+}
+
+static bool expr_may_fold_const(const struct expression *expr, int depth)
+{
+	if (!expr || depth > 64)
+		return true;
+	switch (expr->type) {
+	case EXPR_VALUE:
+	case EXPR_FVALUE:
+	case EXPR_STRING:
+	case EXPR_SIZEOF:
+	case EXPR_PTRSIZEOF:
+	case EXPR_ALIGNOF:
+	case EXPR_OFFSETOF:
+	case EXPR_LABEL:
+	case EXPR_STATEMENT:
+	case EXPR_GENERIC:
+	case EXPR_HAS_ATTRIBUTE:
+		return true;
+	case EXPR_TYPE:
+		return expr->symbol != NULL;
+	case EXPR_SYMBOL: {
+		struct symbol *sym = expr->symbol;
+
+		if (!sym)
+			return false;
+		if (sym->type == SYM_ENUM ||
+		    (sym->ctype.modifiers & (MOD_CONST | MOD_CONSTEXPR)) ||
+		    (!sym->ident && sym->initializer) ||
+		    is_array_type(sym) || is_function(sym))
+			return true;
+		return false;
+	}
+	case EXPR_PREOP:
+		if (expr->op == '&')
+			return true;
+		if (expr->op == '*')
+			return ptr_base_may_fold_const(expr->unop, depth + 1);
+		if (expr->op == '+' || expr->op == '-' ||
+		    expr->op == '~' || expr->op == '!')
+			return expr_may_fold_const(expr->unop, depth + 1);
+		return false;
+	case EXPR_CAST:
+	case EXPR_FORCE_CAST:
+	case EXPR_IMPLIED_CAST:
+		if (expr->ctype && expr->ctype == &nullptr_ctype)
+			return true;
+		return expr_may_fold_const(expr->cast_expression, depth + 1);
+	case EXPR_COMMA:
+		return expr_may_fold_const(expr->right, depth + 1);
+	case EXPR_LOGICAL:
+		return expr_may_fold_const(expr->left, depth + 1) ||
+		       expr_may_fold_const(expr->right, depth + 1);
+	case EXPR_BINOP:
+		if (expr->op == '*' || expr->op == '&' || expr->op == '|')
+			return expr_may_fold_const(expr->left, depth + 1) ||
+			       expr_may_fold_const(expr->right, depth + 1);
+		return expr_may_fold_const(expr->left, depth + 1) &&
+		       expr_may_fold_const(expr->right, depth + 1);
+	case EXPR_COMPARE:
+		return expr_may_fold_const(expr->left, depth + 1) &&
+		       expr_may_fold_const(expr->right, depth + 1);
+	case EXPR_CONDITIONAL:
+	case EXPR_SELECT:
+		return expr_may_fold_const(expr->conditional, depth + 1) ||
+		       (expr->cond_true && expr->cond_false &&
+			expr_may_fold_const(expr->cond_true, depth + 1) &&
+			expr_may_fold_const(expr->cond_false, depth + 1));
+	case EXPR_CALL:
+		return expr->fn && expr->fn->ctype && expr->fn->ctype->op != NULL;
+	default:
+		return false;
+	}
+}
+
+/*
+ * Probe an already-evaluated conditional expression read-only to determine
+ * whether it has a constant truth value (0 or 1), or -1 if unknown.
+ */
+int probe_const_truth(struct expression *expr)
+{
+	struct expression *probe;
+	struct symbol *base;
+
+	if (!expr)
+		return -1;
+	if (expr->type == EXPR_VALUE || expr->type == EXPR_FVALUE)
+		probe = expr;
+	else if (!expr_may_fold_const(expr, 0))
+		return -1;
+	else
+		probe = probe_expr_conservative(expr, false);
+
+	if (!probe)
+		return -1;
+	if (probe->type == EXPR_FVALUE)
+		return !fvalue_is_zero(probe);
+	if (probe->type != EXPR_VALUE || !valid_type(probe->ctype))
+		return -1;
+
+	base = probe->ctype;
+	while (base && base->type == SYM_NODE)
+		base = base->ctype.base_type;
+	if (base == &nullptr_ctype)
+		return 0;
+
+	if (is_int_or_restricted_type(probe->ctype)) {
+		long long lo = 0;
+		unsigned long long hi = 0;
+		int ew = effective_int_width(probe->ctype);
+
+		if (ew <= 0 && probe->ctype->bit_size > 0)
+			ew = probe->ctype->bit_size;
+		if (ew <= 0 || ew > 128)
+			return -1;
+		case_expr_to_128(probe, probe->ctype, &lo, &hi);
+		return lo != 0 || hi != 0;
+	}
+	if (is_ptr_type(probe->ctype))
+		return probe->value != 0 || probe->value_hi != 0;
+	return -1;
+}
+
+bool is_unreachable_branch_arm(struct statement *arm)
+{
+	return arm && arm->type != STMT_DECLARATION &&
+	       !stmt_contains(arm, STMT_LABEL, 0) &&
+	       !stmt_contains(arm, STMT_CASE, 0);
+}
+
+static void evaluate_if_arm(struct statement *arm, bool dead)
+{
+	bool suppress = dead && is_unreachable_branch_arm(arm);
+
+	if (suppress)
+		suppress_warnings++;
+	evaluate_statement(arm);
+	if (suppress)
+		suppress_warnings--;
+}
+
 static void evaluate_if_statement(struct statement *stmt)
 {
+	int truth;
+
 	if (!stmt->if_conditional)
 		return;
 
 	evaluate_conditional(stmt->if_conditional, 0);
-	evaluate_statement(stmt->if_true);
-	evaluate_statement(stmt->if_false);
+	truth = probe_const_truth(stmt->if_conditional);
+	evaluate_if_arm(stmt->if_true, truth == 0);
+	evaluate_if_arm(stmt->if_false, truth == 1);
 }
 
 static void evaluate_iterator(struct statement *stmt)
@@ -9650,6 +10011,8 @@ static bool const_case_matches(struct statement *cs, struct symbol *ctype,
 	return true;
 }
 
+static struct symbol_list **current_eval_member_checks;
+
 static void eval_const_switch_item(struct statement *s, bool any_case_matched,
 				   bool *reachable, bool *seen_case, int depth)
 {
@@ -9670,8 +10033,13 @@ static void eval_const_switch_item(struct statement *s, bool any_case_matched,
 	if (s->type == STMT_COMPOUND) {
 		bool inner_reach = *reachable;
 		struct statement *sub;
+		struct symbol_list **saved_mc = current_eval_member_checks;
+		struct symbol_list *mc = NULL;
+		struct symbol *ms;
 
+		s->dead_const_switch = 0;
 		evaluate_symbol(s->ret);
+		current_eval_member_checks = &mc;
 		if (s->args)
 			eval_const_switch_item(s->args, any_case_matched,
 					       &inner_reach, seen_case,
@@ -9681,11 +10049,17 @@ static void eval_const_switch_item(struct statement *s, bool any_case_matched,
 					       &inner_reach, seen_case,
 					       depth + 1);
 		} END_FOR_EACH_PTR(sub);
+		current_eval_member_checks = saved_mc;
+		FOR_EACH_PTR(mc, ms) {
+			examine_symbol_type(ms);
+		} END_FOR_EACH_PTR(ms);
+		free_ptr_list(&mc);
 		*reachable = inner_reach;
 		return;
 	}
 	suppress = !*reachable &&
 		   (s->type != STMT_DECLARATION || depth > 0 || *seen_case);
+	s->dead_const_switch = suppress;
 	if (suppress)
 		suppress_warnings++;
 	evaluate_statement(s);
@@ -9997,6 +10371,15 @@ struct symbol *evaluate_statement(struct statement *stmt)
 				s->eval_dup_checked = 1;
 			}
 		} END_FOR_EACH_PTR(s);
+		FOR_EACH_PTR(stmt->deferred_checks, s) {
+			examine_symbol_type(s);
+		} END_FOR_EACH_PTR(s);
+		FOR_EACH_PTR(stmt->deferred_member_checks, s) {
+			if (current_eval_member_checks && !suppress_warnings)
+				add_symbol(current_eval_member_checks, s);
+			else
+				examine_symbol_type(s);
+		} END_FOR_EACH_PTR(s);
 		return NULL;
 	}
 
@@ -10013,6 +10396,9 @@ struct symbol *evaluate_statement(struct statement *stmt)
 	case STMT_COMPOUND: {
 		struct statement *s;
 		struct symbol *type = NULL;
+		struct symbol_list **saved_mc = current_eval_member_checks;
+		struct symbol_list *mc = NULL;
+		struct symbol *ms;
 
 		/* Evaluate the return symbol in the compound statement */
 		evaluate_symbol(stmt->ret);
@@ -10021,10 +10407,16 @@ struct symbol *evaluate_statement(struct statement *stmt)
 		 * Then, evaluate each statement, making the type of the
 		 * compound statement be the type of the last statement
 		 */
+		current_eval_member_checks = &mc;
 		type = evaluate_statement(stmt->args);
 		FOR_EACH_PTR(stmt->stmts, s) {
 			type = evaluate_statement(s);
 		} END_FOR_EACH_PTR(s);
+		current_eval_member_checks = saved_mc;
+		FOR_EACH_PTR(mc, ms) {
+			examine_symbol_type(ms);
+		} END_FOR_EACH_PTR(ms);
+		free_ptr_list(&mc);
 		if (!type)
 			type = &void_ctype;
 		return type;

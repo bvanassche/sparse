@@ -54,6 +54,8 @@ struct readonly_probe_state {
 };
 void begin_readonly_probe(struct readonly_probe_state *state);
 bool end_readonly_probe(const struct readonly_probe_state *state);
+int probe_const_truth(struct expression *expr);
+bool is_unreachable_branch_arm(struct statement *arm);
 struct symbol *unprobe_type(struct probe_sym_map *map, struct symbol *type);
 void free_probe_map(struct probe_sym_map *map);
 struct symbol *clone_probe_symbol(struct symbol *sym);

@@ -348,6 +348,12 @@ static void pin_local_tags_stmt(struct statement *stmt, int depth,
 			pin_local_tags_expr(s->initializer, depth + 1, visited);
 			pin_local_tags_expr(s->cleanup, depth + 1, visited);
 		} END_FOR_EACH_PTR(s);
+		FOR_EACH_PTR(stmt->deferred_checks, s) {
+			pin_local_tags(s, depth + 1, visited);
+		} END_FOR_EACH_PTR(s);
+		FOR_EACH_PTR(stmt->deferred_member_checks, s) {
+			pin_local_tags(s, depth + 1, visited);
+		} END_FOR_EACH_PTR(s);
 		break;
 	}
 	case STMT_ITERATOR: {
@@ -776,6 +782,14 @@ static void pin_unreplaced_in_stmt(struct statement *stmt, int depth,
 						       pin_visited, preamble_cls);
 			}
 		} END_FOR_EACH_PTR(s);
+		FOR_EACH_PTR(stmt->deferred_checks, s) {
+			pin_unreplaced_in_type(s, depth + 1, scan_visited,
+					       pin_visited, preamble_cls);
+		} END_FOR_EACH_PTR(s);
+		FOR_EACH_PTR(stmt->deferred_member_checks, s) {
+			pin_unreplaced_in_type(s, depth + 1, scan_visited,
+					       pin_visited, preamble_cls);
+		} END_FOR_EACH_PTR(s);
 		break;
 	}
 	case STMT_ITERATOR: {
@@ -1044,8 +1058,11 @@ static struct symbol *copy_type(struct symbol *type)
 		return ptr;
 	}
 	case SYM_BITFIELD: {
-		struct symbol *base = copy_type(type->ctype.base_type);
+		struct symbol *base;
 		struct symbol *bf;
+		if (type->replace)
+			return type->replace;
+		base = copy_type(type->ctype.base_type);
 		if (base == type->ctype.base_type)
 			return type;
 		bf = alloc_symbol(type->pos, SYM_BITFIELD);
@@ -1061,6 +1078,8 @@ static struct symbol *copy_type(struct symbol *type)
 			bf->deferred_typeof_check = 0;
 			if (!unevaluated_expr_depth)
 				type->deferred_typeof_check = 0;
+			set_replace(type, bf);
+			add_symbol(&current_copied_types, type);
 		}
 		return bf;
 	}
@@ -1148,6 +1167,8 @@ static struct symbol *copy_type(struct symbol *type)
 
 		if (type->stmt || type->inline_stmt)
 			return type;
+		if (type->replace)
+			return type->replace;
 
 		ret = copy_type(type->ctype.base_type);
 		if (ret != type->ctype.base_type)
@@ -1204,6 +1225,8 @@ static struct symbol *copy_type(struct symbol *type)
 				nfn->deferred_typeof_check = 0;
 				if (!unevaluated_expr_depth)
 					type->deferred_typeof_check = 0;
+				set_replace(type, nfn);
+				add_symbol(&current_copied_types, type);
 			}
 			return nfn;
 		}
@@ -1211,9 +1234,13 @@ static struct symbol *copy_type(struct symbol *type)
 	case SYM_TYPEOF:
 	case SYM_TYPEOF_UNQUAL: {
 		bool saved_reeval = copy_saw_reeval;
-		struct expression *init = copy_expression(type->initializer);
-		struct symbol *base = copy_type(type->ctype.base_type);
+		struct expression *init;
+		struct symbol *base;
 		struct symbol *t;
+		if (type->replace)
+			return type->replace;
+		init = copy_expression(type->initializer);
+		base = copy_type(type->ctype.base_type);
 		copy_saw_reeval = saved_reeval;
 		if (copy_allow_unreplaced &&
 		    init == type->initializer && base == type->ctype.base_type)
@@ -1232,6 +1259,8 @@ static struct symbol *copy_type(struct symbol *type)
 			t->deferred_typeof_check = 0;
 			if (!unevaluated_expr_depth)
 				type->deferred_typeof_check = 0;
+			set_replace(type, t);
+			add_symbol(&current_copied_types, type);
 		}
 		return t;
 	}
@@ -1397,10 +1426,7 @@ static void copy_eval_cl_initializer(struct symbol *sym, struct symbol *orig,
 			sym->raw_initializer = clone_probe_expr_replay(sym->initializer);
 		if (unevaluated_expr_depth)
 			sym->uneval_decl = 1;
-		if (!suppress_errors)
-			evaluate_symbol(sym);
-		else
-			copy_saw_reeval = true;
+		copy_saw_reeval = true;
 	} else {
 		sym->initializer = copy_expression(orig->initializer);
 		if (orig->evaluated) {
@@ -1450,7 +1476,7 @@ static struct expression * copy_expression(struct expression *expr)
 		if (!sym)
 			break;
 		if (!copy_allow_unreplaced && !sym->ident && sym->initializer &&
-		    sym->initializer->needs_reeval)
+		    (!sym->evaluated || sym->initializer->needs_reeval))
 			copy_saw_reeval = true;
 		expr = dup_expression(expr);
 		expr->symbol = sym;
@@ -1825,9 +1851,18 @@ static struct statement *copy_one_statement(struct statement *stmt)
 		struct symbol *sym;
 		struct statement *newstmt = dup_statement(stmt);
 		newstmt->declaration = NULL;
+		newstmt->deferred_checks = NULL;
+		newstmt->deferred_member_checks = NULL;
 		FOR_EACH_PTR(stmt->declaration, sym) {
 			add_symbol(&newstmt->declaration,
 				   copy_local_decl_symbol(stmt->pos, sym));
+		} END_FOR_EACH_PTR(sym);
+		FOR_EACH_PTR(stmt->deferred_checks, sym) {
+			add_symbol(&newstmt->deferred_checks, copy_type(sym));
+		} END_FOR_EACH_PTR(sym);
+		FOR_EACH_PTR(stmt->deferred_member_checks, sym) {
+			add_symbol(&newstmt->deferred_member_checks,
+				   copy_type(sym));
 		} END_FOR_EACH_PTR(sym);
 		stmt = newstmt;
 		break;

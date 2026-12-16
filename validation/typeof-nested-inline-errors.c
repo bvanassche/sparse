@@ -163,9 +163,6 @@ typeof-nested-inline-errors.c:27:29:    int extern [signed] mix( ... )
 typeof-nested-inline-errors.c:21:28: note: previously declared as:
 typeof-nested-inline-errors.c:21:28:    void extern mix( ... )
 typeof-nested-inline-errors.c:35:54: error: invalid bitfield specifier for type double.
-typeof-nested-inline-errors.c:36:51: error: invalid modifier
-typeof-nested-inline-errors.c:37:77: error: don't know how to apply mode to double
-typeof-nested-inline-errors.c:38:34: error: 'void' must be the only parameter
 typeof-nested-inline-errors.c:44:36: error: 'void' must be the only parameter
 typeof-nested-inline-errors.c:65:24: error: symbol 'T1' redeclared with different type (different base types):
 typeof-nested-inline-errors.c:65:24:    double [usertype] T1
@@ -192,5 +189,8 @@ typeof-nested-inline-errors.c:142:29: error: symbol 'blk_conf' redeclared with d
 typeof-nested-inline-errors.c:142:29:    double extern blk_conf( ... )
 typeof-nested-inline-errors.c:137:29: note: previously declared as:
 typeof-nested-inline-errors.c:137:29:    int extern [signed] blk_conf( ... )
+typeof-nested-inline-errors.c:36:51: error: invalid modifier
+typeof-nested-inline-errors.c:37:77: error: don't know how to apply mode to double
+typeof-nested-inline-errors.c:38:34: error: 'void' must be the only parameter
  * check-error-end
  */
