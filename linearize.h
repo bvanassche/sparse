@@ -20,6 +20,16 @@ DECLARE_ALLOCATOR(pseudo_user);
 DECLARE_PTR_LIST(pseudo_user_list, struct pseudo_user);
 DECLARE_PTRMAP(phi_map, struct symbol *, struct instruction *);
 
+struct deferred_warning {
+	struct position pos;
+	struct position info_pos;
+	const char *msg;
+	const char *info_msg;
+};
+
+DECLARE_ALLOCATOR(deferred_warning);
+DECLARE_PTR_LIST(deferred_warning_list, struct deferred_warning);
+
 
 enum pseudo_type {
 	PSEUDO_VOID,
@@ -47,6 +57,11 @@ struct pseudo {
 extern struct pseudo void_pseudo;
 
 #define VOID (&void_pseudo)
+
+void defer_warning(struct basic_block *bb, struct position pos, const char *msg,
+		   struct position info_pos, const char *info_msg);
+void move_deferred_warnings(struct basic_block *dst, struct basic_block *src);
+void free_deferred_warnings(struct basic_block *bb);
 
 static inline bool is_zero(pseudo_t pseudo)
 {
@@ -220,6 +235,7 @@ struct basic_block {
 	struct basic_block_list *parents; /* sources */
 	struct basic_block_list *children; /* destinations */
 	struct instruction_list *insns;	/* Linear list of instructions */
+	struct deferred_warning_list *deferred_warnings;
 	struct basic_block *idom;	/* link to the immediate dominator */
 	unsigned int nr;		/* unique id for label's names */
 	int dom_level;			/* level in the dominance tree */

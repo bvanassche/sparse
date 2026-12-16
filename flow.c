@@ -271,6 +271,8 @@ static int try_to_simplify_bb(struct basic_block *bb, struct instruction *first,
 static int bb_has_side_effects(struct basic_block *bb)
 {
 	struct instruction *insn;
+	if (bb->deferred_warnings)
+		return 1;
 	FOR_EACH_PTR(bb->insns, insn) {
 		if (!insn->bb)
 			continue;
@@ -635,6 +637,7 @@ void kill_bb(struct basic_block *bb)
 		 */
 	} END_FOR_EACH_PTR(insn);
 	bb->insns = NULL;
+	free_deferred_warnings(bb);
 
 	FOR_EACH_PTR(bb->children, child) {
 		remove_bb_from_list(&child->parents, bb, 0);
@@ -708,6 +711,9 @@ static struct basic_block * rewrite_branch_bb(struct basic_block *bb, struct ins
 			return NULL;
 		target = cond->value ? target : br->bb_false;
 	}
+
+	if (bb->deferred_warnings && first_basic_block(bb->parents))
+		return NULL;
 
 	/*
 	 * We can't do FOR_EACH_PTR() here, because the parent list
@@ -834,6 +840,9 @@ static int retarget_parents(struct basic_block *bb, struct basic_block *target)
 {
 	struct basic_block *parent;
 
+	if (bb->deferred_warnings && first_basic_block(bb->parents))
+		return 0;
+
 	/*
 	 * We can't do FOR_EACH_PTR() here, because the parent list
 	 * may change when we rewrite the parent.
@@ -931,6 +940,7 @@ static int merge_bb(struct basic_block *top, struct basic_block *bot)
 		add_instruction(&top->insns, insn);
 	} END_FOR_EACH_PTR(insn);
 	bot->insns = NULL;
+	move_deferred_warnings(top, bot);
 	bot->ep = NULL;
 	return REPEAT_CFG_CLEANUP;
 }

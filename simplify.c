@@ -1207,14 +1207,19 @@ static struct instruction *used_to_be_signed(struct instruction *insn)
 	if (!def)
 		return NULL;
 
-	// Did the value come from a sign-extension?
-	// If so, the source was clearly signed
+	// Did the value come from a sign-extension or a same-width
+	// signed-to-unsigned sub-container _BitInt zero-extension?
 	if (def->opcode == OP_SEXT)
+		return def;
+	if (def->opcode == OP_ZEXT && def->orig_type && def->type &&
+	    is_signed_type(def->orig_type) &&
+	    effective_int_width(def->orig_type) ==
+	    effective_int_width(def->type))
 		return def;
 
 	// Or was the op that generated the value signed?
 	sym = def->type;
-	if (sym && !(sym->ctype.modifiers & MOD_UNSIGNED))
+	if (sym && is_signed_type(sym))
 		return def;
 
 	return NULL;
@@ -1224,10 +1229,10 @@ static int simplify_unsigned_zero_compare(struct instruction *insn, int result)
 {
 	struct instruction *def = used_to_be_signed(insn);
 
-	if (def) {
-		warning(insn->pos, "unsigned value that used to be signed checked against zero?");
-		info(def->pos, "signed value source");
-	}
+	if (def && insn->bb)
+		defer_warning(insn->bb, insn->pos,
+			      "unsigned value that used to be signed checked against zero?",
+			      def->pos, "signed value source");
 
 	return replace_with_pseudo(insn, value_pseudo(result));
 }

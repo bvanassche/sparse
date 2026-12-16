@@ -39,6 +39,33 @@ struct pseudo void_pseudo = {};
 static struct position current_pos;
 
 ALLOCATOR(pseudo_user, "pseudo_user");
+ALLOCATOR(deferred_warning, "deferred_warning");
+
+void defer_warning(struct basic_block *bb, struct position pos, const char *msg,
+		   struct position info_pos, const char *info_msg)
+{
+	struct deferred_warning *w = __alloc_deferred_warning(0);
+
+	w->pos = pos;
+	w->info_pos = info_pos;
+	w->msg = msg;
+	w->info_msg = info_msg;
+	add_ptr_list(&bb->deferred_warnings, w);
+}
+
+void move_deferred_warnings(struct basic_block *dst, struct basic_block *src)
+{
+	if (!src->deferred_warnings)
+		return;
+	concat_ptr_list((struct ptr_list *)src->deferred_warnings,
+			(struct ptr_list **)&dst->deferred_warnings);
+	free_ptr_list(&src->deferred_warnings);
+}
+
+void free_deferred_warnings(struct basic_block *bb)
+{
+	free_ptr_list(&bb->deferred_warnings);
+}
 
 static struct instruction *alloc_instruction(int opcode, int size)
 {
@@ -4426,6 +4453,18 @@ static void check_tainted_insn(struct instruction *insn)
 	}
 }
 
+static void emit_deferred_warnings(struct basic_block *bb)
+{
+	struct deferred_warning *w;
+
+	FOR_EACH_PTR(bb->deferred_warnings, w) {
+		warning(w->pos, "%s", w->msg);
+		if (w->info_msg)
+			info(w->info_pos, "%s", w->info_msg);
+	} END_FOR_EACH_PTR(w);
+	free_deferred_warnings(bb);
+}
+
 ///
 // issue warnings after all possible DCE
 static void late_warnings(struct entrypoint *ep)
@@ -4433,6 +4472,7 @@ static void late_warnings(struct entrypoint *ep)
 	struct basic_block *bb;
 	FOR_EACH_PTR(ep->bbs, bb) {
 		struct instruction *insn;
+		emit_deferred_warnings(bb);
 		FOR_EACH_PTR(bb->insns, insn) {
 			if (!insn->bb)
 				continue;
