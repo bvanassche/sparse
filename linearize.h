@@ -117,6 +117,7 @@ struct instruction {
 	unsigned opcode:7,
 		 tainted:1,
 		 size:24;
+	unsigned int cleanup:1;
 	struct basic_block *bb;
 	struct position pos;
 	struct symbol *type;
@@ -394,6 +395,7 @@ struct entrypoint {
 	struct instruction *entry;
 	unsigned int dom_levels;	/* max levels in the dom tree */
 	struct cleanup_scope *cleanup_scope;
+	unsigned int in_return_cleanup:1;
 };
 
 /*

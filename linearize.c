@@ -734,6 +734,8 @@ static void add_one_insn(struct entrypoint *ep, struct instruction *insn)
 
 	if (bb_reachable(bb)) {
 		insn->bb = bb;
+		if (ep->in_return_cleanup)
+			insn->cleanup = 1;
 		add_instruction(&bb->insns, insn);
 	}
 }
@@ -3811,10 +3813,13 @@ static void emit_cleanups_to(struct entrypoint *ep, struct cleanup_scope *target
 {
 	struct cleanup_scope *saved_scope = ep->cleanup_scope;
 	struct cleanup_scope *scope;
+	unsigned int saved_cleanup;
 
 	if (!ep->active || !bb_reachable(ep->active))
 		return;
 
+	saved_cleanup = ep->in_return_cleanup;
+	ep->in_return_cleanup = 1;
 	for (scope = saved_scope; scope && scope != target_scope; scope = scope->parent) {
 		struct symbol *sym;
 		ep->cleanup_scope = scope;
@@ -3826,6 +3831,7 @@ static void emit_cleanups_to(struct entrypoint *ep, struct cleanup_scope *target
 			}
 		} END_FOR_EACH_PTR_REVERSE(sym);
 	}
+	ep->in_return_cleanup = saved_cleanup;
 	ep->cleanup_scope = saved_scope;
 }
 
