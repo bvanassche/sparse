@@ -980,6 +980,13 @@ static bool is_ptr_symbol(const struct symbol *sym)
 	return sym && sym->type == SYM_PTR;
 }
 
+static bool is_ptr_or_array_type(const struct symbol *sym)
+{
+	while (sym && sym->type == SYM_NODE)
+		sym = sym->ctype.base_type;
+	return sym && (sym->type == SYM_PTR || sym->type == SYM_ARRAY);
+}
+
 static unsigned int ptr_container_align(const struct symbol *ptr)
 {
 	const struct symbol *target, *base;
@@ -1066,10 +1073,15 @@ static void note_expr_align_rec(const struct expression *addr,
 					while (ptr && ptr->type == SYM_NODE)
 						ptr = ptr->ctype.base_type;
 					if (ptr && ptr->type == SYM_PTR &&
-					    ptr->ctype.base_type &&
-					    ptr->ctype.base_type->bit_size > 0) {
-						unsigned long long stride =
-							bits_to_bytes(ptr->ctype.base_type->bit_size);
+					    ptr->ctype.base_type) {
+						unsigned long long stride;
+
+						if (is_void_type(ptr->ctype.base_type))
+							stride = 1;
+						else if (ptr->ctype.base_type->bit_size > 0)
+							stride = bits_to_bytes(ptr->ctype.base_type->bit_size);
+						else
+							stride = 0;
 
 						if (stride)
 							note_access_align(ad,
@@ -1083,16 +1095,93 @@ static void note_expr_align_rec(const struct expression *addr,
 			break;
 		case EXPR_PREOP:
 			if (addr->op == '*') {
+				unsigned long align = ptr_container_align(addr->ctype);
+
+				if (!align && inner_off && ad->type)
+					align = sym_access_align(ad->type);
 				note_access_align(ad,
-					clamp_align_by_offset(ptr_container_align(addr->ctype),
-							      inner_off));
+					clamp_align_by_offset(align, inner_off));
 				return;
 			}
 			break;
+		case EXPR_IMPLIED_CAST:
+		case EXPR_CAST:
+		case EXPR_FORCE_CAST:
+			note_access_align(ad,
+				clamp_align_by_offset(ptr_container_align(addr->ctype),
+						      inner_off));
+			if (addr->cast_expression &&
+			    is_ptr_or_array_type(addr->cast_expression->ctype)) {
+				addr = addr->cast_expression;
+				continue;
+			}
+			break;
+		case EXPR_COMMA:
+			note_access_align(ad,
+				clamp_align_by_offset(ptr_container_align(addr->ctype),
+						      inner_off));
+			addr = addr->right;
+			continue;
+		case EXPR_CONDITIONAL:
+		case EXPR_SELECT:
+			note_access_align(ad,
+				clamp_align_by_offset(ptr_container_align(addr->ctype),
+						      inner_off));
+			note_expr_align_rec(addr->cond_true ? addr->cond_true :
+							      addr->conditional,
+					    inner_off, ad, depth);
+			addr = addr->cond_false;
+			continue;
+		case EXPR_STATEMENT: {
+			struct statement *stmt = addr->statement;
+			struct statement *last = stmt;
+			struct statement *s;
+			int sdepth = 0;
+
+			note_access_align(ad,
+				clamp_align_by_offset(ptr_container_align(addr->ctype),
+						      inner_off));
+			while (last && sdepth++ < 64) {
+				if (last->type == STMT_COMPOUND) {
+					struct statement *end = NULL;
+
+					FOR_EACH_PTR(last->stmts, s) {
+						end = s;
+					} END_FOR_EACH_PTR(s);
+					last = end;
+					continue;
+				}
+				if (last->type == STMT_LABEL) {
+					last = last->label_statement;
+					continue;
+				}
+				break;
+			}
+			if (last && last->type == STMT_EXPRESSION &&
+			    last->expression) {
+				addr = last->expression;
+				continue;
+			}
+			break;
+		}
 		default:
 			break;
 		}
-		return;
+		break;
+	}
+	if (addr && addr->ctype) {
+		unsigned long align = ptr_container_align(addr->ctype);
+
+		if (align)
+			note_access_align(ad,
+				clamp_align_by_offset(align, inner_off));
+	}
+	if (inner_off && ad->type) {
+		unsigned long align = sym_access_align(ad->type);
+
+		if (align)
+			note_access_align(ad,
+				clamp_align_by_offset(align, inner_off));
 	}
 }
 
@@ -1112,6 +1201,8 @@ static int linearize_simple_address(struct entrypoint *ep,
 			note_access_align(ad, ptr_container_align(addr->symbol));
 		else
 			note_access_align(ad, sym_access_align(addr->symbol));
+		if (addr->symbol->container_align)
+			note_access_align(ad, addr->symbol->container_align);
 		linearize_one_symbol(ep, addr->symbol);
 		ad->address = symbol_pseudo(ep, addr->symbol);
 		return 1;

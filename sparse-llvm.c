@@ -918,7 +918,7 @@ static void apply_global_attrs_align(LLVMValueRef data, struct symbol *sym,
 				     unsigned int max_align)
 {
 	apply_global_attrs(data, sym);
-	if (max_align > LLVMGetAlignment(data))
+	if (max_align)
 		LLVMSetAlignment(data, max_align);
 }
 static LLVMValueRef upgrade_prior_global(LLVMModuleRef module,
@@ -1146,22 +1146,75 @@ static bool same_decl_chain(const struct symbol *a, const struct symbol *b)
 	return in_decl_chain(a, b) || in_decl_chain(b, a);
 }
 
+static unsigned int decl_natural_alignment(const struct symbol *p)
+{
+	const struct symbol *s = p;
+
+	while (s && (s->type == SYM_NODE || s->type == SYM_ARRAY))
+		s = s->ctype.base_type;
+	return s ? s->ctype.alignment : 0;
+}
+
+static bool decl_has_explicit_alignment(const struct symbol *p)
+{
+	const struct symbol *s;
+
+	for (s = p; s; s = s->ctype.base_type) {
+		if (s->explicit_alignment || s->typedef_alignment ||
+		    s->has_aligned || s->has_alignas)
+			return true;
+		if (s->type != SYM_NODE && s->type != SYM_ARRAY)
+			break;
+	}
+	return false;
+}
+
+static unsigned int decl_effective_alignment(const struct symbol *p)
+{
+	unsigned int align = p->ctype.alignment;
+
+	if (!decl_has_explicit_alignment(p) && p->container_align &&
+	    (!align || p->container_align < align))
+		align = p->container_align;
+	return align;
+}
+
+static bool decl_has_reduced_alignment(const struct symbol *p)
+{
+	unsigned int nat = decl_natural_alignment(p);
+	unsigned int align = decl_effective_alignment(p);
+
+	if (nat && align && align < nat)
+		return true;
+	return false;
+}
+
 static unsigned int max_decl_alignment(struct symbol *sym)
 {
-	unsigned int align = sym->ctype.alignment;
+	unsigned int align = decl_effective_alignment(sym);
+	unsigned int explicit_max = decl_has_explicit_alignment(sym) ?
+				    sym->ctype.alignment : 0;
 	struct symbol *p;
 
 	if (!sym->ident ||
 	    !(sym->ctype.modifiers & (MOD_TOPLEVEL | MOD_EXTERN)))
-		return align;
+		return explicit_max ? explicit_max : align;
 	for (p = sym->ident->symbols; p; p = p->next_id) {
+		unsigned int pa;
+
 		if (p->namespace != NS_SYMBOL || in_earlier_translation_unit(p))
 			continue;
 		if (!same_decl_chain(sym, p))
 			continue;
-		if (p->ctype.alignment > align)
-			align = p->ctype.alignment;
+		pa = decl_effective_alignment(p);
+		if (pa > align)
+			align = pa;
+		if (decl_has_explicit_alignment(p) &&
+		    p->ctype.alignment > explicit_max)
+			explicit_max = p->ctype.alignment;
 	}
+	if (explicit_max)
+		return explicit_max;
 	return align;
 }
 
@@ -2770,6 +2823,7 @@ static unsigned long sym_natural_align(const struct symbol *ctype)
 }
 
 static void set_wide_int_alignment(LLVMValueRef val, LLVMTypeRef type,
+				   LLVMValueRef addr,
 				   const struct instruction *insn)
 {
 	struct symbol *ctype = insn->type;
@@ -2783,6 +2837,12 @@ static void set_wide_int_alignment(LLVMValueRef val, LLVMTypeRef type,
 	align = sym_access_align(ctype);
 	if (insn->align && (!align || insn->align < align))
 		align = insn->align;
+	if (addr && LLVMIsAGlobalVariable(addr)) {
+		unsigned int gva = LLVMGetAlignment(addr);
+
+		if (gva && (!align || gva < align))
+			align = gva;
+	}
 	if (!align)
 		return;
 	while (align > 1 && insn->offset &&
@@ -2834,7 +2894,7 @@ static void output_op_load(struct function *fn, struct instruction *insn)
 #else
 	target = LLVMBuildLoad(fn->builder, addr, name);
 #endif
-	set_wide_int_alignment(target, LLVMTypeOf(target), insn);
+	set_wide_int_alignment(target, LLVMTypeOf(target), addr, insn);
 	target = normalize_bitint_value(fn, insn->type, target);
 
 	insn->target->priv = target;
@@ -2850,7 +2910,7 @@ static void output_op_store(struct function *fn, struct instruction *insn)
 
 	/* perform store */
 	store = LLVMBuildStore(fn->builder, target_in, addr);
-	set_wide_int_alignment(store, LLVMTypeOf(target_in), insn);
+	set_wide_int_alignment(store, LLVMTypeOf(target_in), addr, insn);
 }
 
 static LLVMValueRef bool_value(struct function *fn, LLVMValueRef value)
@@ -3809,12 +3869,14 @@ static void update_prior_globals(struct symbol *sym, LLVMValueRef old_gv,
 
 static void apply_global_attrs(LLVMValueRef data, struct symbol *sym)
 {
+	unsigned int align = decl_effective_alignment(sym);
+
 	LLVMSetLinkage(data, data_linkage(sym));
 	LLVMSetGlobalConstant(data, !!(sym->ctype.modifiers & MOD_CONST));
 	if (sym->ctype.modifiers & MOD_TLS)
 		LLVMSetThreadLocal(data, 1);
-	if (sym->ctype.alignment)
-		LLVMSetAlignment(data, sym->ctype.alignment);
+	if (align)
+		LLVMSetAlignment(data, align);
 }
 
 static bool is_byte_array_type(struct symbol *sym, LLVMTypeRef dtype)
@@ -4937,7 +4999,7 @@ static LLVMValueRef upgrade_prior_global(LLVMModuleRef module,
 		return existing;
 	prev_align = LLVMGetAlignment(existing);
 	max_align = max_decl_alignment(sym);
-	if (prev_align > max_align)
+	if (prev_align > max_align && !decl_has_reduced_alignment(sym))
 		max_align = prev_align;
 	dtype = symbol_type(sym);
 	if (sym->bit_size > 0 && base && base->type == SYM_ARRAY &&
@@ -4973,7 +5035,7 @@ static LLVMValueRef upgrade_prior_global(LLVMModuleRef module,
 		LLVMSetGlobalConstant(existing, 1);
 	if (sym->ctype.modifiers & MOD_TLS)
 		LLVMSetThreadLocal(existing, 1);
-	if (max_align > prev_align)
+	if (max_align && max_align != prev_align)
 		LLVMSetAlignment(existing, max_align);
 	set_global_aux(sym, existing);
 	return existing;
@@ -5019,9 +5081,7 @@ static LLVMValueRef output_data_init(LLVMModuleRef module, struct symbol *sym,
 			return upgrade_prior_global(module, sym, existing);
 		if (!(sym->ctype.modifiers & MOD_STATIC)) {
 			data = LLVMAddGlobal(module, dtype, name);
-			apply_global_attrs(data, sym);
-			if (max_align > LLVMGetAlignment(data))
-				LLVMSetAlignment(data, max_align);
+			apply_global_attrs_align(data, sym, max_align);
 			sym->aux = data;
 			if (type_has_incomplete_enum(sym))
 				record_incomplete_enum_global(sym, data);
@@ -5076,9 +5136,7 @@ static LLVMValueRef output_data_init(LLVMModuleRef module, struct symbol *sym,
 	    LLVMGetArrayLength(LLVMGlobalGetValueType(existing)) > 0) {
 		LLVMTypeRef etype = LLVMGlobalGetValueType(existing);
 
-		apply_global_attrs(existing, sym);
-		if (max_align > LLVMGetAlignment(existing))
-			LLVMSetAlignment(existing, max_align);
+		apply_global_attrs_align(existing, sym, max_align);
 		LLVMSetInitializer(existing, LLVMConstNull(etype));
 		set_global_aux(sym, existing);
 		propagate_static_global_aux(sym, existing);

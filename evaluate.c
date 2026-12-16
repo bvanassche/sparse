@@ -107,6 +107,11 @@ bool has_unprototyped_fn(struct symbol *sym, int depth)
 	}
 }
 
+static struct symbol *cond_ptr_composite_align(struct symbol *ltype,
+					       struct symbol *rtype,
+					       struct symbol *lbase,
+					       struct symbol *rbase);
+
 static struct symbol *merge_composite_type(struct symbol *t1,
 					   struct symbol *t2,
 					   bool preserve_fn_args,
@@ -141,10 +146,12 @@ static struct symbol *merge_composite_type(struct symbol *t1,
 		struct symbol *b2 = examine_pointer_target(t2);
 		struct symbol *nb = merge_composite_type(b1, b2, false,
 							 depth + 1);
+		struct symbol *aligned = cond_ptr_composite_align(t1, t2,
+								  b1, b2);
 		if (nb == b1)
-			return t1;
-		res = alloc_symbol(t1->pos, SYM_PTR);
-		*res = *t1;
+			return aligned;
+		res = alloc_symbol(aligned->pos, SYM_PTR);
+		*res = *aligned;
 		res->aux = NULL;
 		res->expanding = 0;
 		res->ctype.base_type = nb;
@@ -155,13 +162,42 @@ static struct symbol *merge_composite_type(struct symbol *t1,
 		struct symbol *b2 = t2->ctype.base_type;
 		struct symbol *nb = merge_composite_type(b1, b2, false,
 							 depth + 1);
-		if (nb == b1)
+		unsigned int td_align = (t1->typedef_alignment &&
+					 t2->typedef_alignment) ?
+			(t1->typedef_alignment < t2->typedef_alignment ?
+			 t1->typedef_alignment : t2->typedef_alignment) : 0;
+		unsigned int td_locked = !td_align ? 0 :
+			(td_align == t1->typedef_alignment &&
+			 td_align == t2->typedef_alignment ?
+			 (t1->typedef_align_locked || t2->typedef_align_locked) :
+			 (td_align == t1->typedef_alignment ?
+			  t1->typedef_align_locked : t2->typedef_align_locked));
+		unsigned long a1 = sym_access_align(t1);
+		unsigned long a2 = sym_access_align(t2);
+		unsigned long base_a = a1;
+		unsigned long min_a;
+		unsigned int ca_align;
+
+		if (t1->container_align && (!a1 || t1->container_align < a1))
+			a1 = t1->container_align;
+		if (t2->container_align && (!a2 || t2->container_align < a2))
+			a2 = t2->container_align;
+		min_a = (!a1 || (a2 && a2 < a1)) ? a2 : a1;
+		ca_align = (min_a && (!base_a || min_a < base_a)) ?
+			   (unsigned int)min_a : 0;
+		if (nb == b1 &&
+		    td_align == t1->typedef_alignment &&
+		    td_locked == t1->typedef_align_locked &&
+		    ca_align == t1->container_align)
 			return t1;
 		res = alloc_symbol(t1->pos, SYM_ARRAY);
 		*res = *t1;
 		res->aux = NULL;
 		res->expanding = 0;
 		res->ctype.base_type = nb;
+		res->typedef_alignment = td_align;
+		res->typedef_align_locked = td_locked;
+		res->container_align = ca_align;
 		res->vla_freezes = dup_symbol_list(t1->vla_freezes);
 		return res;
 	}
@@ -174,11 +210,15 @@ static struct symbol *merge_composite_type(struct symbol *t1,
 		unsigned int td_align =
 			t1->typedef_alignment == t2->typedef_alignment ?
 			t1->typedef_alignment : 0;
+		unsigned int td_locked = td_align ?
+			(t1->typedef_align_locked || t2->typedef_align_locked) : 0;
 
 		if (t1->no_proto && !t1->kr_args && !t2->no_proto) {
 			if (preserve_fn_args &&
 			    !ptr_list_empty((struct ptr_list *)t2->arguments)) {
-				if (nr == r1 && td_align == t1->typedef_alignment)
+				if (nr == r1 &&
+				    td_align == t1->typedef_alignment &&
+				    td_locked == t1->typedef_align_locked)
 					return t1;
 				res = alloc_symbol(t1->pos, SYM_FN);
 				*res = *t1;
@@ -186,6 +226,7 @@ static struct symbol *merge_composite_type(struct symbol *t1,
 				res->expanding = 0;
 				res->ctype.base_type = nr;
 				res->typedef_alignment = td_align;
+				res->typedef_align_locked = td_locked;
 				return res;
 			}
 			res = alloc_symbol(t1->pos, SYM_FN);
@@ -194,6 +235,7 @@ static struct symbol *merge_composite_type(struct symbol *t1,
 			res->expanding = 0;
 			res->ctype.base_type = nr;
 			res->typedef_alignment = td_align;
+			res->typedef_align_locked = td_locked;
 			res->arguments = preserve_fn_args ? t1->arguments
 							  : t2->arguments;
 			res->no_proto = 0;
@@ -239,7 +281,8 @@ static struct symbol *merge_composite_type(struct symbol *t1,
 			t2->expanding = saved_exp2;
 			t1->expanding = saved_exp1;
 			if (!args_changed && nr == r1 &&
-			    td_align == t1->typedef_alignment) {
+			    td_align == t1->typedef_alignment &&
+			    td_locked == t1->typedef_align_locked) {
 				free_ptr_list(&new_args);
 				return t1;
 			}
@@ -249,13 +292,15 @@ static struct symbol *merge_composite_type(struct symbol *t1,
 			res->expanding = 0;
 			res->ctype.base_type = nr;
 			res->typedef_alignment = td_align;
+			res->typedef_align_locked = td_locked;
 			if (args_changed)
 				res->arguments = new_args;
 			else
 				free_ptr_list(&new_args);
 			return res;
 		}
-		if (nr == r1 && td_align == t1->typedef_alignment)
+		if (nr == r1 && td_align == t1->typedef_alignment &&
+		    td_locked == t1->typedef_align_locked)
 			return t1;
 		res = alloc_symbol(t1->pos, SYM_FN);
 		*res = *t1;
@@ -263,6 +308,7 @@ static struct symbol *merge_composite_type(struct symbol *t1,
 		res->expanding = 0;
 		res->ctype.base_type = nr;
 		res->typedef_alignment = td_align;
+		res->typedef_align_locked = td_locked;
 		return res;
 	}
 	default:
@@ -278,6 +324,91 @@ static struct symbol *merge_composite_type(struct symbol *t1,
  * when compatible, so check_duplicates() still reports incompatible
  * redeclarations.
  */
+static bool type_has_reduced_align_rec(struct symbol *sym, int depth,
+				       struct sym_visit_set *vis)
+{
+	struct symbol *arg;
+
+again:
+	if (!sym || depth > 64)
+		return false;
+	if (sym->container_align || sym->packed)
+		return true;
+	switch (sym->type) {
+	case SYM_NODE:
+	case SYM_PTR:
+	case SYM_ARRAY:
+		if (sym->typedef_alignment)
+			return true;
+		if (sym->explicit_alignment) {
+			unsigned long base_a = sym_access_align(sym->ctype.base_type);
+
+			if (!base_a || sym->explicit_alignment < base_a)
+				return true;
+		}
+		sym = sym->ctype.base_type;
+		depth++;
+		goto again;
+	case SYM_FN:
+		if (!sym_visit_insert(vis, sym))
+			return false;
+		if (type_has_reduced_align_rec(sym->ctype.base_type,
+					       depth + 1, vis))
+			return true;
+		FOR_EACH_PTR(sym->arguments, arg) {
+			if (type_has_reduced_align_rec(arg, depth + 1, vis))
+				return true;
+		} END_FOR_EACH_PTR(arg);
+		return false;
+	default:
+		return false;
+	}
+}
+
+static bool decl_has_explicit_align(const struct symbol *p)
+{
+	const struct symbol *s;
+
+	for (s = p; s; s = s->ctype.base_type) {
+		if (s->explicit_alignment || s->typedef_alignment ||
+		    s->has_aligned || s->has_alignas)
+			return true;
+		if (s->type != SYM_NODE && s->type != SYM_ARRAY)
+			break;
+	}
+	return false;
+}
+
+static bool has_align_redecl_prev(struct symbol *sym, struct symbol *td_src)
+{
+	struct sym_visit_set vis;
+	bool found = false;
+	int pass;
+
+	sym_visit_init(&vis);
+	if (type_has_reduced_align_rec(sym, 0, &vis)) {
+		sym_visit_free(&vis);
+		return true;
+	}
+	for (pass = 0; pass < 2 && !found; pass++) {
+		struct symbol *prev = pass == 0 ? sym->visible_same : td_src;
+
+		for (; prev; prev = prev->visible_same) {
+			if (in_earlier_translation_unit(prev))
+				continue;
+			if (type_is_context_dependent(prev) &&
+			    !decl_in_same_function(prev, sym))
+				continue;
+			if (type_has_reduced_align_rec(prev, 0, &vis)) {
+				found = true;
+				break;
+			}
+		}
+	}
+	sym_visit_free(&vis);
+	return found;
+}
+
 struct symbol *inherit_composite_prototype(struct symbol *sym,
 					   struct symbol *base_type)
 {
@@ -286,15 +417,25 @@ struct symbol *inherit_composite_prototype(struct symbol *sym,
 	unsigned int saved_expanding;
 	bool preserve_fn_args;
 	bool is_kr;
+	bool need_proto;
+	bool check_align;
 
 	if (sym->type != SYM_NODE || sym->ctype.base_type != base_type ||
 	    !sym->visible_same)
 		return base_type;
 
 	is_kr = base_type->type == SYM_FN && base_type->kr_args;
-	if (!has_unprototyped_fn(base_type, 0) &&
-	    (!is_kr || (base_type->kr_proto &&
-			!has_unprototyped_fn(base_type->kr_proto, 0))))
+	need_proto = has_unprototyped_fn(base_type, 0) ||
+		     (is_kr && (!base_type->kr_proto ||
+				has_unprototyped_fn(base_type->kr_proto, 0)));
+	check_align = (base_type->type == SYM_FN ||
+		       base_type->type == SYM_PTR ||
+		       base_type->type == SYM_ARRAY ||
+		       base_type->type == SYM_BASETYPE ||
+		       base_type->type == SYM_STRUCT ||
+		       base_type->type == SYM_UNION) &&
+		      has_align_redecl_prev(sym, NULL);
+	if (!need_proto && !check_align)
 		return base_type;
 
 	saved_expanding = base_type->expanding;
@@ -331,6 +472,48 @@ struct symbol *inherit_composite_prototype(struct symbol *sym,
 			cur = merged;
 			sym->ctype.base_type = cur;
 		}
+		if (cur->type == SYM_ARRAY ||
+		    cur->type == SYM_BASETYPE ||
+		    cur->type == SYM_STRUCT ||
+		    cur->type == SYM_UNION) {
+			unsigned long max_exp = 0;
+			unsigned long sa = sym_access_align(sym);
+			struct symbol *q;
+
+			if (decl_has_explicit_align(sym) && sa > max_exp)
+				max_exp = sa;
+			for (q = sym->visible_same; q; q = q->visible_same) {
+				unsigned long qa;
+
+				if (in_earlier_translation_unit(q))
+					continue;
+				qa = sym_access_align(q);
+				if (decl_has_explicit_align(q) && qa > max_exp)
+					max_exp = qa;
+			}
+			if (max_exp) {
+				if (!sa || max_exp < sa)
+					sym->container_align = (unsigned int)max_exp;
+				else
+					sym->container_align = 0;
+				if (prev->namespace == NS_SYMBOL &&
+				    !in_earlier_translation_unit(prev) &&
+				    !decl_has_explicit_align(prev)) {
+					unsigned long pa = sym_access_align(prev);
+
+					if (!pa || max_exp < pa)
+						prev->container_align =
+							(unsigned int)max_exp;
+					else
+						prev->container_align = 0;
+				}
+			} else if (cur->container_align &&
+				   (!sa || cur->container_align < sa) &&
+				   (!sym->container_align ||
+				    cur->container_align < sym->container_align)) {
+				sym->container_align = cur->container_align;
+			}
+		}
 		if (is_kr && pbase->type == SYM_FN &&
 		    (!pbase->no_proto || cur->kr_proto)) {
 			struct symbol *kp = cur->kr_proto;
@@ -350,7 +533,7 @@ struct symbol *inherit_composite_prototype(struct symbol *sym,
 			}
 			cur->kr_proto = merge_composite_type(kp, pbase, false, 0);
 		}
-		if (!has_unprototyped_fn(cur, 0) &&
+		if (!check_align && !has_unprototyped_fn(cur, 0) &&
 		    (!is_kr || (cur->kr_proto &&
 				!has_unprototyped_fn(cur->kr_proto, 0))))
 			break;
@@ -2237,6 +2420,60 @@ OK:
  * test in the expression. But since promotion is "safe"
  * for testing, that's OK.
  */
+static unsigned int cond_ptr_access_align(const struct symbol *ptr,
+					  const struct symbol *target)
+{
+	unsigned long align = sym_access_align(target);
+
+	if (target && target->container_align &&
+	    (!align || target->container_align < align))
+		align = target->container_align;
+	if (ptr->typedef_alignment &&
+	    (!align || ptr->typedef_alignment < align))
+		align = ptr->typedef_alignment;
+	if (ptr->container_align &&
+	    (!align || ptr->container_align < align))
+		align = ptr->container_align;
+	return (unsigned int)align;
+}
+
+static struct symbol *cond_ptr_composite_align(struct symbol *ltype,
+					       struct symbol *rtype,
+					       struct symbol *lbase,
+					       struct symbol *rbase)
+{
+	unsigned int td_align = (ltype->typedef_alignment &&
+				 rtype->typedef_alignment) ?
+		(ltype->typedef_alignment < rtype->typedef_alignment ?
+		 ltype->typedef_alignment : rtype->typedef_alignment) : 0;
+	unsigned int td_locked = !td_align ? 0 :
+		(td_align == ltype->typedef_alignment &&
+		 td_align == rtype->typedef_alignment ?
+		 (ltype->typedef_align_locked || rtype->typedef_align_locked) :
+		 (td_align == ltype->typedef_alignment ?
+		  ltype->typedef_align_locked : rtype->typedef_align_locked));
+	unsigned long base_align = sym_access_align(lbase);
+	unsigned int la = cond_ptr_access_align(ltype, lbase);
+	unsigned int ra = cond_ptr_access_align(rtype, rbase);
+	unsigned int min_align = (!la || (ra && ra < la)) ? ra : la;
+	unsigned int ca_align = (min_align &&
+				 (!base_align || min_align < base_align)) ?
+				min_align : 0;
+	struct symbol *sym;
+
+	if (td_align == ltype->typedef_alignment &&
+	    td_locked == ltype->typedef_align_locked &&
+	    ca_align == ltype->container_align)
+		return ltype;
+	sym = alloc_symbol(ltype->pos, SYM_PTR);
+	*sym = *ltype;
+	sym->aux = NULL;
+	sym->typedef_alignment = td_align;
+	sym->typedef_align_locked = td_locked;
+	sym->container_align = ca_align;
+	return sym;
+}
+
 static struct symbol *evaluate_conditional_expression(struct expression *expr)
 {
 	struct expression **cond;
@@ -2399,11 +2636,13 @@ static struct symbol *evaluate_conditional_expression(struct expression *expr)
 			goto Qual;
 		}
 		/* XXX: that should be pointer to composite */
-		ctype = ltype;
 		typediff = type_difference(&ltype->ctype, &rtype->ctype,
 					   qual, qual);
-		if (!typediff)
+		if (!typediff) {
+			ctype = cond_ptr_composite_align(ltype, rtype,
+							 lbase, rbase);
 			goto Qual;
+		}
 		goto Err;
 	}
 
