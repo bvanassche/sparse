@@ -220,7 +220,9 @@ struct symbol {
 			unsigned int container_align;
 			unsigned int enum_bitwise_tu_gen;
 			unsigned int examined_gen;
+			unsigned int evaluated_tag_gen;
 			unsigned int defined_gen;
+			unsigned int attr_gen;
 			unsigned int probe_clean_tag_gen;
 			unsigned int frozen_tu_gen;
 			unsigned int replayed_gen;
@@ -276,6 +278,8 @@ struct symbol {
 			unsigned int enum_mix_bitwise : 1;
 			unsigned int enum_tag_restrict : 1;
 			unsigned int tu_collapsed_restrict : 1;
+			unsigned int preamble_tag_clone : 1;
+			unsigned int reuninline_tag_changed : 1;
 			unsigned int explicit_typedef : 1;
 			unsigned int has_alignas : 1;
 			unsigned int kr_args : 1;

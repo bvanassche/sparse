@@ -33,6 +33,7 @@ void evaluate_replayed_symbols(void);
 void evaluate_promoted_inline_defs(void);
 void evaluate_late_inline_symbol(struct symbol *sym);
 void reuninline_preamble_symbol(struct symbol *sym);
+bool fn_inline_uses_tu_types(struct symbol *sym, unsigned int since_tag_gen);
 
 extern unsigned int parse_uneval_depth;
 extern unsigned int unevaluated_expr_depth;
@@ -78,6 +79,7 @@ struct symbol *degenerate(struct expression *expr);
 int evaluate_arguments(struct symbol_list *argtypes, struct expression_list *args);
 struct symbol *inherit_composite_prototype(struct symbol *sym,
 					   struct symbol *base_type);
+void clone_tu0_preamble_symbol_type(struct symbol *sym);
 bool has_unprototyped_fn(struct symbol *sym, int depth);
 
 extern unsigned int expand_uneval_depth;

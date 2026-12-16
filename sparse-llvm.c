@@ -1411,8 +1411,14 @@ static void forget_earlier_tu_static_fn(struct symbol *sym)
 	    !(sym->ctype.modifiers & MOD_STATIC))
 		return;
 	old = find_prior_function(sym);
-	if (old && LLVMCountBasicBlocks(old) > 0 && input_stream_tu_gen > 1)
+	if (old && LLVMCountBasicBlocks(old) > 0 &&
+	    (input_stream_tu_gen > 1 ||
+	     (input_stream_tu_gen > 0 && !sym->ep &&
+	      sym->reuninline_tag_changed))) {
+		delete_ptr_list_entry((struct ptr_list **)&tu_static_fn_vals,
+				      old, 0);
 		clear_prior_static_fn_aux(sym, old);
+	}
 }
 
 static LLVMValueRef replace_decl_fn(LLVMModuleRef module, struct symbol *sym,
@@ -1463,6 +1469,9 @@ static LLVMValueRef get_fn_value(LLVMModuleRef module, struct symbol *sym,
 			}
 		}
 	}
+	if (is_static && input_stream_tu_gen > 0 && !sym->ep &&
+	    sym->reuninline_tag_changed)
+		forget_earlier_tu_static_fn(sym);
 	fn = find_prior_function(sym);
 	if (!fn && !is_static) {
 		evict_static_llvm_name(module, name);

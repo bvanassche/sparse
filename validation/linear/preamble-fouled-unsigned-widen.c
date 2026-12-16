@@ -29,7 +29,7 @@ unsigned long long widen_c1_direct(void)
 
 /*
  * check-name: preamble-fouled-unsigned-widen
- * check-command: test-linearize -std=gnu23 -Wbitwise -Wno-decl -include linear/preamble-fouled-unsigned-widen.inc $file
+ * check-command: test-linearize -std=gnu23 -Wbitwise -Wno-decl -include linear/preamble-fouled-unsigned-widen.inc linear/preamble-fouled-unsigned-widen-tu0.inc $file
  *
  * check-output-ignore
  * check-output-pattern(3): zext\.64

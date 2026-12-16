@@ -678,6 +678,40 @@ static unsigned char constexpr_value_flags(struct symbol *type)
 	return CEF_ADDR;
 }
 
+static bool is_preamble_inline_def(const struct symbol *sym);
+
+static struct symbol *maybe_clone_tu0_preamble_type(struct symbol *type)
+{
+	if (!input_stream_tu_gen && first_file_stream != INT_MAX && type)
+		return clone_preamble_typeof_type(type);
+	return type;
+}
+
+void clone_tu0_preamble_symbol_type(struct symbol *sym)
+{
+	if (input_stream_tu_gen || first_file_stream == INT_MAX ||
+	    !sym || !in_preamble(sym) || sym->type != SYM_NODE ||
+	    sym->namespace == NS_TYPEDEF || !sym->ctype.base_type ||
+	    is_preamble_inline_def(sym))
+		return;
+	if (sym->ctype.base_type->type == SYM_FN) {
+		struct symbol *fn = sym->ctype.base_type;
+		struct symbol *arg;
+
+		if (fn->ctype.base_type)
+			fn->ctype.base_type =
+				clone_preamble_typeof_type(fn->ctype.base_type);
+		FOR_EACH_PTR(fn->arguments, arg) {
+			if (arg->type == SYM_NODE && arg->ctype.base_type)
+				arg->ctype.base_type =
+					clone_preamble_typeof_type(arg->ctype.base_type);
+		} END_FOR_EACH_PTR(arg);
+	} else {
+		sym->ctype.base_type =
+			clone_preamble_typeof_type(sym->ctype.base_type);
+	}
+}
+
 static struct symbol *evaluate_symbol_expression(struct expression *expr)
 {
 	struct expression *addr;
@@ -723,6 +757,8 @@ static struct symbol *evaluate_symbol_expression(struct expression *expr)
 		unevaluated_expr_depth = saved_uneval;
 		sym = probe;
 	} else {
+		if (!sym->examined)
+			clone_tu0_preamble_symbol_type(sym);
 		examine_symbol_type(sym);
 		if (sym->evaluated && !sym->expanding &&
 		    ((sym->ctype.modifiers &
@@ -795,6 +831,7 @@ static struct symbol *evaluate_string(struct expression *expr)
 	sym->initializer = initstr;
 	sym->examined = 1;
 	sym->evaluated = 1;
+	sym->evaluated_tag_gen = tag_def_gen;
 
 	initstr->ctype = sym;
 	initstr->wide = expr->wide;
@@ -4270,6 +4307,9 @@ static struct symbol *evaluate_type_information(struct expression *expr)
 		} else if (is_fouled_type(sym)) {
 			sym = &int_ctype;
 		}
+	} else {
+		sym = maybe_clone_tu0_preamble_type(sym);
+		expr->cast_type = sym;
 	}
 	unevaluated_expr_depth++;
 	examine_symbol_type(sym);
@@ -7446,16 +7486,26 @@ recurse:
 						type->ctype.base_type);
 
 		if (ob) {
-			struct symbol *of;
+			struct symbol *rob, *of;
 
 			if (!ob->examined)
 				return get_lazy_fouled(ob) ?: type;
-			of = befoul(ob);
+			rob = ob;
+			while (rob && rob->type == SYM_NODE)
+				rob = rob->ctype.base_type;
+			if (rob && rob->type == SYM_ENUM &&
+			    rob->ctype.base_type &&
+			    rob->ctype.base_type->type == SYM_RESTRICT &&
+			    rob->ctype.base_type->enum_tag_restrict)
+				rob = rob->ctype.base_type;
+			else
+				rob = ob;
+			of = befoul(rob);
 			if (of)
 				return of;
-			if (!is_bitint_type(ob) && ob->bit_size < bits_in_int) {
-				create_fouled(ob);
-				of = befoul(ob);
+			if (!is_bitint_type(rob) && rob->bit_size < bits_in_int) {
+				create_fouled(rob);
+				of = befoul(rob);
 				if (of)
 					return of;
 			}
@@ -8382,6 +8432,7 @@ static struct symbol *evaluate_cast_expr(struct expression *expr,
 	if (source->type == EXPR_INITIALIZER)
 		return evaluate_compound_literal(expr, source);
 
+	expr->cast_type = maybe_clone_tu0_preamble_type(expr->cast_type);
 	ctype = examine_symbol_type(expr->cast_type);
 	if (!unevaluated_expr_depth)
 		freeze_vm_type_vlas(ctype, 0);
@@ -8702,6 +8753,8 @@ static struct symbol *evaluate_offsetof(struct expression *expr)
 			expression_error(expr, "expected structure or union");
 			return NULL;
 		}
+		ctype = maybe_clone_tu0_preamble_type(ctype);
+		expr->in = ctype;
 		unevaluated_expr_depth++;
 		examine_symbol_type(ctype);
 		unevaluated_expr_depth--;
@@ -8730,6 +8783,8 @@ static struct symbol *evaluate_offsetof(struct expression *expr)
 			expression_error(expr, "expected structure or union");
 			return NULL;
 		}
+		ctype = maybe_clone_tu0_preamble_type(ctype);
+		expr->in = ctype;
 		unevaluated_expr_depth++;
 		examine_symbol_type(ctype);
 		unevaluated_expr_depth--;
@@ -9038,8 +9093,14 @@ static struct symbol *__evaluate_expression(struct expression *expr)
 				evaluate_expression(expr->has_attr_expr);
 			}
 		}
-		if (expr->has_attr_sym)
+		if (expr->has_attr_sym) {
+			if (!expr->has_attr_decl)
+				expr->has_attr_sym =
+					maybe_clone_tu0_preamble_type(expr->has_attr_sym);
+			else if (!expr->has_attr_sym->examined)
+				clone_tu0_preamble_symbol_type(expr->has_attr_sym);
 			examine_symbol_type(expr->has_attr_sym);
+		}
 		unevaluated_expr_depth--;
 		expr->ctype = &int_ctype;
 		expr->flags = CEF_SET_ICE;
@@ -9200,9 +9261,20 @@ struct symbol *evaluate_expression(struct expression *expr)
 		if (expr->type == EXPR_VALUE &&
 		    (expr->ctype->type == SYM_RESTRICT ||
 		     expr->ctype->type == SYM_FOULED ||
-		     expr->ctype->type == SYM_ENUM) &&
-		    sym_will_reexamine(expr->ctype))
-			examine_symbol_type(expr->ctype);
+		     expr->ctype->type == SYM_ENUM)) {
+			if ((input_stream_tu_gen > 0 ||
+			     first_file_stream != INT_MAX) &&
+			    in_preamble(expr->ctype) &&
+			    preamble_type_has_typeof(expr->ctype, 0))
+				expr->ctype =
+					clone_preamble_typeof_type(expr->ctype);
+			if (sym_will_reexamine(expr->ctype))
+				examine_symbol_type(expr->ctype);
+			if (expr->ctype->type == SYM_NODE &&
+			    !expr->ctype->ident &&
+			    expr->ctype->ctype.base_type)
+				expr->ctype = expr->ctype->ctype.base_type;
+		}
 		if (expr->needs_reeval)
 			reevaluate_pending_calls(expr);
 		return expr->ctype;
@@ -9505,26 +9577,36 @@ static bool sym_in_list(struct symbol_list *list, struct symbol *sym)
 }
 
 static bool has_non_preamble_callee(struct symbol *sym,
-				    struct symbol_list **visited, int depth)
+				    struct symbol_list **visited, int depth,
+				    unsigned int eval_tag_gen)
 {
 	struct symbol *s;
+	unsigned int cur_tag_gen;
 
 	if (!sym || depth > 64)
 		return false;
+	cur_tag_gen = sym->evaluated ? sym->evaluated_tag_gen : eval_tag_gen;
+	if ((sym->ctype.modifiers & MOD_INLINE) &&
+	    cur_tag_gen != tag_def_gen &&
+	    fn_inline_uses_tu_types(sym, cur_tag_gen))
+		return true;
 	FOR_EACH_PTR(sym->called_syms, s) {
 		struct symbol *def;
 
-		if (!s || !(s->ctype.modifiers & MOD_INLINE))
+		def = s ? current_tu_definition(s) : NULL;
+		if (!s || !((s->ctype.modifiers |
+			     (def ? def->ctype.modifiers : 0)) & MOD_INLINE))
 			continue;
-		def = current_tu_definition(s);
 		if (!def || !in_preamble(def))
 			return true;
 		if (sym_in_list(*visited, def))
 			continue;
 		add_symbol(visited, def);
-		if (has_non_preamble_callee(s, visited, depth + 1) ||
+		if (has_non_preamble_callee(s, visited, depth + 1,
+					    cur_tag_gen) ||
 		    (def != s &&
-		     has_non_preamble_callee(def, visited, depth + 1)))
+		     has_non_preamble_callee(def, visited, depth + 1,
+					     cur_tag_gen)))
 			return true;
 	} END_FOR_EACH_PTR(s);
 	FOR_EACH_PTR(sym->accessed_syms, s) {
@@ -9553,16 +9635,19 @@ static bool has_non_preamble_callee(struct symbol *sym,
 				}
 			}
 		}
-		if (!(s->ctype.modifiers & MOD_INLINE))
+		if (!((s->ctype.modifiers |
+		       (def ? def->ctype.modifiers : 0)) & MOD_INLINE))
 			continue;
 		if (!def || !in_preamble(def))
 			continue;
 		if (sym_in_list(*visited, def))
 			continue;
 		add_symbol(visited, def);
-		if (has_non_preamble_callee(s, visited, depth + 1) ||
+		if (has_non_preamble_callee(s, visited, depth + 1,
+					    cur_tag_gen) ||
 		    (def != s &&
-		     has_non_preamble_callee(def, visited, depth + 1)))
+		     has_non_preamble_callee(def, visited, depth + 1,
+					     cur_tag_gen)))
 			return true;
 	} END_FOR_EACH_PTR(s);
 	return false;
@@ -9613,10 +9698,14 @@ static struct symbol *preamble_inline_reuninline_target(struct symbol *sym)
 		return NULL;
 	if (!target->extern_def && is_current_tu_promoted_extern_def(target))
 		return target;
+	if (!base_type->stmt && (target->ctype.modifiers & MOD_STATIC))
+		return target;
 	add_symbol(&visited, target);
-	needs = has_non_preamble_callee(sym, &visited, 0) ||
+	needs = has_non_preamble_callee(sym, &visited, 0,
+					target->evaluated_tag_gen) ||
 		(target != sym &&
-		 has_non_preamble_callee(target, &visited, 0));
+		 has_non_preamble_callee(target, &visited, 0,
+					 target->evaluated_tag_gen));
 	free_ptr_list(&visited);
 	return needs ? target : NULL;
 }
@@ -9631,6 +9720,7 @@ void reuninline_preamble_symbol(struct symbol *sym)
 	struct access_frame_state saved;
 	struct symbol *base_type, *curr;
 	unsigned int saved_expanding;
+	bool tag_changed = sym->evaluated && sym->evaluated_tag_gen != tag_def_gen;
 
 	examine_symbol_type(sym);
 	base_type = get_base_type(sym);
@@ -9644,11 +9734,14 @@ void reuninline_preamble_symbol(struct symbol *sym)
 	current_fn = sym;
 	base_type->expanding = 1;
 	base_type->stmt = NULL;
+	sym->ep = NULL;
+	sym->reuninline_tag_changed = tag_changed;
 	sym->bogus_linear = 0;
 	examine_fn_arguments(base_type);
 	uninline(sym);
 	if (base_type->stmt)
 		evaluate_statement(base_type->stmt);
+	sym->evaluated_tag_gen = tag_def_gen;
 	base_type->expanding = saved_expanding;
 	current_fn = curr;
 
@@ -9674,7 +9767,10 @@ static void evaluate_symbol_decl_checks(struct symbol *sym,
 			       base_type->type != SYM_FN &&
 			       sym->namespace != NS_TYPEDEF;
 
-	if ((warn_sup || err_sup) && sym->initializer && !sym->raw_initializer)
+	if ((warn_sup || err_sup ||
+	     (in_preamble(sym) && (sym->ctype.modifiers & (MOD_STATIC | MOD_TLS)) &&
+	      !sym->inline_clone)) &&
+	    sym->initializer && !sym->raw_initializer)
 		sym->raw_initializer = clone_probe_expr_replay(sym->initializer);
 
 	if (check_constexpr) {
@@ -9875,10 +9971,12 @@ struct symbol *evaluate_symbol(struct symbol *sym)
 		return base_type;
 	}
 	sym->evaluated = 1;
+	sym->evaluated_tag_gen = tag_def_gen;
 
 	push_eval_access_frame(&frame, sym);
 	push_eval_call_frame(&call_frame, sym);
 
+	clone_tu0_preamble_symbol_type(sym);
 	sym = examine_symbol_type(sym);
 	base_type = get_base_type(sym);
 	if (!base_type) {
@@ -9927,6 +10025,7 @@ struct symbol *evaluate_symbol(struct symbol *sym)
 			uninline(sym);
 		if (base_type->stmt)
 			evaluate_statement(base_type->stmt);
+		sym->evaluated_tag_gen = tag_def_gen;
 		base_type->expanding = saved_expanding;
 
 		current_fn = curr;
@@ -10680,6 +10779,8 @@ void evaluate_late_inline_symbol(struct symbol *sym)
 		return;
 	if (!sym->evaluated)
 		evaluate_symbol_isolated(sym);
+	else if (in_preamble(sym))
+		reuninline_preamble_symbol(sym);
 }
 
 /*

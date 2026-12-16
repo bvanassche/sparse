@@ -2727,8 +2727,11 @@ static struct symbol * examine_node_type(struct symbol *sym)
 	unsigned long alignment;
 	bool valid_init = true;
 
-	if (typeof_prev)
+	if (typeof_prev) {
+		if (!typeof_prev->examined)
+			clone_tu0_preamble_symbol_type(typeof_prev);
 		examine_symbol_type(typeof_prev);
+	}
 	base_type = examine_base_type(sym);
 
 	/* SYM_NODE - figure out what the type of the node was.. */

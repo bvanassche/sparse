@@ -923,6 +923,10 @@ struct token *primary_expression(struct token *token, struct expression **tree)
 			expr = alloc_expression(token->pos, EXPR_VALUE);
 			*expr = *sym->initializer;
 			expr->enum_sym = sym;
+			if (first_file_stream != INT_MAX && in_preamble(sym) &&
+			    expr->ctype)
+				expr->ctype =
+					clone_preamble_typeof_type(expr->ctype);
 			/* we want the right position reported, thus the copy */
 			expr->pos = token->pos;
 			expr->flags = CEF_SET_ENUM;

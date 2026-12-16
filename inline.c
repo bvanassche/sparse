@@ -36,6 +36,7 @@
 #include "symbol.h"
 #include "expression.h"
 #include "evaluate.h"
+#include <limits.h>
 
 static void copy_statement(struct statement *src, struct statement *dst);
 static void remap_cloned_same_symbol(struct symbol *newsym)
@@ -55,6 +56,7 @@ static struct expression *copy_expression(struct expression *expr);
 static void collect_expr_local_symbols(struct expression *expr,
 				       struct symbol_list **list);
 static bool copy_allow_unreplaced;
+static bool copy_suppress_unreplaced_warn;
 static struct scope *current_copy_fn_scope;
 static struct symbol_list *current_copied_types;
 static bool copy_saw_reeval;
@@ -79,6 +81,7 @@ static void reset_static_cl_caches(void)
 	static_cl_tu_gen = input_stream_tu_gen;
 }
 static void set_replace(struct symbol *old, struct symbol *new);
+static void unset_replace(struct symbol *sym);
 static struct symbol *create_copy_symbol(struct symbol *orig);
 static void unset_replace_list(struct symbol_list *list);
 static void collect_stmt_local_symbols(struct statement *stmt, struct symbol_list **list);
@@ -126,6 +129,7 @@ static void clone_symbol_fields(struct symbol *dst, const struct symbol *src)
 	dst->probe_clean_tag_gen = 0;
 	dst->typedef_users = NULL;
 	dst->typedef_source = NULL;
+	dst->preamble_tag_clone = 0;
 	dst->replace = NULL;
 	dst->pseudo = NULL;
 	dst->cleanup_scope = NULL;
@@ -173,11 +177,500 @@ static struct symbol *copy_symbol(struct position pos, struct symbol *sym)
 	    (sym->ctype.base_type && sym->ctype.base_type->type == SYM_FN))
 		return sym;
 	if (!sym->replace) {
-		if (!copy_allow_unreplaced)
+		if (!copy_allow_unreplaced && !copy_suppress_unreplaced_warn)
 			warning(pos, "unreplaced symbol '%s'", show_ident(sym->ident));
 		return sym;
 	}
 	return sym->replace;
+}
+
+static bool preamble_tag_dep_changed(struct symbol *orig,
+				     unsigned int since_gen);
+
+struct preamble_tag_cache_entry {
+	struct symbol *orig;
+	struct symbol *clone;
+	unsigned int tu_gen;
+	unsigned int tag_gen;
+};
+
+static struct preamble_tag_cache_entry *preamble_tag_cache;
+static size_t preamble_tag_cache_nr;
+static size_t preamble_tag_cache_cap;
+static unsigned int preamble_tag_cache_tu_gen = ~0U;
+
+static unsigned int copy_type_replace_hits;
+
+static bool is_fn_local_tag(struct symbol *type);
+static bool preamble_tag_clone_examined_rec(struct symbol *s,
+					    struct sym_visit_set *vis,
+					    int depth);
+static bool stmt_has_examined_tag_clone_rec(struct statement *stmt,
+					    struct sym_visit_set *vis,
+					    int depth);
+
+static bool expr_has_examined_tag_clone_rec(struct expression *expr,
+					    struct sym_visit_set *vis,
+					    int depth)
+{
+	struct expression *e;
+
+	if (!expr || depth > 64)
+		return false;
+	if (expr->ctype &&
+	    preamble_tag_clone_examined_rec(expr->ctype, vis, depth + 1))
+		return true;
+	switch (expr->type) {
+	case EXPR_TYPE:
+		return preamble_tag_clone_examined_rec(expr->symbol, vis,
+						       depth + 1);
+	case EXPR_SYMBOL: {
+		struct symbol *s = expr->symbol;
+
+		if (!s)
+			return false;
+		if (preamble_tag_clone_examined_rec(s, vis, depth + 1))
+			return true;
+		if (!s->ident || is_fn_local_tag(s)) {
+			if (expr_has_examined_tag_clone_rec(s->initializer,
+							    vis, depth + 1) ||
+			    expr_has_examined_tag_clone_rec(s->raw_initializer,
+							    vis, depth + 1))
+				return true;
+		}
+		return false;
+	}
+	case EXPR_CAST:
+	case EXPR_FORCE_CAST:
+	case EXPR_IMPLIED_CAST:
+	case EXPR_SIZEOF:
+	case EXPR_ALIGNOF:
+	case EXPR_PTRSIZEOF:
+		return preamble_tag_clone_examined_rec(expr->cast_type, vis,
+						       depth + 1) ||
+		       expr_has_examined_tag_clone_rec(expr->cast_expression,
+						       vis, depth + 1);
+	case EXPR_OFFSETOF:
+		return preamble_tag_clone_examined_rec(expr->in, vis,
+						       depth + 1) ||
+		       expr_has_examined_tag_clone_rec(expr->down, vis,
+						       depth + 1) ||
+		       (expr->op == '[' &&
+			expr_has_examined_tag_clone_rec(expr->index, vis,
+							depth + 1));
+	case EXPR_HAS_ATTRIBUTE:
+		return preamble_tag_clone_examined_rec(expr->has_attr_sym, vis,
+						       depth + 1) ||
+		       expr_has_examined_tag_clone_rec(expr->has_attr_expr, vis,
+						       depth + 1);
+	case EXPR_GENERIC: {
+		struct type_expression *map;
+
+		if (expr_has_examined_tag_clone_rec(expr->control, vis,
+						    depth + 1) ||
+		    expr_has_examined_tag_clone_rec(expr->def, vis, depth + 1))
+			return true;
+		for (map = expr->map; map; map = map->next) {
+			if (preamble_tag_clone_examined_rec(map->type, vis,
+							    depth + 1) ||
+			    expr_has_examined_tag_clone_rec(map->expr, vis,
+							    depth + 1))
+				return true;
+		}
+		return false;
+	}
+	case EXPR_PREOP:
+	case EXPR_POSTOP:
+		return expr_has_examined_tag_clone_rec(expr->unop, vis,
+						       depth + 1);
+	case EXPR_DEREF:
+		return expr_has_examined_tag_clone_rec(expr->deref, vis,
+						       depth + 1);
+	case EXPR_SLICE:
+		return expr_has_examined_tag_clone_rec(expr->base, vis,
+						       depth + 1);
+	case EXPR_BINOP:
+	case EXPR_COMMA:
+	case EXPR_COMPARE:
+	case EXPR_LOGICAL:
+	case EXPR_ASSIGNMENT:
+		return expr_has_examined_tag_clone_rec(expr->left, vis,
+						       depth + 1) ||
+		       expr_has_examined_tag_clone_rec(expr->right, vis,
+						       depth + 1);
+	case EXPR_CONDITIONAL:
+	case EXPR_SELECT:
+		return expr_has_examined_tag_clone_rec(expr->conditional, vis,
+						       depth + 1) ||
+		       expr_has_examined_tag_clone_rec(expr->cond_true, vis,
+						       depth + 1) ||
+		       expr_has_examined_tag_clone_rec(expr->cond_false, vis,
+						       depth + 1);
+	case EXPR_CALL:
+		if (expr_has_examined_tag_clone_rec(expr->fn, vis, depth + 1))
+			return true;
+		FOR_EACH_PTR(expr->args, e) {
+			if (expr_has_examined_tag_clone_rec(e, vis, depth + 1))
+				return true;
+		} END_FOR_EACH_PTR(e);
+		FOR_EACH_PTR(expr->raw_args, e) {
+			if (expr_has_examined_tag_clone_rec(e, vis, depth + 1))
+				return true;
+		} END_FOR_EACH_PTR(e);
+		return false;
+	case EXPR_INITIALIZER:
+		FOR_EACH_PTR(expr->expr_list, e) {
+			if (expr_has_examined_tag_clone_rec(e, vis, depth + 1))
+				return true;
+		} END_FOR_EACH_PTR(e);
+		return false;
+	case EXPR_POS:
+		return expr_has_examined_tag_clone_rec(expr->init_expr, vis,
+						       depth + 1);
+	case EXPR_IDENTIFIER:
+		return expr_has_examined_tag_clone_rec(expr->ident_expression,
+						       vis, depth + 1);
+	case EXPR_INDEX:
+		return expr_has_examined_tag_clone_rec(expr->idx_expression,
+						       vis, depth + 1);
+	case EXPR_STATEMENT:
+		return stmt_has_examined_tag_clone_rec(expr->statement, vis,
+						       depth + 1);
+	default:
+		return false;
+	}
+}
+
+static bool stmt_has_examined_tag_clone_rec(struct statement *stmt,
+					    struct sym_visit_set *vis,
+					    int depth)
+{
+	struct statement *s;
+	struct symbol *sym;
+	struct asm_operand *op;
+
+	if (!stmt || depth > 64)
+		return false;
+	switch (stmt->type) {
+	case STMT_COMPOUND:
+		if (preamble_tag_clone_examined_rec(stmt->ret, vis, depth + 1) ||
+		    stmt_has_examined_tag_clone_rec(stmt->args, vis, depth + 1))
+			return true;
+		FOR_EACH_PTR(stmt->stmts, s) {
+			if (stmt_has_examined_tag_clone_rec(s, vis, depth + 1))
+				return true;
+		} END_FOR_EACH_PTR(s);
+		return false;
+	case STMT_DECLARATION:
+		FOR_EACH_PTR(stmt->declaration, sym) {
+			if (preamble_tag_clone_examined_rec(sym, vis,
+							    depth + 1) ||
+			    expr_has_examined_tag_clone_rec(sym->initializer,
+							    vis, depth + 1) ||
+			    expr_has_examined_tag_clone_rec(sym->raw_initializer,
+							    vis, depth + 1))
+				return true;
+		} END_FOR_EACH_PTR(sym);
+		return false;
+	case STMT_EXPRESSION:
+		return expr_has_examined_tag_clone_rec(stmt->expression, vis,
+						       depth + 1);
+	case STMT_CONTEXT:
+		return expr_has_examined_tag_clone_rec(stmt->expression, vis,
+						       depth + 1) ||
+		       expr_has_examined_tag_clone_rec(stmt->context, vis,
+						       depth + 1);
+	case STMT_RETURN:
+		return expr_has_examined_tag_clone_rec(stmt->ret_value, vis,
+						       depth + 1);
+	case STMT_IF:
+		return expr_has_examined_tag_clone_rec(stmt->if_conditional,
+						       vis, depth + 1) ||
+		       stmt_has_examined_tag_clone_rec(stmt->if_true, vis,
+						       depth + 1) ||
+		       stmt_has_examined_tag_clone_rec(stmt->if_false, vis,
+						       depth + 1);
+	case STMT_SWITCH:
+		return expr_has_examined_tag_clone_rec(stmt->switch_expression,
+						       vis, depth + 1) ||
+		       stmt_has_examined_tag_clone_rec(stmt->switch_statement,
+						       vis, depth + 1);
+	case STMT_CASE:
+		return expr_has_examined_tag_clone_rec(stmt->case_expression,
+						       vis, depth + 1) ||
+		       expr_has_examined_tag_clone_rec(stmt->case_to, vis,
+						       depth + 1) ||
+		       stmt_has_examined_tag_clone_rec(stmt->case_statement,
+						       vis, depth + 1);
+	case STMT_ITERATOR:
+		FOR_EACH_PTR(stmt->iterator_syms, sym) {
+			if (preamble_tag_clone_examined_rec(sym, vis,
+							    depth + 1) ||
+			    expr_has_examined_tag_clone_rec(sym->initializer,
+							    vis, depth + 1) ||
+			    expr_has_examined_tag_clone_rec(sym->raw_initializer,
+							    vis, depth + 1))
+				return true;
+		} END_FOR_EACH_PTR(sym);
+		return stmt_has_examined_tag_clone_rec(stmt->iterator_pre_statement,
+						       vis, depth + 1) ||
+		       expr_has_examined_tag_clone_rec(stmt->iterator_pre_condition,
+						       vis, depth + 1) ||
+		       stmt_has_examined_tag_clone_rec(stmt->iterator_statement,
+						       vis, depth + 1) ||
+		       stmt_has_examined_tag_clone_rec(stmt->iterator_post_statement,
+						       vis, depth + 1) ||
+		       expr_has_examined_tag_clone_rec(stmt->iterator_post_condition,
+						       vis, depth + 1);
+	case STMT_LABEL:
+		return stmt_has_examined_tag_clone_rec(stmt->label_statement,
+						       vis, depth + 1);
+	case STMT_GOTO:
+		return expr_has_examined_tag_clone_rec(stmt->goto_expression,
+						       vis, depth + 1);
+	case STMT_RANGE:
+		return expr_has_examined_tag_clone_rec(stmt->range_expression,
+						       vis, depth + 1) ||
+		       expr_has_examined_tag_clone_rec(stmt->range_low, vis,
+						       depth + 1) ||
+		       expr_has_examined_tag_clone_rec(stmt->range_high, vis,
+						       depth + 1);
+	case STMT_ASM:
+		FOR_EACH_PTR(stmt->asm_inputs, op) {
+			if (expr_has_examined_tag_clone_rec(op->expr, vis,
+							    depth + 1))
+				return true;
+		} END_FOR_EACH_PTR(op);
+		FOR_EACH_PTR(stmt->asm_outputs, op) {
+			if (expr_has_examined_tag_clone_rec(op->expr, vis,
+							    depth + 1))
+				return true;
+		} END_FOR_EACH_PTR(op);
+		return false;
+	default:
+		return false;
+	}
+}
+
+static bool preamble_tag_clone_examined_rec(struct symbol *s,
+					    struct sym_visit_set *vis,
+					    int depth)
+{
+	struct symbol *m;
+
+	if (!s || depth > 64)
+		return false;
+	if (!sym_visit_insert(vis, s))
+		return false;
+
+	switch (s->type) {
+	case SYM_BASETYPE:
+		return false;
+	case SYM_STRUCT:
+	case SYM_UNION:
+	case SYM_ENUM:
+	case SYM_RESTRICT:
+	case SYM_FOULED:
+		if (!s->preamble_tag_clone)
+			return false;
+		if (s->examined)
+			return true;
+		if (s->type == SYM_STRUCT || s->type == SYM_UNION) {
+			FOR_EACH_PTR(s->symbol_list, m) {
+				if (preamble_tag_clone_examined_rec(m, vis,
+								    depth + 1))
+					return true;
+			} END_FOR_EACH_PTR(m);
+			return false;
+		}
+		return preamble_tag_clone_examined_rec(s->ctype.base_type, vis,
+						       depth + 1);
+	case SYM_NODE:
+		if (s->preamble_tag_clone &&
+		    (s->examined || s->typeof_resolved ||
+		     s->typeof_unqual_resolved))
+			return true;
+		if (s->decayed_array &&
+		    preamble_tag_clone_examined_rec(s->decayed_array, vis,
+						    depth + 1))
+			return true;
+		return preamble_tag_clone_examined_rec(s->ctype.base_type, vis,
+						       depth + 1);
+	case SYM_ARRAY:
+		if (s->preamble_tag_clone && s->examined)
+			return true;
+		if (s->array_size &&
+		    expr_has_examined_tag_clone_rec(s->array_size, vis,
+						    depth + 1))
+			return true;
+		return preamble_tag_clone_examined_rec(s->ctype.base_type, vis,
+						       depth + 1);
+	case SYM_PTR:
+	case SYM_BITFIELD:
+		return preamble_tag_clone_examined_rec(s->ctype.base_type, vis,
+						       depth + 1);
+	case SYM_FN:
+		if (preamble_tag_clone_examined_rec(s->ctype.base_type, vis,
+						    depth + 1))
+			return true;
+		FOR_EACH_PTR(s->arguments, m) {
+			if (preamble_tag_clone_examined_rec(m, vis, depth + 1))
+				return true;
+		} END_FOR_EACH_PTR(m);
+		return false;
+	case SYM_TYPEOF:
+	case SYM_TYPEOF_UNQUAL:
+		if (s->preamble_tag_clone && s->examined)
+			return true;
+		if (s->initializer)
+			return expr_has_examined_tag_clone_rec(s->initializer,
+							       vis, depth + 1);
+		return preamble_tag_clone_examined_rec(s->ctype.base_type, vis,
+						       depth + 1);
+	default:
+		return false;
+	}
+}
+
+static bool preamble_tag_clone_examined(struct symbol *clone)
+{
+	struct sym_visit_set vis;
+	bool res;
+
+	if (!clone)
+		return false;
+	sym_visit_init(&vis);
+	res = preamble_tag_clone_examined_rec(clone, &vis, 0);
+	sym_visit_free(&vis);
+	return res;
+}
+
+static struct symbol *find_preamble_tag_clone(struct symbol *orig)
+{
+	size_t i;
+
+	if (preamble_tag_cache_tu_gen != input_stream_tu_gen) {
+		preamble_tag_cache_nr = 0;
+		preamble_tag_cache_tu_gen = input_stream_tu_gen;
+		return NULL;
+	}
+	for (i = 0; i < preamble_tag_cache_nr; i++) {
+		if ((preamble_tag_cache[i].orig == orig ||
+		     preamble_tag_cache[i].clone == orig) &&
+		    preamble_tag_cache[i].tu_gen == input_stream_tu_gen) {
+			struct symbol *c = preamble_tag_cache[i].clone;
+			struct symbol *o = preamble_tag_cache[i].orig;
+
+			if (preamble_tag_cache[i].tag_gen == tag_def_gen) {
+				if (o && c) {
+					c->designated_init |= o->designated_init;
+					c->transparent_union |= o->transparent_union;
+				}
+				return c;
+			}
+			if (!preamble_tag_dep_changed(o,
+						      preamble_tag_cache[i].tag_gen) ||
+			    !preamble_tag_clone_examined(c)) {
+				preamble_tag_cache[i].tag_gen = tag_def_gen;
+				if (o && c) {
+					c->designated_init |= o->designated_init;
+					c->transparent_union |= o->transparent_union;
+				}
+				return c;
+			}
+			preamble_tag_cache[i] =
+				preamble_tag_cache[--preamble_tag_cache_nr];
+			return NULL;
+		}
+	}
+	return NULL;
+}
+
+struct symbol *find_preamble_tag_orig(struct symbol *clone)
+{
+	size_t i;
+
+	if (!clone || preamble_tag_cache_tu_gen != input_stream_tu_gen)
+		return NULL;
+	for (i = 0; i < preamble_tag_cache_nr; i++) {
+		if (preamble_tag_cache[i].clone == clone &&
+		    preamble_tag_cache[i].tu_gen == input_stream_tu_gen)
+			return preamble_tag_cache[i].orig;
+	}
+	return NULL;
+}
+
+bool preamble_tag_clone_up_to_date(struct symbol *orig)
+{
+	size_t i;
+
+	if (!orig || preamble_tag_cache_tu_gen != input_stream_tu_gen)
+		return false;
+	for (i = 0; i < preamble_tag_cache_nr; i++) {
+		if ((preamble_tag_cache[i].orig == orig ||
+		     preamble_tag_cache[i].clone == orig) &&
+		    preamble_tag_cache[i].tu_gen == input_stream_tu_gen) {
+			struct symbol *o = preamble_tag_cache[i].orig;
+
+			return preamble_tag_cache[i].tag_gen == tag_def_gen ||
+			       !preamble_tag_dep_changed(o,
+							 preamble_tag_cache[i].tag_gen);
+		}
+	}
+	return false;
+}
+
+void sync_preamble_tag_clone_attr(struct symbol *orig)
+{
+	size_t i;
+
+	if (!orig || preamble_tag_cache_tu_gen != input_stream_tu_gen)
+		return;
+	for (i = 0; i < preamble_tag_cache_nr; i++) {
+		if ((preamble_tag_cache[i].orig == orig ||
+		     preamble_tag_cache[i].clone == orig) &&
+		    preamble_tag_cache[i].tu_gen == input_stream_tu_gen) {
+			struct symbol *c = preamble_tag_cache[i].clone;
+			struct symbol *o = preamble_tag_cache[i].orig;
+
+			if (o && c) {
+				c->designated_init |= o->designated_init;
+				c->transparent_union |= o->transparent_union;
+			}
+			preamble_tag_cache[i].tag_gen = tag_def_gen;
+			return;
+		}
+	}
+}
+
+static void record_preamble_tag_clone(struct symbol *orig, struct symbol *clone)
+{
+	if (clone)
+		clone->preamble_tag_clone = 1;
+	if (preamble_tag_cache_tu_gen != input_stream_tu_gen) {
+		preamble_tag_cache_nr = 0;
+		preamble_tag_cache_tu_gen = input_stream_tu_gen;
+	}
+	if (preamble_tag_cache_nr == preamble_tag_cache_cap) {
+		size_t new_cap = preamble_tag_cache_cap ?
+				 preamble_tag_cache_cap * 2 : 16;
+
+		if (new_cap <= preamble_tag_cache_cap ||
+		    new_cap > SIZE_MAX / sizeof(*preamble_tag_cache))
+			die("out of memory");
+		preamble_tag_cache = realloc(preamble_tag_cache,
+					     new_cap * sizeof(*preamble_tag_cache));
+		if (!preamble_tag_cache)
+			die("out of memory");
+		preamble_tag_cache_cap = new_cap;
+	}
+	preamble_tag_cache[preamble_tag_cache_nr++] =
+		(struct preamble_tag_cache_entry){
+			.orig = orig,
+			.clone = clone,
+			.tu_gen = input_stream_tu_gen,
+			.tag_gen = tag_def_gen,
+		};
 }
 
 static struct symbol *copy_type(struct symbol *type);
@@ -510,11 +1003,23 @@ static void pin_local_tags(struct symbol *type, int depth,
 }
 
 struct typeof_tu_ctx {
+	bool check_tu_types;
+	bool check_reexam;
+	bool check_has_attr;
+	bool check_only_changed;
+	bool follow_callees;
+	bool skip_fixed_enum;
+	bool in_has_attr;
+	unsigned int since_tag_gen;
 	struct sym_visit_set vis;
+	struct sym_visit_set has_attr_vis;
+	struct sym_visit_set call_vis;
 };
 
 static bool sym_uses_typeof_rec(struct symbol *type, int depth,
 				struct typeof_tu_ctx *ctx);
+static bool stmt_uses_typeof_rec(struct statement *stmt, int depth,
+				 struct typeof_tu_ctx *ctx);
 
 static bool expr_uses_typeof_rec(struct expression *expr, int depth,
 				 struct typeof_tu_ctx *ctx)
@@ -524,22 +1029,53 @@ static bool expr_uses_typeof_rec(struct expression *expr, int depth,
 	if (!expr || depth > 64)
 		return false;
 	switch (expr->type) {
+	case EXPR_VALUE:
+		return sym_uses_typeof_rec(expr->ctype, depth + 1, ctx);
 	case EXPR_TYPE:
 		return sym_uses_typeof_rec(expr->symbol, depth + 1, ctx);
 	case EXPR_SYMBOL: {
 		struct symbol *s = expr->symbol;
 
-		if (!s || (s->ident && !is_fn_local_tag(s)))
+		if (!s)
 			return false;
-		if (!sym_visit_insert(&ctx->vis, s))
-			return false;
-		return sym_uses_typeof_rec(s->ctype.base_type,
-					   depth + 1, ctx) ||
-		       expr_uses_typeof_rec(s->initializer,
-					    depth + 1, ctx) ||
-		       expr_uses_typeof_rec(s->raw_initializer,
-					    depth + 1, ctx);
+		if (!s->ident || is_fn_local_tag(s)) {
+			if (!sym_visit_insert(&ctx->vis, s))
+				return false;
+			return sym_uses_typeof_rec(s->ctype.base_type,
+						   depth + 1, ctx) ||
+			       expr_uses_typeof_rec(s->initializer,
+						    depth + 1, ctx) ||
+			       expr_uses_typeof_rec(s->raw_initializer,
+						    depth + 1, ctx);
+		}
+		if (ctx->check_only_changed) {
+			struct symbol *def = current_tu_definition(s);
+
+			if (!in_preamble(s) ||
+			    s->defined_gen > ctx->since_tag_gen ||
+			    (def && (!in_preamble(def) ||
+				     def->defined_gen > ctx->since_tag_gen)))
+				return true;
+		}
+		if (ctx->check_tu_types || ctx->follow_callees) {
+			struct symbol *prev;
+
+			if (sym_uses_typeof_rec(s->ctype.base_type,
+						depth + 1, ctx))
+				return true;
+			for (prev = s->visible_same; prev;
+			     prev = prev->visible_same) {
+				if (!in_preamble(prev))
+					continue;
+				if (sym_uses_typeof_rec(prev->ctype.base_type,
+							depth + 1, ctx))
+					return true;
+			}
+		}
+		return false;
 	}
+	case EXPR_STATEMENT:
+		return stmt_uses_typeof_rec(expr->statement, depth + 1, ctx);
 	case EXPR_PREOP:
 	case EXPR_POSTOP:
 		return expr_uses_typeof_rec(expr->unop, depth + 1, ctx);
@@ -571,7 +1107,45 @@ static bool expr_uses_typeof_rec(struct expression *expr, int depth,
 	case EXPR_CALL:
 		if (expr_uses_typeof_rec(expr->fn, depth + 1, ctx))
 			return true;
+		if ((ctx->check_tu_types || ctx->follow_callees) && expr->fn) {
+			struct expression *fn_expr = expr->fn;
+			struct symbol *callee = NULL;
+
+			while (fn_expr && fn_expr->type == EXPR_PREOP &&
+			       (fn_expr->op == '*' || fn_expr->op == '&' ||
+				fn_expr->op == '('))
+				fn_expr = fn_expr->unop;
+			if (fn_expr && fn_expr->type == EXPR_SYMBOL)
+				callee = fn_expr->symbol;
+			if (callee) {
+				struct symbol *def = current_tu_definition(callee);
+				struct symbol *target =
+					(def && def->ctype.base_type &&
+					 def->ctype.base_type->type == SYM_FN &&
+					 def->ctype.base_type->inline_stmt) ?
+					def : callee;
+
+				if (sym_visit_insert(&ctx->call_vis, target)) {
+					struct symbol *cfn = target->ctype.base_type;
+
+					if (sym_uses_typeof_rec(callee,
+								depth + 1, ctx) ||
+					    (target != callee &&
+					     sym_uses_typeof_rec(target,
+								 depth + 1, ctx)) ||
+					    (cfn && cfn->type == SYM_FN &&
+					     cfn->inline_stmt &&
+					     stmt_uses_typeof_rec(cfn->inline_stmt,
+								  depth + 1, ctx)))
+						return true;
+				}
+			}
+		}
 		FOR_EACH_PTR(expr->args, e) {
+			if (expr_uses_typeof_rec(e, depth + 1, ctx))
+				return true;
+		} END_FOR_EACH_PTR(e);
+		FOR_EACH_PTR(expr->raw_args, e) {
 			if (expr_uses_typeof_rec(e, depth + 1, ctx))
 				return true;
 		} END_FOR_EACH_PTR(e);
@@ -598,6 +1172,8 @@ static bool expr_uses_typeof_rec(struct expression *expr, int depth,
 	case EXPR_GENERIC: {
 		struct type_expression *map;
 
+		if (ctx->check_tu_types && !ctx->check_only_changed)
+			return true;
 		if (expr_uses_typeof_rec(expr->control, depth + 1, ctx) ||
 		    expr_uses_typeof_rec(expr->def, depth + 1, ctx))
 			return true;
@@ -608,12 +1184,22 @@ static bool expr_uses_typeof_rec(struct expression *expr, int depth,
 		}
 		return false;
 	}
-	case EXPR_HAS_ATTRIBUTE:
-		return expr_uses_typeof_rec(expr->has_attr_expr,
-					    depth + 1, ctx) ||
-		       (!expr->has_attr_decl &&
-			sym_uses_typeof_rec(expr->has_attr_sym,
-					    depth + 1, ctx));
+	case EXPR_HAS_ATTRIBUTE: {
+		bool saved_ha = ctx->in_has_attr;
+		bool res;
+
+		if ((ctx->check_tu_types && !ctx->check_only_changed) ||
+		    ctx->check_has_attr)
+			return true;
+		ctx->in_has_attr = true;
+		res = expr_uses_typeof_rec(expr->has_attr_expr,
+					   depth + 1, ctx) ||
+		      (!expr->has_attr_decl &&
+		       sym_uses_typeof_rec(expr->has_attr_sym,
+					   depth + 1, ctx));
+		ctx->in_has_attr = saved_ha;
+		return res;
+	}
 	default:
 		return false;
 	}
@@ -626,12 +1212,29 @@ static bool sym_uses_typeof_rec(struct symbol *type, int depth,
 
 	if (!type || depth > 64)
 		return false;
-	if (!sym_visit_insert(&ctx->vis, type))
+	if (!sym_visit_insert(ctx->in_has_attr ? &ctx->has_attr_vis : &ctx->vis,
+			      type))
 		return false;
+	if (ctx->check_tu_types && type->tu_collapsed_restrict)
+		return true;
+	if (ctx->check_tu_types && !ctx->check_only_changed &&
+	    (type == &autotype_ctype ||
+	     (ctx->check_reexam && type->needs_reexam) ||
+	     type->typeof_resolved || type->typeof_target ||
+	     expr_uses_typeof_rec(type->raw_type_expr, depth + 1, ctx)))
+		return true;
+	if (ctx->follow_callees &&
+	    expr_uses_typeof_rec(type->raw_type_expr, depth + 1, ctx))
+		return true;
 	switch (type->type) {
 	case SYM_TYPEOF:
 	case SYM_TYPEOF_UNQUAL:
-		return true;
+		if (!ctx->check_only_changed)
+			return true;
+		return type->initializer ?
+		       expr_uses_typeof_rec(type->initializer, depth + 1, ctx) :
+		       sym_uses_typeof_rec(type->ctype.base_type, depth + 1,
+					   ctx);
 	case SYM_NODE:
 		return sym_uses_typeof_rec(type->ctype.base_type,
 					   depth + 1, ctx) ||
@@ -656,14 +1259,154 @@ static bool sym_uses_typeof_rec(struct symbol *type, int depth,
 		return false;
 	case SYM_STRUCT:
 	case SYM_UNION:
+		if (ctx->check_tu_types &&
+		    ((!ctx->check_only_changed && !type->defined) ||
+		     type->defined_gen > ctx->since_tag_gen ||
+		     (ctx->in_has_attr && type->attr_gen > ctx->since_tag_gen)))
+			return true;
 		FOR_EACH_PTR(type->symbol_list, m) {
 			if (sym_uses_typeof_rec(m, depth + 1, ctx))
 				return true;
 		} END_FOR_EACH_PTR(m);
 		return false;
+	case SYM_ENUM:
+		if (ctx->check_tu_types &&
+		    ((!ctx->check_only_changed && !type->defined &&
+		      !(ctx->skip_fixed_enum && type->fixed_type)) ||
+		     type->defined_gen > ctx->since_tag_gen ||
+		     (ctx->in_has_attr && type->attr_gen > ctx->since_tag_gen)))
+			return true;
+		return sym_uses_typeof_rec(type->ctype.base_type,
+					   depth + 1, ctx);
 	default:
 		return false;
 	}
+}
+
+static bool stmt_uses_typeof_rec(struct statement *stmt, int depth,
+				 struct typeof_tu_ctx *ctx)
+{
+	struct statement *s;
+	struct symbol *sym;
+
+	if (!stmt || depth > 64)
+		return false;
+	switch (stmt->type) {
+	case STMT_COMPOUND:
+		if (stmt_uses_typeof_rec(stmt->args, depth + 1, ctx))
+			return true;
+		FOR_EACH_PTR(stmt->stmts, s) {
+			if (stmt_uses_typeof_rec(s, depth + 1, ctx))
+				return true;
+		} END_FOR_EACH_PTR(s);
+		return false;
+	case STMT_DECLARATION:
+		FOR_EACH_PTR(stmt->declaration, sym) {
+			if (sym_uses_typeof_rec(sym, depth + 1, ctx) ||
+			    expr_uses_typeof_rec(sym->initializer,
+						 depth + 1, ctx) ||
+			    expr_uses_typeof_rec(sym->raw_initializer,
+						 depth + 1, ctx) ||
+			    expr_uses_typeof_rec(sym->cleanup,
+						 depth + 1, ctx))
+				return true;
+		} END_FOR_EACH_PTR(sym);
+		return false;
+	case STMT_ITERATOR:
+		FOR_EACH_PTR(stmt->iterator_syms, sym) {
+			if (sym_uses_typeof_rec(sym, depth + 1, ctx) ||
+			    expr_uses_typeof_rec(sym->initializer,
+						 depth + 1, ctx) ||
+			    expr_uses_typeof_rec(sym->raw_initializer,
+						 depth + 1, ctx) ||
+			    expr_uses_typeof_rec(sym->cleanup,
+						 depth + 1, ctx))
+				return true;
+		} END_FOR_EACH_PTR(sym);
+		return stmt_uses_typeof_rec(stmt->iterator_pre_statement,
+					    depth + 1, ctx) ||
+		       expr_uses_typeof_rec(stmt->iterator_pre_condition,
+					    depth + 1, ctx) ||
+		       stmt_uses_typeof_rec(stmt->iterator_statement,
+					    depth + 1, ctx) ||
+		       stmt_uses_typeof_rec(stmt->iterator_post_statement,
+					    depth + 1, ctx) ||
+		       expr_uses_typeof_rec(stmt->iterator_post_condition,
+					    depth + 1, ctx);
+	case STMT_SWITCH:
+		return expr_uses_typeof_rec(stmt->switch_expression,
+					    depth + 1, ctx) ||
+		       stmt_uses_typeof_rec(stmt->switch_statement,
+					    depth + 1, ctx);
+	case STMT_CASE:
+		return expr_uses_typeof_rec(stmt->case_expression,
+					    depth + 1, ctx) ||
+		       expr_uses_typeof_rec(stmt->case_to, depth + 1, ctx) ||
+		       stmt_uses_typeof_rec(stmt->case_statement,
+					    depth + 1, ctx);
+	case STMT_LABEL:
+		return stmt_uses_typeof_rec(stmt->label_statement,
+					    depth + 1, ctx);
+	case STMT_IF:
+		return expr_uses_typeof_rec(stmt->if_conditional,
+					    depth + 1, ctx) ||
+		       stmt_uses_typeof_rec(stmt->if_true, depth + 1, ctx) ||
+		       stmt_uses_typeof_rec(stmt->if_false, depth + 1, ctx);
+	case STMT_EXPRESSION:
+		return expr_uses_typeof_rec(stmt->expression, depth + 1, ctx);
+	case STMT_CONTEXT:
+		return expr_uses_typeof_rec(stmt->expression, depth + 1, ctx) ||
+		       expr_uses_typeof_rec(stmt->context, depth + 1, ctx);
+	case STMT_RANGE:
+		return expr_uses_typeof_rec(stmt->range_expression,
+					    depth + 1, ctx) ||
+		       expr_uses_typeof_rec(stmt->range_low, depth + 1, ctx) ||
+		       expr_uses_typeof_rec(stmt->range_high, depth + 1, ctx);
+	case STMT_RETURN:
+		return expr_uses_typeof_rec(stmt->ret_value, depth + 1, ctx);
+	case STMT_GOTO:
+		return expr_uses_typeof_rec(stmt->goto_expression,
+					    depth + 1, ctx);
+	case STMT_ASM: {
+		struct asm_operand *op;
+
+		FOR_EACH_PTR(stmt->asm_inputs, op) {
+			if (expr_uses_typeof_rec(op->expr, depth + 1, ctx))
+				return true;
+		} END_FOR_EACH_PTR(op);
+		FOR_EACH_PTR(stmt->asm_outputs, op) {
+			if (expr_uses_typeof_rec(op->expr, depth + 1, ctx))
+				return true;
+		} END_FOR_EACH_PTR(op);
+		return false;
+	}
+	default:
+		return false;
+	}
+}
+
+bool fn_inline_uses_tu_types(struct symbol *sym, unsigned int since_tag_gen)
+{
+	struct symbol *fn = sym ? sym->ctype.base_type : NULL;
+	struct typeof_tu_ctx ctx = {
+		.check_tu_types = true,
+		.check_reexam = true,
+		.check_has_attr = true,
+		.since_tag_gen = since_tag_gen,
+	};
+	bool res;
+
+	if (!fn || fn->type != SYM_FN || !fn->inline_stmt)
+		return false;
+	sym_visit_init(&ctx.vis);
+	sym_visit_init(&ctx.has_attr_vis);
+	sym_visit_init(&ctx.call_vis);
+	res = sym_uses_typeof_rec(fn, 0, &ctx) ||
+	      stmt_uses_typeof_rec(fn->inline_stmt, 0, &ctx);
+	sym_visit_free(&ctx.call_vis);
+	sym_visit_free(&ctx.has_attr_vis);
+	sym_visit_free(&ctx.vis);
+	return res;
 }
 
 static void pin_unreplaced_in_stmt(struct statement *stmt, int depth,
@@ -677,7 +1420,13 @@ static void pin_unreplaced_in_expr(struct expression *expr, int depth,
 
 static bool is_preamble_typeof_static(struct symbol *s)
 {
-	struct typeof_tu_ctx ctx = { };
+	struct typeof_tu_ctx ctx = {
+		.check_tu_types = true,
+		.check_has_attr = true,
+		.follow_callees = true,
+		.skip_fixed_enum = true,
+		.since_tag_gen = preamble_tag_def_gen,
+	};
 	bool res;
 
 	if (copy_allow_unreplaced || !s || !s->ident || !in_preamble(s) ||
@@ -688,9 +1437,13 @@ static bool is_preamble_typeof_static(struct symbol *s)
 	    (s->ctype.base_type && s->ctype.base_type->type == SYM_FN))
 		return false;
 	sym_visit_init(&ctx.vis);
+	sym_visit_init(&ctx.has_attr_vis);
+	sym_visit_init(&ctx.call_vis);
 	res = sym_uses_typeof_rec(s->ctype.base_type, 0, &ctx) ||
 	      expr_uses_typeof_rec(s->initializer, 0, &ctx) ||
 	      expr_uses_typeof_rec(s->raw_initializer, 0, &ctx);
+	sym_visit_free(&ctx.call_vis);
+	sym_visit_free(&ctx.has_attr_vis);
 	sym_visit_free(&ctx.vis);
 	return res;
 }
@@ -1281,6 +2034,25 @@ static struct symbol *copy_decayed_array_type(struct symbol *old_decayed)
 	return new_decayed;
 }
 
+static bool type_has_preamble_undef_enum(struct symbol *type, int depth)
+{
+	if (!type || depth > 32)
+		return false;
+	switch (type->type) {
+	case SYM_ENUM:
+		return in_preamble(type) && !type->defined && type->fixed_type;
+	case SYM_NODE:
+	case SYM_RESTRICT:
+	case SYM_FOULED:
+	case SYM_ARRAY:
+	case SYM_BITFIELD:
+		return type_has_preamble_undef_enum(type->ctype.base_type,
+						    depth + 1);
+	default:
+		return false;
+	}
+}
+
 static struct symbol *copy_type(struct symbol *type)
 {
 	if (!type)
@@ -1290,7 +2062,10 @@ static struct symbol *copy_type(struct symbol *type)
 		struct symbol *base = copy_type(type->ctype.base_type);
 		struct symbol *da = copy_decayed_array_type(type->decayed_array);
 		struct symbol *n;
-		if (base == type->ctype.base_type && da == type->decayed_array)
+		bool clone_undef_enum = !copy_allow_unreplaced &&
+					type_has_preamble_undef_enum(base, 0);
+		if (base == type->ctype.base_type && da == type->decayed_array &&
+		    !clone_undef_enum)
 			return type;
 		n = alloc_symbol(type->pos, SYM_NODE);
 		*n = *type;
@@ -1300,9 +2075,12 @@ static struct symbol *copy_type(struct symbol *type)
 		n->ctype.base_type = base;
 		n->decayed_array = da;
 		n->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
-		if (!copy_allow_unreplaced && base &&
-		    (base->bit_size < 0 || !base->examined)) {
+		if (!copy_allow_unreplaced &&
+		    (clone_undef_enum ||
+		     (base && (base->bit_size < 0 || !base->examined)))) {
 			n->examined = 0;
+			if (clone_undef_enum)
+				n->ctype.alignment = node_init_alignment(n);
 			clear_suppressed_type_warnings(n);
 		}
 		if (!copy_allow_unreplaced) {
@@ -1317,9 +2095,12 @@ static struct symbol *copy_type(struct symbol *type)
 		struct symbol *elem = copy_type(type->ctype.base_type);
 		struct expression *size = copy_expression(type->array_size);
 		struct symbol *arr;
+		bool clone_undef_enum = !copy_allow_unreplaced &&
+					type_has_preamble_undef_enum(elem, 0);
 		copy_saw_reeval = saved_reeval;
 		if (elem == type->ctype.base_type && size == type->array_size &&
-		    !type->array_size && !type->vla_freezes)
+		    !type->array_size && !type->vla_freezes &&
+		    !clone_undef_enum)
 			return type;
 		arr = alloc_symbol(type->pos, SYM_ARRAY);
 		*arr = *type;
@@ -1333,8 +2114,14 @@ static struct symbol *copy_type(struct symbol *type)
 		arr->vla_freezes = copy_vla_freezes(type->vla_freezes);
 		arr->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
 		if (!copy_allow_unreplaced &&
-		    (type->array_size || elem != type->ctype.base_type)) {
+		    (type->array_size || elem != type->ctype.base_type ||
+		     clone_undef_enum)) {
+			arr->preamble_tag_clone = 1;
 			arr->examined = 0;
+			if (clone_undef_enum) {
+				arr->bit_size = 0;
+				arr->ctype.alignment = node_init_alignment(arr);
+			}
 			clear_suppressed_type_warnings(arr);
 			arr->array_size_vla = 0;
 			arr->array_size_probed = 0;
@@ -1389,10 +2176,57 @@ static struct symbol *copy_type(struct symbol *type)
 	}
 	case SYM_RESTRICT: {
 		struct symbol *base, *r;
-		if (!is_fn_local_tag(type))
-			return type;
-		if (type->replace)
+		bool fn_local = is_fn_local_tag(type);
+		bool preamble_tu = false;
+
+		if (!fn_local) {
+			if (copy_allow_unreplaced ||
+			    (!input_stream_tu_gen && first_file_stream == INT_MAX) ||
+			    !in_preamble(type) ||
+			    !preamble_type_has_typeof(type, 0))
+				return type;
+			preamble_tu = true;
+			if (!type->replace) {
+				struct symbol *cached =
+					find_preamble_tag_clone(type);
+				if (cached)
+					return cached;
+			}
+		}
+		if (type->replace) {
+			copy_type_replace_hits++;
 			return type->replace;
+		}
+		if (!copy_allow_unreplaced) {
+			unsigned int saved_hits = copy_type_replace_hits;
+			size_t saved_cache_nr = preamble_tag_cache_nr;
+
+			r = alloc_symbol(type->pos, SYM_RESTRICT);
+			clone_symbol_fields(r, type);
+			r->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
+			r->bit_size = 0;
+			r->ctype.alignment = node_init_alignment(r);
+			r->examined = 0;
+			clear_suppressed_type_warnings(r);
+			r->examined_once = 0;
+			r->deferred_typeof_check = 0;
+			set_replace(type, r);
+			if (preamble_tu)
+				record_preamble_tag_clone(type, r);
+			base = copy_type(type->ctype.base_type);
+			if (base == type->ctype.base_type &&
+			    copy_type_replace_hits == saved_hits) {
+				unset_replace(type);
+				if (preamble_tu)
+					preamble_tag_cache_nr = saved_cache_nr;
+				return type;
+			}
+			if (!unevaluated_expr_depth)
+				type->deferred_typeof_check = 0;
+			add_symbol(&current_copied_types, type);
+			r->ctype.base_type = base;
+			return r;
+		}
 		base = copy_type(type->ctype.base_type);
 		if (base == type->ctype.base_type)
 			return type;
@@ -1400,28 +2234,115 @@ static struct symbol *copy_type(struct symbol *type)
 		clone_symbol_fields(r, type);
 		r->ctype.base_type = base;
 		r->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
-		if (!copy_allow_unreplaced) {
-			r->bit_size = 0;
-			r->ctype.alignment = node_init_alignment(r);
-			r->examined = 0;
-			clear_suppressed_type_warnings(r);
-			r->examined_once = 0;
-			r->deferred_typeof_check = 0;
-			if (!unevaluated_expr_depth)
-				type->deferred_typeof_check = 0;
-			set_replace(type, r);
-			add_symbol(&current_copied_types, type);
-		}
 		return r;
+	}
+	case SYM_FOULED: {
+		struct symbol *base = copy_type(type->ctype.base_type);
+		struct symbol *rbase, *f;
+
+		if (!base || base == type->ctype.base_type)
+			return type;
+		if (!base->examined)
+			return get_lazy_fouled(base) ?: type;
+		rbase = base;
+		while (rbase && rbase->type == SYM_NODE)
+			rbase = rbase->ctype.base_type;
+		if (rbase && rbase->type == SYM_ENUM &&
+		    rbase->ctype.base_type &&
+		    rbase->ctype.base_type->type == SYM_RESTRICT &&
+		    rbase->ctype.base_type->enum_tag_restrict)
+			rbase = rbase->ctype.base_type;
+		else
+			rbase = base;
+		f = befoul(rbase);
+		if (!f && !is_bitint_type(rbase) && rbase->bit_size < bits_in_int) {
+			create_fouled(rbase);
+			f = befoul(rbase);
+		}
+		return f ? f : base;
+	}
+	case SYM_ENUM: {
+		struct symbol *base, *ne;
+		bool fn_local = is_fn_local_tag(type);
+		bool preamble_tu = false;
+
+		if (!fn_local) {
+			if (copy_allow_unreplaced ||
+			    (!input_stream_tu_gen && first_file_stream == INT_MAX) ||
+			    !in_preamble(type) || !type->defined ||
+			    !preamble_type_has_typeof(type, 0))
+				return type;
+			preamble_tu = true;
+			if (!type->replace) {
+				struct symbol *cached =
+					find_preamble_tag_clone(type);
+				if (cached)
+					return cached;
+			}
+		}
+		if (type->replace) {
+			copy_type_replace_hits++;
+			return type->replace;
+		}
+		if (!copy_allow_unreplaced) {
+			unsigned int saved_hits = copy_type_replace_hits;
+			size_t saved_cache_nr = preamble_tag_cache_nr;
+
+			ne = alloc_symbol(type->pos, SYM_ENUM);
+			clone_symbol_fields(ne, type);
+			ne->type_accessed_syms =
+				dup_symbol_list(type->type_accessed_syms);
+			ne->bit_size = 0;
+			ne->ctype.alignment = node_init_alignment(ne);
+			ne->examined = 0;
+			clear_suppressed_type_warnings(ne);
+			ne->examined_once = 0;
+			set_replace(type, ne);
+			if (preamble_tu)
+				record_preamble_tag_clone(type, ne);
+			base = copy_type(type->ctype.base_type);
+			if (base == type->ctype.base_type &&
+			    copy_type_replace_hits == saved_hits) {
+				unset_replace(type);
+				if (preamble_tu)
+					preamble_tag_cache_nr = saved_cache_nr;
+				return type;
+			}
+			add_symbol(&current_copied_types, type);
+			ne->ctype.base_type = base;
+			return ne;
+		}
+		base = copy_type(type->ctype.base_type);
+		if (base == type->ctype.base_type)
+			return type;
+		ne = alloc_symbol(type->pos, SYM_ENUM);
+		clone_symbol_fields(ne, type);
+		ne->ctype.base_type = base;
+		ne->type_accessed_syms =
+			dup_symbol_list(type->type_accessed_syms);
+		return ne;
 	}
 	case SYM_STRUCT:
 	case SYM_UNION: {
 		struct symbol *ns, *m, *last = NULL;
+		bool fn_local = is_fn_local_tag(type);
+		bool preamble_tu = !fn_local && !copy_allow_unreplaced &&
+				   (input_stream_tu_gen > 0 ||
+				    first_file_stream != INT_MAX) &&
+				   in_preamble(type) && type->defined &&
+				   type->symbol_list &&
+				   preamble_type_has_typeof(type, 0);
+
 		if (copy_allow_unreplaced || !type->defined ||
-		    !type->symbol_list || !is_fn_local_tag(type))
+		    !type->symbol_list || (!fn_local && !preamble_tu))
 			return type;
 		if (type->replace)
 			return type->replace;
+		if (preamble_tu) {
+			struct symbol *cached = find_preamble_tag_clone(type);
+			if (cached)
+				return cached;
+		}
 		ns = alloc_symbol(type->pos, type->type);
 		clone_symbol_fields(ns, type);
 		ns->symbol_list = NULL;
@@ -1438,6 +2359,8 @@ static struct symbol *copy_type(struct symbol *type)
 		ns->flex_array_warned = 0;
 		set_replace(type, ns);
 		add_symbol(&current_copied_types, type);
+		if (preamble_tu)
+			record_preamble_tag_clone(type, ns);
 		FOR_EACH_PTR(type->symbol_list, m) {
 			struct symbol *nm = alloc_symbol(m->pos, m->type);
 			clone_symbol_fields(nm, m);
@@ -1527,6 +2450,7 @@ static struct symbol *copy_type(struct symbol *type)
 				clear_suppressed_type_warnings(nfn);
 				nfn->evaluated = 0;
 				nfn->deferred_typeof_check = 0;
+				nfn->kr_proto = NULL;
 				if (!unevaluated_expr_depth)
 					type->deferred_typeof_check = 0;
 				set_replace(type, nfn);
@@ -1558,6 +2482,7 @@ static struct symbol *copy_type(struct symbol *type)
 		t->ctype.base_type = base;
 		t->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
 		if (!copy_allow_unreplaced) {
+			t->preamble_tag_clone = 1;
 			t->examined = 0;
 			clear_suppressed_type_warnings(t);
 			t->deferred_typeof_check = 0;
@@ -1810,6 +2735,13 @@ static struct expression * copy_expression(struct expression *expr)
 
 	/* Atomics: duplicate so evaluation never mutates inline_stmt in place */
 	case EXPR_VALUE:
+		expr = dup_expression(expr);
+		if (!copy_allow_unreplaced && expr->ctype &&
+		    (expr->ctype->type == SYM_RESTRICT ||
+		     expr->ctype->type == SYM_FOULED ||
+		     expr->ctype->type == SYM_ENUM))
+			expr->ctype = copy_type(expr->ctype);
+		break;
 	case EXPR_STRING:
 	case EXPR_FVALUE:
 		expr = dup_expression(expr);
@@ -2693,6 +3625,167 @@ static bool static_def_for_nonstatic_inline(const struct symbol *def)
 			first = p;
 	}
 	return first && !(first->ctype.modifiers & MOD_STATIC);
+}
+
+static bool preamble_tag_dep_changed(struct symbol *orig,
+				     unsigned int since_gen)
+{
+	struct typeof_tu_ctx ctx = {
+		.check_tu_types = true,
+		.check_only_changed = true,
+		.follow_callees = true,
+		.since_tag_gen = since_gen,
+	};
+	bool res;
+
+	if (!orig)
+		return false;
+	sym_visit_init(&ctx.vis);
+	sym_visit_init(&ctx.has_attr_vis);
+	sym_visit_init(&ctx.call_vis);
+	res = sym_uses_typeof_rec(orig, 0, &ctx);
+	sym_visit_free(&ctx.call_vis);
+	sym_visit_free(&ctx.has_attr_vis);
+	sym_visit_free(&ctx.vis);
+	return res;
+}
+
+static bool preamble_typeof_is_tu_dependent(struct symbol *type)
+{
+	struct typeof_tu_ctx ctx = {
+		.check_tu_types = true,
+		.check_has_attr = true,
+		.follow_callees = true,
+		.since_tag_gen = preamble_tag_def_gen,
+	};
+	bool res;
+
+	sym_visit_init(&ctx.vis);
+	sym_visit_init(&ctx.has_attr_vis);
+	sym_visit_init(&ctx.call_vis);
+	res = type->initializer ?
+	      expr_uses_typeof_rec(type->initializer, 0, &ctx) :
+	      sym_uses_typeof_rec(type->ctype.base_type, 0, &ctx);
+	sym_visit_free(&ctx.call_vis);
+	sym_visit_free(&ctx.has_attr_vis);
+	sym_visit_free(&ctx.vis);
+	return res;
+}
+
+static bool preamble_expr_has_typeof(struct expression *expr)
+{
+	struct typeof_tu_ctx ctx = {
+		.check_tu_types = true,
+		.check_has_attr = true,
+		.follow_callees = true,
+		.since_tag_gen = preamble_tag_def_gen,
+	};
+	bool res;
+
+	if (!expr)
+		return false;
+	sym_visit_init(&ctx.vis);
+	sym_visit_init(&ctx.has_attr_vis);
+	sym_visit_init(&ctx.call_vis);
+	res = expr_uses_typeof_rec(expr, 0, &ctx);
+	sym_visit_free(&ctx.call_vis);
+	sym_visit_free(&ctx.has_attr_vis);
+	sym_visit_free(&ctx.vis);
+	return res;
+}
+
+static bool preamble_type_has_typeof_rec(struct symbol *type,
+					 struct sym_visit_set *vis,
+					 int depth)
+{
+	struct symbol *arg, *m;
+
+	if (!type || depth > 64 || !sym_visit_insert(vis, type))
+		return false;
+	switch (type->type) {
+	case SYM_TYPEOF:
+	case SYM_TYPEOF_UNQUAL:
+		return preamble_typeof_is_tu_dependent(type);
+	case SYM_NODE:
+	case SYM_PTR:
+	case SYM_BITFIELD:
+	case SYM_RESTRICT:
+	case SYM_FOULED:
+		return preamble_type_has_typeof_rec(type->ctype.base_type,
+						    vis, depth + 1);
+	case SYM_ENUM:
+		return preamble_type_has_typeof_rec(type->ctype.base_type,
+						    vis, depth + 1);
+	case SYM_ARRAY:
+		return preamble_type_has_typeof_rec(type->ctype.base_type,
+						    vis, depth + 1) ||
+		       preamble_expr_has_typeof(type->array_size);
+	case SYM_STRUCT:
+	case SYM_UNION:
+		if (!type->defined || !type->symbol_list)
+			return false;
+		FOR_EACH_PTR(type->symbol_list, m) {
+			if (preamble_type_has_typeof_rec(m, vis, depth + 1))
+				return true;
+		} END_FOR_EACH_PTR(m);
+		return false;
+	case SYM_FN:
+		if (type->stmt || type->inline_stmt)
+			return false;
+		if (preamble_type_has_typeof_rec(type->ctype.base_type,
+						 vis, depth + 1))
+			return true;
+		FOR_EACH_PTR(type->arguments, arg) {
+			if (preamble_type_has_typeof_rec(arg, vis, depth + 1))
+				return true;
+		} END_FOR_EACH_PTR(arg);
+		return false;
+	default:
+		return false;
+	}
+}
+
+bool preamble_type_has_typeof(struct symbol *type, int depth)
+{
+	struct sym_visit_set vis;
+	bool res;
+
+	sym_visit_init(&vis);
+	res = preamble_type_has_typeof_rec(type, &vis, depth);
+	sym_visit_free(&vis);
+	return res;
+}
+
+struct symbol *clone_preamble_typeof_type(struct symbol *type)
+{
+	struct scope *saved_fn_scope;
+	struct symbol_list *saved_copied_types;
+	bool saved_unrep, saved_suppress, saved_reeval;
+	struct symbol *res;
+
+	if (!preamble_type_has_typeof(type, 0))
+		return type;
+	saved_fn_scope = current_copy_fn_scope;
+	saved_copied_types = current_copied_types;
+	saved_unrep = copy_allow_unreplaced;
+	saved_suppress = copy_suppress_unreplaced_warn;
+	saved_reeval = copy_saw_reeval;
+	current_copy_fn_scope = NULL;
+	current_copied_types = NULL;
+	copy_allow_unreplaced = false;
+	copy_suppress_unreplaced_warn = true;
+	copy_saw_reeval = false;
+	unevaluated_expr_depth++;
+	res = copy_type(type);
+	unevaluated_expr_depth--;
+	unset_replace_list(current_copied_types);
+	free_ptr_list(&current_copied_types);
+	copy_saw_reeval = saved_reeval;
+	copy_suppress_unreplaced_warn = saved_suppress;
+	copy_allow_unreplaced = saved_unrep;
+	current_copied_types = saved_copied_types;
+	current_copy_fn_scope = saved_fn_scope;
+	return res;
 }
 
 int inline_function(struct expression *expr, struct symbol *sym)

@@ -1195,6 +1195,8 @@ struct tu_bitwise_enum {
 	unsigned int orig_enum_bitwise_tu_gen;
 	unsigned int orig_defined_gen;
 	unsigned int post_def_defined_gen;
+	unsigned int orig_attr_gen;
+	unsigned int post_def_attr_gen;
 };
 
 static struct tu_bitwise_enum *tu_bitwise_enums;
@@ -1230,6 +1232,7 @@ static void snapshot_tu_preamble_enum(struct tu_bitwise_enum *dst,
 		.orig_enum_bitwise = esym->enum_bitwise,
 		.orig_enum_bitwise_tu_gen = esym->enum_bitwise_tu_gen,
 		.orig_defined_gen = esym->defined_gen,
+		.orig_attr_gen = esym->attr_gen,
 	};
 }
 
@@ -1259,6 +1262,7 @@ static void restore_tu_preamble_enum_full(struct symbol *esym,
 	esym->enum_bitwise = e->orig_enum_bitwise;
 	esym->enum_bitwise_tu_gen = e->orig_enum_bitwise_tu_gen;
 	esym->defined_gen = e->orig_defined_gen;
+	esym->attr_gen = e->orig_attr_gen;
 	esym->examined = restore_examined ? e->orig_examined : 0;
 	esym->examined_once = restore_examined ? e->orig_examined_once : 0;
 }
@@ -1282,6 +1286,8 @@ static void save_tu_preamble_enum_snap(const struct tu_bitwise_enum *snap)
 					snap->orig_transparent_union;
 				e->post_def_defined_gen =
 					snap->orig_defined_gen;
+				e->post_def_attr_gen =
+					snap->orig_attr_gen;
 			}
 			return;
 		}
@@ -1519,10 +1525,12 @@ void reset_tu_preamble_enums(void)
 			if (e->post_def_attrs_saved) {
 				if (esym->designated_init != e->post_def_designated_init ||
 				    esym->transparent_union != e->post_def_transparent_union ||
-				    esym->defined_gen != e->post_def_defined_gen) {
+				    esym->defined_gen != e->post_def_defined_gen ||
+				    esym->attr_gen != e->post_def_attr_gen) {
 					esym->designated_init = e->post_def_designated_init;
 					esym->transparent_union = e->post_def_transparent_union;
 					esym->defined_gen = e->post_def_defined_gen;
+					esym->attr_gen = e->post_def_attr_gen;
 					reverted = true;
 				}
 				e->post_def_attrs_saved = 0;
@@ -1538,10 +1546,12 @@ void reset_tu_preamble_enums(void)
 			reverted = true;
 		} else if (esym->designated_init != e->orig_designated_init ||
 			   esym->transparent_union != e->orig_transparent_union ||
-			   esym->defined_gen != e->orig_defined_gen) {
+			   esym->defined_gen != e->orig_defined_gen ||
+			   esym->attr_gen != e->orig_attr_gen) {
 			esym->designated_init = e->orig_designated_init;
 			esym->transparent_union = e->orig_transparent_union;
 			esym->defined_gen = e->orig_defined_gen;
+			esym->attr_gen = e->orig_attr_gen;
 			reverted = true;
 		}
 	}
@@ -1794,10 +1804,14 @@ static struct token *struct_union_enum_specifier(enum type type,
 			if (attr.designated_init) {
 				if (sym->type == SYM_STRUCT) {
 					if (!sym->designated_init) {
+						bool sync = preamble_tag_clone_up_to_date(sym);
+
 						save_tu_preamble_enum(sym);
 						sym->designated_init = 1;
 						bump_tag_def_gen();
-						sym->defined_gen = tag_def_gen;
+						sym->attr_gen = tag_def_gen;
+						if (sync)
+							sync_preamble_tag_clone_attr(sym);
 					}
 				} else {
 					warning(token->pos, "attribute designated_init applied to non-structure type");
@@ -1806,10 +1820,14 @@ static struct token *struct_union_enum_specifier(enum type type,
 			if (attr.transparent_union) {
 				if (sym->type == SYM_UNION) {
 					if (!sym->transparent_union) {
+						bool sync = preamble_tag_clone_up_to_date(sym);
+
 						save_tu_preamble_enum(sym);
 						sym->transparent_union = 1;
 						bump_tag_def_gen();
-						sym->defined_gen = tag_def_gen;
+						sym->attr_gen = tag_def_gen;
+						if (sync)
+							sync_preamble_tag_clone_attr(sym);
 					}
 				} else {
 					warning(token->pos, "attribute __transparent_union__ applied to non-union type");
@@ -1836,6 +1854,12 @@ static struct token *struct_union_enum_specifier(enum type type,
 			      (enum_bitwise_active(sym) || sym->enum_mix_bitwise)))
 				propagate_or_reject_tag_bitwise(token->pos, type, ctx,
 								attr.ctype.modifiers);
+			if (input_stream_tu_gen > 0 && in_preamble(sym) &&
+			    toplevel(sym->scope) && sym->defined &&
+			    (type == SYM_STRUCT || type == SYM_UNION ||
+			     type == SYM_ENUM))
+				ctx->ctype.base_type =
+					clone_preamble_typeof_type(sym);
 			return token;
 		}
 
@@ -3671,11 +3695,28 @@ static struct token *attribute_context(struct token *token, struct symbol *attr,
 static struct token *attribute_designated_init(struct token *token, struct symbol *attr, struct decl_state *ctx)
 {
 	if (ctx->ctype.base_type && ctx->ctype.base_type->type == SYM_STRUCT) {
-		if (!ctx->ctype.base_type->designated_init) {
-			save_tu_preamble_enum(ctx->ctype.base_type);
-			ctx->ctype.base_type->designated_init = 1;
+		struct symbol *tag = ctx->ctype.base_type;
+		struct symbol *orig = find_preamble_tag_orig(tag);
+
+		if (!tag->designated_init) {
+			bool sync = preamble_tag_clone_up_to_date(tag);
+
+			save_tu_preamble_enum(tag);
+			tag->designated_init = 1;
 			bump_tag_def_gen();
-			ctx->ctype.base_type->defined_gen = tag_def_gen;
+			tag->attr_gen = tag_def_gen;
+			if (sync)
+				sync_preamble_tag_clone_attr(tag);
+		}
+		if (orig && !orig->designated_init) {
+			bool sync = preamble_tag_clone_up_to_date(orig);
+
+			save_tu_preamble_enum(orig);
+			orig->designated_init = 1;
+			bump_tag_def_gen();
+			orig->attr_gen = tag_def_gen;
+			if (sync)
+				sync_preamble_tag_clone_attr(orig);
 		}
 	} else if (!ctx->ctype.base_type)
 		ctx->designated_init = 1;
@@ -3690,11 +3731,28 @@ static struct token *attribute_transparent_union(struct token *token, struct sym
 		warning(token->pos, "attribute __transparent_union__");
 
 	if (ctx->ctype.base_type && ctx->ctype.base_type->type == SYM_UNION) {
-		if (!ctx->ctype.base_type->transparent_union) {
-			save_tu_preamble_enum(ctx->ctype.base_type);
-			ctx->ctype.base_type->transparent_union = 1;
+		struct symbol *tag = ctx->ctype.base_type;
+		struct symbol *orig = find_preamble_tag_orig(tag);
+
+		if (!tag->transparent_union) {
+			bool sync = preamble_tag_clone_up_to_date(tag);
+
+			save_tu_preamble_enum(tag);
+			tag->transparent_union = 1;
 			bump_tag_def_gen();
-			ctx->ctype.base_type->defined_gen = tag_def_gen;
+			tag->attr_gen = tag_def_gen;
+			if (sync)
+				sync_preamble_tag_clone_attr(tag);
+		}
+		if (orig && !orig->transparent_union) {
+			bool sync = preamble_tag_clone_up_to_date(orig);
+
+			save_tu_preamble_enum(orig);
+			orig->transparent_union = 1;
+			bump_tag_def_gen();
+			orig->attr_gen = tag_def_gen;
+			if (sync)
+				sync_preamble_tag_clone_attr(orig);
 		}
 	} else if (!ctx->ctype.base_type)
 		ctx->transparent_union = 1;
@@ -3962,7 +4020,12 @@ static struct token *declaration_specifiers(struct token *token, struct decl_sta
 				break;
 			unsigned long prev_mods = ctx->ctype.modifiers;
 			seen |= Set_S | Set_T;
-			ctx->ctype.base_type = s->ctype.base_type;
+			if (in_preamble(s) && toplevel(s->scope))
+				ctx->ctype.base_type =
+					clone_preamble_typeof_type(
+						s->ctype.base_type);
+			else
+				ctx->ctype.base_type = s->ctype.base_type;
 			if (s->type_accessed_syms)
 				concat_symbol_list(s->type_accessed_syms,
 						   &ctx->type_accessed_syms);

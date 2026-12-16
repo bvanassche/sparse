@@ -146,6 +146,11 @@ extern void check_inline_extern_def_promotion(struct symbol *decl);
 
 extern int inline_function(struct expression *expr, struct symbol *sym);
 extern void uninline(struct symbol *sym);
+extern bool preamble_type_has_typeof(struct symbol *type, int depth);
+extern struct symbol *clone_preamble_typeof_type(struct symbol *type);
+extern struct symbol *find_preamble_tag_orig(struct symbol *clone);
+extern bool preamble_tag_clone_up_to_date(struct symbol *orig);
+extern void sync_preamble_tag_clone_attr(struct symbol *orig);
 extern struct symbol *tu_static_cl_partner(struct symbol *sym);
 extern struct expression *copy_cleanup_expression(struct expression *expr);
 extern void init_parser(int);
