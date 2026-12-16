@@ -998,17 +998,66 @@ static struct symbol *bitfield_base_type(struct symbol *sym)
 		if (sym->type == SYM_NODE)
 			base = base->ctype.base_type;
 		if (base->type == SYM_BITFIELD) {
+			unsigned int size;
+			bool is_signed;
+			int is_packed = sym->packed;
+			int exp_align = sym->explicit_alignment;
+			unsigned int align = sym->ctype.alignment;
+
 			base = base->ctype.base_type;
-			if (base->bit_size < bits_in_char)
-				base = &uchar_ctype;
-			if (sym->packed) {
-				int size = bits_to_bytes(sym->bit_offset + sym->bit_size);
-				sym = __alloc_symbol(0);
-				*sym = *base;
-				sym->bit_size = bytes_to_bits(size);
-				return sym;
+			while (base && (base->type == SYM_NODE ||
+					base->type == SYM_RESTRICT ||
+					base->type == SYM_FOULED ||
+					base->type == SYM_ENUM)) {
+				if (base->type == SYM_ENUM &&
+				    (!base->ctype.base_type ||
+				     base->ctype.base_type == &incomplete_ctype)) {
+					base = &int_ctype;
+					break;
+				}
+				base = base->ctype.base_type;
 			}
-			return base;
+			if (!base || base->bit_size < bits_in_char)
+				base = &uchar_ctype;
+			size = base->bit_size;
+			if (is_packed) {
+				size = bytes_to_bits(bits_to_bytes(sym->bit_offset + sym->bit_size));
+			} else if (base->ctype.alignment > 0) {
+				unsigned int align_bits = bytes_to_bits(base->ctype.alignment);
+				unsigned int need = sym->bit_offset + sym->bit_size;
+				if (size > align_bits && need < size)
+					size = ((need + align_bits - 1) / align_bits) * align_bits;
+			}
+			if (!is_bitint_type(base) && !is_packed &&
+			    size == base->bit_size)
+				return base;
+			is_signed = (is_bitint_type(base) ||
+				     base->type == SYM_BASETYPE) ?
+				    is_signed_type(base) : false;
+			if (!is_packed) {
+				if (size == bits_in_char)
+					return is_signed ? &schar_ctype : &uchar_ctype;
+				if (size == bits_in_short)
+					return is_signed ? &short_ctype : &ushort_ctype;
+				if (size == bits_in_int)
+					return is_signed ? &int_ctype : &uint_ctype;
+				if (size == bits_in_longlong)
+					return is_signed ? &llong_ctype : &ullong_ctype;
+				if (size == 128)
+					return is_signed ? &int128_ctype : &uint128_ctype;
+			}
+			sym = __alloc_symbol(0);
+			*sym = *base;
+			sym->aux = NULL;
+			sym->ctype.modifiers &= ~MOD_BITINT;
+			sym->bitint_width = 0;
+			sym->bit_size = size;
+			if (is_packed) {
+				sym->packed = 1;
+				sym->explicit_alignment = exp_align;
+				sym->ctype.alignment = exp_align ? align : 1;
+			}
+			return sym;
 		}
 	}
 	return sym;

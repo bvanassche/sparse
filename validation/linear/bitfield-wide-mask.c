@@ -1,4 +1,4 @@
-typedef unsigned __int128 u128;
+typedef unsigned _BitInt(128) u128;
 
 struct bf128_3 {
 	u128 a : 50;
@@ -25,6 +25,18 @@ u128 overwrite_b_100(u128 a_val, u128 b_val)
 	return s.b;
 }
 
+struct bf_small {
+	u128 a : 40;
+};
+
+u128 write_small(struct bf_small *p, u128 v)
+{
+	struct bf_small s = { 0 };
+	s.a = v;
+	p->a = v;
+	return s.a;
+}
+
 __int128 write_s128_bf(__int128 a, __int128 b)
 {
 	struct {
@@ -47,4 +59,5 @@ __int128 write_s128_bf(__int128 a, __int128 b)
  * check-output-contains: \$0xfffffff000000000$
  * check-output-contains: \$0xff0000000000003f$
  * check-output-excludes: and\.128 .*, \$0x3ffffffffffff$
+ * check-output-contains: store\.64.*8\\[
  */

@@ -2352,8 +2352,16 @@ static int simplify_constant_unop(struct instruction *insn)
 		res = sign_extend(val, src_w);
 		break;
 	}
-	case OP_UTPTR:
 	case OP_ZEXT: {
+		int src_w;
+
+		if (!insn->orig_type || insn->orig_type->bit_size > 64)
+			return 0;
+		src_w = effective_int_width(insn->orig_type);
+		res = zero_extend(val, src_w);
+		break;
+	}
+	case OP_UTPTR: {
 		int src_w;
 
 		if (!insn->orig_type || insn->orig_type->bit_size > 64)
