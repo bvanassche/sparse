@@ -795,6 +795,74 @@ static void apply_modifiers(struct position pos, struct decl_state *ctx)
 	
 }
 
+static void apply_bitwise(struct position pos, struct decl_state *ctx)
+{
+	struct symbol *type;
+
+	if (!(ctx->ctype.modifiers & MOD_BITWISE))
+		return;
+	ctx->ctype.modifiers &= ~MOD_BITWISE;
+	if (ctx->ctype.base_type && ctx->ctype.base_type->type == SYM_BITFIELD) {
+		struct symbol *bf = ctx->ctype.base_type;
+		struct decl_state bf_ctx = {
+			.ctype = bf->ctype,
+		};
+
+		bf_ctx.ctype.modifiers |= MOD_BITWISE;
+		apply_bitwise(pos, &bf_ctx);
+		bf->ctype = bf_ctx.ctype;
+		if (needs_deferred_typeof_mode(bf->ctype.base_type)) {
+			if (!bf->deferred_typeof_check && !in_preamble(bf)) {
+				bf->deferred_typeof_check = 1;
+				defer_check_duplicates(bf);
+			}
+		} else {
+			if (bf->ctype.base_type &&
+			    bf->ctype.base_type != &bad_ctype)
+				sparse_error(pos,
+					     "invalid bitfield specifier for type %s.",
+					     show_typename(bf->ctype.base_type));
+			ctx->ctype.base_type = bf->ctype.base_type;
+		}
+		return;
+	}
+	if (is_deferred_typeof(ctx->ctype.base_type)) {
+		type = alloc_symbol(pos, SYM_RESTRICT);
+		type->ctype.base_type = ctx->ctype.base_type;
+		type->scope = block_scope;
+		type->examined = 0;
+		ctx->ctype.base_type = type;
+		return;
+	}
+	if (!ctx->ctype.base_type || !is_int_type(ctx->ctype.base_type)) {
+		sparse_error(pos, "invalid modifier");
+		return;
+	}
+	type = alloc_symbol(pos, SYM_BASETYPE);
+	*type = *ctx->ctype.base_type;
+	type->aux = NULL;
+	type->ctype.base_type = ctx->ctype.base_type;
+	type->type = SYM_RESTRICT;
+	type->scope = block_scope;
+	type->typeof_resolved = 0;
+	type->typeof_resolving = 0;
+	type->deferred_typeof_check = 0;
+	type->type_accessed_syms = NULL;
+	type->examined = 0;
+	ctx->ctype.base_type = type;
+	if (type->bit_size > 0 && type->bit_size < bits_in_int &&
+	    !is_bitint_type(type))
+		create_fouled(type);
+}
+
+static void reject_bitwise_modifier(struct position pos, unsigned long *mods)
+{
+	if (*mods & MOD_BITWISE) {
+		sparse_error(pos, "invalid modifier");
+		*mods &= ~MOD_BITWISE;
+	}
+}
+
 static struct symbol * alloc_indirect_symbol(struct position pos, struct ctype *ctype, int type)
 {
 	struct symbol *sym = alloc_symbol(pos, type);
@@ -821,6 +889,7 @@ static struct symbol *alloc_declarator_symbol(struct position pos,
 	unsigned long keep = ctype->modifiers & keep_mask;
 	struct symbol *sym;
 
+	reject_bitwise_modifier(pos, &ctype->modifiers);
 	if (ctype_owner && ctype_owner->type == SYM_PTR)
 		keep |= ctype->modifiers & (MOD_NODEREF | MOD_SAFE);
 	sym = alloc_indirect_symbol(pos, ctype, type);
@@ -2868,38 +2937,7 @@ static struct token *declaration_specifiers(struct token *token, struct decl_sta
 		ctx->ctype.base_type = base;
 	}
 
-	if (ctx->ctype.modifiers & MOD_BITWISE) {
-		struct symbol *type;
-		ctx->ctype.modifiers &= ~MOD_BITWISE;
-		if (is_deferred_typeof(ctx->ctype.base_type)) {
-			type = alloc_symbol(token->pos, SYM_RESTRICT);
-			type->ctype.base_type = ctx->ctype.base_type;
-			type->scope = block_scope;
-			type->examined = 0;
-			ctx->ctype.base_type = type;
-		} else {
-			if (!is_int_type(ctx->ctype.base_type)) {
-				sparse_error(token->pos, "invalid modifier");
-				return token;
-			}
-			type = alloc_symbol(token->pos, SYM_BASETYPE);
-			*type = *ctx->ctype.base_type;
-			type->aux = NULL;
-			type->ctype.base_type = ctx->ctype.base_type;
-			type->type = SYM_RESTRICT;
-			type->scope = block_scope;
-			type->typeof_resolved = 0;
-			type->typeof_resolving = 0;
-			type->deferred_typeof_check = 0;
-			type->type_accessed_syms = NULL;
-			type->examined = 0;
-			ctx->ctype.base_type = type;
-			if (type->bit_size > 0 &&
-			    type->bit_size < bits_in_int &&
-			    !is_bitint_type(type))
-				create_fouled(type);
-		}
-	}
+	apply_bitwise(token->pos, ctx);
 	return token;
 }
 
@@ -3427,6 +3465,7 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 			struct decl_state attr = { };
 			while (match_c23_attribute(token))
 				token = c23_attribute_specifier(token, &attr);
+			reject_bitwise_modifier(token->pos, &attr.ctype.modifiers);
 			ctype->modifiers |= attr.f_modifiers;
 			apply_ctype(token->pos, ctype, &attr.ctype);
 		}
@@ -3460,6 +3499,7 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 			}
 			attr.ctype.alignment = 0;
 			attr.ctype.modifiers &= ~MOD_DECLARE;
+			reject_bitwise_modifier(token->pos, &attr.ctype.modifiers);
 			apply_ctype(token->pos, ctype, &attr.ctype);
 		}
 	}
@@ -3514,6 +3554,7 @@ static struct token *pointer(struct token *token, struct decl_state *ctx,
 		bool can_fn;
 
 		ptr->ctype.modifiers = ctx->ctype.modifiers;
+		reject_bitwise_modifier(token->pos, &ptr->ctype.modifiers);
 		ptr->ctype.base_type = ctx->ctype.base_type;
 		ptr->ctype.as = ctx->ctype.as;
 		ptr->ctype.contexts = ctx->ctype.contexts;
@@ -3530,6 +3571,7 @@ static struct token *pointer(struct token *token, struct decl_state *ctx,
 		ctx->f_modifiers = 0;
 
 		token = handle_qualifiers(token->next, ctx);
+		reject_bitwise_modifier(token->pos, &ctx->ctype.modifiers);
 		ctx->ctype.base_type->endpos = token->pos;
 		if (match_op(token, '*')) {
 			if (can_fn) {
@@ -3579,8 +3621,10 @@ static struct token *handle_bitfield(struct token *token, struct decl_state *ctx
 	struct symbol *bitfield;
 	unsigned int saved = context_dependent_exprs;
 	long long width;
+	bool deferred_typeof;
 
-	bool deferred_typeof = needs_deferred_typeof_mode(ctype->base_type);
+	apply_bitwise(token->pos, ctx);
+	deferred_typeof = needs_deferred_typeof_mode(ctype->base_type);
 
 	if (!deferred_typeof && ctype->base_type != &int_type &&
 	    !is_int_type(ctype->base_type)) {
@@ -3742,6 +3786,7 @@ static struct token *declaration_list(struct token *token, struct symbol_list **
 					  ctx_exprs != context_dependent_exprs;
 		ctx.ctype.modifiers |= ctx.ident_modifiers;
 		apply_modifiers(token->pos, &ctx);
+		apply_bitwise(token->pos, &ctx);
 
 		decl->ctype = ctx.ctype;
 		decl->ctype.modifiers |= mod;
@@ -3821,6 +3866,7 @@ static struct token *parameter_declaration(struct token *token, struct symbol *s
 		sym->context_dependent = 1;
 	ctx.ctype.modifiers |= ctx.ident_modifiers;
 	apply_modifiers(token->pos, &ctx);
+	apply_bitwise(token->pos, &ctx);
 	sym->ctype = ctx.ctype;
 	sym->ctype.modifiers |= decl_modifiers(&ctx);
 	if (ctx.type_accessed_syms) {
@@ -3896,6 +3942,7 @@ struct token *typename(struct token *token, struct symbol **p, int *forced)
 	token = handle_attributes(token, &ctx);
 	ctx.ctype.modifiers |= ctx.ident_modifiers;
 	apply_modifiers(token->pos, &ctx);
+	apply_bitwise(token->pos, &ctx);
 	sym->ctype = ctx.ctype;
 	apply_typeof_target(sym, &ctx);
 	if (ctx.type_accessed_syms) {
@@ -5514,6 +5561,7 @@ static struct token *finish_declarator(struct token *token, struct symbol *decl,
 				  ctx_exprs != context_dependent_exprs;
 	ctx->ctype.modifiers |= ctx->ident_modifiers;
 	apply_modifiers(token->pos, ctx);
+	apply_bitwise(token->pos, ctx);
 
 	decl->ctype = ctx->ctype;
 	decl->ctype.modifiers |= mod;
