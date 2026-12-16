@@ -3831,6 +3831,41 @@ static bool check_symbol_has_attr(struct symbol *sym, const char *name, bool is_
 	return false;
 }
 
+static bool symbol_has_attr(struct symbol *sym, const char *attr_name,
+			    bool is_decl)
+{
+	if (!sym)
+		return false;
+	if (sym->type == SYM_NODE && sym->ctype.base_type) {
+		struct symbol *base = sym->ctype.base_type;
+		if (check_symbol_has_attr(sym, attr_name, is_decl))
+			return true;
+		if (base->type != SYM_PTR)
+			return check_symbol_has_attr(base, attr_name, false);
+		if (base->ctype.base_type && is_fun_attr_name(attr_name)) {
+			struct symbol *target = base->ctype.base_type;
+			int depth = 0;
+
+			while (target &&
+			       (target->type == SYM_NODE ||
+				target->type == SYM_TYPEOF ||
+				target->type == SYM_TYPEOF_UNQUAL) &&
+			       depth++ < 64) {
+				if (!target->examined)
+					examine_symbol_type(target);
+				if (target->type == SYM_NODE)
+					target = target->ctype.base_type;
+				else
+					break;
+			}
+			if (target && target->type == SYM_FN)
+				return check_symbol_has_attr(base, attr_name, false);
+		}
+		return false;
+	}
+	return check_symbol_has_attr(sym, attr_name, is_decl);
+}
+
 static int expand_has_attribute(struct expression *expr)
 {
 	struct symbol *sym = expr->has_attr_sym;
@@ -3841,7 +3876,12 @@ static int expand_has_attribute(struct expression *expr)
 
 	if (!sym && sub) {
 		if (sub->type == EXPR_PREOP && sub->op == '*' &&
-		    sub->unop && sub->unop->type == EXPR_SYMBOL)
+		    sub->unop && sub->unop->type == EXPR_SYMBOL &&
+		    (sub->ctype == sub->unop->symbol ||
+		     !is_array_type(sub->unop->symbol) ||
+		     (sub->ctype && sub->ctype->type == SYM_NODE &&
+		      sub->ctype->ctype.base_type ==
+		      sub->unop->symbol->ctype.base_type)))
 			sym = sub->unop->symbol;
 		else if (sub->type == EXPR_SYMBOL)
 			sym = sub->symbol;
@@ -3849,38 +3889,10 @@ static int expand_has_attribute(struct expression *expr)
 			sym = sub->ctype;
 	}
 
-	if (sym) {
-		bool is_decl = expr->has_attr_decl;
-		if (sym->type == SYM_NODE && sym->ctype.base_type) {
-			struct symbol *base = sym->ctype.base_type;
-			if (check_symbol_has_attr(sym, attr_name, is_decl))
-				has_attr = true;
-			else if (base->type != SYM_PTR)
-				has_attr = check_symbol_has_attr(base, attr_name, false);
-			else if (base->ctype.base_type &&
-				 is_fun_attr_name(attr_name)) {
-				struct symbol *target = base->ctype.base_type;
-				int depth = 0;
-
-				while (target &&
-				       (target->type == SYM_NODE ||
-					target->type == SYM_TYPEOF ||
-					target->type == SYM_TYPEOF_UNQUAL) &&
-				       depth++ < 64) {
-					if (!target->examined)
-						examine_symbol_type(target);
-					if (target->type == SYM_NODE)
-						target = target->ctype.base_type;
-					else
-						break;
-				}
-				if (target && target->type == SYM_FN)
-					has_attr = check_symbol_has_attr(base, attr_name, false);
-			}
-		} else {
-			has_attr = check_symbol_has_attr(sym, attr_name, is_decl);
-		}
-	}
+	has_attr = symbol_has_attr(sym, attr_name, expr->has_attr_decl);
+	if (!has_attr && expr->has_attr_sym && sub && sub->ctype &&
+	    sub->ctype != sym)
+		has_attr = symbol_has_attr(sub->ctype, attr_name, false);
 
 	expr_set_value(expr, has_attr ? 1 : 0);
 	return 0;
