@@ -8572,23 +8572,30 @@ static bool has_prior_type_conflict(struct symbol *later, struct symbol *stop)
 
 static void check_later_block_extern_duplicates(struct symbol *s)
 {
+	struct symbol_list *checked = NULL;
+	bool seen_self = false;
 	struct symbol *later;
 
 	if (!s->ident || s->namespace != NS_SYMBOL)
 		return;
 	for (later = s->ident->symbols; later; later = later->next_id) {
-		struct symbol *cand;
+		struct symbol *cand, *newer, *older;
 		int init;
 
 		cand = later->namespace == NS_BLOCK_EXTERN ?
 		       later->block_extern : later;
 		if (!cand)
 			continue;
-		if (cand == s)
-			break;
+		if (cand == s) {
+			seen_self = true;
+			continue;
+		}
 		if (cand->namespace != NS_SYMBOL || cand->builtin ||
 		    cand->enum_member || in_earlier_translation_unit(cand))
 			continue;
+		if (sym_in_list(checked, cand))
+			continue;
+		add_symbol(&checked, cand);
 		if (!in_decl_chain(cand->same_symbol, s))
 			continue;
 		if (!((cand->evaluated && !cand->deferred_typeof_check) ||
@@ -8598,9 +8605,12 @@ static void check_later_block_extern_duplicates(struct symbol *s)
 			continue;
 		if (has_prior_type_conflict(cand, s))
 			continue;
-		init = cand->initializer != NULL;
-		check_duplicate_pair(cand, s, &init);
+		newer = seen_self ? s : cand;
+		older = seen_self ? cand : s;
+		init = newer->initializer != NULL;
+		check_duplicate_pair(newer, older, &init);
 	}
+	free_ptr_list(&checked);
 }
 
 struct symbol *evaluate_statement(struct statement *stmt)
