@@ -2639,8 +2639,22 @@ static struct symbol *evaluate_conditional_expression(struct expression *expr)
 		typediff = type_difference(&ltype->ctype, &rtype->ctype,
 					   qual, qual);
 		if (!typediff) {
+			struct symbol *nbase = merge_composite_type(lbase, rbase,
+								    false, 0);
+
 			ctype = cond_ptr_composite_align(ltype, rtype,
 							 lbase, rbase);
+			if (nbase != lbase) {
+				if (ctype == ltype) {
+					struct symbol *sym =
+						alloc_symbol(ltype->pos, SYM_PTR);
+
+					*sym = *ltype;
+					sym->aux = NULL;
+					ctype = sym;
+				}
+				ctype->ctype.base_type = nbase;
+			}
 			goto Qual;
 		}
 		goto Err;

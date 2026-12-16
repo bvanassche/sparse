@@ -5,6 +5,7 @@
  */
 typedef _Float128 __attribute__((aligned(4))) f128_4;
 typedef _Float128 A4[4] __attribute__((aligned(4)));
+typedef A4 Outer16[2] __attribute__((aligned(16)));
 
 f128_4 *ret_fn(void);
 _Float128 *ret_fn();
@@ -57,12 +58,17 @@ _Float128 use_gp(void)
 	return *gp;
 }
 
+_Float128 use_outer16(int c, _Float128 (*p1)[2][4], Outer16 *p2, int i, int j)
+{
+	return (*(c ? p1 : p2))[i][j];
+}
+
 /*
  * check-name: llvm-redecl-proto-array-align
  * check-command: sparse-llvm-dis --arch=x86_64 -std=gnu23 -Wno-decl $file
  *
  * check-output-ignore
- * check-output-pattern(7): load fp128, ptr .*, align 4
+ * check-output-pattern(8): load fp128, ptr .*, align 4
  * check-output-excludes: load fp128, ptr .*, align 16
  * check-output-excludes: @g[12] = .*, align 16
  */
