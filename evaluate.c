@@ -7053,6 +7053,28 @@ static int type_selection(struct symbol *ctrl, struct symbol *type)
 	return !type_difference(&c, &t, 0, 0);
 }
 
+static bool array_has_vla_size(const struct symbol *arr)
+{
+	struct readonly_probe_state state;
+	struct expression *probe;
+
+	if (arr->array_size_vla)
+		return true;
+	if (!arr->array_size)
+		return false;
+	if (arr->array_size->type == EXPR_VALUE)
+		return !!(arr->array_size->taint & Taint_comma);
+
+	probe = clone_probe_expr(arr->array_size);
+	if (!probe)
+		return true;
+
+	begin_readonly_probe(&state);
+	get_expression_value_conservative(probe);
+	end_readonly_probe(&state);
+	return probe->type != EXPR_VALUE || !!(probe->taint & Taint_comma);
+}
+
 static struct symbol *evaluate_generic_selection(struct expression *expr)
 {
 	struct type_expression *map;
@@ -7094,30 +7116,15 @@ static struct symbol *evaluate_generic_selection(struct expression *expr)
 		if (base && base->type == SYM_ARRAY) {
 			bool is_vla = false;
 			struct symbol *arr = base;
-			unevaluated_expr_depth++;
 			while (arr && arr->type == SYM_ARRAY) {
-				if (arr->array_size_vla) {
+				if (array_has_vla_size(arr)) {
 					is_vla = true;
 					break;
-				}
-				if (arr->array_size && arr->array_size->type != EXPR_VALUE) {
-					struct expression *probe = clone_probe_expr(arr->array_size);
-
-					if (!probe) {
-						is_vla = true;
-						break;
-					}
-					get_expression_value_conservative(probe);
-					if (probe->type != EXPR_VALUE) {
-						is_vla = true;
-						break;
-					}
 				}
 				arr = arr->ctype.base_type;
 				while (arr && arr->type == SYM_NODE)
 					arr = arr->ctype.base_type;
 			}
-			unevaluated_expr_depth--;
 			if (is_vla) {
 				sparse_error(stype->pos, "variable length array type in generic selection");
 				continue;
@@ -7556,15 +7563,16 @@ static bool check_constexpr_vm_type(struct symbol *type,
 				    const struct sym_visit_frame *active)
 {
 	while (type) {
-		examine_symbol_type(type);
+		type = examine_symbol_type(type);
+		if (!type)
+			return false;
 		switch (type->type) {
 		case SYM_NODE:
 		case SYM_PTR:
 			type = type->ctype.base_type;
 			continue;
 		case SYM_ARRAY:
-			if (type->array_size &&
-			    type->array_size->type != EXPR_VALUE)
+			if (array_has_vla_size(type))
 				return true;
 			type = type->ctype.base_type;
 			continue;
