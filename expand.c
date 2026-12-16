@@ -127,7 +127,7 @@ static bool expr_is_neg_int(const struct expression *e)
 {
 	int w = effective_int_width(e->ctype);
 
-	if (e->ctype->ctype.modifiers & MOD_UNSIGNED)
+	if (!e->ctype || !is_signed_type(e->ctype))
 		return false;
 	if (w > 64)
 		return e->value_neg;
@@ -144,7 +144,7 @@ static unsigned __int128 get_uint128(const struct expression *e)
 			return (unsigned __int128)(__int128)(long long)e->value;
 		return ((unsigned __int128)e->value_hi << 64) | e->value;
 	}
-	if (e->ctype->ctype.modifiers & MOD_UNSIGNED)
+	if (!is_signed_type(e->ctype))
 		return (unsigned __int128)(unsigned long long)zero_extend(e->value, w);
 	return (unsigned __int128)(__int128)bits_extend(e->value, w, 1);
 }
@@ -183,7 +183,7 @@ static bool store_int128(struct expression *expr, struct symbol *ctype,
 static long long get_longlong(struct expression *expr)
 {
 	int w = effective_int_width(expr->ctype);
-	int is_signed = !(expr->ctype->ctype.modifiers & MOD_UNSIGNED);
+	int is_signed = is_signed_type(expr->ctype);
 
 	if (w > 64)
 		return (long long)expr->value;
@@ -416,14 +416,14 @@ Float:
 			return;
 		}
 		if (old->fvalue_b128) {
-			bool uns = newtype->ctype.modifiers & MOD_UNSIGNED;
+			bool uns = !is_signed_type(newtype);
 
 			if (!binary128_to_int64(old->fvalue_b128_hi,
 						old->fvalue_b128_lo,
 						new_size, uns, &value))
 				return;
 		} else if (old->fvalue_dd) {
-			bool uns = newtype->ctype.modifiers & MOD_UNSIGNED;
+			bool uns = !is_signed_type(newtype);
 
 			if (!ibm_dd_to_int64(old->fvalue_b128_hi,
 					     old->fvalue_b128_lo,
@@ -431,7 +431,7 @@ Float:
 				return;
 		} else if (!__builtin_isfinite(fval)) {
 			return;
-		} else if (newtype->ctype.modifiers & MOD_UNSIGNED) {
+		} else if (!is_signed_type(newtype)) {
 			unsigned long long uval;
 			if (!(fval > -1.0L && fval < 0x1p64L))
 				return;
