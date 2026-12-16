@@ -1226,8 +1226,15 @@ static LLVMValueRef get_sym_value(LLVMModuleRef module, struct symbol *sym)
 
 					apply_global_attrs_align(result, sym,
 								 al);
+					if (!(sym->ctype.modifiers & MOD_EXTERN) &&
+					    sym->initializer)
+						LLVMSetInitializer(result,
+							LLVMConstNull(type));
 				} else {
 					LLVMSetLinkage(result, LLVMPrivateLinkage);
+					if (sym->ctype.alignment)
+						LLVMSetAlignment(result,
+								 sym->ctype.alignment);
 					LLVMSetInitializer(result, LLVMConstNull(type));
 				}
 			}
@@ -4340,7 +4347,8 @@ static LLVMValueRef output_data(LLVMModuleRef module, struct symbol *sym)
 					LLVMSetInitializer(data, LLVMConstNull(dtype));
 				return data;
 			}
-			if (!LLVMGetFirstUse(data)) {
+			if (!LLVMGetFirstUse(data) &&
+			    (sym->ctype.modifiers & MOD_STATIC)) {
 				LLVMDeleteGlobal(data);
 				sym->aux = NULL;
 				return NULL;
@@ -4348,6 +4356,28 @@ static LLVMValueRef output_data(LLVMModuleRef module, struct symbol *sym)
 			LLVMSetInitializer(data, LLVMConstNull(dtype));
 			propagate_static_global_aux(sym, data);
 			return data;
+		}
+		if (dtype && dtype_bits > 0 &&
+		    !(sym->ctype.modifiers & MOD_EXTERN)) {
+			if (existing &&
+			    LLVMGlobalGetValueType(existing) == dtype) {
+				data = existing;
+				apply_global_attrs_align(data, sym, max_align);
+				if (!LLVMGetInitializer(data))
+					LLVMSetInitializer(data,
+							   LLVMConstNull(dtype));
+				set_global_aux(sym, data);
+				propagate_static_global_aux(sym, data);
+				return data;
+			}
+			if (!existing && !(sym->ctype.modifiers & MOD_STATIC)) {
+				data = LLVMAddGlobal(module, dtype, name);
+				apply_global_attrs_align(data, sym, max_align);
+				LLVMSetInitializer(data, LLVMConstNull(dtype));
+				set_global_aux(sym, data);
+				propagate_static_global_aux(sym, data);
+				return data;
+			}
 		}
 		return NULL;
 	}
