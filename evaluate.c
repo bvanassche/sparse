@@ -7365,16 +7365,19 @@ struct symbol_list **vla_freeze_capture_list;
 struct eval_pass_state {
 	struct symbol_list *saved_used;
 	int saved_has_error;
+	int saved_show_info;
 };
 
 /*
- * Save translation_unit_used_list and has_error. A pass that evaluates symbols
- * that must be expanded and linearized adds these to state->saved_used.
+ * Save translation_unit_used_list, has_error, and show_info. A pass that
+ * evaluates symbols that must be expanded and linearized adds these to
+ * state->saved_used.
  */
 static void begin_eval_pass(struct eval_pass_state *state)
 {
 	state->saved_used = translation_unit_used_list;
 	state->saved_has_error = has_error;
+	state->saved_show_info = show_info;
 }
 
 static void end_eval_pass(struct eval_pass_state *state)
@@ -7385,15 +7388,21 @@ static void end_eval_pass(struct eval_pass_state *state)
 	 * linearizing must not depend on errors reported by this pass.
 	 */
 	has_error = state->saved_has_error;
+	show_info = state->saved_show_info;
 }
 
 static struct symbol *evaluate_symbol_isolated(struct symbol *def)
 {
 	struct access_frame_state saved;
+	int saved_has_error = has_error;
+	int saved_show_info = show_info;
 	struct symbol *ret;
 
 	isolate_access_frames(&saved);
+	clear_curr_phase_error();
 	ret = evaluate_symbol(def);
+	has_error = saved_has_error;
+	show_info = saved_show_info;
 	restore_access_frames(&saved);
 	return ret;
 }
@@ -7863,7 +7872,7 @@ static void resolve_pending_block_externs(struct symbol *sym)
 
 		begin_eval_pass(&state);
 		translation_unit_used_list = NULL;
-		has_error &= ~ERROR_CURR_PHASE;
+		clear_curr_phase_error();
 		{
 			struct symbol *saved_resolving = resolving_pending_for;
 			resolving_pending_for = sym;
@@ -7928,7 +7937,7 @@ static void check_one_deferred_duplicate(struct symbol *sym)
 			return;
 		}
 		translation_unit_used_list = NULL;
-		has_error &= ~ERROR_CURR_PHASE;
+		clear_curr_phase_error();
 		if (!sym->examined)
 			examine_symbol_type(sym);
 		if (sym->type == SYM_NODE) {
@@ -7943,13 +7952,14 @@ static void check_one_deferred_duplicate(struct symbol *sym)
 		current_fn = saved_fn;
 		return;
 	}
+	translation_unit_used_list = NULL;
+	clear_curr_phase_error();
 	resolve_pending_block_externs(sym);
 	if (!has_same_tu_prev(sym)) {
+		clear_translation_unit_used_list();
 		current_fn = saved_fn;
 		return;
 	}
-	translation_unit_used_list = NULL;
-	has_error &= ~ERROR_CURR_PHASE;
 	evaluate_symbol(sym);
 	/*
 	 * Symbols with external linkage are shared between the
@@ -8002,7 +8012,7 @@ void evaluate_symbol_list(struct symbol_list *list)
 	struct symbol *sym;
 
 	FOR_EACH_PTR(list, sym) {
-		has_error &= ~ERROR_CURR_PHASE;
+		clear_curr_phase_error();
 		evaluate_symbol(sym);
 		if (has_pending_block_extern(sym))
 			resolve_pending_block_externs(sym);
@@ -8039,6 +8049,7 @@ void evaluate_late_replayed_symbols(void)
 {
 	bool saved_active = late_replay_active;
 	int saved_has_error = has_error;
+	int saved_show_info = show_info;
 
 	late_replay_active = false;
 	while (translation_unit_replayed_list) {
@@ -8064,7 +8075,7 @@ void evaluate_late_replayed_symbols(void)
 			    base_type->stmt &&
 			    !preamble_inline_reuninline_target(target))
 				continue;
-			has_error &= ~ERROR_CURR_PHASE;
+			clear_curr_phase_error();
 			if (!target->evaluated)
 				evaluate_symbol_isolated(target);
 			else
@@ -8075,6 +8086,7 @@ void evaluate_late_replayed_symbols(void)
 		free_ptr_list(&replayed);
 	}
 	has_error = saved_has_error;
+	show_info = saved_show_info;
 	late_replay_active = saved_active;
 }
 
@@ -8101,7 +8113,7 @@ void evaluate_replayed_symbols(void)
 		FOR_EACH_PTR(replayed, sym) {
 			struct symbol *reuninline;
 
-			has_error &= ~ERROR_CURR_PHASE;
+			clear_curr_phase_error();
 			reuninline = preamble_inline_reuninline_target(sym);
 			if (reuninline) {
 				if (!sym_in_list(reuninlined, reuninline)) {
@@ -8131,7 +8143,7 @@ void evaluate_replayed_symbols(void)
 		free_ptr_list(&replayed);
 
 		FOR_EACH_PTR(cur, sym) {
-			has_error &= ~ERROR_CURR_PHASE;
+			clear_curr_phase_error();
 			evaluate_symbol(sym);
 			check_duplicates(sym);
 		} END_FOR_EACH_PTR(sym);
