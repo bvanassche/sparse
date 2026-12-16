@@ -1199,7 +1199,8 @@ static struct symbol *copy_type(struct symbol *type)
 		struct symbol *base = copy_type(type->ctype.base_type);
 		struct symbol *t;
 		copy_saw_reeval = saved_reeval;
-		if (init == type->initializer && base == type->ctype.base_type)
+		if (copy_allow_unreplaced &&
+		    init == type->initializer && base == type->ctype.base_type)
 			return type;
 		t = alloc_symbol(type->pos, type->type);
 		*t = *type;
