@@ -149,7 +149,7 @@ static void do_warn(const char *type, struct position pos, const char * fmt, va_
 		diag_prefix, type, buffer);
 }
 
-static int show_info = 1;
+int show_info = 1;
 unsigned int suppress_warnings;
 unsigned int suppress_errors;
 
@@ -376,7 +376,7 @@ static struct symbol_list *sparse_tokenstream(struct token *token)
  */
 static void end_evaluation_phase(void)
 {
-	has_error &= ~ERROR_CURR_PHASE;
+	clear_curr_phase_error();
 }
 
 static struct symbol_list *sparse_file(const char *filename)
