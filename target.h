@@ -64,6 +64,7 @@ extern int bits_in_double;
 extern int bits_in_longdouble;
 
 extern int max_fp_alignment;
+extern int float128_alignment;
 
 /*
  * Pointer data type
@@ -95,6 +96,7 @@ struct target {
 
 	unsigned int	bits_in_longdouble;
 	unsigned int	max_fp_alignment;
+	unsigned int	float128_alignment;
 	unsigned int	bitint64_alignment;
 	unsigned int	bitint128_alignment;
 	unsigned int	bitint_limb_bits;

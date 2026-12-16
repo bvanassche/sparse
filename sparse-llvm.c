@@ -320,7 +320,8 @@ static LLVMTypeRef sym_basetype_type(struct symbol *sym)
 			ret = LLVMX86FP80TypeInContext(context);
 			break;
 		case 96:
-			if (is_x87_float_type(sym)) {
+			if (is_x87_float_type(sym) ||
+			    is_extended80_float_type(sym)) {
 				ret = LLVMX86FP80TypeInContext(context);
 				break;
 			}
@@ -4406,43 +4407,168 @@ static int compile(LLVMModuleRef module, struct symbol_list *list)
 	"i64:32:64-i128:128-f32:32:32-f64:32:64-" \
 	"v64:64:64-v128:128:128-a0:0:64-f80:32:32-n8:16:32-S128"
 
+#define X86_X32_LINUX_LAYOUT \
+	"e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-" \
+	"i64:64-i128:128-f80:128-n8:16:32:64-S128"
+
 #define X86_64_LINUX_LAYOUT \
 	"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-" \
 	"i64:64:64-i128:128-f32:32:32-f64:64:64-" \
 	"v64:64:64-v128:128:128-a0:0:64-s0:64:64-f80:128:128-" \
 	"n8:16:32:64-S128"
 
+static void format_sparse_datalayout(char *buf, size_t len)
+{
+	int fp64_align = (max_fp_alignment > 0 && max_fp_alignment < 8) ?
+			 max_fp_alignment * 8 : 64;
+	const char *f80_spec = "";
+
+	if (bits_in_longdouble == 96 && max_fp_alignment == 4)
+		f80_spec = "-f80:32:32";
+	else if (bits_in_longdouble == 128 && max_fp_alignment >= 16)
+		f80_spec = "-f80:128:128";
+	snprintf(buf, len,
+		 "%c-m:e-p:%d:%d-i64:%d:64-i128:%d-f64:%d:64%s-f128:%d",
+		 arch_big_endian ? 'E' : 'e',
+		 bits_in_pointer, pointer_alignment * 8,
+		 max_int_alignment * 8,
+		 int128_alignment * 8,
+		 fp64_align,
+		 f80_spec,
+		 float128_alignment * 8);
+}
+
 static void set_target(LLVMModuleRef module)
 {
 	char target[] = LLVM_DEFAULT_TARGET_TRIPLE;
 	const char *arch, *vendor, *os, *env, *layout = NULL;
+	bool has_triple = true;
+	bool is_linux = false;
+	char layout_buf[256];
 	char triple[256];
 
-	arch = strtok(target, "-");
-	vendor = strtok(NULL, "-");
-	os = strtok(NULL, "-");
-	env = strtok(NULL, "-");
+	if (arch_os == OS_LINUX) {
+		arch = NULL;
+		vendor = "unknown";
+		os = "linux";
+		env = "gnu";
+		is_linux = true;
+	} else {
+		arch = strtok(target, "-");
+		vendor = strtok(NULL, "-");
+		os = strtok(NULL, "-");
+		env = strtok(NULL, "-");
 
-	if (!os)
-		return;
-	if (!env)
-		env = "unknown";
-
-	if (!strcmp(arch, "x86_64") && !strcmp(os, "linux")) {
-		if (arch_m64) {
-			layout = X86_64_LINUX_LAYOUT;
-		} else {
-			arch = "i386";
-			layout = X86_LINUX_LAYOUT;
+		if (!vendor || !os) {
+			format_sparse_datalayout(layout_buf, sizeof(layout_buf));
+			LLVMSetDataLayout(module, layout_buf);
+			return;
 		}
+		if (!env)
+			env = "unknown";
+		is_linux = (arch_os == OS_NATIVE && !strcmp(os, "linux"));
 	}
 
-	/* unsupported target */
-	if (!layout)
-		return;
+	switch (arch_target->mach) {
+	case MACH_I386:
+		arch = "i386";
+		if (!arch_big_endian && is_linux &&
+		    bits_in_pointer == 32 && max_int_alignment == 4)
+			layout = X86_LINUX_LAYOUT;
+		break;
+	case MACH_X86_64:
+		switch (arch_m64) {
+		case ARCH_LP32:
+			arch = "i386";
+			if (!arch_big_endian && is_linux &&
+			    bits_in_pointer == 32 && max_int_alignment == 4)
+				layout = X86_LINUX_LAYOUT;
+			break;
+		case ARCH_X32:
+			arch = "x86_64";
+			if (!arch_big_endian && is_linux &&
+			    bits_in_pointer == 32 && max_int_alignment == 8) {
+				env = "gnux32";
+				layout = X86_X32_LINUX_LAYOUT;
+			}
+			break;
+		default:
+			arch = "x86_64";
+			if (!arch_big_endian && is_linux &&
+			    bits_in_pointer == 64 && max_int_alignment == 8)
+				layout = X86_64_LINUX_LAYOUT;
+			break;
+		}
+		break;
+	case MACH_PPC32:
+		arch = arch_big_endian ? "powerpc" : "powerpcle";
+		if (is_linux && bits_in_pointer == 32 && max_int_alignment == 4)
+			layout = arch_big_endian ?
+				"E-m:e-p:32:32-i64:32:64-i128:32-n32" :
+				"e-m:e-p:32:32-i64:32:64-i128:32-n32";
+		break;
+	case MACH_PPC64:
+		arch = arch_big_endian ? "powerpc64" : "powerpc64le";
+		if (is_linux && bits_in_pointer == 64 && max_int_alignment == 8)
+			layout = arch_big_endian ?
+				"E-m:e-i64:64-i128:128-n32:64-S128" :
+				"e-m:e-i64:64-i128:128-n32:64-S128";
+		break;
+	case MACH_ARM:
+		arch = arch_big_endian ? "armv7eb" : "armv7";
+		if (is_linux && bits_in_pointer == 32 && max_int_alignment == 4)
+			layout = arch_big_endian ?
+				"E-m:e-p:32:32-i64:32:64-i128:32-v128:64:128-a:0:32-n32-S64" :
+				"e-m:e-p:32:32-i64:32:64-i128:32-v128:64:128-a:0:32-n32-S64";
+		break;
+	case MACH_ARM64:
+		arch = arch_big_endian ? "aarch64_be" : "aarch64";
+		if (is_linux && bits_in_pointer == 64 && max_int_alignment == 8)
+			layout = arch_big_endian ?
+				"E-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128" :
+				"e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128";
+		break;
+	case MACH_S390X:
+		arch = "s390x";
+		if (is_linux && arch_big_endian &&
+		    bits_in_pointer == 64 && max_int_alignment == 8)
+			layout = "E-m:e-i1:8:16-i8:8:16-i64:64-i128:64-f128:64-v128:64-a:8:16-n32:64";
+		break;
+	case MACH_SPARC64:
+		arch = "sparc64";
+		if (is_linux && arch_big_endian &&
+		    bits_in_pointer == 64 && max_int_alignment == 8)
+			layout = "E-m:e-i64:64-i128:128-n32:64-S128";
+		break;
+	case MACH_RISCV32:
+		arch = "riscv32";
+		if (is_linux && !arch_big_endian &&
+		    bits_in_pointer == 32 && max_int_alignment == 4)
+			layout = "e-m:e-p:32:32-i64:32:64-i128:32-n32-S128";
+		break;
+	case MACH_RISCV64:
+		arch = "riscv64";
+		if (is_linux && !arch_big_endian &&
+		    bits_in_pointer == 64 && max_int_alignment == 8)
+			layout = "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128";
+		break;
+	case MACH_UNKNOWN:
+	default:
+		has_triple = false;
+		break;
+	}
 
-	snprintf(triple, sizeof(triple), "%s-%s-%s-%s", arch, vendor, os, env);
-	LLVMSetTarget(module, triple);
+	if (!layout) {
+		format_sparse_datalayout(layout_buf, sizeof(layout_buf));
+		layout = layout_buf;
+		has_triple = false;
+	}
+
+	if (has_triple) {
+		snprintf(triple, sizeof(triple), "%s-%s-%s-%s",
+			 arch, vendor, os, env);
+		LLVMSetTarget(module, triple);
+	}
 	LLVMSetDataLayout(module, layout);
 }
 

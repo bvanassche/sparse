@@ -1010,7 +1010,7 @@ static char **handle_arch(char *arg, char **next)
 		die("missing argument for --arch option");
 
 	mach = target_parse(arg);
-	if (mach != MACH_UNKNOWN)
+	if (mach != MACH_UNKNOWN || !strcmp(arg, "generic"))
 		target_config(mach);
 
 	return next;

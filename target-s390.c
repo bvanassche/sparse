@@ -39,6 +39,7 @@ const struct target target_s390 = {
 
 	.bits_in_longdouble = 64,
 	.max_fp_alignment = 8,
+	.float128_alignment = 8,
 
 	.target_64bit = &target_s390x,
 
@@ -66,6 +67,7 @@ const struct target target_s390x = {
 
 	.bits_in_longdouble = 64,
 	.max_fp_alignment = 8,
+	.float128_alignment = 8,
 
 	.target_32bit = &target_s390,
 

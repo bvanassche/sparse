@@ -66,6 +66,7 @@ int bits_in_double = 64;
 int bits_in_longdouble = 128;
 
 int max_fp_alignment = 16;
+int float128_alignment = 16;
 
 /*
  * Pointer data type
@@ -220,6 +221,8 @@ void target_init(void)
 	case ARCH_X32:
 		if (target->target_x32bit)
 			target = target->target_x32bit;
+		else
+			max_int_alignment = 4;
 		goto case_32bit;
 
 	case ARCH_LP32:
@@ -272,6 +275,8 @@ void target_init(void)
 		bits_in_longdouble = target->bits_in_longdouble;
 	if (target->max_fp_alignment)
 		max_fp_alignment = target->max_fp_alignment;
+	if (target->float128_alignment)
+		float128_alignment = target->float128_alignment;
 	if (target->bitint64_alignment)
 		bitint64_alignment = target->bitint64_alignment;
 	if (target->bitint128_alignment)

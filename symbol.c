@@ -3307,7 +3307,7 @@ static const struct ctype_declare {
 	{ &float32x_ctype,     T_FLOAT(-1, double) },
 	{ &float64_ctype,      T_FLOAT( 0, type64) },
 	{ &float64x_ctype,     T_FLOAT( 1, longdouble) },
-	{ &float128_ctype,     T_FLOAT_(2, type128, &max_alignment) },
+	{ &float128_ctype,     T_FLOAT_(2, type128, &float128_alignment) },
 
 	{ &string_ctype,       T_PTR(&char_ctype) },
 	{ &ptr_ctype,          T_PTR(&void_ctype) },

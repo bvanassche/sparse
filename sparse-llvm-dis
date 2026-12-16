@@ -6,10 +6,20 @@ set +e
 
 DIS=$("${LLVM_CONFIG:-llvm-config}" --bindir)/llvm-dis
 
+KEEP_TARGET=0
+if [ "${1:-}" = "--keep-target" ]; then
+	KEEP_TARGET=1
+	shift
+fi
+
 if [ $# -eq 0 ]; then
 	echo "$(basename $0): no input files"
 	exit 1
 fi
 
 DIRNAME=$(dirname $0)
-$DIRNAME/sparse-llvm "$@" | "$DIS" | grep -v '^target '
+if [ "$KEEP_TARGET" -eq 1 ]; then
+	$DIRNAME/sparse-llvm "$@" | "$DIS"
+else
+	$DIRNAME/sparse-llvm "$@" | "$DIS" | grep -v '^target '
+fi
