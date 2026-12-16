@@ -1540,12 +1540,10 @@ static void promote_kr_arg(struct ctype *c)
 			as = t->ctype.as;
 		t = t->ctype.base_type;
 	}
-	/* Enumerations narrower than 'int' are promoted too. */
-	if (t && t->type == SYM_ENUM) {
+	/* Narrow enumerations and restricted types are promoted too. */
+	while (t && (t->type == SYM_ENUM || t->type == SYM_RESTRICT ||
+		     t->type == SYM_NODE))
 		t = t->ctype.base_type;
-		while (t && t->type == SYM_NODE)
-			t = t->ctype.base_type;
-	}
 	if (t == &float_ctype) {
 		c->modifiers |= mod;
 		c->as = as;
@@ -6287,7 +6285,15 @@ static bool ptr_or_array_has_restricted(struct symbol *sym, int depth,
 							&sub_cutoff))
 				return true;
 			FOR_EACH_PTR(sym->arguments, arg) {
-				if (ptr_or_array_has_restricted(arg, depth,
+				struct symbol parg;
+				struct symbol *carg = arg;
+
+				if (sym->kr_args && carg) {
+					parg = *carg;
+					promote_kr_arg(&parg.ctype);
+					carg = &parg;
+				}
+				if (ptr_or_array_has_restricted(carg, depth,
 								vis,
 								&sub_cutoff))
 					return true;
@@ -6370,9 +6376,17 @@ static int bitwise_ptr_mismatch_rec(struct symbol *ttype, struct symbol *stype,
 				return r;
 			PREPARE_PTR_LIST(s->arguments, sa);
 			FOR_EACH_PTR(t->arguments, ta) {
+				struct symbol pta, psa;
+				struct symbol *cta = ta, *csa;
+
+				if (t->kr_args && cta) {
+					pta = *cta;
+					promote_kr_arg(&pta.ctype);
+					cta = &pta;
+				}
 				if (!sa) {
-					if (!s->no_proto &&
-					    ptr_or_array_has_restricted(ta,
+					if ((!s->no_proto || s->kr_args) &&
+					    ptr_or_array_has_restricted(cta,
 							depth + 1, vis,
 							&sub_cutoff)) {
 						r = 1;
@@ -6380,7 +6394,13 @@ static int bitwise_ptr_mismatch_rec(struct symbol *ttype, struct symbol *stype,
 					}
 					continue;
 				}
-				r = bitwise_ptr_mismatch_rec(ta, sa,
+				csa = sa;
+				if (s->kr_args && csa) {
+					psa = *csa;
+					promote_kr_arg(&psa.ctype);
+					csa = &psa;
+				}
+				r = bitwise_ptr_mismatch_rec(cta, csa,
 							     0, true, depth + 1,
 							     pairs, vis,
 							     &sub_cutoff);
@@ -6388,9 +6408,17 @@ static int bitwise_ptr_mismatch_rec(struct symbol *ttype, struct symbol *stype,
 					break;
 				NEXT_PTR_LIST(sa);
 			} END_FOR_EACH_PTR(ta);
-			if (!r && !t->no_proto) {
+			if (!r && (!t->no_proto || t->kr_args)) {
 				while (sa) {
-					if (ptr_or_array_has_restricted(sa,
+					struct symbol psa;
+					struct symbol *csa = sa;
+
+					if (s->kr_args && csa) {
+						psa = *csa;
+						promote_kr_arg(&psa.ctype);
+						csa = &psa;
+					}
+					if (ptr_or_array_has_restricted(csa,
 							depth + 1, vis,
 							&sub_cutoff)) {
 						r = -1;
