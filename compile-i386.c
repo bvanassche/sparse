@@ -2442,14 +2442,51 @@ static int share_tu_static_cl_label(struct symbol *sym)
 	return 1;
 }
 
+struct static_scalar_val {
+	bool is_addr;
+	bool is_float;
+	struct symbol *target;
+	long long addr_off;
+	long long ll;
+	unsigned long long v_hi;
+	unsigned long long f_hi;
+	unsigned long long f_lo;
+};
+
+static int decode_local_static_scalar(struct symbol *sym,
+				      struct static_scalar_val *val,
+				      bool warn_unsupported)
+{
+	memset(val, 0, sizeof(*val));
+	if (!sym->initializer)
+		return 1;
+	if (is_float_init_type(sym)) {
+		if (!eval_float_init_b128(sym->initializer,
+					  &val->f_hi, &val->f_lo, 0))
+			return 0;
+		val->is_float = true;
+		return 1;
+	}
+	if (is_sym_addr_init_type(sym) &&
+	    resolve_global_sym_addr_sym(sym, sym->initializer,
+					&val->target, &val->addr_off)) {
+		val->is_addr = true;
+		return 1;
+	}
+	if (eval_scalar_init_val(sym->initializer, &val->ll, &val->v_hi, 0)) {
+		apply_scalar_cast_step(sym, &val->ll, &val->v_hi);
+		return 1;
+	}
+	if (warn_unsupported && !sym->aux)
+		warn_unsupported_static_init(sym->initializer);
+	return 0;
+}
+
 static int emit_local_static_scalar(struct symbol *sym)
 {
 	struct symbol *base;
 	struct symbol_private *priv;
-	struct symbol *target = NULL;
-	long long addr_off = 0, ll = 0;
-	unsigned long long v_hi = 0;
-	bool is_addr = false, is_float = false;
+	struct static_scalar_val val;
 	char lbl[32], buf[256];
 	unsigned int byte_size;
 	int label;
@@ -2467,26 +2504,8 @@ static int emit_local_static_scalar(struct symbol *sym)
 		return 0;
 	if (!is_static_scalar_size(sym->bit_size))
 		return 0;
-	if (sym->initializer) {
-		long double fv;
-
-		if (is_float_init_type(sym)) {
-			if (!eval_float_init_val(sym->initializer, &fv, 0))
-				return 0;
-			is_float = true;
-		} else if (is_sym_addr_init_type(sym) &&
-		    resolve_global_sym_addr_sym(sym, sym->initializer,
-						&target, &addr_off)) {
-			is_addr = true;
-		} else if (eval_scalar_init_val(sym->initializer,
-						&ll, &v_hi, 0)) {
-			apply_scalar_cast_step(sym, &ll, &v_hi);
-		} else {
-			if (!sym->aux)
-				warn_unsupported_static_init(sym->initializer);
-			return 0;
-		}
-	}
+	if (!decode_local_static_scalar(sym, &val, true))
+		return 0;
 	if (sym->aux)
 		return 1;
 	if (share_tu_static_cl_label(sym))
@@ -2505,11 +2524,11 @@ static int emit_local_static_scalar(struct symbol *sym)
 		return 1;
 	}
 
-	if (is_addr && (is_rodata_string_sym(target) ||
-			is_func_name_sym(target)))
-		emit_unit_rodata_string(target);
-	else if (is_addr && is_static_compound_literal(target))
-		emit_static_compound_literal(target);
+	if (val.is_addr && (is_rodata_string_sym(val.target) ||
+			    is_func_name_sym(val.target)))
+		emit_unit_rodata_string(val.target);
+	else if (val.is_addr && is_static_compound_literal(val.target))
+		emit_static_compound_literal(val.target);
 
 	textbuf_push(&unit_post_text, "\t.data\n");
 	if (sym->ctype.alignment) {
@@ -2521,32 +2540,32 @@ static int emit_local_static_scalar(struct symbol *sym)
 		 lbl, lbl, byte_size, lbl);
 	textbuf_push(&unit_post_text, buf);
 
-	if (is_float) {
+	if (val.is_float) {
 		emit_float_to(sym->initializer, sym, true);
 		return 1;
 	}
-	if (is_addr) {
-		emit_addr_reloc(true, target, addr_off);
+	if (val.is_addr) {
+		emit_addr_reloc(true, val.target, val.addr_off);
 		return 1;
 	}
-	if (ll == 0 && v_hi == 0) {
+	if (val.ll == 0 && val.v_hi == 0) {
 		snprintf(buf, sizeof(buf), "\t.zero\t%u\n", byte_size);
 	} else if (sym->bit_size == 96) {
 		snprintf(buf, sizeof(buf), "\t.quad\t%lld\n\t.long\t%d\n",
-			 ll, (int)v_hi);
+			 val.ll, (int)val.v_hi);
 	} else if (sym->bit_size == 128) {
 		snprintf(buf, sizeof(buf), "\t.quad\t%lld\n\t.quad\t%lld\n",
-			 ll, (long long)v_hi);
+			 val.ll, (long long)val.v_hi);
 	} else {
 		const char *dir = NULL;
 
 		switch (sym->bit_size) {
-		case 1 ... 8: dir = "byte";  ll = (char) ll; break;
-		case 16:      dir = "value"; ll = (short) ll; break;
-		case 32:      dir = "long";  ll = (int) ll; break;
+		case 1 ... 8: dir = "byte";  val.ll = (char) val.ll; break;
+		case 16:      dir = "value"; val.ll = (short) val.ll; break;
+		case 32:      dir = "long";  val.ll = (int) val.ll; break;
 		case 64:      dir = "quad";  break;
 		}
-		snprintf(buf, sizeof(buf), "\t.%s\t%lld\n", dir, ll);
+		snprintf(buf, sizeof(buf), "\t.%s\t%lld\n", dir, val.ll);
 	}
 	textbuf_push(&unit_post_text, buf);
 	return 1;
@@ -3219,16 +3238,89 @@ static void array_init_flex(struct array_init *ai, struct symbol *type)
 	ai->flex_elem_bytes = bits_to_bytes(elem->bit_size);
 }
 
+static void populate_array_init(struct symbol *sym, struct symbol *base_type,
+				struct expression *expr, struct array_init *ai,
+				struct symbol **out_elem_type,
+				unsigned int *out_elem_bits,
+				unsigned int *out_total_bytes)
+{
+	struct symbol *elem_type;
+	struct expression *entry;
+	unsigned int elem_bits = 0, elem_bytes = 0, seq_off = 0, total_bytes;
+	bool seen = false;
+
+	total_bytes = sym->bit_size > 0 ? bits_to_bytes(sym->bit_size) : 0;
+	memset(ai, 0, sizeof(*ai));
+	ai->sym = sym;
+
+	elem_type = base_type->type == SYM_ARRAY ?
+		    array_leaf_elem_type(base_type) : base_type;
+	if (elem_type && elem_type->bit_size > 0) {
+		elem_bits = elem_type->bit_size;
+	} else if (elem_type == base_type->ctype.base_type) {
+		long long nr = get_expression_value(base_type->array_size);
+
+		if (nr > 0 && sym->bit_size > 0)
+			elem_bits = sym->bit_size / nr;
+	}
+	elem_bytes = elem_bits > 0 ? bits_to_bytes(elem_bits) : 0;
+	ai->elem_type = elem_type;
+	ai->elem_bytes = elem_bytes;
+	ai->total_bytes = total_bytes;
+	ai->allow_addr = elem_type &&
+			 elem_bits == (unsigned int)bits_in_pointer &&
+			 is_addr_preserving_cast(elem_type);
+	array_init_flex(ai, base_type);
+
+	if (elem_bytes || ai->flex_elem_bytes) {
+		FOR_EACH_PTR(expr->expr_list, entry) {
+			bool zero_nested = expr->init_unsorted && seen;
+
+			if (entry->type == EXPR_POS) {
+				array_init_add_value(ai, entry, NULL, 0, 1, 0,
+						     0, zero_nested);
+				seq_off = entry->init_offset +
+					  (entry->init_nr ? entry->init_nr : 1) *
+					  array_pos_stride(entry, elem_bytes);
+			} else if (entry->type == EXPR_INITIALIZER) {
+				array_init_add_value(ai, entry, NULL, 0, 1, 0,
+						     0, zero_nested);
+				seq_off += elem_bytes;
+			} else {
+				array_init_add_value(ai, entry, elem_type,
+						     seq_off, 1, elem_bytes,
+						     0, zero_nested);
+				seq_off += elem_bytes;
+			}
+			seen = true;
+		} END_FOR_EACH_PTR(entry);
+	}
+	free(ai->unions);
+	ai->unions = NULL;
+
+	/*
+	 * Like gcc, add the size of the initialized elements of a flexible
+	 * array member to the size of the structure.
+	 */
+	if (ai->flex_end > ai->flex_off) {
+		unsigned int n = ai->flex_end - ai->flex_off;
+
+		total_bytes += (n + ai->flex_elem_bytes - 1) /
+			       ai->flex_elem_bytes * ai->flex_elem_bytes;
+	}
+	*out_elem_type = elem_type;
+	*out_elem_bits = elem_bits;
+	*out_total_bytes = total_bytes;
+}
+
 static void emit_array_data(struct symbol *sym, bool to_post, const char *name)
 {
 	struct symbol *base_type = sym->ctype.base_type;
 	struct symbol *elem_type;
 	struct expression *expr = sym->initializer;
-	struct expression *entry;
-	struct array_init ai = { .sym = sym };
-	unsigned int elem_bits = 0, elem_bytes = 0, cur_off = 0, seq_off = 0, total_bytes;
+	struct array_init ai;
+	unsigned int elem_bits = 0, cur_off = 0, total_bytes;
 	unsigned int i;
-	bool seen = false;
 	char buf[96];
 
 	assert(base_type != NULL);
@@ -3303,49 +3395,8 @@ static void emit_array_data(struct symbol *sym, bool to_post, const char *name)
 		}
 	}
 
-	elem_type = base_type->type == SYM_ARRAY ?
-		    array_leaf_elem_type(base_type) : base_type;
-	if (elem_type && elem_type->bit_size > 0) {
-		elem_bits = elem_type->bit_size;
-	} else if (elem_type == base_type->ctype.base_type) {
-		long long nr = get_expression_value(base_type->array_size);
-
-		if (nr > 0 && sym->bit_size > 0)
-			elem_bits = sym->bit_size / nr;
-	}
-	elem_bytes = elem_bits > 0 ? bits_to_bytes(elem_bits) : 0;
-	ai.elem_type = elem_type;
-	ai.elem_bytes = elem_bytes;
-	ai.total_bytes = total_bytes;
-	ai.allow_addr = elem_type &&
-			elem_bits == (unsigned int)bits_in_pointer &&
-			is_addr_preserving_cast(elem_type);
-	array_init_flex(&ai, base_type);
-
-	if (elem_bytes || ai.flex_elem_bytes) {
-		FOR_EACH_PTR(expr->expr_list, entry) {
-			bool zero_nested = expr->init_unsorted && seen;
-
-			if (entry->type == EXPR_POS) {
-				array_init_add_value(&ai, entry, NULL, 0, 1, 0,
-						     0, zero_nested);
-				seq_off = entry->init_offset +
-					  (entry->init_nr ? entry->init_nr : 1) *
-					  array_pos_stride(entry, elem_bytes);
-			} else if (entry->type == EXPR_INITIALIZER) {
-				array_init_add_value(&ai, entry, NULL, 0, 1, 0,
-						     0, zero_nested);
-				seq_off += elem_bytes;
-			} else {
-				array_init_add_value(&ai, entry, elem_type,
-						     seq_off, 1, elem_bytes,
-						     0, zero_nested);
-				seq_off += elem_bytes;
-			}
-			seen = true;
-		} END_FOR_EACH_PTR(entry);
-	}
-	free(ai.unions);
+	populate_array_init(sym, base_type, expr, &ai, &elem_type, &elem_bits,
+			    &total_bytes);
 
 	for (i = 0; i < ai.nr; i++) {
 		struct symbol *target = ai.spans[i].addr_sym;
@@ -3357,16 +3408,6 @@ static void emit_array_data(struct symbol *sym, bool to_post, const char *name)
 			emit_static_compound_literal(target);
 	}
 
-	/*
-	 * Like gcc, add the size of the initialized elements of a flexible
-	 * array member to the size of the structure.
-	 */
-	if (ai.flex_end > ai.flex_off) {
-		unsigned int n = ai.flex_end - ai.flex_off;
-
-		total_bytes += (n + ai.flex_elem_bytes - 1) /
-			       ai.flex_elem_bytes * ai.flex_elem_bytes;
-	}
 	emit_array_object_header(sym, to_post, name, total_bytes);
 
 	for (i = 0; i < ai.nr; i++) {
