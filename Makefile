@@ -283,8 +283,10 @@ version.h: FORCE
 	fi
 
 
-check: all
+check: all check-cc
 	$(Q)cd validation && ./test-suite
+check-cc: sparse
+	$(Q)CC="$(CC)" ./ci/check-cc.sh
 validation/%: $(PROGRAMS) FORCE
 	$(Q)validation/test-suite $*
 
@@ -310,7 +312,7 @@ $(man1dir)/%: %
 	@echo "  INSTALL $@"
 	$(Q)install -D -m 644 $< $@ || exit 1;
 
-.PHONY: FORCE
+.PHONY: FORCE check-cc
 
 # GCC's dependencies
 -include $(OBJS:%.o=.%.o.d)
