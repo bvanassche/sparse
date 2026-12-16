@@ -5839,8 +5839,7 @@ static struct storage *emit_cast_expr(struct expression *expr)
 			return norm_bool_storage(op, old_type);
 		if (!is_void_type(new_type) && newbits > 0 &&
 		    is_subcontainer_bitint(old_type) &&
-		    !is_float_type(new_type) &&
-		    get_sym_type(new_type) != SYM_PTR)
+		    !is_float_type(new_type))
 			return norm_bitint_storage(op, old_type, old_type);
 		return op;
 	}
