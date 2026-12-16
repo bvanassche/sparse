@@ -3060,9 +3060,16 @@ static struct symbol *evaluate_dereference(struct expression *expr)
 
 	examine_symbol_type(ctype);
 
+	unsigned int outer_ca = ctype->container_align;
+
 	/* Dereferencing a node drops all the node information. */
-	if (ctype->type == SYM_NODE)
+	if (ctype->type == SYM_NODE) {
+		unsigned long na = sym_access_align(ctype);
+
+		if (na && (!outer_ca || na < outer_ca))
+			outer_ca = (unsigned int)na;
 		ctype = ctype->ctype.base_type;
+	}
 
 	target = ctype->ctype.base_type;
 
@@ -3082,7 +3089,10 @@ static struct symbol *evaluate_dereference(struct expression *expr)
 		merge_type(node, ctype);
 		break;
 
-	case SYM_ARRAY:
+	case SYM_ARRAY: {
+		unsigned long arr_align;
+		unsigned long target_align;
+
 		if (!lvalue_expression(op)) {
 			expression_error(op, "non-lvalue array??");
 			return NULL;
@@ -3098,7 +3108,16 @@ static struct symbol *evaluate_dereference(struct expression *expr)
 		node = alloc_symbol(expr->pos, SYM_NODE);
 		merge_type(node, op->ctype);
 		merge_type(node, ctype);
+		arr_align = sym_access_align(ctype);
+		if (outer_ca && (!arr_align || outer_ca < arr_align))
+			arr_align = outer_ca;
+		target_align = sym_access_align(target);
+		if (arr_align && (!target_align || arr_align < target_align) &&
+		    (!node->container_align ||
+		     arr_align < node->container_align))
+			node->container_align = (unsigned int)arr_align;
 		break;
+	}
 	}
 
 	if (ctype->typedef_alignment > td_align)
@@ -3106,6 +3125,10 @@ static struct symbol *evaluate_dereference(struct expression *expr)
 	if (td_align && node->ctype.base_type &&
 	    node->ctype.base_type->type != SYM_FN)
 		set_node_typedef_alignment(node, td_align);
+	if (ctype->container_align &&
+	    (!node->container_align ||
+	     ctype->container_align < node->container_align))
+		node->container_align = ctype->container_align;
 
 	if (target && !is_void_type(target))
 		freeze_or_capture_expr_layout(expr, target);
@@ -3365,7 +3388,7 @@ static struct symbol *evaluate_member_dereference(struct expression *expr)
 	struct expression *deref = expr->deref, *add;
 	struct ident *ident = expr->member;
 	struct ident *address_space;
-	unsigned int mod;
+	unsigned int mod, c_align;
 
 	if (!evaluate_expression(deref))
 		return NULL;
@@ -3376,10 +3399,20 @@ static struct symbol *evaluate_member_dereference(struct expression *expr)
 
 	ctype = deref->ctype;
 	examine_symbol_type(ctype);
+	c_align = ctype->container_align;
+	{
+		unsigned long access_align = sym_access_align(ctype);
+
+		if (access_align && (!c_align || access_align < c_align))
+			c_align = (unsigned int)access_align;
+	}
 	address_space = ctype->ctype.as;
 	mod = ctype->ctype.modifiers;
 	if (ctype->type == SYM_NODE) {
 		ctype = ctype->ctype.base_type;
+		if (ctype->container_align &&
+		    (!c_align || ctype->container_align < c_align))
+			c_align = ctype->container_align;
 		combine_address_space(deref->pos, &address_space, ctype->ctype.as);
 		mod |= ctype->ctype.modifiers;
 	}
@@ -3414,6 +3447,22 @@ static struct symbol *evaluate_member_dereference(struct expression *expr)
 	 */
 	member = convert_to_as_mod(member, address_space,
 				    mod & (MOD_PTRINHERIT | MOD_CONSTEXPR));
+	if (c_align) {
+		unsigned int clamped = clamp_align_by_offset(c_align, offset);
+		unsigned long mem_align = sym_access_align(member);
+
+		if (clamped &&
+		    (!mem_align || clamped < mem_align) &&
+		    (!member->container_align ||
+		     clamped < member->container_align)) {
+			struct symbol *mcopy = alloc_symbol(member->pos,
+							    member->type);
+
+			*mcopy = *member;
+			mcopy->container_align = clamped;
+			member = mcopy;
+		}
+	}
 	ctype = get_base_type(member);
 
 	if (!lvalue_expression(deref)) {

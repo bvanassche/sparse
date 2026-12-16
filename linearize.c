@@ -970,13 +970,148 @@ struct access_data {
 	struct symbol *btype;		// base type of bitfields
 	pseudo_t address;		// pseudo containing address ..
 	long long offset;		// byte offset
+	unsigned int align;		// effective container alignment
 };
+
+static bool is_ptr_symbol(const struct symbol *sym)
+{
+	while (sym && sym->type == SYM_NODE)
+		sym = sym->ctype.base_type;
+	return sym && sym->type == SYM_PTR;
+}
+
+static unsigned int ptr_container_align(const struct symbol *ptr)
+{
+	const struct symbol *target, *base;
+	unsigned long align;
+
+	while (ptr && ptr->type == SYM_NODE)
+		ptr = ptr->ctype.base_type;
+	if (!ptr || ptr->type != SYM_PTR)
+		return 0;
+	target = ptr->ctype.base_type;
+	base = target;
+	while (base && base->type == SYM_NODE)
+		base = base->ctype.base_type;
+	if (!base || (!ptr->container_align && !ptr->typedef_alignment &&
+		      !target->container_align &&
+		      !node_resolved_typedef_alignment(target) &&
+		      base->type != SYM_STRUCT &&
+		      base->type != SYM_UNION &&
+		      base->type != SYM_ARRAY))
+		return 0;
+	align = sym_access_align(target);
+	if (target->container_align &&
+	    (!align || target->container_align < align))
+		align = target->container_align;
+	if (ptr->typedef_alignment &&
+	    (!align || ptr->typedef_alignment < align))
+		align = ptr->typedef_alignment;
+	if (ptr->container_align &&
+	    (!align || ptr->container_align < align))
+		align = ptr->container_align;
+	return (unsigned int)align;
+}
+
+static void note_access_align(struct access_data *ad, unsigned long align)
+{
+	if (align && (!ad->align || align < ad->align))
+		ad->align = (unsigned int)align;
+}
+
+static void note_expr_align_rec(const struct expression *addr,
+				unsigned long long inner_off,
+				struct access_data *ad, int depth)
+{
+	while (addr && depth++ < 64) {
+		switch (addr->type) {
+		case EXPR_SYMBOL: {
+			unsigned long align = is_ptr_symbol(addr->symbol) ?
+				ptr_container_align(addr->symbol) :
+				sym_access_align(addr->symbol);
+
+			if (addr->symbol->container_align &&
+			    (!align || addr->symbol->container_align < align))
+				align = addr->symbol->container_align;
+			if (!align && inner_off && ad->type)
+				align = sym_access_align(ad->type);
+			note_access_align(ad, clamp_align_by_offset(align, inner_off));
+			return;
+		}
+		case EXPR_BINOP:
+			if (addr->op == '+' || addr->op == '-') {
+				unsigned long align = ptr_container_align(addr->left->ctype);
+
+				note_access_align(ad, clamp_align_by_offset(align, inner_off));
+				if (addr->right->type == EXPR_VALUE) {
+					unsigned long long val = get_expression_value(addr->right);
+
+					if (addr->op == '+')
+						inner_off += val;
+					else
+						inner_off -= val;
+				} else if (addr->right->type == EXPR_BINOP &&
+					   addr->right->op == '*' &&
+					   addr->right->right->type == EXPR_VALUE) {
+					unsigned long long stride =
+						get_expression_value(addr->right->right);
+
+					if (stride)
+						note_access_align(ad,
+							clamp_align_by_offset(stride & -stride,
+									      inner_off));
+				} else {
+					const struct symbol *ptr = addr->left->ctype;
+
+					while (ptr && ptr->type == SYM_NODE)
+						ptr = ptr->ctype.base_type;
+					if (ptr && ptr->type == SYM_PTR &&
+					    ptr->ctype.base_type &&
+					    ptr->ctype.base_type->bit_size > 0) {
+						unsigned long long stride =
+							bits_to_bytes(ptr->ctype.base_type->bit_size);
+
+						if (stride)
+							note_access_align(ad,
+								clamp_align_by_offset(stride & -stride,
+										      inner_off));
+					}
+				}
+				addr = addr->left;
+				continue;
+			}
+			break;
+		case EXPR_PREOP:
+			if (addr->op == '*') {
+				note_access_align(ad,
+					clamp_align_by_offset(ptr_container_align(addr->ctype),
+							      inner_off));
+				return;
+			}
+			break;
+		default:
+			break;
+		}
+		return;
+	}
+}
+
+static void note_expr_align(const struct expression *addr,
+			    unsigned long long inner_off,
+			    struct access_data *ad)
+{
+	note_expr_align_rec(addr, inner_off, ad, 0);
+}
 
 static int linearize_simple_address(struct entrypoint *ep,
 	struct expression *addr,
 	struct access_data *ad)
 {
 	if (addr->type == EXPR_SYMBOL) {
+		if (is_ptr_symbol(addr->symbol) && !is_ptr_symbol(ad->type))
+			note_access_align(ad, ptr_container_align(addr->symbol));
+		else
+			note_access_align(ad, sym_access_align(addr->symbol));
 		linearize_one_symbol(ep, addr->symbol);
 		ad->address = symbol_pseudo(ep, addr->symbol);
 		return 1;
@@ -984,11 +1119,13 @@ static int linearize_simple_address(struct entrypoint *ep,
 	if (addr->type == EXPR_BINOP) {
 		if (addr->right->type == EXPR_VALUE) {
 			if (addr->op == '+') {
+				note_access_align(ad, ptr_container_align(addr->left->ctype));
 				ad->offset += get_expression_value(addr->right);
 				return linearize_simple_address(ep, addr->left, ad);
 			}
 		}
 	}
+	note_expr_align(addr, 0, ad);
 	ad->address = linearize_expression(ep, addr);
 	return 1;
 }
@@ -1025,11 +1162,16 @@ static struct symbol *bitfield_base_type(struct symbol *sym)
 			size = base->bit_size;
 			if (is_packed) {
 				size = bytes_to_bits(bits_to_bytes(sym->bit_offset + sym->bit_size));
-			} else if (base->ctype.alignment > 0) {
-				unsigned int align_bits = bytes_to_bits(base->ctype.alignment);
-				unsigned int need = sym->bit_offset + sym->bit_size;
-				if (size > align_bits && need < size)
-					size = ((need + align_bits - 1) / align_bits) * align_bits;
+			} else {
+				unsigned int eff_align = base->ctype.alignment;
+				if (align && (!eff_align || align < eff_align))
+					eff_align = align;
+				if (eff_align > 0) {
+					unsigned int align_bits = bytes_to_bits(eff_align);
+					unsigned int need = sym->bit_offset + sym->bit_size;
+					if (size > align_bits && need < size)
+						size = ((need + align_bits - 1) / align_bits) * align_bits;
+				}
 			}
 			if (!is_bitint_type(base) && !is_packed &&
 			    size == base->bit_size)
@@ -1096,6 +1238,7 @@ static pseudo_t add_load(struct entrypoint *ep, struct access_data *ad)
 	insn->target = new;
 	insn->offset = ad->offset;
 	insn->is_volatile = ad->type && (ad->type->ctype.modifiers & MOD_VOLATILE);
+	insn->align = ad->align;
 	use_pseudo(insn, ad->address, &insn->src);
 	add_one_insn(ep, insn);
 	return new;
@@ -1112,6 +1255,7 @@ static void add_store(struct entrypoint *ep, struct access_data *ad, pseudo_t va
 	store = alloc_typed_instruction(OP_STORE, ad->btype);
 	store->offset = ad->offset;
 	store->is_volatile = ad->type && (ad->type->ctype.modifiers & MOD_VOLATILE);
+	store->align = ad->align;
 	use_pseudo(store, value, &store->target);
 	use_pseudo(store, ad->address, &store->src);
 	add_one_insn(ep, store);
@@ -2264,8 +2408,19 @@ static void emit_init_stores_unrolled(struct entrypoint *ep, pseudo_t value,
 	ad->offset = saved_offset;
 }
 
+static unsigned long pow2_align(unsigned long long v)
+{
+	unsigned long long low;
+
+	if (!v)
+		return 0;
+	low = v & -v;
+	return low > (1ULL << 30) ? (1UL << 30) : (unsigned long)low;
+}
+
 static void emit_init_stores_loop(struct entrypoint *ep, pseudo_t value,
 				  pseudo_t base_ptr, struct symbol *type,
+				  unsigned int align,
 				  const struct init_repeat *rep)
 {
 	struct basic_block *pre_bb, *loop_bb, *exit_bb;
@@ -2279,6 +2434,7 @@ static void emit_init_stores_loop(struct entrypoint *ep, pseudo_t value,
 		struct access_data store_ad = { NULL, };
 		store_ad.address = base_ptr;
 		store_ad.type = type;
+		store_ad.align = align;
 		linearize_store_gen(ep, value, &store_ad);
 		return;
 	}
@@ -2298,7 +2454,7 @@ static void emit_init_stores_loop(struct entrypoint *ep, pseudo_t value,
 
 	set_activeblock(ep, loop_bb);
 	loop_ptr = phi_node->target;
-	emit_init_stores_loop(ep, value, loop_ptr, type, rep->parent);
+	emit_init_stores_loop(ep, value, loop_ptr, type, align, rep->parent);
 
 	next_ptr = add_binary_op(ep, &ptr_ctype, OP_ADD, loop_ptr,
 				 value_pseudo(rep->stride));
@@ -2316,6 +2472,8 @@ static void emit_init_stores(struct entrypoint *ep, pseudo_t value,
 			     const struct init_repeat *rep,
 			     unsigned int total_stores)
 {
+	struct access_data loop_ad = { NULL, };
+	const struct init_repeat *r;
 	pseudo_t base_ptr;
 
 	if (!ep->active)
@@ -2327,6 +2485,16 @@ static void emit_init_stores(struct entrypoint *ep, pseudo_t value,
 	if (total_stores <= INIT_UNROLL_LIMIT) {
 		emit_init_stores_unrolled(ep, value, ad, rep);
 		return;
+	}
+
+	loop_ad.align = ad->align;
+	note_access_align(&loop_ad, sym_access_align(ad->type));
+	if (ad->offset)
+		note_access_align(&loop_ad,
+				  pow2_align((unsigned long long)ad->offset));
+	for (r = rep; r; r = r->parent) {
+		if (r->nr > 1 && r->stride)
+			note_access_align(&loop_ad, pow2_align(r->stride));
 	}
 
 	base_ptr = ad->address;
@@ -2342,7 +2510,8 @@ static void emit_init_stores(struct entrypoint *ep, pseudo_t value,
 	if (ad->offset)
 		base_ptr = add_binary_op(ep, &ptr_ctype, OP_ADD, base_ptr,
 					 value_pseudo(ad->offset));
-	emit_init_stores_loop(ep, value, base_ptr, ad->type, rep);
+	emit_init_stores_loop(ep, value, base_ptr, ad->type,
+			      loop_ad.align, rep);
 }
 
 #define LIN_UNION_INLINE_DIMS 8
@@ -3598,6 +3767,7 @@ static pseudo_t linearize_one_symbol(struct entrypoint *ep, struct symbol *sym)
 		return VOID;
 
 	sym->initialized = 1;
+	note_access_align(&ad, sym_access_align(sym));
 	ad.address = symbol_pseudo(ep, sym);
 
 	if (sym->initializer && !is_scalar_type(sym) && sym->bit_size > 0) {

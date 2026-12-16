@@ -156,6 +156,7 @@ struct instruction {
 			pseudo_t addr;			/* alias .src */
 			long long offset;
 			unsigned int is_volatile:1;
+			unsigned int align:31;
 		};
 		struct /* binops and sel */ {
 			pseudo_t src1, src2, src3;

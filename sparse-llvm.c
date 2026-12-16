@@ -2754,37 +2754,69 @@ static LLVMValueRef calc_memop_addr(struct function *fn, struct instruction *ins
 }
 
 /*
- * The alignment of integer types wider than 64 bits in the LLVM data layout
+ * The alignment of wide integer or aggregate types in the LLVM data layout
  * need not match the alignment used by sparse, e.g. 8 bytes instead of 16
- * bytes for _BitInt(65..128) on x86_64. Use the alignment of the sparse type
- * @ctype for the load or store @insn of such a type.
+ * bytes for _BitInt(65..128) on x86_64 or reduced-alignment typedef aliases.
+ * Use the alignment of the sparse type @ctype for the load or store @insn
+ * when the LLVM ABI alignment is stricter.
  */
-static void set_wide_int_alignment(LLVMValueRef insn, LLVMTypeRef type,
-				   struct symbol *ctype, long long offset)
+static unsigned long sym_natural_align(const struct symbol *ctype)
 {
-	unsigned long align = 0;
-	bool packed = false;
-	struct symbol *s;
+	while (ctype && ctype->type == SYM_NODE)
+		ctype = ctype->ctype.base_type;
+	if (!ctype)
+		return 0;
+	return ctype->ctype.alignment > 0 ? ctype->ctype.alignment : 0;
+}
 
-	if (!ctype || LLVMGetTypeKind(type) != LLVMIntegerTypeKind ||
-	    LLVMGetIntTypeWidth(type) <= 64)
+static void set_wide_int_alignment(LLVMValueRef val, LLVMTypeRef type,
+				   const struct instruction *insn)
+{
+	struct symbol *ctype = insn->type;
+	unsigned long align;
+	bool wide_int;
+
+	if (!ctype)
 		return;
-	for (s = ctype; s; s = s->ctype.base_type) {
-		if (s->packed)
-			packed = true;
-		if (!align && s->ctype.alignment > 0)
-			align = s->ctype.alignment;
-		if (s->type != SYM_NODE && s->type != SYM_RESTRICT &&
-		    s->type != SYM_FOULED && s->type != SYM_ENUM)
-			break;
-	}
-	if (packed && !ctype->explicit_alignment)
-		align = 1;
+	wide_int = LLVMGetTypeKind(type) == LLVMIntegerTypeKind &&
+		   LLVMGetIntTypeWidth(type) > 64;
+	align = sym_access_align(ctype);
+	if (insn->align && (!align || insn->align < align))
+		align = insn->align;
 	if (!align)
 		return;
-	while (align > 1 && offset && ((unsigned long long)offset & (align - 1)))
+	while (align > 1 && insn->offset &&
+	       ((unsigned long long)insn->offset & (align - 1)))
 		align >>= 1;
-	LLVMSetAlignment(insn, align);
+	if (!wide_int) {
+		const char *dl_str = llvm_module ?
+			LLVMGetDataLayoutStr(llvm_module) : NULL;
+
+		if (dl_str && dl_str[0]) {
+			if (LLVMABIAlignmentOfType(
+				    LLVMGetModuleDataLayout(llvm_module),
+				    type) <= align)
+				return;
+		} else {
+			unsigned long nat = sym_natural_align(ctype);
+			LLVMTypeKind kind = LLVMGetTypeKind(type);
+			unsigned long assumed = nat;
+
+			if (kind == LLVMPointerTypeKind ||
+			    kind == LLVMDoubleTypeKind ||
+			    (kind == LLVMIntegerTypeKind &&
+			     LLVMGetIntTypeWidth(type) == 64))
+				assumed = 8;
+			else if (kind == LLVMFP128TypeKind ||
+				 kind == LLVMX86_FP80TypeKind ||
+				 (kind == LLVMIntegerTypeKind &&
+				  LLVMGetIntTypeWidth(type) > 64))
+				assumed = 16;
+			if (!assumed || align >= assumed)
+				return;
+		}
+	}
+	LLVMSetAlignment(val, align);
 }
 
 static void output_op_load(struct function *fn, struct instruction *insn)
@@ -2802,8 +2834,7 @@ static void output_op_load(struct function *fn, struct instruction *insn)
 #else
 	target = LLVMBuildLoad(fn->builder, addr, name);
 #endif
-	set_wide_int_alignment(target, LLVMTypeOf(target), insn->type,
-			       insn->offset);
+	set_wide_int_alignment(target, LLVMTypeOf(target), insn);
 	target = normalize_bitint_value(fn, insn->type, target);
 
 	insn->target->priv = target;
@@ -2819,8 +2850,7 @@ static void output_op_store(struct function *fn, struct instruction *insn)
 
 	/* perform store */
 	store = LLVMBuildStore(fn->builder, target_in, addr);
-	set_wide_int_alignment(store, LLVMTypeOf(target_in), insn->type,
-			       insn->offset);
+	set_wide_int_alignment(store, LLVMTypeOf(target_in), insn);
 }
 
 static LLVMValueRef bool_value(struct function *fn, LLVMValueRef value)

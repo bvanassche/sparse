@@ -678,6 +678,14 @@ static inline unsigned long sym_access_align(const struct symbol *ctype)
 	return align;
 }
 
+static inline unsigned long clamp_align_by_offset(unsigned long align,
+						  unsigned long long off)
+{
+	while (align > 1 && off && (off & (align - 1)))
+		align >>= 1;
+	return align;
+}
+
 static inline void set_decayed_array_ptr_align(struct symbol *ptr,
 					       const struct symbol *node,
 					       const struct symbol *array)
@@ -685,6 +693,9 @@ static inline void set_decayed_array_ptr_align(struct symbol *ptr,
 	unsigned long arr_align = sym_access_align(array);
 	unsigned long elem_align;
 
+	if (array && array->container_align &&
+	    (!arr_align || array->container_align < arr_align))
+		arr_align = array->container_align;
 	if (node && node->type == SYM_NODE) {
 		unsigned long nalign = sym_access_align(node);
 
