@@ -704,17 +704,17 @@ static pseudo_t eval_op(int op, unsigned size, pseudo_t src1, pseudo_t src2)
 		res = left % right;
 		break;
 	case OP_SHL:
-		if (ur >= size)
+		if ((unsigned long long)src2->value >= size)
 			goto undef;
 		res = ur < 64 ? ul << ur : 0;
 		break;
 	case OP_LSR:
-		if (ur >= size)
+		if ((unsigned long long)src2->value >= size)
 			goto undef;
 		res = ur < 64 ? ul >> ur : 0;
 		break;
 	case OP_ASR:
-		if (ur >= size)
+		if ((unsigned long long)src2->value >= size)
 			goto undef;
 		res = left >> (ur < 63 ? ur : 63);
 		break;
@@ -901,6 +901,18 @@ static int simplify_mask_shift(struct instruction *sh, unsigned long long mask)
 
 static pseudo_t eval_insn(struct instruction *insn)
 {
+	if ((insn->opcode == OP_SHL || insn->opcode == OP_LSR ||
+	     insn->opcode == OP_ASR) &&
+	    insn->src2->type == PSEUDO_VAL) {
+		long long sval;
+
+		if (shift_count_is_negative(insn, insn->src2->value, &sval)) {
+			insn->tainted = 1;
+			clear_shift_count_meta(insn);
+			insn->src2 = value_pseudo(sval);
+			return NULL;
+		}
+	}
 	return eval_op(insn->opcode, insn_effective_width(insn),
 		       insn->src1, insn->src2);
 }
@@ -913,15 +925,29 @@ static long long check_shift_count(struct instruction *insn, unsigned long long 
 	if (insn->tainted)
 		return -1;
 
-	if (uval < size)
+	if (shift_count_is_negative(insn, uval, &sval)) {
+		insn->tainted = 1;
+		clear_shift_count_meta(insn);
+		insn->src2 = value_pseudo(sval);
+		return -1;
+	}
+
+	if (uval < size) {
+		clear_shift_count_meta(insn);
 		return uval;
+	}
 
 	insn->tainted = 1;
-	if (size >= bits_in_int)
+	if (shift_count_is_positive_overflow(insn, uval))
+		return -1;
+	if (size >= bits_in_int && size <= 64 &&
+	    (size == 64 || uval <= 0xffffffffULL))
 		sval = sign_extend_safe(sval, size);
-	sval = sign_extend_safe(sval, bits_in_int);
+	if (size <= bits_in_int && uval <= 0xffffffffULL)
+		sval = sign_extend_safe(sval, bits_in_int);
 	if (sval < 0)
 		insn->src2 = value_pseudo(sval);
+	clear_shift_count_meta(insn);
 	return -1;
 }
 
@@ -996,6 +1022,7 @@ static int simplify_shift(struct instruction *insn, pseudo_t pseudo, long long v
 			if (!one_use(pseudo))
 				break;
 			def->opcode = OP_LSR;
+			clear_shift_count_meta(def);
 			def->src2 = insn->src2;
 			insn->opcode = OP_AND;
 			insn->src2 = value_pseudo(omask >> value);
@@ -1060,6 +1087,7 @@ static int simplify_shift(struct instruction *insn, pseudo_t pseudo, long long v
 
 new_value:
 	if (value < size) {
+		clear_shift_count_meta(insn);
 		insn->src2 = value_pseudo(value);
 		return replace_pseudo(insn, &insn->src1, pseudo->def->src1);
 	}
@@ -1784,7 +1812,14 @@ static int simplify_constant_leftside(struct instruction *insn)
 
 static int simplify_constant_binop(struct instruction *insn)
 {
-	pseudo_t res = eval_insn(insn);
+	pseudo_t res;
+
+	if (is_shift_opcode(insn->opcode)) {
+		check_shift_count(insn, insn->src2->value);
+		if (insn->tainted)
+			return 0;
+	}
+	res = eval_insn(insn);
 
 	if (!res)
 		return 0;

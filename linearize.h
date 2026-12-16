@@ -118,7 +118,10 @@ struct instruction {
 	unsigned opcode:7,
 		 tainted:1,
 		 size:24;
-	unsigned int cleanup:1;
+	unsigned int cleanup:1,
+		     shift_count_signed:1,
+		     shift_count_bitint:1,
+		     shift_count_width:8;
 	struct basic_block *bb;
 	struct position pos;
 	struct symbol *type;
@@ -218,6 +221,53 @@ static inline unsigned int insn_effective_width(const struct instruction *insn)
 		return insn->size;
 	}
 	return type_effective_width(insn->type, insn->size);
+}
+
+static inline bool is_shift_opcode(int opcode)
+{
+	return opcode == OP_SHL || opcode == OP_LSR || opcode == OP_ASR;
+}
+
+static inline bool same_shift_count_meta(const struct instruction *a,
+					  const struct instruction *b)
+{
+	return a->shift_count_signed == b->shift_count_signed &&
+	       a->shift_count_bitint == b->shift_count_bitint &&
+	       a->shift_count_width == b->shift_count_width;
+}
+
+static inline void clear_shift_count_meta(struct instruction *insn)
+{
+	insn->shift_count_signed = 0;
+	insn->shift_count_bitint = 0;
+	insn->shift_count_width = 0;
+}
+
+static inline bool shift_count_is_positive_overflow(const struct instruction *insn,
+						    unsigned long long uval)
+{
+	return (insn->shift_count_width > 64 ||
+		(insn->shift_count_bitint && !insn->shift_count_signed) ||
+		(insn->shift_count_signed &&
+		 insn->shift_count_width > bits_in_int)) &&
+	       (!insn->shift_count_signed || (long long)uval >= 0);
+}
+
+static inline bool shift_count_is_negative(const struct instruction *insn,
+					   unsigned long long uval,
+					   long long *sval_out)
+{
+	if (insn->shift_count_signed && insn->shift_count_width > 0 &&
+	    insn->shift_count_width <= 64) {
+		long long sval = bits_extend(uval, insn->shift_count_width, 1);
+
+		if (sval < 0) {
+			if (sval_out)
+				*sval_out = sval;
+			return true;
+		}
+	}
+	return false;
 }
 
 static inline struct symbol *unwrap_single_struct_field(struct symbol *type)

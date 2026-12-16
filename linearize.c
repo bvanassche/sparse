@@ -1175,10 +1175,45 @@ static void taint_undefined_behaviour(struct instruction *insn)
 		src2 = insn->src2;
 		if (src2->type != PSEUDO_VAL)
 			break;
-		if ((unsigned long long)src2->value >= insn_effective_width(insn))
+		if (shift_count_is_negative(insn, src2->value, NULL) ||
+		    (unsigned long long)src2->value >= insn_effective_width(insn))
 			insn->tainted = 1;
 		break;
 	}
+}
+
+static void record_shift_count_type(struct instruction *insn,
+				    struct symbol *rtype)
+{
+	int rw;
+
+	if (!insn || !rtype || !is_shift_opcode(insn->opcode))
+		return;
+	rw = effective_int_width(rtype);
+	if (rw > 0 && rw <= 128) {
+		insn->shift_count_width = (unsigned int)rw;
+		insn->shift_count_signed = is_signed_type(rtype) ? 1 : 0;
+		insn->shift_count_bitint = is_bitint_type(rtype) ? 1 : 0;
+	}
+}
+
+static pseudo_t shift_count_pseudo(pseudo_t src2, int op, struct symbol *rtype,
+				   struct symbol *ltype)
+{
+	int rw, lw;
+
+	if (!is_shift_opcode(op) ||
+	    !src2 || src2->type != PSEUDO_VAL || !rtype)
+		return src2;
+	rw = effective_int_width(rtype);
+	if (rw <= 0 || rw >= 64 || !is_signed_type(rtype))
+		return src2;
+	if (!is_bitint_type(rtype)) {
+		lw = ltype ? effective_int_width(ltype) : 0;
+		if (lw <= bits_in_int)
+			return src2;
+	}
+	return value_pseudo(bits_extend(src2->value, rw, 1));
 }
 
 static pseudo_t add_binary_op(struct entrypoint *ep, struct symbol *ctype, int op, pseudo_t left, pseudo_t right)
@@ -1683,7 +1718,9 @@ static pseudo_t linearize_assignment(struct entrypoint *ep, struct expression *e
 		ctype = src->ctype;
 		oldvalue = cast_pseudo(ep, oldvalue, target->ctype, ctype);
 		opcode = map_opcode(op_trans[expr->op - SPECIAL_BASE], ctype);
+		value = shift_count_pseudo(value, opcode, expr->right->ctype, ctype);
 		dst = add_binary_op(ep, ctype, opcode, oldvalue, value);
+		record_shift_count_type(dst->def, expr->right->ctype);
 		taint_undefined_behaviour(dst->def);
 		value = cast_pseudo(ep, dst, ctype, expr->ctype);
 	}
@@ -1836,7 +1873,9 @@ static pseudo_t linearize_binop(struct entrypoint *ep, struct expression *expr)
 	src1 = linearize_expression(ep, expr->left);
 	src2 = linearize_expression(ep, expr->right);
 	op = map_opcode(opcode[expr->op], expr->ctype);
+	src2 = shift_count_pseudo(src2, op, expr->right->ctype, expr->ctype);
 	dst = add_binary_op(ep, expr->ctype, op, src1, src2);
+	record_shift_count_type(dst->def, expr->right->ctype);
 	taint_undefined_behaviour(dst->def);
 	return dst;
 }
@@ -4463,9 +4502,19 @@ static void check_tainted_insn(struct instruction *insn)
 		if (src2->type != PSEUDO_VAL)
 			break;
 		uval = src2->value;
+		if (shift_count_is_negative(insn, uval, &sval)) {
+			if (Wshift_count_negative)
+				warning(insn->pos, "shift count is negative (%lld)", sval);
+			break;
+		}
 		if (uval < width)
 			break;
-		if (sign_w > 64)
+		if (shift_count_is_positive_overflow(insn, uval)) {
+			if (Wshift_count_overflow)
+				warning(insn->pos, "shift too big (%llu) for type %s", uval, show_typename(insn->type));
+			break;
+		}
+		if (uval > 0xffffffffULL || sign_w > 64)
 			sign_w = 64;
 		sval = sign_extend(uval, sign_w);
 		if (Wshift_count_negative && sval < 0)
