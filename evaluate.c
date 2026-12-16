@@ -2071,10 +2071,8 @@ static struct symbol *evaluate_compare(struct expression *expr)
 		is_null1 = is_null_pointer_constant(left);
 		is_null2 = is_null_pointer_constant(right);
 		if (ltype == &nullptr_ctype && rtype == &nullptr_ctype) {
-			if (is_null1 && is_null2) {
-				expr_set_value(expr, expr->op == SPECIAL_EQUAL);
+			if (is_null1 && is_null2)
 				expr->flags |= CEF_ACE;
-			}
 			goto OK;
 		}
 		if (ltype == &nullptr_ctype) {
@@ -2082,9 +2080,7 @@ static struct symbol *evaluate_compare(struct expression *expr)
 				if (is_null1 && is_null2) {
 					if (is_null2 == NULL_ZERO)
 						bad_null(right);
-					expr_set_value(expr, expr->op == SPECIAL_EQUAL);
 					expr->flags |= CEF_ACE;
-					goto OK;
 				}
 				if (rtype == &null_ctype) {
 					expr->left = cast_to(left, &ptr_ctype);
@@ -2097,12 +2093,9 @@ static struct symbol *evaluate_compare(struct expression *expr)
 			if (is_null2) {
 				if (is_null2 == NULL_ZERO)
 					bad_null(right);
-				if (is_null1) {
-					expr_set_value(expr, expr->op == SPECIAL_EQUAL);
+				if (is_null1)
 					expr->flags |= CEF_ACE;
-				} else {
-					expr->right = cast_to(right, &nullptr_ctype);
-				}
+				expr->right = cast_to(right, &nullptr_ctype);
 				goto OK;
 			}
 			return bad_expr_type(expr);
@@ -2111,9 +2104,7 @@ static struct symbol *evaluate_compare(struct expression *expr)
 			if (is_null1 && is_null2) {
 				if (is_null1 == NULL_ZERO)
 					bad_null(left);
-				expr_set_value(expr, expr->op == SPECIAL_EQUAL);
 				expr->flags |= CEF_ACE;
-				goto OK;
 			}
 			if (ltype == &null_ctype) {
 				expr->left = cast_to(left, &ptr_ctype);
@@ -2126,12 +2117,9 @@ static struct symbol *evaluate_compare(struct expression *expr)
 		if (is_null1) {
 			if (is_null1 == NULL_ZERO)
 				bad_null(left);
-			if (is_null2) {
-				expr_set_value(expr, expr->op == SPECIAL_EQUAL);
+			if (is_null2)
 				expr->flags |= CEF_ACE;
-			} else {
-				expr->left = cast_to(left, &nullptr_ctype);
-			}
+			expr->left = cast_to(left, &nullptr_ctype);
 			goto OK;
 		}
 		return bad_expr_type(expr);
@@ -2150,8 +2138,8 @@ static struct symbol *evaluate_compare(struct expression *expr)
 		if (is_null2 == NULL_ZERO)
 			bad_null(right);
 		if (is_null1 && is_null2) {
-			int positive = expr->op == SPECIAL_EQUAL;
-			expr_set_value(expr, positive);
+			expr->left = cast_to(left, &ptr_ctype);
+			expr->right = cast_to(right, &ptr_ctype);
 			goto OK;
 		}
 		if (is_null1 && (rclass & TYPE_PTR)) {
