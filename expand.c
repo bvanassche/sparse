@@ -58,6 +58,7 @@ static int expand_statement(struct statement *);
 // This allows testing some characteristics of the expression
 // without creating any side-effects (e.g.: is_zero_constant()).
 static int conservative;
+static int conservative_const_only;
 static int silent_override;
 static int fold_wide_neg_cast;
 static int saw_wide_neg_cast;
@@ -107,8 +108,25 @@ static int expand_symbol_expression(struct expression *expr)
 	// FIXME: is this the correct way to identify them?
 	//	All compound literals are anonymous but is
 	//	the reverse true?
-	if (sym->initializer && !expr->symbol_name)
+	if (sym->initializer && !expr->symbol_name) {
+		if (conservative_const_only == 1 && sym->init_expanded < 2)
+			return SIDE_EFFECTS;
+		if (conservative_const_only == 3 && sym->init_expanded < 2) {
+			struct expression *init;
+			int cost;
+
+			if (sym->expanding)
+				return SIDE_EFFECTS;
+			init = clone_probe_expr_readonly(sym->initializer);
+			if (!init)
+				return SIDE_EFFECTS;
+			sym->expanding = 1;
+			cost = expand_expression(init);
+			sym->expanding = 0;
+			return cost;
+		}
 		return expand_symbol_initializer(sym);
+	}
 
 	/* The cost of a symbol expression is lower for on-stack symbols */
 	return (sym->ctype.modifiers & (MOD_STATIC | MOD_EXTERN)) ? 2 : 1;
@@ -2256,6 +2274,27 @@ static struct expression *lookup_initializer_offset(struct symbol *sym,
  *
  * Return NULL if no such value can be found or statically trusted.
  */
+static struct expression *probe_symbol_initializer(struct symbol *sym,
+						   struct expression *value)
+{
+	const int saved_override = silent_override;
+	const int saved_conservative = conservative;
+	struct expression *probe = clone_probe_expr(value);
+
+	if (!probe)
+		return NULL;
+	sym->expanding = 1;
+	conservative = 1;
+	silent_override = 1;
+	suppress_warnings++;
+	expand_expression(probe);
+	suppress_warnings--;
+	silent_override = saved_override;
+	conservative = saved_conservative;
+	sym->expanding = 0;
+	return probe;
+}
+
 static struct expression *constant_symbol_value(struct symbol *sym, int offset,
 						struct symbol *target)
 {
@@ -2269,7 +2308,8 @@ static struct expression *constant_symbol_value(struct symbol *sym, int offset,
 	if ((sym->ctype.modifiers & MOD_ACCESS) &&
 	    !(sym->ctype.modifiers & MOD_CONSTEXPR))
 		return NULL;
-	if ((sym->ctype.modifiers & (MOD_TOPLEVEL | MOD_STATIC)) &&
+	if (((sym->ctype.modifiers & (MOD_TOPLEVEL | MOD_STATIC)) ||
+	     conservative_const_only) &&
 	    !(sym->ctype.modifiers & (MOD_CONST | MOD_CONSTEXPR)) &&
 	    !sym->string && sym->ident)
 		return NULL;
@@ -2293,24 +2333,21 @@ static struct expression *constant_symbol_value(struct symbol *sym, int offset,
 		conservative = 0;
 		return value;
 	}
-	if (conservative && sym->init_expanded < 2) {
+	if (conservative_const_only) {
+		if (sym->init_expanded < 2 ||
+		    (fold_wide_neg_cast && sym->init_has_wide_cast)) {
+			value = probe_symbol_initializer(sym, value);
+			if (!value)
+				return NULL;
+		}
+	} else if (conservative && sym->init_expanded < 2) {
 		struct expression **cache = fold_wide_neg_cast ?
 			&sym->folded_initializer : &sym->probe_initializer;
 
 		if (!*cache) {
-			const int saved_override = silent_override;
-			struct expression *probe = clone_probe_expr(value);
-
-			if (!probe)
+			*cache = probe_symbol_initializer(sym, value);
+			if (!*cache)
 				return NULL;
-			sym->expanding = 1;
-			silent_override = 1;
-			suppress_warnings++;
-			expand_expression(probe);
-			suppress_warnings--;
-			silent_override = saved_override;
-			sym->expanding = 0;
-			*cache = probe;
 		}
 		value = *cache;
 	} else {
@@ -2319,22 +2356,10 @@ static struct expression *constant_symbol_value(struct symbol *sym, int offset,
 			saw_wide_neg_cast = 1;
 		if (fold_wide_neg_cast && sym->init_has_wide_cast) {
 			if (!sym->folded_initializer) {
-				const int saved_override = silent_override;
-				const int saved_conservative = conservative;
-				struct expression *folded = clone_probe_expr(value);
-
-				if (!folded)
+				sym->folded_initializer =
+					probe_symbol_initializer(sym, value);
+				if (!sym->folded_initializer)
 					return NULL;
-				sym->expanding = 1;
-				conservative = 1;
-				silent_override = 1;
-				suppress_warnings++;
-				expand_expression(folded);
-				suppress_warnings--;
-				silent_override = saved_override;
-				conservative = saved_conservative;
-				sym->expanding = 0;
-				sym->folded_initializer = folded;
 			}
 			value = sym->folded_initializer;
 		}
@@ -4339,21 +4364,29 @@ long long get_expression_value_conservative(struct expression *expr)
 	return value;
 }
 
-static int expand_conservative(struct expression *expr)
+static int expand_conservative_mode(struct expression *expr, int const_mode)
 {
 	const int saved = conservative;
+	const int saved_const_only = conservative_const_only;
 	const int saved_override = silent_override;
 	const int saved_fold = fold_wide_neg_cast;
 	int cost;
 
 	conservative = 1;
+	conservative_const_only = const_mode;
 	silent_override = 1;
 	fold_wide_neg_cast = 1;
 	cost = expand_expression(expr);
 	fold_wide_neg_cast = saved_fold;
 	silent_override = saved_override;
+	conservative_const_only = saved_const_only;
 	conservative = saved;
 	return cost;
+}
+
+static int expand_conservative(struct expression *expr)
+{
+	return expand_conservative_mode(expr, 0);
 }
 
 int expr_truth_value(struct expression *expr)
@@ -4417,4 +4450,24 @@ void expand_constexpr_initializer(struct expression *expr)
 int expand_expression_cost_conservative(struct expression *expr)
 {
 	return expand_conservative(expr);
+}
+
+int expand_expression_const_conservative(struct expression *expr)
+{
+	return expand_conservative_mode(expr, 1);
+}
+
+int expand_expression_const_vla_probe(struct expression *expr)
+{
+	return expand_conservative_mode(expr, 3);
+}
+
+bool expand_conservative_const_only(void)
+{
+	return conservative_const_only == 1;
+}
+
+bool expand_conservative_const_mode(void)
+{
+	return conservative_const_only != 0;
 }

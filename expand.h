@@ -31,8 +31,14 @@
 #define SELECT_COST 20		/* Cut-off for turning a conditional into a select */
 #define BRANCH_COST 10		/* Cost of a conditional branch */
 
+#include <stdbool.h>
+
 struct expression;
 void expand_constexpr_initializer(struct expression *expr);
 int expand_expression_cost_conservative(struct expression *expr);
+int expand_expression_const_conservative(struct expression *expr);
+int expand_expression_const_vla_probe(struct expression *expr);
+bool expand_conservative_const_only(void);
+bool expand_conservative_const_mode(void);
 
 #endif

@@ -7070,7 +7070,8 @@ static bool array_has_vla_size(const struct symbol *arr)
 		return true;
 
 	begin_readonly_probe(&state);
-	get_expression_value_conservative(probe);
+	if (probe->ctype || evaluate_expression(probe))
+		expand_expression_const_vla_probe(probe);
 	end_readonly_probe(&state);
 	return probe->type != EXPR_VALUE || !!(probe->taint & Taint_comma);
 }

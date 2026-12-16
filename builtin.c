@@ -528,6 +528,8 @@ out:
 /* The arguments are constant if the cost of all of them is zero */
 static int expand_constant_p(struct expression *expr, int cost)
 {
+	if (cost && expand_conservative_const_only())
+		return cost;
 	expr_set_value(expr, !cost);
 	return 0;
 }
@@ -535,6 +537,8 @@ static int expand_constant_p(struct expression *expr, int cost)
 /* The arguments are safe, if their cost is less than SIDE_EFFECTS */
 static int expand_safe_p(struct expression *expr, int cost)
 {
+	if (cost >= SIDE_EFFECTS && expand_conservative_const_only())
+		return cost;
 	expr_set_value(expr, cost < SIDE_EFFECTS);
 	return 0;
 }
@@ -947,9 +951,22 @@ static struct symbol_op atomic_op = {
 static int expand_object_size(struct expression *expr, int cost)
 {
 	struct expression *arg = first_expression(expr->args);
-	int type = get_expression_value_silent(ptr_list_nth(expr->args, 1));
+	struct expression *arg1 = ptr_list_nth(expr->args, 1);
+	int type;
 	unsigned long long val = ~0ULL, off = 0;
 	int hops = 0;
+
+	if (!arg1)
+		return UNSAFE;
+	if (arg1->type != EXPR_VALUE) {
+		if (expand_conservative_const_mode())
+			return UNSAFE;
+		type = get_expression_value_silent(arg1);
+		if (arg1->type != EXPR_VALUE)
+			return UNSAFE;
+	} else {
+		type = arg1->value;
+	}
 
 	while (arg) {
 		if (++hops > 64) {
