@@ -2421,26 +2421,7 @@ static int emit_unit_rodata_string(struct symbol *sym)
 }
 
 static void emit_static_compound_literal(struct symbol *sym);
-
-static int share_tu_static_cl_label(struct symbol *sym)
-{
-	struct symbol *partner;
-	struct symbol_private *ppriv, *priv;
-
-	if (sym->aux || !is_compound_literal_sym(sym))
-		return 0;
-	partner = tu_static_cl_partner(sym);
-	if (!partner || !partner->aux)
-		return 0;
-	ppriv = partner->aux;
-	if (!ppriv->addr || ppriv->addr->type != STOR_SYM ||
-	    !ppriv->addr->sym_label)
-		return 0;
-	stor_sym_init(sym);
-	priv = sym->aux;
-	priv->addr->sym_label = ppriv->addr->sym_label;
-	return 1;
-}
+static int share_tu_static_cl_label(struct symbol *sym);
 
 struct static_scalar_val {
 	bool is_addr;
@@ -3457,6 +3438,225 @@ static void emit_array_data(struct symbol *sym, bool to_post, const char *name)
 			 total_bytes - cur_off);
 		emit_data_str(to_post, buf);
 	}
+}
+
+static bool static_cl_matches(struct symbol *sym, struct symbol *partner);
+static int static_cl_match_depth;
+
+static bool static_cl_addr_matches(struct symbol *a, struct symbol *b)
+{
+	bool match = false;
+
+	if (a == b)
+		return true;
+	if (!a || !b || static_cl_match_depth >= 16)
+		return false;
+	if (a->string && b->string) {
+		struct string *sa, *sb_str;
+		unsigned int wa = 0, wb = 0;
+
+		if (a->ident != b->ident || !a->initializer || !b->initializer ||
+		    a->initializer->type != EXPR_STRING ||
+		    b->initializer->type != EXPR_STRING ||
+		    !a->initializer->string || !b->initializer->string)
+			return false;
+		if (a->initializer->wide != b->initializer->wide)
+			return false;
+		if (a->initializer->wide) {
+			wa = wide_string_elem_bytes(a) ?: 4;
+			wb = wide_string_elem_bytes(b) ?: 4;
+			if (wa != wb)
+				return false;
+		}
+		sa = a->initializer->string;
+		sb_str = b->initializer->string;
+		return sa->length == sb_str->length &&
+		       !memcmp(sa->data, sb_str->data, sa->length);
+	}
+	if (tu_static_cl_partner(a) != b && tu_static_cl_partner(b) != a)
+		return false;
+	static_cl_match_depth++;
+	match = static_cl_matches(a, b);
+	static_cl_match_depth--;
+	return match;
+}
+
+static bool static_cl_agg_matches(struct symbol *sym, struct symbol *partner)
+{
+	struct symbol *sb = sym->ctype.base_type;
+	struct symbol *pb = partner->ctype.base_type;
+	struct string *str1 = array_init_string(sym->initializer);
+	struct string *str2 = array_init_string(partner->initializer);
+	struct expression *e1, *e2;
+	struct array_init ai1, ai2;
+	struct symbol *elem1, *elem2;
+	unsigned int ebits1, ebits2, tot1, tot2, i;
+	bool match = false;
+
+	if (str1 || str2) {
+		struct symbol *el1 = sb->ctype.base_type;
+		struct symbol *el2 = pb->ctype.base_type;
+		unsigned int seb1 = (el1 && el1->bit_size > 0) ?
+				    bits_to_bytes(el1->bit_size) : 1;
+		unsigned int seb2 = (el2 && el2->bit_size > 0) ?
+				    bits_to_bytes(el2->bit_size) : 1;
+
+		return str1 && str2 && seb1 == seb2 &&
+		       str1->length == str2->length &&
+		       !memcmp(str1->data, str2->data, str1->length);
+	}
+
+	e1 = compound_literal_init(sym->initializer);
+	e2 = compound_literal_init(partner->initializer);
+	if (e1->type != EXPR_INITIALIZER || e2->type != EXPR_INITIALIZER)
+		return false;
+
+	populate_array_init(sym, sb, e1, &ai1, &elem1, &ebits1, &tot1);
+	populate_array_init(partner, pb, e2, &ai2, &elem2, &ebits2, &tot2);
+
+	if (tot1 != tot2 || ai1.nr != ai2.nr || ai1.bf_size != ai2.bf_size)
+		goto out;
+	if (ai1.bf_size && (!ai1.bf_data || !ai2.bf_data ||
+			    memcmp(ai1.bf_data, ai2.bf_data, ai1.bf_size)))
+		goto out;
+
+	for (i = 0; i < ai1.nr; i++) {
+		const struct array_span *s1 = &ai1.spans[i];
+		const struct array_span *s2 = &ai2.spans[i];
+
+		if (s1->start != s2->start || s1->end != s2->end ||
+		    s1->bytes != s2->bytes || s1->bf != s2->bf ||
+		    !!s1->str != !!s2->str ||
+		    !!s1->addr_sym != !!s2->addr_sym)
+			goto out;
+		if (s1->bf)
+			continue;
+		if (s1->str) {
+			if (s1->str_base != s2->str_base ||
+			    s1->str_elem_bytes != s2->str_elem_bytes ||
+			    s1->str->length != s2->str->length ||
+			    memcmp(s1->str->data, s2->str->data, s1->str->length))
+				goto out;
+			continue;
+		}
+		if (s1->addr_sym || s2->addr_sym) {
+			if (!static_cl_addr_matches(s1->addr_sym, s2->addr_sym) ||
+			    s1->addr_off != s2->addr_off)
+				goto out;
+			continue;
+		}
+		if (!s1->type || !s2->type)
+			goto out;
+		if (is_float_init_type(s1->type) ||
+		    is_float_init_type(s2->type)) {
+			unsigned long long hi1 = 0, lo1 = 0, hi2 = 0, lo2 = 0;
+
+			if (!is_float_init_type(s1->type) ||
+			    !is_float_init_type(s2->type) ||
+			    is_x87_float_type(s1->type) !=
+			    is_x87_float_type(s2->type) ||
+			    is_binary128_float_type(s1->type) !=
+			    is_binary128_float_type(s2->type) ||
+			    !eval_float_init_b128(s1->expr, &hi1, &lo1, 0) ||
+			    !eval_float_init_b128(s2->expr, &hi2, &lo2, 0) ||
+			    hi1 != hi2 || lo1 != lo2)
+				goto out;
+		} else {
+			unsigned int bs1 = s1->type == elem1 ? ebits1 :
+							       s1->type->bit_size;
+			unsigned int bs2 = s2->type == elem2 ? ebits2 :
+							       s2->type->bit_size;
+			struct symbol *t1 = s1->type == elem1 ? elem1 : s1->type;
+			struct symbol *t2 = s2->type == elem2 ? elem2 : s2->type;
+			long long ll1 = 0, ll2 = 0;
+			unsigned long long vhi1 = 0, vhi2 = 0;
+
+			if (bs1 != bs2 ||
+			    !eval_scalar_init_val(s1->expr, &ll1, &vhi1, 0) ||
+			    !eval_scalar_init_val(s2->expr, &ll2, &vhi2, 0))
+				goto out;
+			if (t1)
+				apply_scalar_cast_step(t1, &ll1, &vhi1);
+			if (t2)
+				apply_scalar_cast_step(t2, &ll2, &vhi2);
+			if (ll1 != ll2 || vhi1 != vhi2)
+				goto out;
+		}
+	}
+	match = true;
+out:
+	free(ai1.spans);
+	free(ai1.bf_data);
+	free(ai2.spans);
+	free(ai2.bf_data);
+	return match;
+}
+
+static bool static_cl_matches(struct symbol *sym, struct symbol *partner)
+{
+	struct symbol *sb, *pb;
+
+	if ((sym->ctype.modifiers ^ partner->ctype.modifiers) &
+	    (MOD_TLS | MOD_CONST))
+		return false;
+	if (sym->bit_size != partner->bit_size || sym->bit_size < 0)
+		return false;
+	if (sym->ctype.alignment > partner->ctype.alignment)
+		return false;
+	sb = sym->ctype.base_type;
+	pb = partner->ctype.base_type;
+	if (!sb || !pb || sb->type != pb->type)
+		return false;
+	if (!!sym->initializer != !!partner->initializer)
+		return false;
+	if (!sym->initializer)
+		return true;
+	if (sb->type == SYM_ARRAY || sb->type == SYM_STRUCT ||
+	    sb->type == SYM_UNION)
+		return static_cl_agg_matches(sym, partner);
+
+	{
+		struct static_scalar_val v1, v2;
+
+		if (!decode_local_static_scalar(sym, &v1, false) ||
+		    !decode_local_static_scalar(partner, &v2, false))
+			return false;
+		if (v1.is_float != v2.is_float || v1.is_addr != v2.is_addr)
+			return false;
+		if (v1.is_float)
+			return v1.f_hi == v2.f_hi && v1.f_lo == v2.f_lo &&
+			       is_x87_float_type(sym) ==
+			       is_x87_float_type(partner) &&
+			       is_binary128_float_type(sym) ==
+			       is_binary128_float_type(partner);
+		if (v1.is_addr)
+			return static_cl_addr_matches(v1.target, v2.target) &&
+			       v1.addr_off == v2.addr_off;
+		return v1.ll == v2.ll && v1.v_hi == v2.v_hi;
+	}
+}
+
+static int share_tu_static_cl_label(struct symbol *sym)
+{
+	struct symbol *partner;
+	struct symbol_private *ppriv, *priv;
+
+	if (sym->aux || !is_compound_literal_sym(sym))
+		return 0;
+	expand_symbol(sym);
+	partner = tu_static_cl_partner(sym);
+	if (!partner || !partner->aux)
+		return 0;
+	ppriv = partner->aux;
+	if (!ppriv->addr || ppriv->addr->type != STOR_SYM ||
+	    !ppriv->addr->sym_label)
+		return 0;
+	if (!static_cl_matches(sym, partner))
+		return 0;
+	stor_sym_init(sym);
+	priv = sym->aux;
+	priv->addr->sym_label = ppriv->addr->sym_label;
+	return 1;
 }
 
 static int emit_local_static_array(struct symbol *sym)
