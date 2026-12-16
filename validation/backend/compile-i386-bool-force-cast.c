@@ -40,9 +40,36 @@ _Bool f_ldbl(long double x)
 	return (force _Bool)x;
 }
 
+struct bf {
+	unsigned int b : 3;
+	signed int sb : 3;
+	signed int s1 : 1;
+	_Bool bb : 1;
+};
+
+_Bool f_bf_u3(struct bf s)
+{
+	return (force _Bool)s.b;
+}
+
+_Bool f_bf_s3(struct bf s)
+{
+	return (force _Bool)s.sb;
+}
+
+_Bool f_bf_s1(struct bf s)
+{
+	return (force _Bool)s.s1;
+}
+
+_Bool f_bf_ptr(struct bf *p)
+{
+	return (force _Bool)p->sb;
+}
+
 /*
  * check-name: compile-i386-bool-force-cast
- * check-command: compile -m32 -std=gnu23 -Wno-decl $file
+ * check-command: compile -m32 -std=gnu23 -Wno-decl -Wno-one-bit-signed-bitfield $file
  *
  * check-output-ignore
  * check-output-contains: ^f_int:
@@ -53,7 +80,11 @@ _Bool f_ldbl(long double x)
  * check-output-contains: ^f_flt:
  * check-output-contains: ^f_dbl:
  * check-output-contains: ^f_ldbl:
- * check-output-pattern(8): setnz[[:space:]]*%al
+ * check-output-contains: ^f_bf_u3:
+ * check-output-contains: ^f_bf_s3:
+ * check-output-contains: ^f_bf_s1:
+ * check-output-contains: ^f_bf_ptr:
+ * check-output-pattern(12): setnz[[:space:]]*%al
  * check-output-contains: shll[[:space:]]*\\$8,
  * check-output-contains: sarl[[:space:]]*\\$8,
  * check-output-contains: andl[[:space:]]*\\$1,

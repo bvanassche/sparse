@@ -5788,7 +5788,8 @@ static struct storage *emit_cast_expr(struct expression *expr)
 	need_subwidth = new_width > 0 && new_width < newbits &&
 			!is_float_type(new_type) &&
 			get_sym_type(new_type) != SYM_PTR;
-	if (oldbits <= 0 || (oldbits >= newbits && !need_subwidth)) {
+	if (oldbits <= 0 || (oldbits >= newbits && !need_subwidth) ||
+	    (newbits > 0 && is_bool_type(new_type))) {
 		if (op->type == STOR_VALUE && newbits > 0 &&
 		    !is_float_type(new_type)) {
 			unsigned int sv_w[4];
