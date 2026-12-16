@@ -22,5 +22,6 @@ badtype2.c:6:11: error: missing type declaration for parameter 'p'
 badtype2.c:7:3: error: not in switch scope
 badtype2.c:10:1: error: Expected ; at the end of type declaration
 badtype2.c:10:1: error: got }
+badtype2.c:8:12: error: undefined identifier 'bar'
  * check-error-end
  */

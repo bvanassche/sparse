@@ -3788,6 +3788,7 @@ static void start_switch(struct statement *stmt)
 	switch_case = alloc_symbol(stmt->pos, SYM_NODE);
 	bind_symbol(switch_case, &case_ident, NS_ITERATOR);
 	switch_case->stmt = stmt;
+	switch_case->label_scope = label_scope;
 
 	stmt->type = STMT_SWITCH;
 	stmt->switch_break = brk;
@@ -3812,6 +3813,14 @@ static void add_case_statement(struct statement *stmt)
 	if (!target) {
 		sparse_error(stmt->pos, "not in switch scope");
 		stmt->type = STMT_NONE;
+		return;
+	}
+	if (target->label_scope != label_scope) {
+		sparse_error(stmt->pos, "switch jumps into statement expression");
+		info(target->pos, "   switch starts here");
+		stmt->type = STMT_NONE;
+		if (current_fn)
+			current_fn->bogus_linear = 1;
 		return;
 	}
 	sym = alloc_symbol(stmt->pos, SYM_NODE);
@@ -4089,6 +4098,11 @@ static struct token *parse_one_label(struct token *token,
 			token = parse_expression(token->next, &stmt->case_to);
 		token = expect(token, ':', "after default/case");
 		add_case_statement(stmt);
+		if (stmt->type == STMT_NONE) {
+			*stmtp = NULL;
+			*is_case = false;
+			return token;
+		}
 		*stmtp = stmt;
 		*is_case = true;
 		return token;
@@ -4097,6 +4111,11 @@ static struct token *parse_one_label(struct token *token,
 		stmt = alloc_statement(token->pos, STMT_CASE);
 		token = expect(token->next, ':', "after default/case");
 		add_case_statement(stmt);
+		if (stmt->type == STMT_NONE) {
+			*stmtp = NULL;
+			*is_case = false;
+			return token;
+		}
 		*stmtp = stmt;
 		*is_case = true;
 		return token;
