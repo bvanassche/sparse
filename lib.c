@@ -152,6 +152,7 @@ static void do_warn(const char *type, struct position pos, const char * fmt, va_
 int show_info = 1;
 unsigned int suppress_warnings;
 unsigned int suppress_errors;
+unsigned int suppressed_errors;
 
 void info(struct position pos, const char * fmt, ...)
 {
@@ -168,8 +169,10 @@ static void do_error(struct position pos, const char * fmt, va_list args)
 {
 	static int errors = 0;
 
-	if (suppress_errors)
+	if (suppress_errors) {
+		suppressed_errors++;
 		return;
+	}
         die_if_error = 1;
 	show_info = 1;
 	/* Shut up warnings if position is bad_token.pos */

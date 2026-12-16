@@ -111,6 +111,7 @@ static int args_triadic(struct expression *expr)
  */
 static int probe_truth_value(struct expression *cond)
 {
+	struct readonly_probe_state state;
 	struct expression *probe;
 	int ret = -1;
 
@@ -119,9 +120,7 @@ static int probe_truth_value(struct expression *cond)
 	probe = clone_probe_expr_readonly(cond);
 	if (!probe)
 		return -1;
-	unevaluated_expr_depth++;
-	suppress_warnings++;
-	suppress_errors++;
+	begin_readonly_probe(&state);
 	if (probe->ctype || evaluate_expression(probe)) {
 		expand_expression_cost_conservative(probe);
 		if (probe->type == EXPR_VALUE)
@@ -129,9 +128,8 @@ static int probe_truth_value(struct expression *cond)
 		else if (probe->type == EXPR_FVALUE)
 			ret = !fvalue_is_zero(probe);
 	}
-	suppress_errors--;
-	suppress_warnings--;
-	unevaluated_expr_depth--;
+	if (!end_readonly_probe(&state))
+		ret = -1;
 	return ret;
 }
 
@@ -142,22 +140,20 @@ static int probe_truth_value(struct expression *cond)
  */
 static struct expression *probe_generic_selection(struct expression *expr)
 {
+	struct readonly_probe_state state;
 	struct expression *probe;
 	struct symbol *ctype;
+	bool ok;
 
 	if (expr->ctype)
 		return NULL;
 	probe = clone_probe_expr_readonly(expr);
 	if (!probe)
 		return NULL;
-	unevaluated_expr_depth++;
-	suppress_warnings++;
-	suppress_errors++;
+	begin_readonly_probe(&state);
 	ctype = evaluate_expression(probe);
-	suppress_errors--;
-	suppress_warnings--;
-	unevaluated_expr_depth--;
-	if (!ctype || probe->type == EXPR_GENERIC)
+	ok = end_readonly_probe(&state);
+	if (!ok || !ctype || probe->type == EXPR_GENERIC)
 		return NULL;
 	return probe;
 }
@@ -1044,7 +1040,9 @@ static int expand_object_size(struct expression *expr, int cost)
 
 bool bos_arg1_is_uneval(struct expression *arg1)
 {
+	struct readonly_probe_state state;
 	struct expression *probe;
+	bool ok;
 
 	if (!arg1)
 		return false;
@@ -1053,14 +1051,10 @@ bool bos_arg1_is_uneval(struct expression *arg1)
 	probe = clone_probe_expr_readonly(arg1);
 	if (!probe)
 		return false;
-	unevaluated_expr_depth++;
-	suppress_warnings++;
-	suppress_errors++;
+	begin_readonly_probe(&state);
 	expand_expression_cost_conservative(probe);
-	suppress_errors--;
-	suppress_warnings--;
-	unevaluated_expr_depth--;
-	return probe->type == EXPR_VALUE && !(probe->value & 1);
+	ok = end_readonly_probe(&state);
+	return ok && probe->type == EXPR_VALUE && !(probe->value & 1);
 }
 
 static int args_object_size(struct expression *expr)

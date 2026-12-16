@@ -315,6 +315,8 @@ void track_preamble_static_access(struct symbol *sym, bool replay)
  */
 void access_symbol(struct symbol *sym)
 {
+	if (expand_uneval_depth)
+		return;
 	if (sym->ctype.modifiers & MOD_INLINE) {
 		struct symbol *def;
 
@@ -1228,6 +1230,7 @@ static struct symbol * examine_array_type(struct symbol *sym)
 			   (unevaluated_expr_depth || parse_uneval_depth)) {
 			struct expression *probe;
 			int saved_error = has_error;
+			unsigned int saved_suppressed = suppressed_errors;
 			unsigned long long count;
 
 			array_probe_depth++;
@@ -1242,7 +1245,8 @@ static struct symbol * examine_array_type(struct symbol *sym)
 				count = get_expression_value_conservative(probe);
 				unevaluated_expr_depth--;
 				array_probe_depth--;
-				if (has_error & ERROR_CURR_PHASE) {
+				if ((has_error & ERROR_CURR_PHASE) ||
+				    suppressed_errors != saved_suppressed) {
 					sym->array_size_probed_error = 1;
 					valid_size = false;
 				}
@@ -1294,6 +1298,7 @@ static struct symbol * examine_array_type(struct symbol *sym)
 			struct expression *eval_expr = array_size;
 			bool reexam_expr = expr_has_reexam_type(array_size);
 			int saved_error = has_error;
+			unsigned int saved_suppressed = suppressed_errors;
 			unsigned long long count;
 
 			if (reexam_expr && array_size->type != EXPR_VALUE) {
@@ -1309,7 +1314,8 @@ static struct symbol * examine_array_type(struct symbol *sym)
 			vla_freeze_capture_list = saved_list;
 			vla_freeze_capture_depth = saved_depth;
 			unevaluated_expr_depth--;
-			if (has_error & ERROR_CURR_PHASE)
+			if ((has_error & ERROR_CURR_PHASE) ||
+			    suppressed_errors != saved_suppressed)
 				valid_size = false;
 			has_error |= saved_error;
 			if (valid_size && base_type->bit_size >= 0 &&

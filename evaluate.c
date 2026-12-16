@@ -5804,6 +5804,36 @@ struct expression *clone_probe_expr_readonly(struct expression *expr)
 	return __clone_probe_expr(expr, true);
 }
 
+void begin_readonly_probe(struct readonly_probe_state *state)
+{
+	state->saved_has_error = has_error;
+	state->saved_show_info = show_info;
+	state->saved_suppressed_errors = suppressed_errors;
+	isolate_access_frames(&state->saved_access);
+	clear_curr_phase_error();
+	show_info = 0;
+	unevaluated_expr_depth++;
+	expand_uneval_depth++;
+	suppress_errors++;
+	suppress_warnings++;
+}
+
+bool end_readonly_probe(const struct readonly_probe_state *state)
+{
+	bool ok = !(has_error & ERROR_CURR_PHASE) &&
+		  suppressed_errors == state->saved_suppressed_errors;
+
+	suppress_warnings--;
+	suppress_errors--;
+	expand_uneval_depth--;
+	unevaluated_expr_depth--;
+	has_error = state->saved_has_error;
+	show_info = state->saved_show_info;
+	suppressed_errors = state->saved_suppressed_errors;
+	restore_access_frames(&state->saved_access);
+	return ok;
+}
+
 struct symbol *clone_probe_symbol(struct symbol *sym)
 {
 	struct probe_sym_map map;

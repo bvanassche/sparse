@@ -2,6 +2,7 @@
 #define EVALUATE_H
 
 #include <stdbool.h>
+#include "symbol.h"
 
 struct expression;
 struct expression_list;
@@ -41,6 +42,14 @@ void freeze_symbol_list(struct symbol_list **list);
 void freeze_symbol_list_keep(struct symbol_list *list);
 struct expression *clone_probe_expr(struct expression *expr);
 struct expression *clone_probe_expr_readonly(struct expression *expr);
+struct readonly_probe_state {
+	int saved_has_error;
+	int saved_show_info;
+	unsigned int saved_suppressed_errors;
+	struct access_frame_state saved_access;
+};
+void begin_readonly_probe(struct readonly_probe_state *state);
+bool end_readonly_probe(const struct readonly_probe_state *state);
 struct symbol *clone_probe_symbol(struct symbol *sym);
 bool expr_has_call_or_stmt(struct expression *expr, int depth);
 bool bos_arg1_is_uneval(struct expression *arg1);
