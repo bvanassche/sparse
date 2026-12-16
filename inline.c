@@ -139,6 +139,12 @@ static void clone_local_symbol(struct symbol *dst, const struct symbol *src)
 	dst->bb_target = NULL;
 }
 
+static struct symbol_list **current_preamble_locals;
+
+static struct symbol *find_mapped_symbol(struct symbol_list *keys,
+					 struct symbol_list *vals,
+					 const struct symbol *key);
+
 static bool is_ctx_dep_block_extern(struct symbol *sym)
 {
 	return sym && !toplevel(sym->scope) &&
@@ -146,12 +152,23 @@ static bool is_ctx_dep_block_extern(struct symbol *sym)
 	       !(sym->ctype.modifiers & (MOD_STATIC | MOD_TOPLEVEL | MOD_INLINE)) &&
 	       (sym->context_dependent || type_is_context_dependent(sym));
 }
+
 static struct symbol *copy_symbol(struct position pos, struct symbol *sym)
 {
 	if (!sym)
 		return sym;
+	if (suppress_errors && sym->replace)
+		return sym->replace;
 	if (sym->replace && is_ctx_dep_block_extern(sym))
 		return sym->replace;
+	if (!copy_allow_unreplaced && !suppress_errors &&
+	    (sym->ctype.modifiers & (MOD_STATIC | MOD_TLS)) &&
+	    in_preamble(sym) && static_cl_tu_gen == input_stream_tu_gen) {
+		struct symbol *mapped = find_mapped_symbol(static_cl_orig,
+							   static_cl_clone, sym);
+		if (mapped)
+			return mapped;
+	}
 	if ((sym->ctype.modifiers & (MOD_STATIC | MOD_EXTERN | MOD_TOPLEVEL | MOD_INLINE)) ||
 	    (sym->ctype.base_type && sym->ctype.base_type->type == SYM_FN))
 		return sym;
@@ -492,6 +509,163 @@ static void pin_local_tags(struct symbol *type, int depth,
 	}
 }
 
+struct typeof_tu_ctx {
+	struct sym_visit_set vis;
+};
+
+static bool sym_uses_typeof_rec(struct symbol *type, int depth,
+				struct typeof_tu_ctx *ctx);
+
+static bool expr_uses_typeof_rec(struct expression *expr, int depth,
+				 struct typeof_tu_ctx *ctx)
+{
+	struct expression *e;
+
+	if (!expr || depth > 64)
+		return false;
+	switch (expr->type) {
+	case EXPR_TYPE:
+		return sym_uses_typeof_rec(expr->symbol, depth + 1, ctx);
+	case EXPR_SYMBOL: {
+		struct symbol *s = expr->symbol;
+
+		if (!s || (s->ident && !is_fn_local_tag(s)))
+			return false;
+		if (!sym_visit_insert(&ctx->vis, s))
+			return false;
+		return sym_uses_typeof_rec(s->ctype.base_type,
+					   depth + 1, ctx) ||
+		       expr_uses_typeof_rec(s->initializer,
+					    depth + 1, ctx) ||
+		       expr_uses_typeof_rec(s->raw_initializer,
+					    depth + 1, ctx);
+	}
+	case EXPR_PREOP:
+	case EXPR_POSTOP:
+		return expr_uses_typeof_rec(expr->unop, depth + 1, ctx);
+	case EXPR_DEREF:
+		return expr_uses_typeof_rec(expr->deref, depth + 1, ctx);
+	case EXPR_SLICE:
+		return expr_uses_typeof_rec(expr->base, depth + 1, ctx);
+	case EXPR_BINOP:
+	case EXPR_COMMA:
+	case EXPR_COMPARE:
+	case EXPR_LOGICAL:
+	case EXPR_ASSIGNMENT:
+		return expr_uses_typeof_rec(expr->left, depth + 1, ctx) ||
+		       expr_uses_typeof_rec(expr->right, depth + 1, ctx);
+	case EXPR_CAST:
+	case EXPR_FORCE_CAST:
+	case EXPR_IMPLIED_CAST:
+	case EXPR_SIZEOF:
+	case EXPR_ALIGNOF:
+	case EXPR_PTRSIZEOF:
+		return sym_uses_typeof_rec(expr->cast_type, depth + 1, ctx) ||
+		       expr_uses_typeof_rec(expr->cast_expression,
+					    depth + 1, ctx);
+	case EXPR_CONDITIONAL:
+	case EXPR_SELECT:
+		return expr_uses_typeof_rec(expr->conditional, depth + 1, ctx) ||
+		       expr_uses_typeof_rec(expr->cond_true, depth + 1, ctx) ||
+		       expr_uses_typeof_rec(expr->cond_false, depth + 1, ctx);
+	case EXPR_CALL:
+		if (expr_uses_typeof_rec(expr->fn, depth + 1, ctx))
+			return true;
+		FOR_EACH_PTR(expr->args, e) {
+			if (expr_uses_typeof_rec(e, depth + 1, ctx))
+				return true;
+		} END_FOR_EACH_PTR(e);
+		return false;
+	case EXPR_INITIALIZER:
+		FOR_EACH_PTR(expr->expr_list, e) {
+			if (expr_uses_typeof_rec(e, depth + 1, ctx))
+				return true;
+		} END_FOR_EACH_PTR(e);
+		return false;
+	case EXPR_IDENTIFIER:
+		return expr_uses_typeof_rec(expr->ident_expression,
+					    depth + 1, ctx);
+	case EXPR_INDEX:
+		return expr_uses_typeof_rec(expr->idx_expression,
+					    depth + 1, ctx);
+	case EXPR_POS:
+		return expr_uses_typeof_rec(expr->init_expr, depth + 1, ctx);
+	case EXPR_OFFSETOF:
+		return sym_uses_typeof_rec(expr->in, depth + 1, ctx) ||
+		       expr_uses_typeof_rec(expr->down, depth + 1, ctx) ||
+		       (expr->op != '.' &&
+			expr_uses_typeof_rec(expr->index, depth + 1, ctx));
+	case EXPR_GENERIC: {
+		struct type_expression *map;
+
+		if (expr_uses_typeof_rec(expr->control, depth + 1, ctx) ||
+		    expr_uses_typeof_rec(expr->def, depth + 1, ctx))
+			return true;
+		for (map = expr->map; map; map = map->next) {
+			if (sym_uses_typeof_rec(map->type, depth + 1, ctx) ||
+			    expr_uses_typeof_rec(map->expr, depth + 1, ctx))
+				return true;
+		}
+		return false;
+	}
+	case EXPR_HAS_ATTRIBUTE:
+		return expr_uses_typeof_rec(expr->has_attr_expr,
+					    depth + 1, ctx) ||
+		       (!expr->has_attr_decl &&
+			sym_uses_typeof_rec(expr->has_attr_sym,
+					    depth + 1, ctx));
+	default:
+		return false;
+	}
+}
+
+static bool sym_uses_typeof_rec(struct symbol *type, int depth,
+				struct typeof_tu_ctx *ctx)
+{
+	struct symbol *m;
+
+	if (!type || depth > 64)
+		return false;
+	if (!sym_visit_insert(&ctx->vis, type))
+		return false;
+	switch (type->type) {
+	case SYM_TYPEOF:
+	case SYM_TYPEOF_UNQUAL:
+		return true;
+	case SYM_NODE:
+		return sym_uses_typeof_rec(type->ctype.base_type,
+					   depth + 1, ctx) ||
+		       sym_uses_typeof_rec(type->decayed_array, depth + 1, ctx);
+	case SYM_PTR:
+	case SYM_BITFIELD:
+	case SYM_RESTRICT:
+	case SYM_FOULED:
+		return sym_uses_typeof_rec(type->ctype.base_type,
+					   depth + 1, ctx);
+	case SYM_ARRAY:
+		return sym_uses_typeof_rec(type->ctype.base_type,
+					   depth + 1, ctx) ||
+		       expr_uses_typeof_rec(type->array_size, depth + 1, ctx);
+	case SYM_FN:
+		if (sym_uses_typeof_rec(type->ctype.base_type, depth + 1, ctx))
+			return true;
+		FOR_EACH_PTR(type->arguments, m) {
+			if (sym_uses_typeof_rec(m, depth + 1, ctx))
+				return true;
+		} END_FOR_EACH_PTR(m);
+		return false;
+	case SYM_STRUCT:
+	case SYM_UNION:
+		FOR_EACH_PTR(type->symbol_list, m) {
+			if (sym_uses_typeof_rec(m, depth + 1, ctx))
+				return true;
+		} END_FOR_EACH_PTR(m);
+		return false;
+	default:
+		return false;
+	}
+}
+
 static void pin_unreplaced_in_stmt(struct statement *stmt, int depth,
 				   struct sym_visit_set *scan_visited,
 				   struct sym_visit_set *pin_visited,
@@ -500,6 +674,50 @@ static void pin_unreplaced_in_expr(struct expression *expr, int depth,
 				   struct sym_visit_set *scan_visited,
 				   struct sym_visit_set *pin_visited,
 				   struct symbol_list **preamble_cls);
+
+static bool is_preamble_typeof_static(struct symbol *s)
+{
+	struct typeof_tu_ctx ctx = { };
+	bool res;
+
+	if (copy_allow_unreplaced || !s || !s->ident || !in_preamble(s) ||
+	    !is_fn_local_tag(s))
+		return false;
+	if (!(s->ctype.modifiers & (MOD_STATIC | MOD_TLS)) ||
+	    (s->ctype.modifiers & (MOD_EXTERN | MOD_TOPLEVEL | MOD_INLINE)) ||
+	    (s->ctype.base_type && s->ctype.base_type->type == SYM_FN))
+		return false;
+	sym_visit_init(&ctx.vis);
+	res = sym_uses_typeof_rec(s->ctype.base_type, 0, &ctx) ||
+	      expr_uses_typeof_rec(s->initializer, 0, &ctx) ||
+	      expr_uses_typeof_rec(s->raw_initializer, 0, &ctx);
+	sym_visit_free(&ctx.vis);
+	return res;
+}
+
+static void pin_unreplaced_in_type(struct symbol *type, int depth,
+				   struct sym_visit_set *scan_visited,
+				   struct sym_visit_set *pin_visited,
+				   struct symbol_list **preamble_cls);
+
+static void record_preamble_typeof_static(struct symbol *s,
+					  int depth,
+					  struct sym_visit_set *scan_visited,
+					  struct sym_visit_set *pin_visited,
+					  struct symbol_list **preamble_cls)
+{
+	if (!sym_visit_insert(scan_visited, s))
+		return;
+	if (current_preamble_locals &&
+	    !lookup_ptr_list_entry((struct ptr_list *)*current_preamble_locals, s))
+		add_symbol(current_preamble_locals, s);
+	pin_unreplaced_in_type(s->ctype.base_type, depth + 1, scan_visited,
+			       pin_visited, preamble_cls);
+	pin_unreplaced_in_expr(s->initializer, depth + 1, scan_visited,
+			       pin_visited, preamble_cls);
+	pin_unreplaced_in_expr(s->raw_initializer, depth + 1, scan_visited,
+			       pin_visited, preamble_cls);
+}
 
 static void pin_unreplaced_in_type(struct symbol *type, int depth,
 				   struct sym_visit_set *scan_visited,
@@ -572,8 +790,14 @@ static void pin_unreplaced_in_expr(struct expression *expr, int depth,
 		return;
 	switch (expr->type) {
 	case EXPR_SYMBOL:
-		if (expr->symbol && is_unreplaced_local_decl(expr->symbol) &&
+		if (expr->symbol && is_preamble_typeof_static(expr->symbol)) {
+			record_preamble_typeof_static(expr->symbol, depth,
+						      scan_visited, pin_visited,
+						      preamble_cls);
+		} else if (expr->symbol && is_unreplaced_local_decl(expr->symbol) &&
 		    is_fn_local_tag(expr->symbol)) {
+			if (!sym_visit_insert(scan_visited, expr->symbol))
+				break;
 			pin_local_tags(expr->symbol, 0, pin_visited);
 			pin_local_tags_expr(expr->symbol->initializer, 0, pin_visited);
 		} else if (expr->symbol && !expr->symbol->ident &&
@@ -770,7 +994,12 @@ static void pin_unreplaced_in_stmt(struct statement *stmt, int depth,
 	case STMT_DECLARATION: {
 		struct symbol *s;
 		FOR_EACH_PTR(stmt->declaration, s) {
-			if (is_unreplaced_local_decl(s)) {
+			if (is_preamble_typeof_static(s)) {
+				record_preamble_typeof_static(s, depth,
+							      scan_visited,
+							      pin_visited,
+							      preamble_cls);
+			} else if (is_unreplaced_local_decl(s)) {
 				pin_local_tags(s, 0, pin_visited);
 				pin_local_tags_expr(s->initializer, 0, pin_visited);
 			} else {
@@ -798,7 +1027,12 @@ static void pin_unreplaced_in_stmt(struct statement *stmt, int depth,
 	case STMT_ITERATOR: {
 		struct symbol *s;
 		FOR_EACH_PTR(stmt->iterator_syms, s) {
-			if (is_unreplaced_local_decl(s)) {
+			if (is_preamble_typeof_static(s)) {
+				record_preamble_typeof_static(s, depth,
+							      scan_visited,
+							      pin_visited,
+							      preamble_cls);
+			} else if (is_unreplaced_local_decl(s)) {
 				pin_local_tags(s, 0, pin_visited);
 				pin_local_tags_expr(s->initializer, 0, pin_visited);
 			} else {
@@ -896,18 +1130,40 @@ static void pin_unreplaced_in_stmt(struct statement *stmt, int depth,
 	}
 }
 
-static struct symbol *tu_shared_static_cl(struct symbol *orig);
+static struct symbol *tu_shared_static_obj(struct symbol *orig, bool is_cl);
+static struct symbol *copy_decayed_array_type(struct symbol *old_decayed);
+
+static void record_tu_copied_tags(int before)
+{
+	struct symbol *s;
+	int idx = 0;
+
+	FOR_EACH_PTR(current_copied_types, s) {
+		if (idx++ < before)
+			continue;
+		if ((s->type == SYM_STRUCT || s->type == SYM_UNION ||
+		     s->type == SYM_RESTRICT) &&
+		    is_fn_local_tag(s) && s->replace && s->replace != s &&
+		    !lookup_ptr_list_entry((struct ptr_list *)static_cl_tag_orig, s)) {
+			add_symbol(&static_cl_tag_orig, s);
+			add_symbol(&static_cl_tag_clone, s->replace);
+		}
+	} END_FOR_EACH_PTR(s);
+}
 
 static void pin_unreplaced_local_tags(struct symbol *outer_sym,
 				      struct symbol *outer_fn)
 {
 	struct symbol_list *preamble_cls = NULL;
+	struct symbol_list *preamble_locals = NULL;
+	struct symbol_list **saved_preamble_locals = current_preamble_locals;
 	struct sym_visit_set visited;
 	struct sym_visit_set scan_visited;
 	struct symbol *s;
 
 	if (!current_copy_fn_scope)
 		return;
+	current_preamble_locals = &preamble_locals;
 	sym_visit_init(&visited);
 	sym_visit_init(&scan_visited);
 	sym_visit_insert(&visited, outer_sym);
@@ -915,7 +1171,10 @@ static void pin_unreplaced_local_tags(struct symbol *outer_sym,
 	sym_visit_insert(&scan_visited, outer_sym);
 	sym_visit_insert(&scan_visited, outer_fn);
 	FOR_EACH_PTR(outer_sym->inline_symbol_list, s) {
-		if (is_unreplaced_local_decl(s)) {
+		if (is_preamble_typeof_static(s)) {
+			record_preamble_typeof_static(s, -1, &scan_visited,
+						      &visited, &preamble_cls);
+		} else if (is_unreplaced_local_decl(s)) {
 			pin_local_tags(s, 0, &visited);
 			pin_local_tags_expr(s->initializer, 0, &visited);
 		} else {
@@ -926,41 +1185,82 @@ static void pin_unreplaced_local_tags(struct symbol *outer_sym,
 	} END_FOR_EACH_PTR(s);
 	pin_unreplaced_in_stmt(outer_fn->inline_stmt, 0, &scan_visited, &visited,
 			       &preamble_cls);
-	if (preamble_cls) {
-		struct symbol *cl, *to, *tc;
+	current_preamble_locals = saved_preamble_locals;
+	if (preamble_cls || preamble_locals) {
+		if (suppress_errors) {
+			struct symbol_list *priv_locals = NULL;
 
-		if (static_cl_tu_gen != input_stream_tu_gen)
-			reset_static_cl_caches();
-		PREPARE_PTR_LIST(static_cl_tag_clone, tc);
-		FOR_EACH_PTR(static_cl_tag_orig, to) {
-			if (to && tc && !to->replace) {
-				set_replace(to, tc);
-				add_symbol(&current_copied_types, to);
-			}
-			NEXT_PTR_LIST(tc);
-		} END_FOR_EACH_PTR(to);
-		FINISH_PTR_LIST(tc);
+			FOR_EACH_PTR(preamble_locals, s) {
+				struct symbol *clone = create_copy_symbol(s);
 
-		FOR_EACH_PTR(preamble_cls, cl) {
-			int before = symbol_list_size(current_copied_types);
-			int idx = 0;
+				add_symbol(&current_copied_types, s);
+				clone->ctype.base_type = copy_type(s->ctype.base_type);
+				clone->decayed_array =
+					copy_decayed_array_type(s->decayed_array);
+				clone->examined = 0;
+				clone->evaluated = 0;
+				add_symbol(&priv_locals, s);
+			} END_FOR_EACH_PTR(s);
+			FOR_EACH_PTR(priv_locals, s) {
+				struct expression *init = s->raw_initializer ?
+							  s->raw_initializer :
+							  s->initializer;
+				if (s->replace && init)
+					s->replace->initializer =
+						copy_expression(init);
+			} END_FOR_EACH_PTR(s);
+			free_ptr_list(&priv_locals);
+			free_ptr_list(&preamble_cls);
+			free_ptr_list(&preamble_locals);
+		} else {
+			struct symbol_list *new_locals = NULL;
+			struct symbol *cl, *to, *tc;
 
-			tu_shared_static_cl(cl);
-			FOR_EACH_PTR(current_copied_types, s) {
-				if (idx++ < before)
-					continue;
-				if ((s->type == SYM_STRUCT ||
-				     s->type == SYM_UNION ||
-				     s->type == SYM_RESTRICT) &&
-				    is_fn_local_tag(s) && s->replace &&
-				    s->replace != s &&
-				    !lookup_ptr_list_entry((struct ptr_list *)static_cl_tag_orig, s)) {
-					add_symbol(&static_cl_tag_orig, s);
-					add_symbol(&static_cl_tag_clone, s->replace);
+			if (static_cl_tu_gen != input_stream_tu_gen)
+				reset_static_cl_caches();
+			PREPARE_PTR_LIST(static_cl_tag_clone, tc);
+			FOR_EACH_PTR(static_cl_tag_orig, to) {
+				if (to && tc && !to->replace) {
+					set_replace(to, tc);
+					add_symbol(&current_copied_types, to);
+				}
+				NEXT_PTR_LIST(tc);
+			} END_FOR_EACH_PTR(to);
+			FINISH_PTR_LIST(tc);
+
+			FOR_EACH_PTR(preamble_locals, s) {
+				int before = symbol_list_size(current_copied_types);
+				struct symbol *clone = tu_shared_static_obj(s, false);
+
+				record_tu_copied_tags(before);
+				if (clone && !clone->evaluated)
+					add_symbol(&new_locals, clone);
+			} END_FOR_EACH_PTR(s);
+			FOR_EACH_PTR(preamble_cls, cl) {
+				int before = symbol_list_size(current_copied_types);
+
+				tu_shared_static_obj(cl, true);
+				record_tu_copied_tags(before);
+			} END_FOR_EACH_PTR(cl);
+			FOR_EACH_PTR(new_locals, s) {
+				struct symbol *orig = find_mapped_symbol(static_cl_clone,
+									 static_cl_orig, s);
+				if (orig) {
+					struct expression *init = orig->raw_initializer ?
+								  orig->raw_initializer :
+								  orig->initializer;
+					int before = symbol_list_size(current_copied_types);
+
+					s->initializer = copy_expression(init);
+					record_tu_copied_tags(before);
+					s->raw_initializer = orig->raw_initializer ?
+						clone_probe_expr_replay(s->initializer) : NULL;
 				}
 			} END_FOR_EACH_PTR(s);
-		} END_FOR_EACH_PTR(cl);
-		free_ptr_list(&preamble_cls);
+			free_ptr_list(&new_locals);
+			free_ptr_list(&preamble_cls);
+			free_ptr_list(&preamble_locals);
+		}
 	}
 	sym_visit_free(&scan_visited);
 	sym_visit_free(&visited);
@@ -1312,7 +1612,7 @@ static struct symbol *find_mapped_symbol(struct symbol_list *keys,
 	return NULL;
 }
 
-static struct symbol *tu_shared_static_cl(struct symbol *orig)
+static struct symbol *tu_shared_static_obj(struct symbol *orig, bool is_cl)
 {
 	struct symbol *c;
 
@@ -1332,13 +1632,29 @@ static struct symbol *tu_shared_static_cl(struct symbol *orig)
 	} END_FOR_EACH_PTR(c);
 
 	{
-		struct symbol *sym = copy_type(orig);
-		struct symbol *clone = alloc_symbol(sym->pos, sym->type);
+		struct symbol *clone;
 
-		clone_symbol_fields(clone, sym);
-		clone->type_accessed_syms =
-			dup_symbol_list(sym->type_accessed_syms);
-		clone->vla_freezes = copy_vla_freezes(sym->vla_freezes);
+		if (is_cl) {
+			struct symbol *sym = copy_type(orig);
+
+			clone = alloc_symbol(sym->pos, sym->type);
+			clone_symbol_fields(clone, sym);
+			clone->type_accessed_syms =
+				dup_symbol_list(sym->type_accessed_syms);
+			clone->vla_freezes = copy_vla_freezes(sym->vla_freezes);
+		} else {
+			clone = alloc_symbol(orig->pos, orig->type);
+			clone_symbol_fields(clone, orig);
+			clone->ctype.base_type =
+				copy_type(orig->ctype.base_type);
+			clone->decayed_array =
+				copy_decayed_array_type(orig->decayed_array);
+			clone->type_accessed_syms =
+				dup_symbol_list(orig->type_accessed_syms);
+			clone->vla_freezes =
+				copy_vla_freezes(orig->vla_freezes);
+			clone->examined = 0;
+		}
 		reset_cl_eval_state(clone, orig);
 		clone->initializer = NULL;
 		add_symbol(&static_cl_orig, orig);
@@ -1349,6 +1665,11 @@ static struct symbol *tu_shared_static_cl(struct symbol *orig)
 		}
 		return clone;
 	}
+}
+
+static struct symbol *tu_shared_static_cl(struct symbol *orig)
+{
+	return tu_shared_static_obj(orig, true);
 }
 
 /*
@@ -1829,8 +2150,16 @@ static struct symbol *copy_local_decl_symbol(struct position pos,
 	struct symbol *newsym = copy_symbol(pos, sym);
 
 	if (newsym != sym) {
-		struct symbol *old_base = newsym->ctype.base_type;
-		struct symbol *new_base = copy_type(old_base);
+		struct symbol *old_base;
+		struct symbol *new_base;
+
+		if (!copy_allow_unreplaced &&
+		    (sym->ctype.modifiers & (MOD_STATIC | MOD_TLS)) &&
+		    in_preamble(sym))
+			return newsym;
+
+		old_base = newsym->ctype.base_type;
+		new_base = copy_type(old_base);
 
 		newsym->ctype.base_type = new_base;
 		if (!copy_allow_unreplaced && new_base != old_base &&
