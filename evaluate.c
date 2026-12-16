@@ -507,14 +507,18 @@ struct symbol *inherit_composite_prototype(struct symbol *sym,
 {
 	struct symbol *cur = base_type;
 	struct symbol *prev;
+	struct symbol *td_src;
 	unsigned int saved_expanding;
 	bool preserve_fn_args;
 	bool is_kr;
 	bool need_proto;
 	bool check_align;
+	int pass;
 
+	td_src = (sym->typedef_source && in_preamble(sym->typedef_source) &&
+		  sym->typedef_source->visible_same) ? sym->typedef_source : NULL;
 	if (sym->type != SYM_NODE || sym->ctype.base_type != base_type ||
-	    !sym->visible_same)
+	    (!sym->visible_same && !td_src))
 		return base_type;
 
 	is_kr = base_type->type == SYM_FN && base_type->kr_args;
@@ -527,7 +531,7 @@ struct symbol *inherit_composite_prototype(struct symbol *sym,
 		       base_type->type == SYM_BASETYPE ||
 		       base_type->type == SYM_STRUCT ||
 		       base_type->type == SYM_UNION) &&
-		      has_align_redecl_prev(sym, NULL);
+		      has_align_redecl_prev(sym, td_src);
 	if (!need_proto && !check_align)
 		return base_type;
 
@@ -535,98 +539,111 @@ struct symbol *inherit_composite_prototype(struct symbol *sym,
 	preserve_fn_args = base_type->type == SYM_FN &&
 			   (base_type->stmt || base_type->inline_stmt);
 
-	for (prev = sym->visible_same; prev; prev = prev->visible_same) {
-		struct symbol *pbase, *merged;
-		struct ctype cur_ctype;
-		unsigned long ignore = 0;
+	for (pass = 0; pass < 2; pass++) {
+		prev = pass == 0 ? sym->visible_same : td_src;
+		for (; prev; prev = prev->visible_same) {
+			struct symbol *pbase, *merged;
+			struct ctype cur_ctype;
+			unsigned long ignore = 0;
 
-		if (in_earlier_translation_unit(prev))
-			continue;
-		if (type_is_context_dependent(prev) &&
-		    !decl_in_same_function(prev, sym))
-			continue;
-		examine_symbol_type(prev);
-		pbase = get_base_type(prev);
-		if (!pbase)
-			continue;
-		cur_ctype = sym->ctype;
-		cur_ctype.base_type = cur;
-		if (sym->namespace != NS_TYPEDEF && cur->type == SYM_FN)
-			ignore = MOD_FUN_ATTR;
-		if (type_difference(&cur_ctype, &prev->ctype, ignore, ignore))
-			break;
-		merged = merge_composite_type(cur, pbase, preserve_fn_args, 0);
-		if (merged != cur) {
-			if (saved_expanding) {
-				if (cur != base_type)
-					cur->expanding = 0;
-				merged->expanding = 1;
-			}
-			cur = merged;
-			sym->ctype.base_type = cur;
-			is_kr = cur->type == SYM_FN && cur->kr_args;
-		}
-		if (cur->type == SYM_ARRAY ||
-		    cur->type == SYM_BASETYPE ||
-		    cur->type == SYM_STRUCT ||
-		    cur->type == SYM_UNION) {
-			unsigned long max_exp = 0;
-			unsigned long sa = sym_access_align(sym);
-			struct symbol *q;
-
-			if (decl_has_explicit_align(sym) && sa > max_exp)
-				max_exp = sa;
-			for (q = sym->visible_same; q; q = q->visible_same) {
-				unsigned long qa;
-
-				if (in_earlier_translation_unit(q))
-					continue;
-				qa = sym_access_align(q);
-				if (decl_has_explicit_align(q) && qa > max_exp)
-					max_exp = qa;
-			}
-			if (max_exp) {
-				if (!sa || max_exp < sa)
-					sym->container_align = (unsigned int)max_exp;
-				else
-					sym->container_align = 0;
-				if (prev->namespace == NS_SYMBOL &&
-				    !in_earlier_translation_unit(prev) &&
-				    !decl_has_explicit_align(prev)) {
-					unsigned long pa = sym_access_align(prev);
-
-					if (!pa || max_exp < pa)
-						prev->container_align =
-							(unsigned int)max_exp;
-					else
-						prev->container_align = 0;
+			if (in_earlier_translation_unit(prev))
+				continue;
+			if (type_is_context_dependent(prev) &&
+			    !decl_in_same_function(prev, sym))
+				continue;
+			refresh_preamble_fn_sig(prev);
+			if (!prev->examined)
+				clone_tu0_preamble_symbol_type(prev);
+			examine_symbol_type(prev);
+			pbase = get_base_type(prev);
+			if (!pbase)
+				continue;
+			cur_ctype = sym->ctype;
+			cur_ctype.base_type = cur;
+			if (pass == 1)
+				ignore = MOD_QUALIFIER | MOD_ATOMIC | MOD_FUN_ATTR;
+			else if (sym->namespace != NS_TYPEDEF &&
+				 cur->type == SYM_FN)
+				ignore = MOD_FUN_ATTR;
+			if (type_difference(&cur_ctype, &prev->ctype, ignore, ignore))
+				break;
+			merged = merge_composite_type(cur, pbase, preserve_fn_args, 0);
+			if (merged != cur) {
+				if (saved_expanding) {
+					if (cur != base_type)
+						cur->expanding = 0;
+					merged->expanding = 1;
 				}
-			} else if (cur->container_align &&
-				   (!sa || cur->container_align < sa) &&
-				   (!sym->container_align ||
-				    cur->container_align < sym->container_align)) {
-				sym->container_align = cur->container_align;
+				cur = merged;
+				sym->ctype.base_type = cur;
+				is_kr = cur->type == SYM_FN && cur->kr_args;
 			}
-		}
-		if (is_kr && pbase->type == SYM_FN &&
-		    (!pbase->no_proto || cur->kr_proto)) {
-			struct symbol *kp = cur->kr_proto;
+			if (cur->type == SYM_ARRAY ||
+			    cur->type == SYM_BASETYPE ||
+			    cur->type == SYM_STRUCT ||
+			    cur->type == SYM_UNION) {
+				unsigned long max_exp = 0;
+				unsigned long sa = sym_access_align(sym);
+				struct symbol *q;
 
-			if (!kp) {
-				kp = alloc_symbol(cur->pos, SYM_FN);
-				*kp = *cur;
-				kp->aux = NULL;
-				kp->expanding = 0;
-				kp->arguments = pbase->arguments;
-				kp->variadic = pbase->variadic;
-				kp->no_proto = 0;
-				kp->kr_args = 0;
-				kp->stmt = NULL;
-				kp->inline_stmt = NULL;
-				kp->kr_proto = NULL;
+				if (decl_has_explicit_align(sym) && sa > max_exp)
+					max_exp = sa;
+				for (q = sym->visible_same; q; q = q->visible_same) {
+					unsigned long qa;
+
+					if (in_earlier_translation_unit(q))
+						continue;
+					qa = sym_access_align(q);
+					if (decl_has_explicit_align(q) && qa > max_exp)
+						max_exp = qa;
+				}
+				if (max_exp) {
+					if (!sa || max_exp < sa)
+						sym->container_align = (unsigned int)max_exp;
+					else
+						sym->container_align = 0;
+					if (prev->namespace == NS_SYMBOL &&
+					    !in_earlier_translation_unit(prev) &&
+					    !decl_has_explicit_align(prev)) {
+						unsigned long pa = sym_access_align(prev);
+
+						if (!pa || max_exp < pa)
+							prev->container_align =
+								(unsigned int)max_exp;
+						else
+							prev->container_align = 0;
+					}
+				} else if (cur->container_align &&
+					   (!sa || cur->container_align < sa) &&
+					   (!sym->container_align ||
+					    cur->container_align < sym->container_align)) {
+					sym->container_align = cur->container_align;
+				}
 			}
-			kp = merge_composite_type(kp, pbase, false, 0);
-			cur->kr_proto = merge_composite_type(kp, cur, false, 0);
+			if (is_kr && pbase->type == SYM_FN &&
+			    (!pbase->no_proto || cur->kr_proto)) {
+				struct symbol *kp = cur->kr_proto;
+
+				if (!kp) {
+					kp = alloc_symbol(cur->pos, SYM_FN);
+					*kp = *cur;
+					kp->aux = NULL;
+					kp->expanding = 0;
+					kp->arguments = pbase->arguments;
+					kp->variadic = pbase->variadic;
+					kp->no_proto = 0;
+					kp->kr_args = 0;
+					kp->stmt = NULL;
+					kp->inline_stmt = NULL;
+					kp->kr_proto = NULL;
+				}
+				kp = merge_composite_type(kp, pbase, false, 0);
+				cur->kr_proto = merge_composite_type(kp, cur, false, 0);
+			}
+			if (!check_align && !has_unprototyped_fn(cur, 0) &&
+			    (!is_kr || (cur->kr_proto &&
+					!has_unprototyped_fn(cur->kr_proto, 0))))
+				break;
 		}
 		if (!check_align && !has_unprototyped_fn(cur, 0) &&
 		    (!is_kr || (cur->kr_proto &&
@@ -729,6 +746,8 @@ static struct symbol *evaluate_symbol_expression(struct expression *expr)
 		return NULL;
 	}
 
+	refresh_preamble_fn_sig(sym);
+
 	if (!sym->evaluated &&
 	    ((sym->uneval_decl && (parse_uneval_depth || unevaluated_expr_depth) &&
 	      ((sym->ctype.modifiers & MOD_CONSTEXPR) ||
@@ -760,6 +779,14 @@ static struct symbol *evaluate_symbol_expression(struct expression *expr)
 		if (!sym->examined)
 			clone_tu0_preamble_symbol_type(sym);
 		examine_symbol_type(sym);
+		if (in_preamble(sym) && sym->visible_same &&
+		    sym->ctype.base_type)
+			sym->ctype.base_type =
+				inherit_composite_prototype(sym,
+							    sym->ctype.base_type);
+		if (!input_stream_tu_gen && first_file_stream != INT_MAX &&
+		    in_preamble(sym))
+			save_preamble_tu0_sig(sym);
 		if (sym->evaluated && !sym->expanding &&
 		    ((sym->ctype.modifiers &
 		      (MOD_STATIC | MOD_TLS | MOD_TOPLEVEL | MOD_CONSTEXPR |
@@ -967,6 +994,117 @@ static struct symbol *base_type(struct symbol *node, unsigned long *modp, struct
 
 #define MOD_IGN (MOD_QUALIFIER | MOD_FUN_ATTR)
 
+static inline struct symbol *symbol_tag_origin(struct symbol *t)
+{
+	struct symbol *b;
+	int depth = 0;
+
+	if (!t)
+		return NULL;
+	if (t->tag_origin)
+		t = t->tag_origin;
+	if (t->type != SYM_NODE && t->type != SYM_RESTRICT)
+		return t;
+	b = t->ctype.base_type;
+	while (b && depth++ < 16) {
+		if (b->type == SYM_NODE ||
+		    ((b->type == SYM_TYPEOF || b->type == SYM_TYPEOF_UNQUAL) &&
+		     !b->initializer)) {
+			b = b->ctype.base_type;
+			continue;
+		}
+		break;
+	}
+	if (b && b->type == SYM_ENUM &&
+	    b->ctype.base_type &&
+	    b->ctype.base_type->type == SYM_RESTRICT &&
+	    b->ctype.base_type->enum_tag_restrict)
+		t = b->ctype.base_type;
+	return t;
+}
+
+static inline struct symbol *restrict_enum_base(struct symbol *r)
+{
+	struct symbol *b = r ? r->ctype.base_type : NULL;
+	int depth = 0;
+
+	while (b && depth++ < 16) {
+		if (b->type == SYM_NODE ||
+		    ((b->type == SYM_TYPEOF || b->type == SYM_TYPEOF_UNQUAL) &&
+		     !b->initializer)) {
+			b = b->ctype.base_type;
+			continue;
+		}
+		break;
+	}
+	return (b && b->type == SYM_ENUM) ? b : NULL;
+}
+
+static struct symbol *unrestricted_type(struct symbol *type);
+
+static inline bool same_restrict_type(struct symbol *a, struct symbol *b)
+{
+	struct symbol *ea, *eb;
+
+	if (a == b)
+		return true;
+	if (!a || !b || a->type != b->type)
+		return false;
+	if (a->type == SYM_FOULED) {
+		a = a->ctype.base_type;
+		b = b->ctype.base_type;
+	}
+	if (!a || !b || a->type != SYM_RESTRICT || b->type != SYM_RESTRICT)
+		return false;
+	if (symbol_tag_origin(a) != symbol_tag_origin(b))
+		return false;
+	if (!a->examined)
+		examine_symbol_type(a);
+	if (!b->examined)
+		examine_symbol_type(b);
+	if (a->type == SYM_NODE && a->ctype.base_type &&
+	    a->ctype.base_type->type == SYM_ENUM &&
+	    a->ctype.base_type->ctype.base_type &&
+	    a->ctype.base_type->ctype.base_type->type == SYM_RESTRICT)
+		a = a->ctype.base_type->ctype.base_type;
+	if (b->type == SYM_NODE && b->ctype.base_type &&
+	    b->ctype.base_type->type == SYM_ENUM &&
+	    b->ctype.base_type->ctype.base_type &&
+	    b->ctype.base_type->ctype.base_type->type == SYM_RESTRICT)
+		b = b->ctype.base_type->ctype.base_type;
+	if (a == b)
+		return true;
+	if (a->type != SYM_RESTRICT || b->type != SYM_RESTRICT)
+		return false;
+	if (a->bit_size != b->bit_size || a->bit_size <= 0)
+		return false;
+	if (a->rank != b->rank)
+		return false;
+	if (is_bool_underlying_type(a) != is_bool_underlying_type(b))
+		return false;
+	if ((a->ctype.modifiers & (MOD_SIGNED | MOD_UNSIGNED | MOD_BITINT)) !=
+	    (b->ctype.modifiers & (MOD_SIGNED | MOD_UNSIGNED | MOD_BITINT)))
+		return false;
+	if (a->bitint_width != b->bitint_width)
+		return false;
+	if (!a->enum_tag_restrict && !b->enum_tag_restrict) {
+		ea = restrict_enum_base(a);
+		eb = restrict_enum_base(b);
+		if ((ea != NULL) != (eb != NULL))
+			return false;
+		if (ea && symbol_tag_origin(ea) != symbol_tag_origin(eb))
+			return false;
+		if (!ea && !a->bitint_width) {
+			struct symbol *ua = unrestricted_type(a);
+			struct symbol *ub = unrestricted_type(b);
+
+			if (canonical_int_type(ua) != canonical_int_type(ub))
+				return false;
+		}
+	}
+	return true;
+}
+
 static int is_same_type(struct expression *expr, struct symbol *new)
 {
 	struct symbol *old = expr->ctype;
@@ -977,7 +1115,11 @@ static int is_same_type(struct expression *expr, struct symbol *new)
 	new = base_type(new, &newmod, &newas);
 
 	/* Same base type, same address space? */
-	if (old == new && oldas == newas) {
+	if ((old == new || same_restrict_type(old, new) ||
+	     (old->type == SYM_ENUM && new->type == SYM_ENUM &&
+	      symbol_tag_origin(old) == symbol_tag_origin(new) &&
+	      old->ctype.base_type == new->ctype.base_type)) &&
+	    oldas == newas) {
 		unsigned long difmod;
 
 		/* Check the modifier bits. */
@@ -1028,6 +1170,8 @@ warn_for_different_enum_types (struct position pos,
 		return;
 
 	if (typea->type == SYM_ENUM && typeb->type == SYM_ENUM) {
+		if (symbol_tag_origin(typea) == symbol_tag_origin(typeb))
+			return;
 		warning(pos, "mixing different enum types:");
 		info(pos, "   %s", show_typename(typea));
 		info(pos, "   %s", show_typename(typeb));
@@ -1835,13 +1979,13 @@ static struct symbol *restricted_binop_type(int op,
 	struct symbol *ctype = NULL;
 	if (lclass & TYPE_RESTRICT) {
 		if (rclass & TYPE_RESTRICT) {
-			if (ltype == rtype) {
+			if (same_restrict_type(ltype, rtype)) {
 				ctype = ltype;
 			} else if (lclass & TYPE_FOULED) {
-				if (unfoul(ltype) == rtype)
+				if (same_restrict_type(unfoul(ltype), rtype))
 					ctype = ltype;
 			} else if (rclass & TYPE_FOULED) {
-				if (unfoul(rtype) == ltype)
+				if (same_restrict_type(unfoul(rtype), ltype))
 					ctype = rtype;
 			}
 		} else {
@@ -2210,7 +2354,7 @@ const char *type_difference(struct ctype *c1, struct ctype *c2,
 			move2 = 0;
 		}
 
-		if (t1 == t2)
+		if (t1 == t2 || same_restrict_type(t1, t2))
 			break;
 		if (!t1 || !t2)
 			return "different types";
@@ -2712,9 +2856,9 @@ static struct symbol *evaluate_compare(struct expression *expr)
 				if (ctype->type == SYM_RESTRICT &&
 				    canonical_int_type(utype) ==
 				    canonical_int_type(unrestricted_type(ctype))) {
-					if (ltype != ctype)
+					if (!same_restrict_type(ltype, ctype))
 						ltarget = utype;
-					if (rtype != ctype)
+					if (!same_restrict_type(rtype, ctype))
 						rtarget = utype;
 				} else {
 					ltarget = rtarget = utype;
@@ -3185,7 +3329,8 @@ static int evaluate_assign_op(struct expression *expr)
 				return 0;
 			}
 			/* allowed assignments unfoul */
-			if (sclass & TYPE_FOULED && unfoul(s) == t) {
+			if (sclass & TYPE_FOULED &&
+			    same_restrict_type(unfoul(s), t)) {
 				if (is_bool_underlying_type(t)) {
 					if (op != SPECIAL_AND_ASSIGN)
 						warning(expr->right->pos,
@@ -3242,7 +3387,7 @@ static int evaluate_assign_op(struct expression *expr)
 		} else if (!(sclass & TYPE_RESTRICT))
 			goto usual;
 		/* source and target would better be identical restricted */
-		if (t == s)
+		if (same_restrict_type(t, s))
 			return 1;
 		warning(expr->pos, "invalid assignment: %s", show_special(op));
 		info(expr->pos, "   left side has type %s", show_typename(t));
@@ -3324,7 +3469,8 @@ static int check_assignment_types(struct symbol *target, struct expression **rp,
 	if (tclass & sclass & TYPE_NUM) {
 		if (tclass & TYPE_RESTRICT) {
 			/* allowed assignments unfoul */
-			if (sclass & TYPE_FOULED && unfoul(s) == t) {
+			if (sclass & TYPE_FOULED &&
+			    same_restrict_type(unfoul(s), t)) {
 				if (is_bool_underlying_type(t))
 					warning((*rp)->pos, "%s degrades to integer",
 						show_typename(t));
@@ -3332,7 +3478,7 @@ static int check_assignment_types(struct symbol *target, struct expression **rp,
 			}
 			if (!restricted_value(*rp, target))
 				goto Cast;
-			if (s == t)
+			if (same_restrict_type(s, t))
 				return 1;
 		} else if (!(sclass & TYPE_RESTRICT))
 			goto Cast;
@@ -8255,7 +8401,7 @@ static int bitwise_ptr_mismatch_rec(struct symbol *ttype, struct symbol *stype,
 	sclass = classify_type(stype, &s);
 
 	for (;;) {
-		if (!t || !s || t == s)
+		if (!t || !s || t == s || same_restrict_type(t, s))
 			return 0;
 		if (ptr_depth == 0) {
 			if ((tclass & TYPE_PTR) && (sclass & TYPE_PTR) &&
@@ -8279,7 +8425,7 @@ static int bitwise_ptr_mismatch_rec(struct symbol *ttype, struct symbol *stype,
 			while (s && s->type == SYM_ARRAY)
 				sclass = classify_type(s->ctype.base_type, &s);
 		}
-		if (!t || !s || t == s)
+		if (!t || !s || t == s || same_restrict_type(t, s))
 			return 0;
 		if (t->type == SYM_PTR && s->type == SYM_PTR) {
 			ptr_depth++;
@@ -8534,7 +8680,7 @@ static struct symbol *evaluate_cast_expr(struct expression *expr,
 	if (sclass & TYPE_FOULED)
 		stype = unfoul(stype);
 
-	if (ttype != stype) {
+	if (!same_restrict_type(ttype, stype)) {
 		if ((tclass & TYPE_RESTRICT) && restricted_value(source, ttype))
 			warning(expr->pos, "cast to %s",
 				show_typename(ttype));
@@ -9345,10 +9491,13 @@ static void __check_duplicates(struct symbol *sym, bool same_tu_only)
 		    (same_tu_only ||
 		     (next->ctype.modifiers & (MOD_TOPLEVEL | MOD_EXTERN)) == MOD_EXTERN))
 			continue;
-		if (next->ctype.modifiers & (MOD_TOPLEVEL | MOD_EXTERN))
+		if (next->ctype.modifiers & (MOD_TOPLEVEL | MOD_EXTERN)) {
 			evaluate_symbol(next);
-		else
+		} else {
+			if (next->namespace == NS_TYPEDEF)
+				refresh_preamble_fn_sig(next);
 			examine_symbol_type(next);
+		}
 		/* A declaration at block scope is not a prior declaration. */
 		if (next->ctype.modifiers & MOD_TOPLEVEL)
 			declared++;
@@ -9722,10 +9871,12 @@ void reuninline_preamble_symbol(struct symbol *sym)
 	unsigned int saved_expanding;
 	bool tag_changed = sym->evaluated && sym->evaluated_tag_gen != tag_def_gen;
 
+	refresh_preamble_fn_sig(sym);
 	examine_symbol_type(sym);
 	base_type = get_base_type(sym);
 	if (!base_type || base_type->type != SYM_FN || !base_type->inline_stmt)
 		return;
+	base_type = inherit_composite_prototype(sym, base_type);
 
 	isolate_access_frames(&saved);
 
@@ -9823,8 +9974,11 @@ struct symbol *evaluate_symbol(struct symbol *sym)
 	if (!sym)
 		return sym;
 	if (sym->evaluated) {
+		refresh_preamble_fn_sig(sym);
 		examine_symbol_type(sym);
 		base_type = get_base_type(sym);
+		if (base_type)
+			base_type = inherit_composite_prototype(sym, base_type);
 		if (base_type &&
 		    ((sym->suppressed_eval_warn && !eval_warnings_suppressed() &&
 		      !(has_error && !Wsparse_error)) ||
@@ -9964,6 +10118,7 @@ struct symbol *evaluate_symbol(struct symbol *sym)
 		return sym;
 	}
 	if (deferring_duplicate_checks && is_preamble_inline_def(sym)) {
+		refresh_preamble_fn_sig(sym);
 		sym = examine_symbol_type(sym);
 		base_type = get_base_type(sym);
 		if (base_type && base_type->type == SYM_FN)
@@ -9976,6 +10131,7 @@ struct symbol *evaluate_symbol(struct symbol *sym)
 	push_eval_access_frame(&frame, sym);
 	push_eval_call_frame(&call_frame, sym);
 
+	refresh_preamble_fn_sig(sym);
 	clone_tu0_preamble_symbol_type(sym);
 	sym = examine_symbol_type(sym);
 	base_type = get_base_type(sym);
@@ -10006,6 +10162,8 @@ struct symbol *evaluate_symbol(struct symbol *sym)
 
 		if (def && def != sym) {
 			examine_fn_arguments(base_type);
+			if (!input_stream_tu_gen && first_file_stream != INT_MAX)
+				save_preamble_tu0_sig(sym);
 			pop_eval_call_frame(&call_frame, sym);
 			pop_eval_access_frame(&frame, sym);
 			if (in_earlier_translation_unit(def) ||
@@ -10030,6 +10188,9 @@ struct symbol *evaluate_symbol(struct symbol *sym)
 
 		current_fn = curr;
 	}
+
+	if (!input_stream_tu_gen && first_file_stream != INT_MAX)
+		save_preamble_tu0_sig(sym);
 
 	pop_eval_call_frame(&call_frame, sym);
 	pop_eval_access_frame(&frame, sym);
@@ -10313,12 +10474,12 @@ static void apply_propagated_typedef_base(struct symbol *dst,
 
 static void propagate_typedef_users_list(struct symbol_list **users,
 					 const struct prop_td_attrs *attrs,
-					 int depth,
+					 int depth, bool root_in_preamble,
 					 struct sym_visit_set *visited,
 					 bool *changed);
 
 static void propagate_typedef_users_rec(struct symbol *sym, int depth,
-					bool is_root,
+					bool is_root, bool root_in_preamble,
 					struct sym_visit_set *visited,
 					bool *changed)
 {
@@ -10332,21 +10493,26 @@ static void propagate_typedef_users_rec(struct symbol *sym, int depth,
 		return;
 	collect_propagated_typedef_attrs(sym, &attrs);
 	propagate_typedef_users_list(&sym->typedef_users, &attrs, depth,
-				     visited, changed);
+				     root_in_preamble, visited, changed);
 	if (!is_root)
 		return;
 	for (p = sym->same_symbol; p; p = p->same_symbol) {
 		if (p->namespace != NS_TYPEDEF || in_earlier_translation_unit(p))
 			continue;
 		if (p->type == SYM_NODE) {
-			apply_propagated_typedef_base(p, &attrs);
-			if (attrs.ubase && !is_deferred_typeof(attrs.ubase))
-				examine_symbol_type(p);
+			if (!in_preamble(p) || root_in_preamble) {
+				apply_propagated_typedef_base(p, &attrs);
+				if (attrs.ubase &&
+				    !is_deferred_typeof(attrs.ubase))
+					examine_symbol_type(p);
+			}
 			if (sym_visit_insert(visited, p))
 				propagate_typedef_users_list(&p->typedef_users,
 							     &attrs, depth,
+							     root_in_preamble,
 							     visited, changed);
-			if (deferring_duplicate_checks)
+			if (deferring_duplicate_checks &&
+			    (!in_preamble(p) || root_in_preamble))
 				p->deferred_dup_done = 1;
 		}
 	}
@@ -10354,7 +10520,7 @@ static void propagate_typedef_users_rec(struct symbol *sym, int depth,
 
 static void propagate_typedef_users_list(struct symbol_list **listp,
 					 const struct prop_td_attrs *attrs,
-					 int depth,
+					 int depth, bool root_in_preamble,
 					 struct sym_visit_set *visited,
 					 bool *changed)
 {
@@ -10372,6 +10538,9 @@ static void propagate_typedef_users_list(struct symbol_list **listp,
 		struct prop_td_attrs u_attrs = *attrs;
 		bool updated_u = false;
 
+		if (in_earlier_translation_unit(u) ||
+		    (in_preamble(u) && !root_in_preamble))
+			continue;
 		if (u->type == SYM_TYPEOF_UNQUAL || u->typeof_unqual_resolved) {
 			u_attrs.mods &= ~MOD_QUALIFIER;
 			if (!u_attrs.ubase || u_attrs.ubase->type != SYM_ARRAY)
@@ -10394,12 +10563,16 @@ static void propagate_typedef_users_list(struct symbol_list **listp,
 		}
 		if (u->namespace == NS_TYPEDEF && u->type == SYM_NODE) {
 			propagate_typedef_users_rec(u, depth + 1, false,
+						    root_in_preamble,
 						    visited, changed);
 		} else if (u->typedef_users && depth < 64 &&
 			   sym_visit_insert(visited, u)) {
 			struct symbol *w;
 
 			FOR_EACH_PTR(u->typedef_users, w) {
+				if (in_earlier_translation_unit(w) ||
+				    (in_preamble(w) && !root_in_preamble))
+					continue;
 				if (updated_u && old_u_base) {
 					struct symbol *cur = w;
 					struct symbol *old_orig =
@@ -10439,6 +10612,7 @@ static void propagate_typedef_users_list(struct symbol_list **listp,
 				    w->type == SYM_NODE)
 					propagate_typedef_users_rec(w, depth + 1,
 								    false,
+								    root_in_preamble,
 								    visited,
 								    changed);
 			} END_FOR_EACH_PTR(w);
@@ -10452,7 +10626,8 @@ static void propagate_typedef_users(struct symbol *sym)
 	bool changed = false;
 
 	sym_visit_init(&visited);
-	propagate_typedef_users_rec(sym, 0, true, &visited, &changed);
+	propagate_typedef_users_rec(sym, 0, true, in_preamble(sym),
+				    &visited, &changed);
 	sym_visit_free(&visited);
 	if (changed)
 		bump_tag_def_gen();
@@ -10495,7 +10670,6 @@ static bool type_has_pending_typedef_redecl(struct symbol *sym,
 	while (td && td_depth++ < 64) {
 		if (td->namespace == NS_TYPEDEF &&
 		    !in_earlier_translation_unit(td) &&
-		    !in_preamble(td) &&
 		    typedef_has_pending_redecl(td, for_sym))
 			return true;
 		td = td->typedef_source;
@@ -10544,7 +10718,7 @@ static bool deferred_typedef_is_compatible(struct symbol *sym)
 	    !has_same_tu_prev(sym) || type_is_context_dependent(sym))
 		return false;
 	for (next = sym->same_symbol; next; next = next->same_symbol) {
-		if (in_earlier_translation_unit(next) || in_preamble(next))
+		if (in_earlier_translation_unit(next))
 			continue;
 		if (type_is_context_dependent(next))
 			return false;
@@ -10552,7 +10726,7 @@ static bool deferred_typedef_is_compatible(struct symbol *sym)
 	for (next = sym; next; next = next->same_symbol) {
 		struct probe_visit vis;
 
-		if (in_earlier_translation_unit(next) || in_preamble(next))
+		if (in_earlier_translation_unit(next))
 			continue;
 		probe_visit_init(&vis);
 		pending = type_has_pending_typedef_redecl(next, sym, &vis, 0);
@@ -10568,6 +10742,12 @@ static bool deferred_typedef_is_compatible(struct symbol *sym)
 		return false;
 	}
 
+	for (next = sym->same_symbol; next; next = next->same_symbol) {
+		if (!in_earlier_translation_unit(next) &&
+		    next->namespace == NS_TYPEDEF)
+			refresh_preamble_fn_sig(next);
+	}
+
 	begin_readonly_probe(&state);
 	saved_supp_err = suppressed_errors;
 	examine_symbol_type(probe_sym);
@@ -10577,8 +10757,7 @@ static bool deferred_typedef_is_compatible(struct symbol *sym)
 		for (next = sym->same_symbol; next; next = next->same_symbol) {
 			struct symbol *pnext;
 
-			if (in_earlier_translation_unit(next) ||
-			    in_preamble(next))
+			if (in_earlier_translation_unit(next))
 				continue;
 			pnext = probe_clone_symbol_map(&map, next);
 			if (!pnext) {
@@ -10636,11 +10815,13 @@ static void check_one_deferred_duplicate(struct symbol *sym)
 				propagate_typedef_users(sym);
 			if (sym->namespace == NS_TYPEDEF) {
 				struct symbol *p;
+				bool sym_in_preamble = in_preamble(sym);
 
 				sym->deferred_dup_done = 1;
 				for (p = sym->same_symbol; p; p = p->same_symbol) {
 					if (p->namespace == NS_TYPEDEF &&
-					    !in_earlier_translation_unit(p))
+					    !in_earlier_translation_unit(p) &&
+					    (!in_preamble(p) || sym_in_preamble))
 						p->deferred_dup_done = 1;
 				}
 			}

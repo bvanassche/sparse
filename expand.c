@@ -4206,9 +4206,11 @@ int expand_symbol(struct symbol *sym)
 	expand_expression(sym->cleanup);
 	/* expand the body of the symbol */
 	if (base_type->type == SYM_FN) {
-		if (sym->accessed && !base_type->stmt)
+		if (sym->accessed && !base_type->stmt) {
 			evaluate_late_inline_symbol(sym);
-		if (base_type->stmt) {
+			base_type = sym->ctype.base_type;
+		}
+		if (base_type && base_type->type == SYM_FN && base_type->stmt) {
 			unsigned int saved_expanding = base_type->expanding;
 			base_type->expanding = 1;
 			expand_statement(base_type->stmt);

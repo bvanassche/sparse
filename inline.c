@@ -57,6 +57,8 @@ static void collect_expr_local_symbols(struct expression *expr,
 				       struct symbol_list **list);
 static bool copy_allow_unreplaced;
 static bool copy_suppress_unreplaced_warn;
+static bool copy_allow_fn_sig;
+static bool copy_tu0_snapshot;
 static struct scope *current_copy_fn_scope;
 static struct symbol_list *current_copied_types;
 static bool copy_saw_reeval;
@@ -129,6 +131,12 @@ static void clone_symbol_fields(struct symbol *dst, const struct symbol *src)
 	dst->probe_clean_tag_gen = 0;
 	dst->typedef_users = NULL;
 	dst->typedef_source = NULL;
+	dst->preamble_raw_fn = NULL;
+	dst->preamble_raw_node = NULL;
+	dst->preamble_tu0_fn = NULL;
+	dst->preamble_tu0_node = NULL;
+	dst->fn_sig_tu_gen = 0;
+	dst->fn_sig_tag_gen = 0;
 	dst->preamble_tag_clone = 0;
 	dst->replace = NULL;
 	dst->pseudo = NULL;
@@ -198,6 +206,60 @@ static struct preamble_tag_cache_entry *preamble_tag_cache;
 static size_t preamble_tag_cache_nr;
 static size_t preamble_tag_cache_cap;
 static unsigned int preamble_tag_cache_tu_gen = ~0U;
+
+struct tu0_enum_snapshot_entry {
+	struct symbol *orig;
+	struct symbol *snap;
+};
+
+static struct tu0_enum_snapshot_entry *tu0_enum_snapshots;
+static size_t tu0_enum_snapshots_nr;
+static size_t tu0_enum_snapshots_cap;
+
+static void record_tu0_enum_snapshot(struct symbol *orig, struct symbol *snap)
+{
+	if (tu0_enum_snapshots_nr == tu0_enum_snapshots_cap) {
+		size_t ncap = tu0_enum_snapshots_cap ?
+			      tu0_enum_snapshots_cap * 2 : 8;
+
+		if (ncap <= tu0_enum_snapshots_cap ||
+		    ncap > SIZE_MAX / sizeof(*tu0_enum_snapshots))
+			die("out of memory");
+		tu0_enum_snapshots = realloc(tu0_enum_snapshots,
+					     ncap * sizeof(*tu0_enum_snapshots));
+		if (!tu0_enum_snapshots)
+			die("out of memory");
+		tu0_enum_snapshots_cap = ncap;
+	}
+	tu0_enum_snapshots[tu0_enum_snapshots_nr++] =
+		(struct tu0_enum_snapshot_entry){
+			.orig = orig,
+			.snap = snap,
+		};
+}
+
+static struct symbol *get_tu0_enum_snapshot(struct symbol *orig)
+{
+	struct symbol *snap;
+	size_t i;
+
+	if (!orig || orig->type != SYM_ENUM || !in_preamble(orig) ||
+	    orig->defined || !orig->fixed_type)
+		return orig;
+	for (i = 0; i < tu0_enum_snapshots_nr; i++) {
+		if (tu0_enum_snapshots[i].orig == orig)
+			return tu0_enum_snapshots[i].snap;
+	}
+	snap = alloc_symbol(orig->pos, SYM_ENUM);
+	clone_symbol_fields(snap, orig);
+	snap->tag_origin = orig->tag_origin ? orig->tag_origin : orig;
+	snap->type_accessed_syms = dup_symbol_list(orig->type_accessed_syms);
+	snap->examined = 0;
+	snap->examined_once = 0;
+	snap->needs_reexam = 0;
+	record_tu0_enum_snapshot(orig, snap);
+	return snap;
+}
 
 static unsigned int copy_type_replace_hits;
 
@@ -1061,14 +1123,20 @@ static bool expr_uses_typeof_rec(struct expression *expr, int depth,
 			struct symbol *prev;
 
 			if (sym_uses_typeof_rec(s->ctype.base_type,
-						depth + 1, ctx))
+						depth + 1, ctx) ||
+			    (s->preamble_raw_fn &&
+			     sym_uses_typeof_rec(s->preamble_raw_fn,
+						 depth + 1, ctx)))
 				return true;
 			for (prev = s->visible_same; prev;
 			     prev = prev->visible_same) {
 				if (!in_preamble(prev))
 					continue;
 				if (sym_uses_typeof_rec(prev->ctype.base_type,
-							depth + 1, ctx))
+							depth + 1, ctx) ||
+				    (prev->preamble_raw_fn &&
+				     sym_uses_typeof_rec(prev->preamble_raw_fn,
+							 depth + 1, ctx)))
 					return true;
 			}
 		}
@@ -1130,9 +1198,15 @@ static bool expr_uses_typeof_rec(struct expression *expr, int depth,
 
 					if (sym_uses_typeof_rec(callee,
 								depth + 1, ctx) ||
-					    (target != callee &&
-					     sym_uses_typeof_rec(target,
+					    (callee->preamble_raw_fn &&
+					     sym_uses_typeof_rec(callee->preamble_raw_fn,
 								 depth + 1, ctx)) ||
+					    (target != callee &&
+					     (sym_uses_typeof_rec(target,
+								  depth + 1, ctx) ||
+					      (target->preamble_raw_fn &&
+					       sym_uses_typeof_rec(target->preamble_raw_fn,
+								   depth + 1, ctx)))) ||
 					    (cfn && cfn->type == SYM_FN &&
 					     cfn->inline_stmt &&
 					     stmt_uses_typeof_rec(cfn->inline_stmt,
@@ -1236,6 +1310,20 @@ static bool sym_uses_typeof_rec(struct symbol *type, int depth,
 		       sym_uses_typeof_rec(type->ctype.base_type, depth + 1,
 					   ctx);
 	case SYM_NODE:
+		if (type->typedef_source && in_preamble(type->typedef_source)) {
+			struct symbol *prev;
+
+			for (prev = type->typedef_source; prev;
+			     prev = prev->visible_same) {
+				struct symbol *pbase =
+					prev->preamble_raw_fn ?
+					prev->preamble_raw_fn :
+					prev->ctype.base_type;
+
+				if (sym_uses_typeof_rec(pbase, depth + 1, ctx))
+					return true;
+			}
+		}
 		return sym_uses_typeof_rec(type->ctype.base_type,
 					   depth + 1, ctx) ||
 		       sym_uses_typeof_rec(type->decayed_array, depth + 1, ctx);
@@ -1402,7 +1490,25 @@ bool fn_inline_uses_tu_types(struct symbol *sym, unsigned int since_tag_gen)
 	sym_visit_init(&ctx.has_attr_vis);
 	sym_visit_init(&ctx.call_vis);
 	res = sym_uses_typeof_rec(fn, 0, &ctx) ||
+	      (sym->preamble_raw_fn && sym->preamble_raw_fn != fn &&
+	       sym_uses_typeof_rec(sym->preamble_raw_fn, 0, &ctx)) ||
 	      stmt_uses_typeof_rec(fn->inline_stmt, 0, &ctx);
+	if (!res) {
+		const struct symbol *prev;
+
+		for (prev = sym->visible_same; prev; prev = prev->visible_same) {
+			struct symbol *pfn;
+
+			if (!in_preamble(prev))
+				continue;
+			pfn = prev->preamble_raw_fn ? prev->preamble_raw_fn :
+			      prev->ctype.base_type;
+			if (pfn && sym_uses_typeof_rec(pfn, 0, &ctx)) {
+				res = true;
+				break;
+			}
+		}
+	}
 	sym_visit_free(&ctx.call_vis);
 	sym_visit_free(&ctx.has_attr_vis);
 	sym_visit_free(&ctx.vis);
@@ -2034,8 +2140,13 @@ static struct symbol *copy_decayed_array_type(struct symbol *old_decayed)
 	return new_decayed;
 }
 
-static bool type_has_preamble_undef_enum(struct symbol *type, int depth)
+static bool type_has_preamble_undef_enum_vis(struct symbol *type,
+					     bool follow_ptr,
+					     struct sym_visit_set *vis,
+					     int depth)
 {
+	struct symbol *m;
+
 	if (!type || depth > 32)
 		return false;
 	switch (type->type) {
@@ -2046,11 +2157,79 @@ static bool type_has_preamble_undef_enum(struct symbol *type, int depth)
 	case SYM_FOULED:
 	case SYM_ARRAY:
 	case SYM_BITFIELD:
-		return type_has_preamble_undef_enum(type->ctype.base_type,
-						    depth + 1);
+		return type_has_preamble_undef_enum_vis(type->ctype.base_type,
+							follow_ptr, vis,
+							depth + 1);
+	case SYM_PTR:
+		if (!follow_ptr)
+			return false;
+		return type_has_preamble_undef_enum_vis(type->ctype.base_type,
+							follow_ptr, vis,
+							depth + 1);
+	case SYM_STRUCT:
+	case SYM_UNION:
+		if (!type->defined || !type->symbol_list)
+			return false;
+		if (!sym_visit_insert(vis, type))
+			return false;
+		FOR_EACH_PTR(type->symbol_list, m) {
+			if (type_has_preamble_undef_enum_vis(m, follow_ptr, vis,
+							     depth + 1))
+				return true;
+		} END_FOR_EACH_PTR(m);
+		return false;
 	default:
 		return false;
 	}
+}
+
+static bool type_has_preamble_undef_enum_opt(struct symbol *type,
+					     bool follow_ptr, int depth)
+{
+	struct sym_visit_set vis;
+	bool res;
+
+	sym_visit_init(&vis);
+	res = type_has_preamble_undef_enum_vis(type, follow_ptr, &vis, depth);
+	sym_visit_free(&vis);
+	return res;
+}
+
+static bool type_has_preamble_undef_enum(struct symbol *type, int depth)
+{
+	return type_has_preamble_undef_enum_opt(type, copy_tu0_snapshot, depth);
+}
+
+static struct symbol *copy_type(struct symbol *type);
+
+static struct symbol *get_tu0_restrict_snapshot(struct symbol *orig)
+{
+	struct symbol *base, *snap;
+	size_t i;
+
+	if (!orig || orig->type != SYM_RESTRICT || !in_preamble(orig) ||
+	    !type_has_preamble_undef_enum(orig->ctype.base_type, 0))
+		return orig;
+	for (i = 0; i < tu0_enum_snapshots_nr; i++) {
+		if (tu0_enum_snapshots[i].orig == orig)
+			return tu0_enum_snapshots[i].snap;
+	}
+	base = copy_type(orig->ctype.base_type);
+	if (base == orig->ctype.base_type)
+		return orig;
+	snap = alloc_symbol(orig->pos, SYM_RESTRICT);
+	clone_symbol_fields(snap, orig);
+	snap->ctype.base_type = base;
+	snap->tag_origin = orig->tag_origin ? orig->tag_origin : orig;
+	snap->type_accessed_syms = dup_symbol_list(orig->type_accessed_syms);
+	snap->bit_size = 0;
+	snap->ctype.alignment = node_init_alignment(snap);
+	snap->examined = 0;
+	snap->examined_once = 0;
+	snap->needs_reexam = 0;
+	clear_suppressed_type_warnings(snap);
+	record_tu0_enum_snapshot(orig, snap);
+	return snap;
 }
 
 static struct symbol *copy_type(struct symbol *type)
@@ -2064,8 +2243,12 @@ static struct symbol *copy_type(struct symbol *type)
 		struct symbol *n;
 		bool clone_undef_enum = !copy_allow_unreplaced &&
 					type_has_preamble_undef_enum(base, 0);
+		bool clone_td_wrap = !copy_allow_unreplaced && !type->ident &&
+				     type->typedef_source &&
+				     in_preamble(type->typedef_source) &&
+				     type->typedef_source->visible_same;
 		if (base == type->ctype.base_type && da == type->decayed_array &&
-		    !clone_undef_enum)
+		    !clone_undef_enum && !clone_td_wrap)
 			return type;
 		n = alloc_symbol(type->pos, SYM_NODE);
 		*n = *type;
@@ -2076,7 +2259,7 @@ static struct symbol *copy_type(struct symbol *type)
 		n->decayed_array = da;
 		n->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
 		if (!copy_allow_unreplaced &&
-		    (clone_undef_enum ||
+		    (clone_undef_enum || clone_td_wrap ||
 		     (base && (base->bit_size < 0 || !base->examined)))) {
 			n->examined = 0;
 			if (clone_undef_enum)
@@ -2179,6 +2362,9 @@ static struct symbol *copy_type(struct symbol *type)
 		bool fn_local = is_fn_local_tag(type);
 		bool preamble_tu = false;
 
+		if (copy_tu0_snapshot && !fn_local && in_preamble(type) &&
+		    !preamble_type_has_typeof(type, 0))
+			return get_tu0_restrict_snapshot(type);
 		if (!fn_local) {
 			if (copy_allow_unreplaced ||
 			    (!input_stream_tu_gen && first_file_stream == INT_MAX) ||
@@ -2203,6 +2389,7 @@ static struct symbol *copy_type(struct symbol *type)
 
 			r = alloc_symbol(type->pos, SYM_RESTRICT);
 			clone_symbol_fields(r, type);
+			r->tag_origin = type->tag_origin ? type->tag_origin : type;
 			r->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
 			r->bit_size = 0;
 			r->ctype.alignment = node_init_alignment(r);
@@ -2232,6 +2419,7 @@ static struct symbol *copy_type(struct symbol *type)
 			return type;
 		r = alloc_symbol(type->pos, SYM_RESTRICT);
 		clone_symbol_fields(r, type);
+		r->tag_origin = type->tag_origin ? type->tag_origin : type;
 		r->ctype.base_type = base;
 		r->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
 		return r;
@@ -2266,6 +2454,9 @@ static struct symbol *copy_type(struct symbol *type)
 		bool fn_local = is_fn_local_tag(type);
 		bool preamble_tu = false;
 
+		if (copy_tu0_snapshot && !fn_local && in_preamble(type) &&
+		    !type->defined && type->fixed_type)
+			return get_tu0_enum_snapshot(type);
 		if (!fn_local) {
 			if (copy_allow_unreplaced ||
 			    (!input_stream_tu_gen && first_file_stream == INT_MAX) ||
@@ -2290,6 +2481,8 @@ static struct symbol *copy_type(struct symbol *type)
 
 			ne = alloc_symbol(type->pos, SYM_ENUM);
 			clone_symbol_fields(ne, type);
+			ne->tag_origin = type->tag_origin ? type->tag_origin :
+					 type;
 			ne->type_accessed_syms =
 				dup_symbol_list(type->type_accessed_syms);
 			ne->bit_size = 0;
@@ -2317,6 +2510,7 @@ static struct symbol *copy_type(struct symbol *type)
 			return type;
 		ne = alloc_symbol(type->pos, SYM_ENUM);
 		clone_symbol_fields(ne, type);
+		ne->tag_origin = type->tag_origin ? type->tag_origin : type;
 		ne->ctype.base_type = base;
 		ne->type_accessed_syms =
 			dup_symbol_list(type->type_accessed_syms);
@@ -2326,19 +2520,22 @@ static struct symbol *copy_type(struct symbol *type)
 	case SYM_UNION: {
 		struct symbol *ns, *m, *last = NULL;
 		bool fn_local = is_fn_local_tag(type);
+		bool tu0_undef_enum = copy_tu0_snapshot &&
+				      type_has_preamble_undef_enum_opt(type, true, 0);
 		bool preamble_tu = !fn_local && !copy_allow_unreplaced &&
 				   (input_stream_tu_gen > 0 ||
 				    first_file_stream != INT_MAX) &&
 				   in_preamble(type) && type->defined &&
 				   type->symbol_list &&
-				   preamble_type_has_typeof(type, 0);
+				   (preamble_type_has_typeof(type, 0) ||
+				    tu0_undef_enum);
 
 		if (copy_allow_unreplaced || !type->defined ||
 		    !type->symbol_list || (!fn_local && !preamble_tu))
 			return type;
 		if (type->replace)
 			return type->replace;
-		if (preamble_tu) {
+		if (preamble_tu && !copy_tu0_snapshot) {
 			struct symbol *cached = find_preamble_tag_clone(type);
 			if (cached)
 				return cached;
@@ -2359,7 +2556,7 @@ static struct symbol *copy_type(struct symbol *type)
 		ns->flex_array_warned = 0;
 		set_replace(type, ns);
 		add_symbol(&current_copied_types, type);
-		if (preamble_tu)
+		if (preamble_tu && !copy_tu0_snapshot)
 			record_preamble_tag_clone(type, ns);
 		FOR_EACH_PTR(type->symbol_list, m) {
 			struct symbol *nm = alloc_symbol(m->pos, m->type);
@@ -2392,20 +2589,17 @@ static struct symbol *copy_type(struct symbol *type)
 		struct symbol *arg;
 		bool changed = false;
 
-		if (type->stmt || type->inline_stmt)
+		if ((type->stmt || type->inline_stmt) && !copy_allow_fn_sig)
 			return type;
 		if (type->replace)
 			return type->replace;
-
-		ret = copy_type(type->ctype.base_type);
-		if (ret != type->ctype.base_type)
-			changed = true;
 
 		FOR_EACH_PTR(type->arguments, arg) {
 			struct symbol *new_base = copy_type(arg->ctype.base_type);
 			struct symbol *new_decayed =
 				copy_decayed_array_type(arg->decayed_array);
-			if (new_base != arg->ctype.base_type ||
+			if (copy_allow_fn_sig ||
+			    new_base != arg->ctype.base_type ||
 			    new_decayed != arg->decayed_array) {
 				struct symbol *na = alloc_symbol(arg->pos, arg->type);
 				clone_symbol_fields(na, arg);
@@ -2432,10 +2626,14 @@ static struct symbol *copy_type(struct symbol *type)
 			}
 		} END_FOR_EACH_PTR(arg);
 
+		ret = copy_type(type->ctype.base_type);
+		if (ret != type->ctype.base_type)
+			changed = true;
+
 		unset_replace_list(proto_replaced);
 		free_ptr_list(&proto_replaced);
 
-		if (!changed) {
+		if (!changed && !copy_allow_fn_sig) {
 			free_ptr_list(&new_args);
 			return type;
 		}
@@ -3627,6 +3825,65 @@ static bool static_def_for_nonstatic_inline(const struct symbol *def)
 	return first && !(first->ctype.modifiers & MOD_STATIC);
 }
 
+static bool fn_sig_uses_tu_types(struct symbol *fn)
+{
+	struct typeof_tu_ctx ctx = {
+		.check_tu_types = true,
+		.check_reexam = true,
+		.check_has_attr = true,
+		.follow_callees = true,
+		.since_tag_gen = preamble_tag_def_gen,
+	};
+	struct symbol *arg;
+	bool res;
+
+	if (!fn || fn->type != SYM_FN)
+		return false;
+	sym_visit_init(&ctx.vis);
+	sym_visit_init(&ctx.has_attr_vis);
+	sym_visit_init(&ctx.call_vis);
+	res = sym_uses_typeof_rec(fn->ctype.base_type, 0, &ctx);
+	if (!res) {
+		FOR_EACH_PTR(fn->arguments, arg) {
+			if (sym_uses_typeof_rec(arg, 0, &ctx)) {
+				res = true;
+				break;
+			}
+		} END_FOR_EACH_PTR(arg);
+	}
+	sym_visit_free(&ctx.call_vis);
+	sym_visit_free(&ctx.has_attr_vis);
+	sym_visit_free(&ctx.vis);
+	return res;
+}
+
+static bool sym_or_visible_uses_tu_types(const struct symbol *sym,
+					 struct symbol *raw_fn, bool is_fn)
+{
+	const struct symbol *prev;
+
+	if (is_fn ? fn_sig_uses_tu_types(raw_fn) :
+		    (preamble_type_has_typeof(raw_fn, 0) ||
+		     type_has_preamble_undef_enum_opt(raw_fn, true, 0)))
+		return true;
+	for (prev = sym->visible_same; prev; prev = prev->visible_same) {
+		struct symbol *pbase;
+
+		if (!in_preamble(prev))
+			continue;
+		if (prev->preamble_raw_fn)
+			return true;
+		pbase = prev->ctype.base_type;
+		if (!pbase)
+			continue;
+		if (is_fn ? (pbase->type == SYM_FN && fn_sig_uses_tu_types(pbase)) :
+			    (preamble_type_has_typeof(pbase, 0) ||
+			     type_has_preamble_undef_enum_opt(pbase, true, 0)))
+			return true;
+	}
+	return false;
+}
+
 static bool preamble_tag_dep_changed(struct symbol *orig,
 				     unsigned int since_gen)
 {
@@ -3707,6 +3964,23 @@ static bool preamble_type_has_typeof_rec(struct symbol *type,
 	case SYM_TYPEOF_UNQUAL:
 		return preamble_typeof_is_tu_dependent(type);
 	case SYM_NODE:
+		if (type->typedef_source && in_preamble(type->typedef_source)) {
+			struct symbol *prev;
+
+			for (prev = type->typedef_source; prev;
+			     prev = prev->visible_same) {
+				struct symbol *pbase =
+					prev->preamble_raw_fn ?
+					prev->preamble_raw_fn :
+					prev->ctype.base_type;
+
+				if (preamble_type_has_typeof_rec(pbase, vis,
+								 depth + 1))
+					return true;
+			}
+		}
+		return preamble_type_has_typeof_rec(type->ctype.base_type,
+						    vis, depth + 1);
 	case SYM_PTR:
 	case SYM_BITFIELD:
 	case SYM_RESTRICT:
@@ -3756,11 +4030,747 @@ bool preamble_type_has_typeof(struct symbol *type, int depth)
 	return res;
 }
 
+static struct symbol *snapshot_raw_fn_sig(struct symbol *fn)
+{
+	struct symbol *snap = alloc_symbol(fn->pos, SYM_FN);
+	struct scope *saved_fn_scope = current_copy_fn_scope;
+	struct symbol_list *saved_copied_types = current_copied_types;
+	struct symbol_list *proto_replaced = NULL;
+	bool saved_unrep = copy_allow_unreplaced;
+	bool saved_suppress = copy_suppress_unreplaced_warn;
+	bool saved_sig = copy_allow_fn_sig;
+	bool saved_reeval = copy_saw_reeval;
+	struct symbol *arg;
+
+	clone_symbol_fields(snap, fn);
+	snap->stmt = NULL;
+	snap->inline_stmt = NULL;
+	snap->kr_proto = NULL;
+	snap->arguments = NULL;
+	snap->type_accessed_syms = dup_symbol_list(fn->type_accessed_syms);
+
+	current_copy_fn_scope = NULL;
+	current_copied_types = NULL;
+	copy_allow_unreplaced = true;
+	copy_suppress_unreplaced_warn = true;
+	copy_allow_fn_sig = false;
+	copy_saw_reeval = false;
+	unevaluated_expr_depth++;
+
+	FOR_EACH_PTR(fn->arguments, arg) {
+		struct symbol *na = alloc_symbol(arg->pos, arg->type);
+
+		clone_symbol_fields(na, arg);
+		na->type_accessed_syms =
+			dup_symbol_list(arg->type_accessed_syms);
+		if (proto_replaced) {
+			na->ctype.base_type = copy_type(arg->ctype.base_type);
+			na->decayed_array =
+				copy_decayed_array_type(arg->decayed_array);
+		}
+		if (!arg->replace) {
+			set_replace(arg, na);
+			add_symbol(&proto_replaced, arg);
+		}
+		add_symbol(&snap->arguments, na);
+	} END_FOR_EACH_PTR(arg);
+	if (proto_replaced)
+		snap->ctype.base_type = copy_type(fn->ctype.base_type);
+
+	unevaluated_expr_depth--;
+	unset_replace_list(proto_replaced);
+	free_ptr_list(&proto_replaced);
+	unset_replace_list(current_copied_types);
+	free_ptr_list(&current_copied_types);
+	copy_saw_reeval = saved_reeval;
+	copy_allow_fn_sig = saved_sig;
+	copy_suppress_unreplaced_warn = saved_suppress;
+	copy_allow_unreplaced = saved_unrep;
+	current_copied_types = saved_copied_types;
+	current_copy_fn_scope = saved_fn_scope;
+	return snap;
+}
+
+static struct symbol *snapshot_preamble_node(const struct symbol *sym)
+{
+	struct symbol *snap = alloc_symbol(sym->pos, sym->type);
+
+	*snap = *sym;
+	snap->ctype.contexts = NULL;
+	concat_ptr_list((struct ptr_list *)sym->ctype.contexts,
+			(struct ptr_list **)&snap->ctype.contexts);
+	snap->vla_freezes = dup_symbol_list(sym->vla_freezes);
+	snap->type_accessed_syms = dup_symbol_list(sym->type_accessed_syms);
+	return snap;
+}
+
+static void restore_preamble_node(struct symbol *sym, const struct symbol *snap,
+				  struct symbol *base)
+{
+	sym->ctype = snap->ctype;
+	sym->ctype.contexts = NULL;
+	concat_ptr_list((struct ptr_list *)snap->ctype.contexts,
+			(struct ptr_list **)&sym->ctype.contexts);
+	sym->ctype.base_type = base;
+	sym->deferred_f_modifiers = snap->deferred_f_modifiers;
+	sym->deferred_f_fallback_mods = snap->deferred_f_fallback_mods;
+	sym->had_deferred_f = snap->had_deferred_f;
+	sym->deferred_f_was_fn = snap->deferred_f_was_fn;
+	sym->typeof_resolved = snap->typeof_resolved;
+	sym->typeof_unqual_resolved = snap->typeof_unqual_resolved;
+	sym->bit_size = snap->bit_size;
+	sym->bitint_width = snap->bitint_width;
+	sym->explicit_alignment = snap->explicit_alignment;
+	sym->typedef_alignment = snap->typedef_alignment;
+	sym->container_align = snap->container_align;
+	sym->typedef_align_locked = snap->typedef_align_locked;
+	sym->has_aligned = snap->has_aligned;
+	sym->has_alignas = snap->has_alignas;
+	sym->packed = snap->packed;
+	sym->rank = snap->rank;
+	sym->decayed_array = copy_decayed_array_type(snap->decayed_array);
+	sym->array_size = copy_expression(snap->array_size);
+	sym->vla_freezes = copy_vla_freezes(snap->vla_freezes);
+	sym->typeof_target = snap->typeof_target;
+	sym->type_accessed_syms = dup_symbol_list(snap->type_accessed_syms);
+	sym->needs_reexam = snap->needs_reexam;
+	sym->layout_frozen = snap->layout_frozen;
+	sym->examined_once = snap->examined_once;
+	sym->suppressed_type_warn = snap->suppressed_type_warn;
+}
+
+static bool preamble_raw_deps_changed(struct symbol *raw_fn, bool is_fn)
+{
+	struct typeof_tu_ctx ctx = {
+		.check_tu_types = true,
+		.check_only_changed = true,
+		.follow_callees = true,
+		.since_tag_gen = preamble_tag_def_gen,
+	};
+	struct symbol *arg;
+	bool res;
+
+	if (!raw_fn)
+		return false;
+	sym_visit_init(&ctx.vis);
+	sym_visit_init(&ctx.has_attr_vis);
+	sym_visit_init(&ctx.call_vis);
+	if (is_fn) {
+		res = sym_uses_typeof_rec(raw_fn->ctype.base_type, 0, &ctx);
+		if (!res) {
+			FOR_EACH_PTR(raw_fn->arguments, arg) {
+				if (sym_uses_typeof_rec(arg, 0, &ctx)) {
+					res = true;
+					break;
+				}
+			} END_FOR_EACH_PTR(arg);
+		}
+	} else {
+		res = sym_uses_typeof_rec(raw_fn, 0, &ctx);
+	}
+	sym_visit_free(&ctx.call_vis);
+	sym_visit_free(&ctx.has_attr_vis);
+	sym_visit_free(&ctx.vis);
+	return res;
+}
+
+static bool preamble_sig_deps_changed(const struct symbol *sym,
+				      struct symbol *raw_fn, bool is_fn)
+{
+	struct typeof_tu_ctx ctx = {
+		.check_tu_types = true,
+		.check_only_changed = true,
+		.follow_callees = true,
+		.since_tag_gen = preamble_tag_def_gen,
+	};
+	struct symbol *arg;
+	bool res;
+
+	sym_visit_init(&ctx.vis);
+	sym_visit_init(&ctx.has_attr_vis);
+	sym_visit_init(&ctx.call_vis);
+	if (is_fn) {
+		res = sym_uses_typeof_rec(raw_fn->ctype.base_type, 0, &ctx);
+		if (!res) {
+			FOR_EACH_PTR(raw_fn->arguments, arg) {
+				if (sym_uses_typeof_rec(arg, 0, &ctx)) {
+					res = true;
+					break;
+				}
+			} END_FOR_EACH_PTR(arg);
+		}
+		if (!res && sym) {
+			const struct symbol *prev;
+
+			for (prev = sym->visible_same; prev;
+			     prev = prev->visible_same) {
+				struct symbol *pfn;
+
+				if (!in_preamble(prev))
+					continue;
+				pfn = prev->preamble_raw_fn ?
+				      prev->preamble_raw_fn :
+				      prev->ctype.base_type;
+				if (pfn && pfn->type == SYM_FN &&
+				    sym_uses_typeof_rec(pfn, 0, &ctx)) {
+					res = true;
+					break;
+				}
+			}
+		}
+	} else {
+		res = sym_uses_typeof_rec(raw_fn, 0, &ctx);
+		if (!res && sym) {
+			const struct symbol *prev;
+
+			for (prev = sym->visible_same; prev;
+			     prev = prev->visible_same) {
+				struct symbol *pbase;
+
+				if (!in_preamble(prev))
+					continue;
+				pbase = prev->preamble_raw_fn ?
+					prev->preamble_raw_fn :
+					prev->ctype.base_type;
+				if (pbase && sym_uses_typeof_rec(pbase, 0, &ctx)) {
+					res = true;
+					break;
+				}
+			}
+		}
+	}
+	sym_visit_free(&ctx.call_vis);
+	sym_visit_free(&ctx.has_attr_vis);
+	sym_visit_free(&ctx.vis);
+	return res;
+}
+
+static bool preamble_decl_is_fn(const struct symbol *s)
+{
+	static int decl_is_fn_depth;
+	const struct symbol *b;
+	int depth = 0;
+
+	if (!s)
+		return false;
+	if (s->preamble_raw_fn && s->preamble_raw_fn->type == SYM_FN)
+		return true;
+	b = s->ctype.base_type;
+	while (b && depth++ < 64) {
+		if (b->type == SYM_FN)
+			return true;
+		if (b->type == SYM_NODE) {
+			b = b->ctype.base_type;
+			continue;
+		}
+		if (b->type == SYM_TYPEOF || b->type == SYM_TYPEOF_UNQUAL) {
+			if (!b->initializer) {
+				b = b->ctype.base_type;
+				continue;
+			}
+			if (decl_is_fn_depth >= 8)
+				return false;
+			{
+				struct expression *probe =
+					clone_probe_expr_readonly(b->initializer);
+				struct readonly_probe_state state;
+				struct symbol *pt;
+				bool is_fn = false;
+
+				if (!probe)
+					return false;
+				decl_is_fn_depth++;
+				begin_readonly_probe(&state);
+				pt = evaluate_expression(probe);
+				while (pt && pt->type == SYM_NODE)
+					pt = pt->ctype.base_type;
+				if (pt && pt->type == SYM_FN)
+					is_fn = true;
+				end_readonly_probe(&state);
+				decl_is_fn_depth--;
+				return is_fn;
+			}
+		}
+		break;
+	}
+	return false;
+}
+
+static struct symbol *find_tu0_preamble_obj_def(const struct symbol *sym)
+{
+	struct symbol *s;
+
+	if (!sym || !sym->ident)
+		return NULL;
+	for (s = sym->ident->symbols; s; s = s->next_id) {
+		if (s->namespace == NS_SYMBOL && !s->enum_member &&
+		    in_preamble(s) && toplevel(s->scope) &&
+		    !preamble_decl_is_fn(s) &&
+		    (s->initializer || !(s->ctype.modifiers & MOD_EXTERN)))
+			return s;
+	}
+	return NULL;
+}
+
+static struct symbol *find_tu0_preamble_fn_def(const struct symbol *sym)
+{
+	struct symbol *s;
+
+	if (!sym)
+		return NULL;
+	if (sym->definition && in_preamble(sym->definition)) {
+		struct symbol *db = sym->definition->ctype.base_type;
+
+		if (db && db->type == SYM_FN && db->stmt && !db->inline_stmt)
+			return sym->definition;
+		if (sym->definition->preamble_tu0_fn &&
+		    sym->definition->preamble_tu0_fn->stmt &&
+		    !sym->definition->preamble_tu0_fn->inline_stmt)
+			return sym->definition;
+	}
+	if (!sym->ident)
+		return NULL;
+	for (s = sym->ident->symbols; s; s = s->next_id) {
+		struct symbol *sb;
+
+		if (s->namespace != NS_SYMBOL || s->enum_member ||
+		    !in_preamble(s) || !toplevel(s->scope))
+			continue;
+		sb = s->preamble_tu0_fn ? s->preamble_tu0_fn :
+		     (s->preamble_raw_fn ? s->preamble_raw_fn :
+					   s->ctype.base_type);
+		if (sb && sb->type == SYM_FN && sb->stmt && !sb->inline_stmt)
+			return s;
+	}
+	return NULL;
+}
+
+static bool is_tu0_preamble_def(const struct symbol *sym,
+				const struct symbol *raw_fn, bool is_fn)
+{
+	if (sym->namespace == NS_TYPEDEF)
+		return false;
+	if (is_fn || preamble_decl_is_fn(sym)) {
+		if (raw_fn->type == SYM_FN && raw_fn->stmt &&
+		    !raw_fn->inline_stmt)
+			return true;
+		if (sym->ctype.base_type &&
+		    sym->ctype.base_type->type == SYM_FN &&
+		    sym->ctype.base_type->stmt &&
+		    !sym->ctype.base_type->inline_stmt)
+			return true;
+		if (sym->preamble_tu0_fn && sym->preamble_tu0_fn->stmt &&
+		    !sym->preamble_tu0_fn->inline_stmt)
+			return true;
+		return find_tu0_preamble_fn_def(sym) != NULL;
+	}
+	if (sym->initializer || !(sym->ctype.modifiers & MOD_EXTERN))
+		return true;
+	return find_tu0_preamble_obj_def(sym) != NULL;
+}
+
+static void resolve_tu0_typeof_in_type(struct symbol *type, int depth,
+				       struct sym_visit_set *vis)
+{
+	struct symbol *arg, *m;
+
+	if (!type || depth > 64 || !sym_visit_insert(vis, type))
+		return;
+	switch (type->type) {
+	case SYM_TYPEOF:
+	case SYM_TYPEOF_UNQUAL:
+		unevaluated_expr_depth++;
+		examine_symbol_type(type);
+		unevaluated_expr_depth--;
+		resolve_tu0_typeof_in_type(type->ctype.base_type, depth + 1,
+					   vis);
+		break;
+	case SYM_ARRAY:
+		if (type->array_size) {
+			struct symbol *elem;
+
+			unevaluated_expr_depth++;
+			examine_symbol_type(type);
+			unevaluated_expr_depth--;
+			elem = type->ctype.base_type;
+			if (type->needs_reexam && type->bit_size >= 0 &&
+			    elem && elem->bit_size > 0 &&
+			    (type->bit_size % elem->bit_size) == 0) {
+				struct expression *c =
+					alloc_const_expression(
+						type->array_size->pos,
+						type->bit_size / elem->bit_size);
+
+				type->array_size = c;
+				type->needs_reexam = 0;
+			}
+		}
+		resolve_tu0_typeof_in_type(type->ctype.base_type, depth + 1,
+					   vis);
+		break;
+	case SYM_STRUCT:
+	case SYM_UNION:
+		if (type->defined) {
+			FOR_EACH_PTR(type->symbol_list, m) {
+				resolve_tu0_typeof_in_type(m, depth + 1, vis);
+			} END_FOR_EACH_PTR(m);
+		}
+		break;
+	case SYM_NODE:
+	case SYM_PTR:
+	case SYM_RESTRICT:
+	case SYM_FOULED:
+	case SYM_BITFIELD:
+		resolve_tu0_typeof_in_type(type->ctype.base_type, depth + 1,
+					   vis);
+		break;
+	case SYM_FN:
+		resolve_tu0_typeof_in_type(type->ctype.base_type, depth + 1,
+					   vis);
+		FOR_EACH_PTR(type->arguments, arg) {
+			resolve_tu0_typeof_in_type(arg, depth + 1, vis);
+		} END_FOR_EACH_PTR(arg);
+		break;
+	default:
+		break;
+	}
+}
+
+static struct symbol *clone_tu0_snapshot_type(struct symbol *type,
+					      bool allow_fn_sig)
+{
+	struct scope *saved_fn_scope;
+	struct symbol_list *saved_copied_types;
+	bool saved_unrep, saved_suppress, saved_sig, saved_reeval, saved_snap;
+	struct symbol *res;
+
+	if (!type)
+		return NULL;
+	saved_fn_scope = current_copy_fn_scope;
+	saved_copied_types = current_copied_types;
+	saved_unrep = copy_allow_unreplaced;
+	saved_suppress = copy_suppress_unreplaced_warn;
+	saved_sig = copy_allow_fn_sig;
+	saved_reeval = copy_saw_reeval;
+	saved_snap = copy_tu0_snapshot;
+	current_copy_fn_scope = NULL;
+	current_copied_types = NULL;
+	copy_allow_unreplaced = false;
+	copy_suppress_unreplaced_warn = true;
+	copy_allow_fn_sig = allow_fn_sig;
+	copy_saw_reeval = false;
+	copy_tu0_snapshot = true;
+	unevaluated_expr_depth++;
+	res = copy_type(type);
+	unevaluated_expr_depth--;
+	unset_replace_list(current_copied_types);
+	free_ptr_list(&current_copied_types);
+	copy_tu0_snapshot = saved_snap;
+	copy_saw_reeval = saved_reeval;
+	copy_allow_fn_sig = saved_sig;
+	copy_suppress_unreplaced_warn = saved_suppress;
+	copy_allow_unreplaced = saved_unrep;
+	current_copied_types = saved_copied_types;
+	current_copy_fn_scope = saved_fn_scope;
+	return res;
+}
+
+void save_preamble_tu0_sig(struct symbol *sym)
+{
+	const struct symbol *raw;
+	struct symbol *tu0_base;
+	struct sym_visit_set vis;
+
+	if (!sym || sym->type != SYM_NODE || !in_preamble(sym) ||
+	    !(sym->ctype.modifiers & MOD_TOPLEVEL) ||
+	    !sym->preamble_raw_fn || sym->preamble_tu0_fn)
+		return;
+	raw = sym->preamble_raw_fn;
+	if (!is_tu0_preamble_def(sym, raw, raw->type == SYM_FN))
+		return;
+	if (sym->ctype.base_type == sym->preamble_raw_fn)
+		sym->ctype.base_type =
+			clone_preamble_typeof_type(sym->ctype.base_type);
+	sym_visit_init(&vis);
+	resolve_tu0_typeof_in_type(sym->ctype.base_type, 0, &vis);
+	sym_visit_free(&vis);
+	tu0_base = clone_tu0_snapshot_type(sym->ctype.base_type,
+					   raw->type == SYM_FN);
+	if (!tu0_base)
+		tu0_base = sym->ctype.base_type;
+	sym->preamble_tu0_fn = tu0_base;
+	if (tu0_base && !sym->preamble_tu0_node) {
+		sym->preamble_tu0_node = snapshot_preamble_node(sym);
+		sym->preamble_tu0_node->ctype.base_type = tu0_base;
+	}
+}
+
+void refresh_preamble_fn_sig(struct symbol *sym)
+{
+	struct symbol *raw_fn, *nfn;
+	struct scope *saved_fn_scope;
+	struct symbol_list *saved_copied_types;
+	bool saved_unrep, saved_suppress, saved_sig, saved_reeval;
+	bool capture, tu0_def;
+	bool is_fn, is_fn_def;
+
+	if (!sym || sym->type != SYM_NODE || !in_preamble(sym) ||
+	    (!(sym->ctype.modifiers & (MOD_TOPLEVEL | MOD_EXTERN)) &&
+	     !(sym->namespace == NS_TYPEDEF && toplevel(sym->scope))))
+		return;
+	raw_fn = sym->preamble_raw_fn ? sym->preamble_raw_fn :
+		 sym->ctype.base_type;
+	if (!raw_fn)
+		return;
+	is_fn = raw_fn->type == SYM_FN;
+	tu0_def = is_tu0_preamble_def(sym, raw_fn, is_fn);
+	is_fn_def = is_fn &&
+		    ((raw_fn->stmt && !raw_fn->inline_stmt) ||
+		     (sym->preamble_tu0_fn && sym->preamble_tu0_fn->stmt &&
+		      !sym->preamble_tu0_fn->inline_stmt));
+	capture = !sym->preamble_raw_fn;
+	if (capture && !sym_or_visible_uses_tu_types(sym, raw_fn, is_fn))
+		return;
+	if (capture) {
+		if (is_fn && (tu0_def ||
+			      (sym->visible_same && !raw_fn->inline_stmt &&
+			       (raw_fn->no_proto || raw_fn->kr_args ||
+				has_unprototyped_fn(raw_fn, 0)))))
+			sym->preamble_raw_fn = snapshot_raw_fn_sig(raw_fn);
+		else
+			sym->preamble_raw_fn = raw_fn;
+		if (!sym->preamble_raw_node)
+			sym->preamble_raw_node = snapshot_preamble_node(sym);
+	}
+	if (tu0_def && !input_stream_tu_gen)
+		return;
+	if (tu0_def && input_stream_tu_gen > 0 && !sym->preamble_tu0_fn &&
+	    sym->examined &&
+	    !preamble_raw_deps_changed(sym->preamble_raw_fn, is_fn)) {
+		struct symbol *tu0_base;
+		struct sym_visit_set vis;
+
+		sym_visit_init(&vis);
+		resolve_tu0_typeof_in_type(sym->ctype.base_type, 0, &vis);
+		sym_visit_free(&vis);
+		tu0_base = clone_tu0_snapshot_type(sym->ctype.base_type, is_fn);
+		if (!tu0_base)
+			tu0_base = sym->ctype.base_type;
+		sym->preamble_tu0_fn = tu0_base;
+		if (!sym->preamble_tu0_node) {
+			sym->preamble_tu0_node = snapshot_preamble_node(sym);
+			sym->preamble_tu0_node->ctype.base_type = tu0_base;
+		}
+	}
+	if (!capture && sym->fn_sig_tu_gen == input_stream_tu_gen &&
+	    sym->fn_sig_tag_gen == tag_def_gen)
+		return;
+
+	if (tu0_def && preamble_sig_deps_changed(sym, sym->preamble_raw_fn, is_fn)) {
+		struct symbol *tu0_fn = sym->preamble_tu0_fn;
+
+		if (!tu0_fn &&
+		    preamble_raw_deps_changed(sym->preamble_raw_fn, is_fn)) {
+			bool decl_is_fn = is_fn || preamble_decl_is_fn(sym);
+			struct symbol *def = decl_is_fn ?
+				find_tu0_preamble_fn_def(sym) :
+				find_tu0_preamble_obj_def(sym);
+
+			if (def && def != sym) {
+				struct tu_preamble_enum_save *enum_save;
+				struct preamble_tag_cache_entry *saved_cache;
+				size_t saved_cache_nr, saved_cache_cap;
+				unsigned int saved_cache_tu_gen;
+				unsigned int saved_tu_gen, saved_tag_gen;
+				struct readonly_probe_state probe_state;
+				struct symbol *probe, *cloned_raw;
+				struct sym_visit_set vis;
+
+				enum_save = suspend_tu_preamble_enums();
+				saved_cache = preamble_tag_cache;
+				saved_cache_nr = preamble_tag_cache_nr;
+				saved_cache_cap = preamble_tag_cache_cap;
+				saved_cache_tu_gen = preamble_tag_cache_tu_gen;
+				preamble_tag_cache = NULL;
+				preamble_tag_cache_nr = 0;
+				preamble_tag_cache_cap = 0;
+				preamble_tag_cache_tu_gen = ~0U;
+				saved_tu_gen = input_stream_tu_gen;
+				saved_tag_gen = tag_def_gen;
+				input_stream_tu_gen = 0;
+				tag_def_gen = preamble_tag_def_gen;
+
+				bool saved_snap;
+
+				saved_fn_scope = current_copy_fn_scope;
+				saved_copied_types = current_copied_types;
+				saved_unrep = copy_allow_unreplaced;
+				saved_suppress = copy_suppress_unreplaced_warn;
+				saved_sig = copy_allow_fn_sig;
+				saved_reeval = copy_saw_reeval;
+				saved_snap = copy_tu0_snapshot;
+				current_copy_fn_scope = NULL;
+				current_copied_types = NULL;
+				copy_allow_unreplaced = false;
+				copy_suppress_unreplaced_warn = true;
+				copy_allow_fn_sig = is_fn;
+				copy_saw_reeval = false;
+				copy_tu0_snapshot = true;
+				begin_readonly_probe(&probe_state);
+				cloned_raw = copy_type(sym->preamble_raw_fn);
+				unset_replace_list(current_copied_types);
+				free_ptr_list(&current_copied_types);
+				probe = snapshot_preamble_node(
+						sym->preamble_raw_node ?
+						sym->preamble_raw_node : sym);
+				probe->ctype.base_type = cloned_raw;
+				probe->examined = 0;
+				probe->examined_once = 0;
+				clear_suppressed_type_warnings(probe);
+				examine_symbol_type(probe);
+				sym_visit_init(&vis);
+				resolve_tu0_typeof_in_type(probe->ctype.base_type,
+							   0, &vis);
+				sym_visit_free(&vis);
+				if (probe->ctype.base_type) {
+					copy_allow_fn_sig =
+						probe->ctype.base_type->type ==
+						SYM_FN;
+					probe->ctype.base_type =
+						copy_type(probe->ctype.base_type);
+				}
+				end_readonly_probe(&probe_state);
+				unset_replace_list(current_copied_types);
+				free_ptr_list(&current_copied_types);
+				copy_tu0_snapshot = saved_snap;
+				copy_saw_reeval = saved_reeval;
+				copy_allow_fn_sig = saved_sig;
+				copy_suppress_unreplaced_warn = saved_suppress;
+				copy_allow_unreplaced = saved_unrep;
+				current_copied_types = saved_copied_types;
+				current_copy_fn_scope = saved_fn_scope;
+
+				free(preamble_tag_cache);
+				preamble_tag_cache = saved_cache;
+				preamble_tag_cache_nr = saved_cache_nr;
+				preamble_tag_cache_cap = saved_cache_cap;
+				preamble_tag_cache_tu_gen = saved_cache_tu_gen;
+				input_stream_tu_gen = saved_tu_gen;
+				tag_def_gen = saved_tag_gen;
+				resume_tu_preamble_enums(enum_save);
+
+				tu0_fn = probe->ctype.base_type;
+				sym->preamble_tu0_fn = tu0_fn;
+				sym->preamble_tu0_node =
+					snapshot_preamble_node(probe);
+			}
+		}
+		if (!tu0_fn && !is_fn &&
+		    !preamble_raw_deps_changed(sym->preamble_raw_fn, false))
+			goto refresh_raw;
+		if (tu0_fn) {
+			struct symbol *node_snap = sym->preamble_tu0_node ?
+						   sym->preamble_tu0_node :
+						   sym->preamble_raw_node;
+			struct symbol *target_base = (!is_fn && sym->preamble_tu0_node) ?
+				sym->preamble_tu0_node->ctype.base_type : tu0_fn;
+
+			if (node_snap) {
+				if (sym->ctype.base_type != target_base ||
+				    (is_fn && sym->examined)) {
+					saved_fn_scope = current_copy_fn_scope;
+					saved_copied_types = current_copied_types;
+					saved_unrep = copy_allow_unreplaced;
+					saved_suppress = copy_suppress_unreplaced_warn;
+					saved_sig = copy_allow_fn_sig;
+					saved_reeval = copy_saw_reeval;
+					current_copy_fn_scope = NULL;
+					current_copied_types = NULL;
+					copy_allow_unreplaced = false;
+					copy_suppress_unreplaced_warn = true;
+					copy_allow_fn_sig = false;
+					copy_saw_reeval = false;
+					unevaluated_expr_depth++;
+					restore_preamble_node(sym, node_snap,
+							      target_base);
+					unevaluated_expr_depth--;
+					unset_replace_list(current_copied_types);
+					free_ptr_list(&current_copied_types);
+					copy_saw_reeval = saved_reeval;
+					copy_allow_fn_sig = saved_sig;
+					copy_suppress_unreplaced_warn = saved_suppress;
+					copy_allow_unreplaced = saved_unrep;
+					current_copied_types = saved_copied_types;
+					current_copy_fn_scope = saved_fn_scope;
+					sym->examined = 0;
+					sym->examined_once = 0;
+					clear_suppressed_type_warnings(sym);
+				}
+			} else if (sym->ctype.base_type != tu0_fn) {
+				sym->ctype.base_type = tu0_fn;
+				sym->examined = 0;
+				sym->examined_once = 0;
+				clear_suppressed_type_warnings(sym);
+			}
+		}
+		sym->fn_sig_tu_gen = input_stream_tu_gen;
+		sym->fn_sig_tag_gen = tag_def_gen;
+		return;
+	}
+
+refresh_raw:
+	saved_fn_scope = current_copy_fn_scope;
+	saved_copied_types = current_copied_types;
+	saved_unrep = copy_allow_unreplaced;
+	saved_suppress = copy_suppress_unreplaced_warn;
+	saved_sig = copy_allow_fn_sig;
+	saved_reeval = copy_saw_reeval;
+	current_copy_fn_scope = NULL;
+	current_copied_types = NULL;
+	copy_allow_unreplaced = false;
+	copy_suppress_unreplaced_warn = true;
+	copy_allow_fn_sig = is_fn;
+	copy_saw_reeval = false;
+	unevaluated_expr_depth++;
+	nfn = copy_type(sym->preamble_raw_fn);
+	if (nfn && (nfn != sym->preamble_raw_fn || sym->ctype.base_type != nfn ||
+		    (is_fn && sym->preamble_raw_node && sym->examined))) {
+		if (is_fn) {
+			nfn->stmt = is_fn_def && sym->preamble_tu0_fn ?
+				    sym->preamble_tu0_fn->stmt : NULL;
+			if (sym->preamble_raw_node)
+				restore_preamble_node(sym,
+						      sym->preamble_raw_node,
+						      nfn);
+			else
+				sym->ctype.base_type = nfn;
+		} else if (sym->preamble_raw_node) {
+			restore_preamble_node(sym, sym->preamble_raw_node, nfn);
+		} else {
+			sym->ctype.base_type = nfn;
+		}
+		sym->examined = 0;
+		sym->examined_once = 0;
+		clear_suppressed_type_warnings(sym);
+	}
+	unevaluated_expr_depth--;
+	unset_replace_list(current_copied_types);
+	free_ptr_list(&current_copied_types);
+	copy_saw_reeval = saved_reeval;
+	copy_allow_fn_sig = saved_sig;
+	copy_suppress_unreplaced_warn = saved_suppress;
+	copy_allow_unreplaced = saved_unrep;
+	current_copied_types = saved_copied_types;
+	current_copy_fn_scope = saved_fn_scope;
+	sym->fn_sig_tu_gen = input_stream_tu_gen;
+	sym->fn_sig_tag_gen = tag_def_gen;
+}
+
 struct symbol *clone_preamble_typeof_type(struct symbol *type)
 {
 	struct scope *saved_fn_scope;
 	struct symbol_list *saved_copied_types;
-	bool saved_unrep, saved_suppress, saved_reeval;
+	bool saved_unrep, saved_suppress, saved_sig, saved_reeval;
 	struct symbol *res;
 
 	if (!preamble_type_has_typeof(type, 0))
@@ -3769,11 +4779,13 @@ struct symbol *clone_preamble_typeof_type(struct symbol *type)
 	saved_copied_types = current_copied_types;
 	saved_unrep = copy_allow_unreplaced;
 	saved_suppress = copy_suppress_unreplaced_warn;
+	saved_sig = copy_allow_fn_sig;
 	saved_reeval = copy_saw_reeval;
 	current_copy_fn_scope = NULL;
 	current_copied_types = NULL;
 	copy_allow_unreplaced = false;
 	copy_suppress_unreplaced_warn = true;
+	copy_allow_fn_sig = false;
 	copy_saw_reeval = false;
 	unevaluated_expr_depth++;
 	res = copy_type(type);
@@ -3781,6 +4793,7 @@ struct symbol *clone_preamble_typeof_type(struct symbol *type)
 	unset_replace_list(current_copied_types);
 	free_ptr_list(&current_copied_types);
 	copy_saw_reeval = saved_reeval;
+	copy_allow_fn_sig = saved_sig;
 	copy_suppress_unreplaced_warn = saved_suppress;
 	copy_allow_unreplaced = saved_unrep;
 	current_copied_types = saved_copied_types;
@@ -3788,13 +4801,29 @@ struct symbol *clone_preamble_typeof_type(struct symbol *type)
 	return res;
 }
 
+static void sync_copied_ret_symbol(struct symbol *ret, const struct symbol *fn)
+{
+	if (!ret || !fn)
+		return;
+	ret->ctype = fn->ctype;
+	ret->ctype.modifiers &= ~(MOD_STORAGE | MOD_QUALIFIER | MOD_TLS |
+				  MOD_ACCESS | MOD_NOCAST | MOD_NODEREF);
+	ret->ctype.modifiers |= (MOD_AUTO | MOD_REGISTER);
+	ret->bit_size = 0;
+	ret->examined = 0;
+	ret->examined_once = 0;
+	ret->evaluated = 0;
+	clear_suppressed_type_warnings(ret);
+}
+
 int inline_function(struct expression *expr, struct symbol *sym)
 {
+	struct symbol_list *raw_replaced = NULL;
 	struct symbol_list * fn_symbol_list;
 	struct symbol *fn = sym->ctype.base_type;
 	struct statement *stmt;
 	struct symbol_list *arg_decl;
-	struct symbol *name;
+	struct symbol *name, *raw_name;
 	struct expression *arg;
 
 	if (in_earlier_translation_unit(sym)) {
@@ -3815,6 +4844,9 @@ int inline_function(struct expression *expr, struct symbol *sym)
 	if (fn->expanding)
 		return 0;
 
+	if (!suppress_errors)
+		refresh_preamble_fn_sig(sym);
+	fn = sym->ctype.base_type;
 	if (!suppress_errors) {
 		struct symbol *orig_fn = fn;
 
@@ -3835,6 +4867,8 @@ int inline_function(struct expression *expr, struct symbol *sym)
 
 	arg_decl = NULL;
 	PREPARE_PTR_LIST(fn->arguments, name);
+	PREPARE_PTR_LIST(sym->preamble_raw_fn ? sym->preamble_raw_fn->arguments : NULL,
+			 raw_name);
 	FOR_EACH_PTR(expr->args, arg) {
 		struct symbol *a = alloc_symbol(arg->pos, SYM_NODE);
 
@@ -3843,6 +4877,10 @@ int inline_function(struct expression *expr, struct symbol *sym)
 			a->inline_arg = 1;
 			a->evaluated = 0;
 			set_replace(name, a);
+			if (raw_name && raw_name != name && raw_name->ident) {
+				raw_name->replace = a;
+				add_symbol(&raw_replaced, raw_name);
+			}
 			add_symbol(&fn_symbol_list, a);
 			a->initializer = arg;
 			add_symbol(&arg_decl, a);
@@ -3862,7 +4900,9 @@ int inline_function(struct expression *expr, struct symbol *sym)
 		}
 
 		NEXT_PTR_LIST(name);
+		NEXT_PTR_LIST(raw_name);
 	} END_FOR_EACH_PTR(arg);
+	FINISH_PTR_LIST(raw_name);
 	FINISH_PTR_LIST(name);
 
 	{
@@ -3888,6 +4928,7 @@ int inline_function(struct expression *expr, struct symbol *sym)
 		} END_FOR_EACH_PTR(name);
 
 		copy_statement(fn->inline_stmt, stmt);
+		sync_copied_ret_symbol(stmt->ret, fn);
 
 		unset_replace_list(current_copied_types);
 		free_ptr_list(&current_copied_types);
@@ -3908,6 +4949,10 @@ int inline_function(struct expression *expr, struct symbol *sym)
 	}
 	stmt->inline_fn = sym;
 
+	FOR_EACH_PTR(raw_replaced, raw_name) {
+		raw_name->replace = NULL;
+	} END_FOR_EACH_PTR(raw_name);
+	free_ptr_list(&raw_replaced);
 	unset_replace_list(fn_symbol_list);
 	free_ptr_list(&fn_symbol_list);
 
@@ -3918,16 +4963,23 @@ void uninline(struct symbol *sym)
 {
 	struct symbol *fn = sym->ctype.base_type;
 	struct symbol_list *arg_list = fn->arguments;
+	struct symbol_list *raw_args =
+		sym->preamble_raw_fn ? sym->preamble_raw_fn->arguments : NULL;
 	struct scope *saved_fn_scope = current_copy_fn_scope;
 	struct symbol_list *saved_copied_types = current_copied_types;
 	bool saved_reeval = copy_saw_reeval;
-	struct symbol *p;
+	struct symbol *p, *raw_p;
 
 	sym->symbol_list = create_symbol_list(sym->inline_symbol_list);
+	PREPARE_PTR_LIST(raw_args, raw_p);
 	FOR_EACH_PTR(arg_list, p) {
 		p->pseudo = NULL;
 		p->replace = p;
+		if (raw_p && raw_p != p && raw_p->ident)
+			raw_p->replace = p;
+		NEXT_PTR_LIST(raw_p);
 	} END_FOR_EACH_PTR(p);
+	FINISH_PTR_LIST(raw_p);
 	copy_saw_reeval = false;
 	current_copy_fn_scope = fn->inline_stmt->ret ?
 				fn->inline_stmt->ret->scope : NULL;
@@ -3935,6 +4987,7 @@ void uninline(struct symbol *sym)
 	pin_unreplaced_local_tags(sym, fn);
 	fn->stmt = alloc_statement(fn->pos, STMT_COMPOUND);
 	copy_statement(fn->inline_stmt, fn->stmt);
+	sync_copied_ret_symbol(fn->stmt->ret, fn);
 	unset_replace_list(current_copied_types);
 	free_ptr_list(&current_copied_types);
 	current_copied_types = saved_copied_types;
@@ -3942,4 +4995,8 @@ void uninline(struct symbol *sym)
 	copy_saw_reeval = saved_reeval;
 	unset_replace_list(sym->symbol_list);
 	unset_replace_list(arg_list);
+	FOR_EACH_PTR(raw_args, raw_p) {
+		if (raw_p)
+			raw_p->replace = NULL;
+	} END_FOR_EACH_PTR(raw_p);
 }

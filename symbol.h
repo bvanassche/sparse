@@ -140,6 +140,7 @@ struct decl_state {
 	unsigned char opaque_fixed_enum;
 	unsigned char has_enum_spec;
 	struct symbol *td_source;
+	struct symbol *td_base;
 	long long bitint_width;
 	struct position bitint_pos;
 	struct position opaque_fixed_enum_pos;
@@ -223,6 +224,8 @@ struct symbol {
 			unsigned int evaluated_tag_gen;
 			unsigned int defined_gen;
 			unsigned int attr_gen;
+			unsigned int fn_sig_tu_gen;
+			unsigned int fn_sig_tag_gen;
 			unsigned int probe_clean_tag_gen;
 			unsigned int frozen_tu_gen;
 			unsigned int replayed_gen;
@@ -340,6 +343,11 @@ struct symbol {
 			struct symbol *definition;
 			struct symbol *visible_same;
 			struct symbol *kr_proto;
+			struct symbol *preamble_raw_fn;
+			struct symbol *preamble_raw_node;
+			struct symbol *preamble_tu0_fn;
+			struct symbol *preamble_tu0_node;
+			struct symbol *tag_origin;
 		};
 	};
 	union /* backend */ {

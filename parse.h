@@ -146,6 +146,8 @@ extern void check_inline_extern_def_promotion(struct symbol *decl);
 
 extern int inline_function(struct expression *expr, struct symbol *sym);
 extern void uninline(struct symbol *sym);
+extern void refresh_preamble_fn_sig(struct symbol *sym);
+extern void save_preamble_tu0_sig(struct symbol *sym);
 extern bool preamble_type_has_typeof(struct symbol *type, int depth);
 extern struct symbol *clone_preamble_typeof_type(struct symbol *type);
 extern struct symbol *find_preamble_tag_orig(struct symbol *clone);
@@ -160,6 +162,9 @@ extern void record_tu_preamble_node(struct symbol *sym, bool suspend_only);
 extern void reset_tu_preamble_enums(void);
 extern int tu_preamble_enum_kind(const struct symbol *esym);
 extern bool is_tu_preamble_enum(const struct symbol *esym);
+struct tu_preamble_enum_save;
+extern struct tu_preamble_enum_save *suspend_tu_preamble_enums(void);
+extern void resume_tu_preamble_enums(struct tu_preamble_enum_save *saved);
 
 struct token *expect(struct token *, int, const char *);
 

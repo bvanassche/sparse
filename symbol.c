@@ -1816,6 +1816,13 @@ static struct symbol *examine_base_type(struct symbol *sym)
 		if (orig_type == SYM_FOULED && sym->type == SYM_NODE)
 			return sym->ctype.base_type;
 	}
+	if (sym->type == SYM_NODE && !sym->ident && sym->typedef_source &&
+	    in_preamble(sym->typedef_source) &&
+	    sym->typedef_source->visible_same && base_type &&
+	    has_unprototyped_fn(base_type, 0)) {
+		base_type = inherit_composite_prototype(sym, base_type);
+		sym->ctype.base_type = base_type;
+	}
 	if (!base_type || base_type->type == SYM_PTR)
 		return base_type;
 	if (input_stream_tu_gen > 0 && in_preamble(sym)) {
@@ -2728,6 +2735,7 @@ static struct symbol * examine_node_type(struct symbol *sym)
 	bool valid_init = true;
 
 	if (typeof_prev) {
+		refresh_preamble_fn_sig(typeof_prev);
 		if (!typeof_prev->examined)
 			clone_tu0_preamble_symbol_type(typeof_prev);
 		examine_symbol_type(typeof_prev);
@@ -4270,6 +4278,11 @@ static void link_declaration(struct symbol *sym, struct symbol **earlier)
 		    (next->ctype.modifiers & (MOD_TOPLEVEL | MOD_STATIC)) ==
 		    (MOD_TOPLEVEL | MOD_STATIC)) {
 			link_symbol_prev(sym, next, true, false);
+			return;
+		}
+		if (sym->namespace == NS_TYPEDEF && sym->scope == file_scope &&
+		    in_preamble(next) && toplevel(next->scope)) {
+			link_symbol_prev(sym, next, false, false);
 			return;
 		}
 		if (!shadowed && !next->enum_member &&
