@@ -80,6 +80,28 @@ bool is_ibm_double_double_type(struct symbol *ctype)
 	       arch_target->mach == MACH_PPC64;
 }
 
+int float_format_tag(struct symbol *ctype)
+{
+	ctype = unwrap_float_type(ctype);
+	if (!ctype || ctype->type != SYM_BASETYPE ||
+	    ctype->ctype.base_type != &fp_type || ctype->bit_size <= 0)
+		return 0;
+	if (is_binary128_float_type(ctype))
+		return 3;
+	if (is_ibm_double_double_type(ctype))
+		return 4;
+	if (is_extended80_float_type(ctype))
+		return 2;
+	return 1;
+}
+
+bool same_float_format(struct symbol *a, struct symbol *b)
+{
+	int fa = float_format_tag(a);
+
+	return fa && fa == float_format_tag(b) && a->bit_size == b->bit_size;
+}
+
 /*
  * Return the IEEE 754 precision (including the implicit or explicit integer
  * bit) and unbiased exponent range [min_exp, max_exp] of @ctype, or false if

@@ -1385,7 +1385,7 @@ static bool is_default_type_match(struct symbol *ent, struct symbol *target)
 	if (is_bitfield_type(ent) || is_bitfield_type(target))
 		return false;
 	return (is_integral_type(ent) && is_integral_type(target)) ||
-	       (is_float_type(ent) && is_float_type(target));
+	       same_float_format(ent, target);
 }
 
 struct active_union_set;
@@ -2492,7 +2492,7 @@ static int expand_dereference(struct expression *expr)
 					expr->flags = is_int_or_restricted_type(ctype) ? CEF_SET_ICE : CEF_ADDR;
 				return 0;
 			} else if (value->type == EXPR_FVALUE) {
-				if (!is_float_type(ctype))
+				if (!same_float_format(ctype, value->ctype))
 					return UNSAFE;
 				if (value->fvalue_b128)
 					expr_set_fvalue_b128(expr,
