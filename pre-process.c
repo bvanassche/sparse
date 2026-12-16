@@ -1496,24 +1496,32 @@ static bool eval_embed_limit_expr(struct position pos, struct token *pstart,
 	return true;
 }
 
+static bool format_search_path(char *fullname, size_t size,
+			       const char *path, const char *filename)
+{
+	size_t plen = strlen(path);
+	size_t flen = strlen(filename);
+	size_t slash = (plen && path[plen - 1] != '/') ? 1 : 0;
+
+	if (plen + slash + flen + 1 > size)
+		return false;
+	memcpy(fullname, path, plen);
+	if (slash)
+		fullname[plen] = '/';
+	memcpy(fullname + plen + slash, filename, flen + 1);
+	return true;
+}
+
 static int test_embed_file(const char *path, const char *filename,
 			   int has_limit, unsigned long long limit_val,
 			   unsigned long long *size)
 {
 	int fd;
 	struct stat st;
-	size_t plen = strlen(path);
-	size_t flen = strlen(filename);
 	char fullname[PATH_MAX];
 
-	if (plen + flen + 2 > sizeof(fullname))
+	if (!format_search_path(fullname, sizeof(fullname), path, filename))
 		return 0;
-	memcpy(fullname, path, plen);
-	if (plen && path[plen - 1] != '/') {
-		fullname[plen] = '/';
-		plen++;
-	}
-	memcpy(fullname + plen, filename, flen + 1);
 	fd = open(fullname, O_RDONLY | O_NONBLOCK);
 	if (fd < 0)
 		return 0;
@@ -1825,33 +1833,32 @@ err:
 }
 
 static int open_embed_file(struct stream *stream, const char *filename,
-			   int expect)
+			   int expect, struct stat *st)
 {
+	static const char *const abs_path[] = { "", NULL };
 	char fullname[PATH_MAX];
-	const char **path;
-	size_t flen = strlen(filename);
+	const char *const *path;
 
-	if (filename[0] == '/')
-		return open(filename, O_RDONLY);
-
-	set_stream_include_path(stream);
-	path = expect ? angle_includepath : quote_includepath;
-	if (!path)
-		return -1;
+	if (filename[0] == '/') {
+		path = abs_path;
+	} else {
+		set_stream_include_path(stream);
+		path = expect ? angle_includepath : quote_includepath;
+		if (!path)
+			return -1;
+	}
 	while (*path != NULL) {
-		const char *p = *path++;
-		size_t plen = strlen(p);
-		if (plen + flen + 2 > sizeof(fullname))
+		int fd;
+
+		if (!format_search_path(fullname, sizeof(fullname), *path++,
+					filename))
 			continue;
-		memcpy(fullname, p, plen);
-		if (plen && p[plen - 1] != '/') {
-			fullname[plen] = '/';
-			plen++;
-		}
-		memcpy(fullname + plen, filename, flen + 1);
-		int fd = open(fullname, O_RDONLY);
-		if (fd >= 0)
+		fd = open(fullname, O_RDONLY);
+		if (fd < 0)
+			continue;
+		if (fstat(fd, st) == 0 && !S_ISDIR(st->st_mode))
 			return fd;
+		close(fd);
 	}
 	return -1;
 }
@@ -2018,20 +2025,9 @@ static int handle_embed(struct stream *stream, struct token **line,
 		return 1;
 	}
 
-	fd = open_embed_file(stream, filename, expect);
+	fd = open_embed_file(stream, filename, expect, &st);
 	if (fd < 0) {
 		sparse_error(token->pos, "unable to open '%s'", filename);
-		return 1;
-	}
-
-	if (fstat(fd, &st) < 0) {
-		close(fd);
-		sparse_error(token->pos, "unable to stat '%s'", filename);
-		return 1;
-	}
-	if (S_ISDIR(st.st_mode)) {
-		close(fd);
-		sparse_error(token->pos, "'%s' is a directory", filename);
 		return 1;
 	}
 
