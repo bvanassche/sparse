@@ -6286,7 +6286,8 @@ static struct symbol *evaluate_compound_literal(struct expression *expr, struct 
 		if (!((sym->ctype.modifiers & (MOD_STATIC | MOD_TLS)) &&
 		      sym->evaluated)) {
 			if (!sym->raw_initializer &&
-			    (sym->ctype.modifiers & (MOD_STATIC | MOD_TLS)) &&
+			    ((sym->ctype.modifiers & (MOD_STATIC | MOD_TLS)) ||
+			     inline_fn_body_depth) &&
 			    source)
 				sym->raw_initializer = clone_probe_expr(source);
 			sym->initializer = source;

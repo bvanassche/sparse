@@ -1127,6 +1127,18 @@ static struct symbol_list *copy_symbol_list(struct symbol_list *src)
 	return dst;
 }
 
+static void reset_cl_eval_state(struct symbol *sym, const struct symbol *orig)
+{
+	sym->evaluated = 0;
+	sym->uneval_decl = 0;
+	sym->examined = 0;
+	sym->examined_once = 0;
+	sym->needs_reexam = 0;
+	sym->layout_frozen = 0;
+	sym->bit_size = 0;
+	sym->ctype.alignment = node_init_alignment(orig);
+}
+
 static struct symbol *tu_shared_static_cl(struct symbol *orig)
 {
 	struct symbol *s, *c;
@@ -1244,6 +1256,28 @@ copy_init_union_steps(const struct init_union_step *steps)
 	return head;
 }
 
+static void copy_eval_cl_initializer(struct symbol *sym, struct symbol *orig,
+				     bool keep_raw)
+{
+	if (!copy_allow_unreplaced && orig->raw_initializer) {
+		reset_cl_eval_state(sym, orig);
+		sym->initializer = copy_expression(orig->raw_initializer);
+		if (keep_raw)
+			sym->raw_initializer = clone_probe_expr(sym->initializer);
+		if (unevaluated_expr_depth)
+			sym->uneval_decl = 1;
+		evaluate_symbol(sym);
+	} else {
+		sym->initializer = copy_expression(orig->initializer);
+		if (orig->evaluated) {
+			sym->evaluated = 1;
+			sym->examined = orig->examined;
+			sym->bit_size = orig->bit_size;
+			sym->ctype.alignment = orig->ctype.alignment;
+		}
+	}
+}
+
 static struct expression * copy_expression(struct expression *expr)
 {
 	bool saved_reeval;
@@ -1268,7 +1302,7 @@ static struct expression * copy_expression(struct expression *expr)
 			sym = create_copy_symbol(orig);
 			add_symbol(&current_copied_types, sym);
 			sym->ctype.base_type = copy_type(orig->ctype.base_type);
-			sym->initializer = copy_expression(orig->initializer);
+			copy_eval_cl_initializer(sym, orig, false);
 		} else if (orig && !orig->ident && orig->initializer &&
 			   (orig->ctype.modifiers & (MOD_STATIC | MOD_TLS))) {
 			sym = tu_shared_static_cl(orig);
@@ -1818,7 +1852,8 @@ static struct symbol *create_copy_symbol(struct symbol *orig)
 		if (!copy_allow_unreplaced &&
 		    !(orig->ctype.modifiers &
 		      (MOD_STATIC | MOD_EXTERN | MOD_TOPLEVEL | MOD_INLINE))) {
-			if (!(orig->evaluated && orig->initializer &&
+			if (orig->raw_initializer ||
+			    !(orig->evaluated && orig->initializer &&
 			      orig->initializer->type == EXPR_INITIALIZER))
 				sym->evaluated = 0;
 			sym->deferred_typeof_check = 0;
