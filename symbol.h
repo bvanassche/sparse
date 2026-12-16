@@ -179,6 +179,7 @@ struct symbol {
 	struct symbol *next_id;		/* Next semantic symbol that shares this identifier */
 	struct symbol	*replace;	/* What is this symbol shadowed by in copy-expression */
 	struct scope	*scope;
+	struct symbol	*block_extern_origin;
 	union {
 		struct symbol	*same_symbol;
 		struct symbol	*next_subobject;
@@ -225,6 +226,7 @@ struct symbol {
 			unsigned int needs_reexam : 1;
 			unsigned int layout_frozen : 1;
 			unsigned int uneval_decl : 1;
+			unsigned int eval_dup_checked : 1;
 			unsigned int inline_clone : 1;
 			unsigned int inline_arg : 1;
 			unsigned int examined_once : 1;
@@ -568,6 +570,9 @@ extern void merge_type(struct symbol *sym, struct symbol *base_type);
 extern void check_declaration(struct symbol *sym);
 extern void add_pending_block_extern(struct symbol *sym);
 extern bool has_pending_block_extern(const struct symbol *sym);
+extern bool same_block_extern_sym(const struct symbol *a,
+				  const struct symbol *b);
+extern void update_block_extern_clone(struct symbol *sym);
 extern void set_block_extern_definition(struct symbol *decl);
 extern struct symbol *current_tu_definition(struct symbol *sym);
 extern bool should_bind_in_file_scope(struct symbol *decl);
@@ -879,6 +884,16 @@ static inline bool is_inline_only_def(struct symbol *sym)
 {
 	return is_extern_inline(sym) && !sym->extern_def &&
 	       !is_gnu_inline_extern_def(sym);
+}
+
+static inline bool sym_has_init_or_body(const struct symbol *sym)
+{
+	return sym &&
+	       (sym->initializer ||
+		(sym->ctype.base_type &&
+		 sym->ctype.base_type->type == SYM_FN &&
+		 (sym->ctype.base_type->stmt ||
+		  sym->ctype.base_type->inline_stmt)));
 }
 
 extern bool is_current_tu_promoted_extern_def(const struct symbol *sym);

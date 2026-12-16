@@ -84,6 +84,11 @@ static void clone_symbol_fields(struct symbol *dst, const struct symbol *src)
 {
 	*dst = *src;
 	dst->inline_clone = 1;
+	if (src->type == SYM_NODE)
+		dst->block_extern_origin = src->block_extern_origin ?
+					   src->block_extern_origin :
+					   (struct symbol *)src;
+	dst->eval_dup_checked = 0;
 	dst->inline_arg = 0;
 	dst->init_expanded = 0;
 	dst->init_has_wide_cast = 0;
@@ -108,10 +113,19 @@ static void clone_local_symbol(struct symbol *dst, const struct symbol *src)
 	dst->cleanup_scope = NULL;
 }
 
+static bool is_ctx_dep_block_extern(struct symbol *sym)
+{
+	return sym && !toplevel(sym->scope) &&
+	       (sym->ctype.modifiers & MOD_EXTERN) &&
+	       !(sym->ctype.modifiers & (MOD_STATIC | MOD_TOPLEVEL | MOD_INLINE)) &&
+	       (sym->context_dependent || type_is_context_dependent(sym));
+}
 static struct symbol *copy_symbol(struct position pos, struct symbol *sym)
 {
 	if (!sym)
 		return sym;
+	if (sym->replace && is_ctx_dep_block_extern(sym))
+		return sym->replace;
 	if ((sym->ctype.modifiers & (MOD_STATIC | MOD_EXTERN | MOD_TOPLEVEL | MOD_INLINE)) ||
 	    (sym->ctype.base_type && sym->ctype.base_type->type == SYM_FN))
 		return sym;
@@ -1796,6 +1810,8 @@ static struct symbol *create_copy_symbol(struct symbol *orig)
 					orig->deferred_dup_done = 1;
 			}
 		}
+		if (is_ctx_dep_block_extern(orig) && orig->eval_dup_checked)
+			sym->eval_dup_checked = 1;
 		set_replace(orig, sym);
 		orig = sym;
 	}
@@ -1811,7 +1827,8 @@ static struct symbol_list *create_symbol_list(struct symbol_list *src)
 		struct symbol *newsym;
 
 		if (sym && (sym->ctype.modifiers &
-			    (MOD_STATIC | MOD_EXTERN | MOD_TOPLEVEL | MOD_INLINE)))
+			    (MOD_STATIC | MOD_EXTERN | MOD_TOPLEVEL | MOD_INLINE)) &&
+		    !is_ctx_dep_block_extern(sym))
 			continue;
 		newsym = create_copy_symbol(sym);
 		add_symbol(&dst, newsym);
@@ -1825,7 +1842,8 @@ static void register_local_sym(struct symbol *sym, struct symbol_list **list)
 {
 	if (!sym || sym->replace)
 		return;
-	if (sym->ctype.modifiers & (MOD_STATIC | MOD_EXTERN | MOD_TOPLEVEL | MOD_INLINE))
+	if ((sym->ctype.modifiers & (MOD_STATIC | MOD_EXTERN | MOD_TOPLEVEL | MOD_INLINE)) &&
+	    !is_ctx_dep_block_extern(sym))
 		return;
 	add_symbol(list, create_copy_symbol(sym));
 }

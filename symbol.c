@@ -1715,7 +1715,9 @@ static void set_visible_same(struct symbol *sym);
 static void inherit_declaration(struct symbol *sym, struct symbol *prev);
 static bool in_same_symbol_chain(struct symbol *head, struct symbol *target);
 static bool is_external_toplevel(const struct symbol *sym);
-static struct symbol *find_block_extern(struct symbol *sym, struct symbol *next);
+static struct symbol *find_block_extern_from(struct symbol *start,
+					     struct symbol *sym,
+					     struct symbol *next);
 
 /*
  * Link a block-scope function declaration whose type was deferred via
@@ -1723,10 +1725,44 @@ static struct symbol *find_block_extern(struct symbol *sym, struct symbol *next)
  * back-link later translation-unit declarations when @sym is in the
  * -include preamble.
  */
+static void add_block_extern_at(struct symbol *sym, struct symbol *anchor);
+static const struct symbol *block_extern_origin_sym(const struct symbol *s)
+{
+	return s->block_extern_origin ? s->block_extern_origin : s;
+}
+
+bool same_block_extern_sym(const struct symbol *a,
+			   const struct symbol *b)
+{
+	if (a == b)
+		return true;
+	if (!a || !b ||
+	    in_earlier_translation_unit(a) != in_earlier_translation_unit(b))
+		return false;
+	return block_extern_origin_sym(a) == block_extern_origin_sym(b);
+}
+
+static bool is_self_block_extern(const struct symbol *entry,
+				 const struct symbol *sym)
+{
+	if (entry == sym)
+		return true;
+	return entry->namespace == NS_BLOCK_EXTERN &&
+	       same_block_extern_sym(entry->block_extern, sym);
+}
+
 static void link_deferred_block_fn(struct symbol *sym)
 {
 	bool preamble_sym = in_preamble(sym);
-	struct symbol *s;
+	struct symbol *s, *self_ext = NULL, *prior_start;
+
+	for (s = sym->ident->symbols; s; s = s->next_id) {
+		if (is_self_block_extern(s, sym)) {
+			self_ext = s;
+			break;
+		}
+	}
+	prior_start = self_ext ? self_ext->next_id : sym->ident->symbols;
 
 	sym->ctype.modifiers |= MOD_EXTERN;
 	if (!sym->same_symbol) {
@@ -1772,12 +1808,11 @@ static void link_deferred_block_fn(struct symbol *sym)
 			if (!(s->ctype.modifiers & (MOD_TOPLEVEL | MOD_EXTERN)))
 				shadowed = true;
 		}
-		ext = find_block_extern(sym, prev);
+		ext = find_block_extern_from(prior_start, sym, prev);
 		if (ext && (!preamble_sym || in_preamble(ext)))
 			prev = ext;
 		if (!prev && !preamble_sym) {
-			for (s = sym->ident->symbols; s && s != sym;
-			     s = s->next_id) {
+			for (s = prior_start; s && s != sym; s = s->next_id) {
 				if (s->namespace != NS_SYMBOL ||
 				    s->builtin || s->enum_member ||
 				    in_earlier_translation_unit(s))
@@ -1803,32 +1838,66 @@ static void link_deferred_block_fn(struct symbol *sym)
 				access_symbol(def);
 		}
 	}
-	add_block_extern(sym);
-	if (!preamble_sym || (sym->ctype.modifiers & MOD_STATIC))
+	for (s = sym->ident->symbols;
+	     s && !is_self_block_extern(s, sym);
+	     s = s->next_id)
+		;
+	if (!s)
+		return;
+	add_block_extern_at(sym, s);
+	if (preamble_sym && (sym->ctype.modifiers & MOD_STATIC))
 		return;
 
-	for (s = sym->ident->symbols; s && s != sym; s = s->next_id) {
+	for (s = sym->ident->symbols;
+	     s && !is_self_block_extern(s, sym);
+	     s = s->next_id) {
+		struct symbol *later = s;
 		struct symbol *last;
 
-		if (s->namespace != NS_SYMBOL || s->builtin || s->enum_member ||
-		    in_preamble(s) || in_earlier_translation_unit(s) ||
-		    !is_external_toplevel(s))
+		if (s->namespace == NS_BLOCK_EXTERN) {
+			later = s->block_extern;
+			if (!later || later == sym || in_preamble(later) ||
+			    in_earlier_translation_unit(later) ||
+			    !(later->ctype.modifiers & MOD_EXTERN) ||
+			    ((later->ctype.modifiers & MOD_STATIC) !=
+			     (sym->ctype.modifiers & MOD_STATIC)))
+				continue;
+		} else if (s->namespace != NS_SYMBOL || s->builtin ||
+			   s->enum_member || in_preamble(s) ||
+			   in_earlier_translation_unit(s) ||
+			   !(s->ctype.modifiers & MOD_TOPLEVEL) ||
+			   ((s->ctype.modifiers & MOD_STATIC) !=
+			    (sym->ctype.modifiers & MOD_STATIC))) {
 			continue;
-		if (in_decl_chain(s, sym))
+		}
+		if (in_decl_chain(later, sym) ||
+		    in_decl_chain(sym->same_symbol, later))
 			continue;
-		for (last = s;
-		     last->same_symbol && !in_preamble(last->same_symbol);
+		for (last = later;
+		     last->same_symbol &&
+		     !in_earlier_translation_unit(last->same_symbol) &&
+		     !in_preamble(last->same_symbol) &&
+		     !in_decl_chain(sym, last->same_symbol) &&
+		     !(sym->same_symbol &&
+		       in_decl_chain(sym->same_symbol, last->same_symbol));
 		     last = last->same_symbol)
 			;
 		if (last->same_symbol &&
-		    last->same_symbol->pos.stream == sym->pos.stream &&
-		    last->same_symbol->pos.line == sym->pos.line &&
-		    last->same_symbol->pos.pos == sym->pos.pos)
+		    same_block_extern_sym(last->same_symbol, sym))
 			continue;
 		if (!last->same_symbol ||
-		    in_decl_chain(sym, last->same_symbol)) {
+		    in_decl_chain(sym, last->same_symbol) ||
+		    (sym->same_symbol &&
+		     in_decl_chain(sym->same_symbol, last->same_symbol))) {
 			last->same_symbol = sym;
-			defer_check_duplicates(s);
+			if (!sym_has_init_or_body(last) && last != later &&
+			    (last->evaluated ||
+			     (last->ctype.modifiers & MOD_TOPLEVEL)))
+				defer_check_duplicates(last);
+			if (!sym_has_init_or_body(later) &&
+			    (later->evaluated ||
+			     (later->ctype.modifiers & MOD_TOPLEVEL)))
+				defer_check_duplicates(later);
 		}
 	}
 }
@@ -2691,23 +2760,65 @@ static void inherit_declaration(struct symbol *sym, struct symbol *prev)
  * all earlier block-scope declarations without leaking across translation
  * units.
  */
-static void add_block_extern(struct symbol *sym)
+static void add_block_extern_at(struct symbol *sym, struct symbol *anchor)
 {
 	struct symbol *ext;
 	struct scope *scope = in_preamble(sym) ? global_scope : file_scope;
 
 	for (ext = sym->ident->symbols; ext; ext = ext->next_id) {
 		if (ext->namespace == NS_BLOCK_EXTERN && ext->scope == scope &&
-		    (ext->block_extern == sym ||
-		     (scope == global_scope &&
-		      ext->block_extern->pos.stream == sym->pos.stream &&
-		      ext->block_extern->pos.line == sym->pos.line &&
-		      ext->block_extern->pos.pos == sym->pos.pos)))
+		    same_block_extern_sym(ext->block_extern, sym))
 			return;
 	}
 	ext = alloc_symbol(sym->pos, SYM_NODE);
 	ext->block_extern = sym;
-	bind_symbol_with_scope(ext, sym->ident, NS_BLOCK_EXTERN, scope);
+	if (anchor && anchor->ident == sym->ident) {
+		ext->namespace = NS_BLOCK_EXTERN;
+		ext->ident = sym->ident;
+		ext->bound = 1;
+		ext->next_id = anchor->next_id;
+		anchor->next_id = ext;
+		bind_scope(ext, scope);
+	} else {
+		bind_symbol_with_scope(ext, sym->ident, NS_BLOCK_EXTERN, scope);
+	}
+}
+
+static void add_block_extern(struct symbol *sym)
+{
+	add_block_extern_at(sym, NULL);
+}
+
+void update_block_extern_clone(struct symbol *sym)
+{
+	struct symbol *s;
+
+	if (!sym || !sym->ident || !(sym->ctype.modifiers & MOD_EXTERN))
+		return;
+	for (s = sym->ident->symbols;
+	     s && !is_self_block_extern(s, sym);
+	     s = s->next_id) {
+		struct symbol *later = s->namespace == NS_BLOCK_EXTERN ?
+				       s->block_extern : s;
+		struct symbol *p;
+
+		if (!later || later == sym || in_earlier_translation_unit(later))
+			continue;
+		for (p = later; p && p->same_symbol &&
+		     !in_earlier_translation_unit(p->same_symbol);
+		     p = p->same_symbol) {
+			if (p->same_symbol != sym &&
+			    same_block_extern_sym(p->same_symbol, sym)) {
+				p->same_symbol = sym;
+				break;
+			}
+		}
+	}
+	if (s && s->namespace == NS_BLOCK_EXTERN && s->block_extern &&
+	    s->block_extern != sym && !in_preamble(s->block_extern)) {
+		s->block_extern->eval_dup_checked = 1;
+		s->block_extern = sym;
+	}
 }
 
 void add_pending_block_extern(struct symbol *sym)
@@ -2757,11 +2868,13 @@ static bool in_same_symbol_chain(struct symbol *head, struct symbol *target)
  * earlier block-scope declarations). When @next is non-NULL, require the
  * returned declaration to be in the same declaration chain as @next.
  */
-static struct symbol *find_block_extern(struct symbol *sym, struct symbol *next)
+static struct symbol *find_block_extern_from(struct symbol *start,
+					     struct symbol *sym,
+					     struct symbol *next)
 {
 	struct symbol *ext;
 
-	for (ext = sym->ident->symbols; ext; ext = ext->next_id) {
+	for (ext = start; ext; ext = ext->next_id) {
 		if (ext->namespace != NS_BLOCK_EXTERN)
 			continue;
 		if (!(ext->block_extern->ctype.modifiers & MOD_EXTERN))
@@ -2774,6 +2887,11 @@ static struct symbol *find_block_extern(struct symbol *sym, struct symbol *next)
 			return ext->block_extern;
 	}
 	return NULL;
+}
+
+static struct symbol *find_block_extern(struct symbol *sym, struct symbol *next)
+{
+	return find_block_extern_from(sym->ident->symbols, sym, next);
 }
 static bool is_external_toplevel(const struct symbol *sym)
 {

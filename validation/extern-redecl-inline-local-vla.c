@@ -36,5 +36,7 @@ extern-redecl-inline-local-vla.c:20:23:    double extern f_conflict( ... )
 extern-redecl-inline-local-vla.c:19:20: note: previously declared as:
 extern-redecl-inline-local-vla.c:19:20:    int extern [signed] f_conflict( ... )
 extern-redecl-inline-local-vla.c:11:15: warning: Variable length array is used.
+extern-redecl-inline-local-vla.c:13:36: warning: Variable length array is used.
+extern-redecl-inline-local-vla.c:12:36: warning: Variable length array is used.
  * check-error-end
  */

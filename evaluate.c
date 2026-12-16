@@ -7846,7 +7846,8 @@ static void clear_translation_unit_used_list(void)
 	free_ptr_list(&translation_unit_used_list);
 }
 
-static void resolve_pending_block_externs(struct symbol *sym)
+static void resolve_pending_block_externs(struct symbol *sym,
+					  struct symbol_list **resolved)
 {
 	struct symbol *ext;
 
@@ -7891,6 +7892,8 @@ static void resolve_pending_block_externs(struct symbol *sym)
 			if (!sym->examined)
 				examine_symbol_type(sym);
 			__check_duplicates(cand, true);
+			if (resolved)
+				add_symbol(resolved, cand);
 			if (!in_preamble(cand))
 				cand->deferred_dup_done = 1;
 		} else {
@@ -7944,7 +7947,7 @@ static void check_one_deferred_duplicate(struct symbol *sym)
 			if (!sym->is_param && sym->namespace == NS_SYMBOL &&
 			    is_fn_sym(sym))
 				check_inline_extern_def_promotion(sym);
-			resolve_pending_block_externs(sym);
+			resolve_pending_block_externs(sym, NULL);
 			if (has_same_tu_prev(sym))
 				__check_duplicates(sym, true);
 		}
@@ -7954,7 +7957,7 @@ static void check_one_deferred_duplicate(struct symbol *sym)
 	}
 	translation_unit_used_list = NULL;
 	clear_curr_phase_error();
-	resolve_pending_block_externs(sym);
+	resolve_pending_block_externs(sym, NULL);
 	if (!has_same_tu_prev(sym)) {
 		clear_translation_unit_used_list();
 		current_fn = saved_fn;
@@ -8015,8 +8018,10 @@ void evaluate_symbol_list(struct symbol_list *list)
 		clear_curr_phase_error();
 		evaluate_symbol(sym);
 		if (has_pending_block_extern(sym))
-			resolve_pending_block_externs(sym);
+			resolve_pending_block_externs(sym, NULL);
 		check_duplicates(sym);
+		sym->eval_dup_checked = 1;
+		sym->deferred_dup_done = 1;
 	} END_FOR_EACH_PTR(sym);
 }
 
@@ -8570,7 +8575,23 @@ static bool has_prior_type_conflict(struct symbol *later, struct symbol *stop)
 	return false;
 }
 
-static void check_later_block_extern_duplicates(struct symbol *s)
+static struct symbol *find_shared_decl_ancestor(const struct symbol *a,
+						const struct symbol *b)
+{
+	struct symbol *p;
+
+	for (p = a->same_symbol; p; p = p->same_symbol) {
+		if (in_earlier_translation_unit(p))
+			continue;
+		if (in_decl_chain(b->same_symbol, p))
+			return p;
+	}
+	return NULL;
+}
+
+static void check_later_block_extern_duplicates(struct symbol *s,
+						bool checked_dups,
+						struct symbol_list *skip)
 {
 	struct symbol_list *checked = NULL;
 	bool seen_self = false;
@@ -8579,34 +8600,62 @@ static void check_later_block_extern_duplicates(struct symbol *s)
 	if (!s->ident || s->namespace != NS_SYMBOL)
 		return;
 	for (later = s->ident->symbols; later; later = later->next_id) {
-		struct symbol *cand, *newer, *older;
+		struct symbol *cand, *newer, *older, *stop;
 		int init;
 
 		cand = later->namespace == NS_BLOCK_EXTERN ?
 		       later->block_extern : later;
 		if (!cand)
 			continue;
-		if (cand == s) {
+		if (same_block_extern_sym(cand, s)) {
 			seen_self = true;
 			continue;
 		}
 		if (cand->namespace != NS_SYMBOL || cand->builtin ||
 		    cand->enum_member || in_earlier_translation_unit(cand))
 			continue;
-		if (sym_in_list(checked, cand))
+		if (sym_in_list(checked, cand) || sym_in_list(skip, cand))
 			continue;
 		add_symbol(&checked, cand);
-		if (!in_decl_chain(cand->same_symbol, s))
-			continue;
 		if (!((cand->evaluated && !cand->deferred_typeof_check) ||
 		      cand->deferred_dup_done ||
 		      (cand->deferred_typeof_check && cand->examined &&
 		       deferred_duplicate_checks_done)))
 			continue;
-		if (has_prior_type_conflict(cand, s))
+		if (!seen_self && !cand->eval_dup_checked &&
+		    !deferred_duplicate_checks_done &&
+		    sym_has_init_or_body(cand) &&
+		    in_decl_chain(cand->same_symbol, s))
 			continue;
-		newer = seen_self ? s : cand;
-		older = seen_self ? cand : s;
+		if (seen_self) {
+			if (checked_dups && in_decl_chain(s->same_symbol, cand))
+				continue;
+			if (in_decl_chain(cand->same_symbol, s))
+				stop = s;
+			else if (in_decl_chain(s->same_symbol, cand))
+				stop = cand;
+			else {
+				stop = find_shared_decl_ancestor(s, cand);
+				if (!stop || has_prior_type_conflict(cand, stop))
+					continue;
+			}
+			if (has_prior_type_conflict(s, stop))
+				continue;
+			newer = s;
+			older = cand;
+		} else {
+			if (in_decl_chain(cand->same_symbol, s)) {
+				stop = s;
+			} else {
+				stop = find_shared_decl_ancestor(cand, s);
+				if (!stop || has_prior_type_conflict(s, stop))
+					continue;
+			}
+			if (has_prior_type_conflict(cand, stop))
+				continue;
+			newer = cand;
+			older = s;
+		}
 		init = newer->initializer != NULL;
 		check_duplicate_pair(newer, older, &init);
 	}
@@ -8624,26 +8673,41 @@ struct symbol *evaluate_statement(struct statement *stmt)
 		FOR_EACH_PTR(stmt->declaration, s) {
 			bool was_ext_or_inl =
 				!!(s->ctype.modifiers & (MOD_EXTERN | MOD_INLINE));
-			bool was_ctx_dep = s->context_dependent;
-			bool was_evaluated = s->evaluated;
+			bool was_ctx_dep = s->context_dependent ||
+					   type_is_context_dependent(s);
 			if (unevaluated_expr_depth)
 				s->uneval_decl = 1;
 			evaluate_symbol(s);
-			if (!unevaluated_expr_depth &&
-			    (s->ctype.modifiers & MOD_EXTERN))
-				s->context_dependent = 0;
-			if (!unevaluated_expr_depth && !was_ext_or_inl &&
-			    (s->ctype.modifiers & MOD_EXTERN) &&
-			    has_pending_block_extern(s))
-				resolve_pending_block_externs(s);
-			if (!unevaluated_expr_depth && s->same_symbol &&
-			    ((was_ctx_dep && !was_evaluated) ||
-			     !was_ext_or_inl))
-				__check_duplicates(s, true);
-			if (!unevaluated_expr_depth && was_ctx_dep &&
-			    !was_evaluated &&
-			    (s->ctype.modifiers & MOD_EXTERN))
-				check_later_block_extern_duplicates(s);
+			if (!unevaluated_expr_depth && !suppress_errors) {
+				struct symbol_list *resolved_pending = NULL;
+				bool did_check_dups = false;
+
+				if (s->ctype.modifiers & MOD_EXTERN)
+					s->context_dependent = 0;
+				if ((was_ctx_dep || !was_ext_or_inl) &&
+				    (s->ctype.modifiers & MOD_EXTERN))
+					update_block_extern_clone(s);
+				if (!was_ext_or_inl &&
+				    (s->ctype.modifiers & MOD_EXTERN) &&
+				    has_pending_block_extern(s))
+					resolve_pending_block_externs(s,
+						&resolved_pending);
+				if (s->same_symbol && !s->eval_dup_checked &&
+				    (was_ctx_dep || !was_ext_or_inl)) {
+					__check_duplicates(s, true);
+					did_check_dups = true;
+				}
+				if ((was_ctx_dep ||
+				     (!was_ext_or_inl &&
+				      (s->ctype.modifiers & MOD_EXTERN))) &&
+				    !s->eval_dup_checked &&
+				    (s->ctype.modifiers & MOD_EXTERN))
+					check_later_block_extern_duplicates(s,
+						did_check_dups,
+						resolved_pending);
+				free_ptr_list(&resolved_pending);
+				s->eval_dup_checked = 1;
+			}
 		} END_FOR_EACH_PTR(s);
 		return NULL;
 	}

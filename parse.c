@@ -5711,9 +5711,8 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 			if (!(decl->ctype.modifiers &
 			      (MOD_EXTERN | MOD_INLINE)) ||
 			    (!toplevel(block_scope) &&
-			     decl->context_dependent &&
-			     (!inline_fn_body_depth ||
-			      chain_has_deferred_typeof(decl)))) {
+			     (decl->context_dependent ||
+			      type_is_context_dependent(decl)))) {
 				add_symbol(list, decl);
 				fn_local_symbol(decl);
 			}
