@@ -380,6 +380,7 @@ static void freeze_or_capture_symbol(struct symbol *ctype);
 static void refreeze_uneval_expr(struct expression *expr, int depth);
 static void freeze_vm_type_vlas(struct symbol *type, int depth);
 static void reevaluate_child(struct expression *e);
+static bool type_needs_probe_clone(struct symbol *sym, int depth);
 
 static unsigned char constexpr_value_flags(struct symbol *type)
 {
@@ -407,33 +408,46 @@ static struct symbol *evaluate_symbol_expression(struct expression *expr)
 		return NULL;
 	}
 
-	examine_symbol_type(sym);
-	if (sym->ctype.modifiers & MOD_CONSTEXPR) {
-		if (sym->uneval_decl && !sym->evaluated &&
-		    (parse_uneval_depth || unevaluated_expr_depth)) {
-			unsigned int saved_uneval = unevaluated_expr_depth;
-			struct symbol *probe = clone_probe_symbol(sym);
+	if (!sym->evaluated &&
+	    ((sym->uneval_decl && (parse_uneval_depth || unevaluated_expr_depth) &&
+	      ((sym->ctype.modifiers & MOD_CONSTEXPR) ||
+	       (!sym->examined && sym->ctype.base_type == &autotype_ctype))) ||
+	     (inline_fn_body_depth && in_preamble(sym) &&
+	      ((sym->ctype.modifiers & MOD_CONSTEXPR) ||
+	       (!sym->examined &&
+		(sym->ctype.base_type == &autotype_ctype ||
+		 type_needs_probe_clone(sym->ctype.base_type, 0))))))) {
+		unsigned int saved_uneval = unevaluated_expr_depth;
+		struct symbol *probe = clone_probe_symbol(sym);
 
-			if (!probe) {
+		if (!probe) {
+			if (sym->ctype.modifiers & MOD_CONSTEXPR)
 				expression_error(expr,
 						 "initializer of constexpr symbol '%s' too complex to evaluate",
 						 show_ident(sym->ident));
-				return NULL;
-			}
-			unevaluated_expr_depth++;
+			return NULL;
+		}
+		probe->uneval_decl = 1;
+		unevaluated_expr_depth++;
+		if (probe->ctype.modifiers & MOD_CONSTEXPR)
 			evaluate_symbol(probe);
-			unevaluated_expr_depth = saved_uneval;
-			sym = probe;
-		} else {
+		else
+			examine_symbol_type(probe);
+		unevaluated_expr_depth = saved_uneval;
+		sym = probe;
+	} else {
+		examine_symbol_type(sym);
+		if (sym->ctype.modifiers & MOD_CONSTEXPR) {
 			unsigned int saved_uneval = unevaluated_expr_depth;
 			if (!sym->uneval_decl)
 				unevaluated_expr_depth = 0;
 			evaluate_symbol(sym);
 			unevaluated_expr_depth = saved_uneval;
+		} else if (sym->uneval_decl && sym->evaluated && !sym->ident &&
+			   sym->initializer &&
+			   sym->initializer->type == EXPR_INITIALIZER) {
+			freeze_or_capture_symbol(sym);
 		}
-	} else if (sym->uneval_decl && sym->evaluated && !sym->ident &&
-		   sym->initializer && sym->initializer->type == EXPR_INITIALIZER) {
-		freeze_or_capture_symbol(sym);
 	}
 	if (!sym->ident && sym->evaluated && sym->initializer &&
 	    sym->initializer->needs_reeval)
@@ -4967,6 +4981,18 @@ static struct symbol *probe_sym_map_find(const struct probe_sym_map *map,
 	return NULL;
 }
 
+static struct symbol *probe_sym_map_find_orig(const struct probe_sym_map *map,
+					      const struct symbol *copy)
+{
+	unsigned int i;
+
+	for (i = 0; i < map->nr; i++) {
+		if (map->items[i].copy == copy)
+			return map->items[i].orig;
+	}
+	return NULL;
+}
+
 static void probe_sym_map_add(struct probe_sym_map *map,
 			      struct symbol *orig, struct symbol *copy)
 {
@@ -5145,7 +5171,8 @@ static struct symbol *probe_clone_outer_sym(struct probe_sym_map *map,
 	probe_sym_map_add(map, orig, copy);
 	copy->ctype.base_type = probe_clone_type(map, orig->ctype.base_type,
 						 depth + 1);
-	if (orig->ctype.modifiers & MOD_CONSTEXPR)
+	if ((orig->ctype.modifiers & MOD_CONSTEXPR) ||
+	    orig->ctype.base_type == &autotype_ctype)
 		copy->initializer = clone_probe_expr_rec(map, orig->initializer,
 							 depth + 1);
 	return copy;
@@ -5810,30 +5837,144 @@ static struct statement *clone_probe_stmt_rec(struct probe_sym_map *map,
 }
 
 static struct expression *__clone_probe_expr(struct expression *expr,
-					       bool clone_outer_locals)
+					       bool clone_outer_locals,
+					       struct probe_sym_map *out_map)
 {
-	struct probe_sym_map map;
+	struct probe_sym_map local_map;
+	struct probe_sym_map *map = out_map ? out_map : &local_map;
 	struct expression *res;
 
 	if (!expr)
 		return NULL;
-	probe_sym_map_init(&map, clone_outer_locals);
-	probe_collect_local_labels_expr(&map, expr, 0);
-	res = clone_probe_expr_rec(&map, expr, 0);
-	if (map.failed)
+	probe_sym_map_init(map, clone_outer_locals);
+	probe_collect_local_labels_expr(map, expr, 0);
+	res = clone_probe_expr_rec(map, expr, 0);
+	if (map->failed)
 		res = NULL;
-	probe_sym_map_free(&map);
+	if (!out_map)
+		probe_sym_map_free(map);
 	return res;
 }
 
 struct expression *clone_probe_expr(struct expression *expr)
 {
-	return __clone_probe_expr(expr, false);
+	return __clone_probe_expr(expr, false, NULL);
+}
+
+struct expression *clone_probe_expr_map(struct expression *expr,
+					struct probe_sym_map **out_map)
+{
+	struct probe_sym_map *map;
+	struct expression *res;
+
+	*out_map = NULL;
+	if (!expr)
+		return NULL;
+	map = xcalloc(1, sizeof(*map));
+	res = __clone_probe_expr(expr, false, map);
+	if (!res) {
+		probe_sym_map_free(map);
+		free(map);
+		return NULL;
+	}
+	*out_map = map;
+	return res;
+}
+
+static struct symbol *unprobe_type_rec(const struct probe_sym_map *map,
+				       struct symbol *type,
+				       struct probe_visit *vis, bool in_ptr,
+				       int depth)
+{
+	struct symbol *orig, *m;
+
+	if (!type || depth > 64)
+		return type;
+	orig = probe_sym_map_find_orig(map, type);
+	if (orig) {
+		if (!in_ptr) {
+			if (orig->type == SYM_TYPEOF ||
+			    orig->type == SYM_TYPEOF_UNQUAL)
+				goto recurse;
+			if (orig->type == SYM_NODE && orig->ctype.base_type &&
+			    (orig->ctype.base_type->type == SYM_TYPEOF ||
+			     orig->ctype.base_type->type == SYM_TYPEOF_UNQUAL))
+				goto recurse;
+		}
+		return orig;
+	}
+recurse:
+	if (!probe_visit_add(vis, type))
+		return type;
+	switch (type->type) {
+	case SYM_NODE:
+		if (!type->ident) {
+			type->ctype.base_type =
+				unprobe_type_rec(map, type->ctype.base_type,
+						 vis, in_ptr, depth + 1);
+			type->decayed_array =
+				unprobe_type_rec(map, type->decayed_array,
+						 vis, in_ptr, depth + 1);
+		}
+		break;
+	case SYM_PTR:
+		if (!type->ident)
+			type->ctype.base_type =
+				unprobe_type_rec(map, type->ctype.base_type,
+						 vis, true, depth + 1);
+		break;
+	case SYM_ARRAY:
+	case SYM_RESTRICT:
+	case SYM_FOULED:
+		if (!type->ident)
+			type->ctype.base_type =
+				unprobe_type_rec(map, type->ctype.base_type,
+						 vis, in_ptr, depth + 1);
+		break;
+	case SYM_FN:
+		if (!type->ident) {
+			type->ctype.base_type =
+				unprobe_type_rec(map, type->ctype.base_type,
+						 vis, in_ptr, depth + 1);
+			FOR_EACH_PTR(type->arguments, m) {
+				struct symbol *um =
+					unprobe_type_rec(map, m, vis,
+							 in_ptr, depth + 1);
+				if (um != m)
+					REPLACE_CURRENT_PTR(m, um);
+			} END_FOR_EACH_PTR(m);
+		}
+		break;
+	default:
+		break;
+	}
+	return type;
+}
+
+struct symbol *unprobe_type(struct probe_sym_map *map, struct symbol *type)
+{
+	struct probe_visit vis;
+	struct symbol *res;
+
+	if (!map || !type || !map->nr)
+		return type;
+	probe_visit_init(&vis);
+	res = unprobe_type_rec(map, type, &vis, false, 0);
+	probe_visit_free(&vis);
+	return res;
+}
+
+void free_probe_map(struct probe_sym_map *map)
+{
+	if (!map)
+		return;
+	probe_sym_map_free(map);
+	free(map);
 }
 
 struct expression *clone_probe_expr_readonly(struct expression *expr)
 {
-	return __clone_probe_expr(expr, true);
+	return __clone_probe_expr(expr, true, NULL);
 }
 
 void begin_readonly_probe(struct readonly_probe_state *state)
@@ -5873,7 +6014,7 @@ struct symbol *clone_probe_symbol(struct symbol *sym)
 
 	if (!sym)
 		return NULL;
-	probe_sym_map_init(&map, false);
+	probe_sym_map_init(&map, true);
 	probe_collect_local_labels_type(&map, sym->ctype.base_type, 0);
 	probe_collect_local_labels_expr(&map, sym->initializer, 0);
 	probe_collect_local_labels_expr(&map, sym->cleanup, 0);

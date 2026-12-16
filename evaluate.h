@@ -40,7 +40,10 @@ extern unsigned int vla_freeze_capture_depth;
 extern struct symbol_list **vla_freeze_capture_list;
 void freeze_symbol_list(struct symbol_list **list);
 void freeze_symbol_list_keep(struct symbol_list *list);
+struct probe_sym_map;
 struct expression *clone_probe_expr(struct expression *expr);
+struct expression *clone_probe_expr_map(struct expression *expr,
+					struct probe_sym_map **out_map);
 struct expression *clone_probe_expr_readonly(struct expression *expr);
 struct readonly_probe_state {
 	int saved_has_error;
@@ -50,6 +53,8 @@ struct readonly_probe_state {
 };
 void begin_readonly_probe(struct readonly_probe_state *state);
 bool end_readonly_probe(const struct readonly_probe_state *state);
+struct symbol *unprobe_type(struct probe_sym_map *map, struct symbol *type);
+void free_probe_map(struct probe_sym_map *map);
 struct symbol *clone_probe_symbol(struct symbol *sym);
 bool expr_has_call_or_stmt(struct expression *expr, int depth);
 bool bos_arg1_is_uneval(struct expression *arg1);

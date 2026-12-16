@@ -1088,10 +1088,16 @@ static struct symbol *examine_base_type(struct symbol *sym)
 			type = &bad_ctype;
 		} else {
 			unsigned int saved_uneval = unevaluated_expr_depth;
-			bool probe_only = sym->uneval_decl &&
-					  (parse_uneval_depth || unevaluated_expr_depth);
+			bool probe_only = (sym->uneval_decl ||
+					   (inline_fn_body_depth &&
+					    in_preamble(sym))) &&
+					  (parse_uneval_depth ||
+					   unevaluated_expr_depth);
+			struct probe_sym_map *probe_map = NULL;
 			struct expression *init = probe_only ?
-				clone_probe_expr(sym->initializer) : sym->initializer;
+				clone_probe_expr_map(sym->initializer,
+						     &probe_map) :
+				sym->initializer;
 			if (sym->c23_auto)
 				sym->underspecified = 1;
 			if (probe_only)
@@ -1099,6 +1105,9 @@ static struct symbol *examine_base_type(struct symbol *sym)
 			else if (!sym->uneval_decl)
 				unevaluated_expr_depth = 0;
 			type = evaluate_expression(init);
+			if (probe_only)
+				type = unprobe_type(probe_map, type);
+			free_probe_map(probe_map);
 			unevaluated_expr_depth = saved_uneval;
 			if (sym->c23_auto)
 				sym->underspecified = 0;
