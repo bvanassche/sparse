@@ -22,6 +22,7 @@
 #ifdef PARANOIA
 #include <assert.h>
 #else
+#undef assert
 #define assert(x)
 #endif
 

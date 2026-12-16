@@ -911,10 +911,10 @@ static int restricted_value(struct expression *v, struct symbol *type)
 
 		if (vbits <= 0 || tbits <= 0 || vbits > 128 || tbits > 128)
 			return 1;
-		vlo = vbits >= 64 ? ~0ULL : bits_mask(vbits);
-		vhi = vbits > 64 ? bits_mask(vbits - 64) : 0ULL;
-		tlo = tbits >= 64 ? ~0ULL : bits_mask(tbits);
-		thi = tbits > 64 ? bits_mask(tbits - 64) : 0ULL;
+		vlo = bits_mask_lo(vbits);
+		vhi = bits_mask_hi(vbits);
+		tlo = bits_mask_lo(tbits);
+		thi = bits_mask_hi(tbits);
 
 		if (vbits <= 64) {
 			lo = (unsigned long long)bits_extend(v->value, vbits, vsigned);
@@ -966,10 +966,10 @@ static void wide_int_convert(struct wide_int *val, int width, bool is_signed)
 	if (width <= 0 || width >= 128)
 		return;
 	if (width > 64) {
-		neg = val->hi & (1ULL << (width - 65));
-		val->hi &= (1ULL << (width - 64)) - 1;
+		neg = val->hi & sign_bit_hi(width);
+		val->hi &= bits_mask_hi(width);
 		if (is_signed && neg)
-			val->hi |= ~((1ULL << (width - 64)) - 1);
+			val->hi |= ~bits_mask_hi(width);
 	} else {
 		neg = val->lo & (1ULL << (width - 1));
 		val->lo &= bits_mask(width);

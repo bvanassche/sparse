@@ -1087,9 +1087,14 @@ static pseudo_t const_128_pseudo(struct entrypoint *ep, struct symbol *type,
 static pseudo_t linearize_bitfield_insert(struct entrypoint *ep,
 	pseudo_t ori, pseudo_t val, struct symbol *ctype, struct symbol *btype)
 {
-	unsigned int shift = ctype->bit_offset;
-	unsigned int size = ctype->bit_size;
+	unsigned int shift;
+	unsigned int size;
 	pseudo_t keep_mask;
+
+	if (ctype->bit_size <= 0 || !btype || btype->bit_size <= 0)
+		return VOID;
+	shift = ctype->bit_offset;
+	size = ctype->bit_size;
 
 	val = add_cast(ep, btype, ctype, OP_ZEXT, val);
 	if (shift)
@@ -1108,8 +1113,8 @@ static pseudo_t linearize_bitfield_insert(struct entrypoint *ep,
 	} else if (btype->bit_size > 64) {
 		unsigned long long m_lo, m_hi, s_lo, s_hi;
 
-		m_lo = size >= 64 ? ~0ULL : bits_mask(size);
-		m_hi = size > 64 ? bits_mask(size - 64) : 0ULL;
+		m_lo = bits_mask_lo(size);
+		m_hi = bits_mask_hi(size);
 		if (shift >= 64) {
 			m_hi = shift < 128 ? (m_lo << (shift - 64)) : 0ULL;
 			m_lo = 0;
@@ -1118,8 +1123,7 @@ static pseudo_t linearize_bitfield_insert(struct entrypoint *ep,
 			m_lo <<= shift;
 		}
 		s_lo = ~0ULL;
-		s_hi = btype->bit_size >= 128 ? ~0ULL :
-						bits_mask(btype->bit_size - 64);
+		s_hi = bits_mask_hi(btype->bit_size);
 		keep_mask = const_128_pseudo(ep, btype,
 					     ~m_lo & s_lo, ~m_hi & s_hi, false);
 	} else {
@@ -1147,7 +1151,11 @@ static pseudo_t linearize_store_gen(struct entrypoint *ep,
 
 	btype = ad->btype = bitfield_base_type(ctype);
 	if (type_size(btype) != type_size(ctype)) {
-		pseudo_t orig = add_load(ep, ad);
+		pseudo_t orig;
+
+		if (ctype->bit_size <= 0 || btype->bit_size <= 0)
+			return VOID;
+		orig = add_load(ep, ad);
 		store = linearize_bitfield_insert(ep, orig, value, ctype, btype);
 	}
 	add_store(ep, ad, store);
@@ -1254,7 +1262,11 @@ static pseudo_t add_symbol_address(struct entrypoint *ep, struct expression *exp
 static pseudo_t linearize_bitfield_extract(struct entrypoint *ep,
 		pseudo_t val, struct symbol *ctype, struct symbol *btype)
 {
-	unsigned int off = ctype->bit_offset;
+	unsigned int off;
+
+	if (ctype->bit_size <= 0 || !btype || btype->bit_size <= 0)
+		return VOID;
+	off = ctype->bit_offset;
 
 	if (off) {
 		pseudo_t shift = value_pseudo(off);
@@ -4474,6 +4486,7 @@ static void check_tainted_insn(struct instruction *insn)
 		break;
 	case OP_SHL: case OP_LSR: case OP_ASR: {
 		unsigned int width = insn_effective_width(insn);
+		unsigned int sign_w = width >= bits_in_int ? width : bits_in_int;
 
 		src2 = insn->src2;
 		if (src2->type != PSEUDO_VAL)
@@ -4481,8 +4494,9 @@ static void check_tainted_insn(struct instruction *insn)
 		uval = src2->value;
 		if (uval < width)
 			break;
-		sval = sign_extend(uval, width >= bits_in_int ?
-					 width : bits_in_int);
+		if (sign_w > 64)
+			sign_w = 64;
+		sval = sign_extend(uval, sign_w);
 		if (Wshift_count_negative && sval < 0)
 			warning(insn->pos, "shift count is negative (%lld)", sval);
 		else if (Wshift_count_overflow)

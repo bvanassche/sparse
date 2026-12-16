@@ -1257,7 +1257,7 @@ static struct enum_range enum_type_range(struct symbol *type)
 	if (size <= 64) {
 		if (is_signed_type(type)) {
 			range.min = (struct enum_val){
-				sign_extend(sign_bit(size), size), ~0ULL, true
+				~sign_mask(size), ~0ULL, true
 			};
 			range.max = (struct enum_val){
 				sign_mask(size), 0ULL, false
@@ -1270,18 +1270,16 @@ static struct enum_range enum_type_range(struct symbol *type)
 		return range;
 	}
 
-	unsigned int rem = size > 128 ? 64 : size - 64;
-
 	if (is_signed_type(type)) {
 		range.min = (struct enum_val){
-			0ULL, sign_extend(sign_bit(rem), rem), true
+			0ULL, ~sign_mask_hi(size), true
 		};
 		range.max = (struct enum_val){
-			~0ULL, sign_mask(rem), false
+			~0ULL, sign_mask_hi(size), false
 		};
 	} else {
 		range.max = (struct enum_val){
-			~0ULL, bits_mask(rem), false
+			~0ULL, bits_mask_hi(size), false
 		};
 	}
 	return range;

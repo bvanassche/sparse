@@ -10,12 +10,13 @@
 #ifndef BITS_H
 #define BITS_H
 
+#include <assert.h>
+
 static inline unsigned long long sign_bit(unsigned size)
 {
-	if (!size)
+	assert(size <= 64);
+	if (!size || size > 64)
 		return 0;
-	if (size > 64)
-		size = 64;
 	return 1ULL << (size - 1);
 }
 
@@ -29,6 +30,26 @@ static inline unsigned long long bits_mask(unsigned size)
 {
 	unsigned long long sbit = sign_bit(size);
 	return sbit | (sbit ? sbit - 1 : 0);
+}
+
+static inline unsigned long long sign_bit_hi(unsigned size)
+{
+	return size > 64 ? sign_bit(size - 64) : 0ULL;
+}
+
+static inline unsigned long long sign_mask_hi(unsigned size)
+{
+	return size > 64 ? sign_mask(size - 64) : 0ULL;
+}
+
+static inline unsigned long long bits_mask_lo(unsigned size)
+{
+	return size >= 64 ? ~0ULL : bits_mask(size);
+}
+
+static inline unsigned long long bits_mask_hi(unsigned size)
+{
+	return size > 64 ? bits_mask(size - 64) : 0ULL;
 }
 
 

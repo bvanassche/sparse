@@ -1074,17 +1074,21 @@ replace_mask:
 static int simplify_mul_div(struct instruction *insn, long long value)
 {
 	unsigned int size = insn_effective_width(insn);
-	unsigned long long sbit = sign_bit(size);
-	unsigned long long bits = bits_mask(size);
+	unsigned long long sbit;
+	unsigned long long bits;
 
 	if (value == 1)
 		return replace_with_pseudo(insn, insn->src1);
+	if (insn->opcode == OP_MUL && value == 0)
+		return replace_with_pseudo(insn, insn->src2);
+	if (!size || size > 64)
+		return 0;
+
+	sbit = sign_bit(size);
+	bits = bits_mask(size);
 
 	switch (insn->opcode) {
 	case OP_MUL:
-		if (value == 0)
-			return replace_with_pseudo(insn, insn->src2);
-	/* Fall through */
 	case OP_DIVS:
 		if (!(value & sbit))	// positive
 			break;

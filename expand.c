@@ -139,6 +139,8 @@ static unsigned __int128 get_uint128(const struct expression *e)
 {
 	int w = effective_int_width(e->ctype);
 
+	if (w <= 0)
+		return 0;
 	if (w > 64) {
 		if (e->value_neg && !e->value_hi)
 			return (unsigned __int128)(__int128)(long long)e->value;
@@ -205,7 +207,7 @@ static long long get_longlong(struct expression *expr)
 	int w = effective_int_width(expr->ctype);
 	int is_signed = is_signed_type(expr->ctype);
 
-	if (w > 64)
+	if (w <= 0 || w > 64)
 		return (long long)expr->value;
 	return bits_extend(expr->value, w, is_signed);
 }
@@ -230,7 +232,8 @@ static void check_cast_truncate(const struct expression *old,
 	unsigned long long dropped_hi, dropped_lo;
 	bool old_sign, new_sign;
 
-	if (!Wcast_truncate || conservative || old_size <= 0 || new_size <= 0)
+	if (!Wcast_truncate || conservative || old_size <= 0 || new_size <= 0 ||
+	    old_size > 128 || new_size > 128)
 		return;
 	if (old->type != EXPR_VALUE) {
 		old_hi = 0;
@@ -248,12 +251,10 @@ static void check_cast_truncate(const struct expression *old,
 	}
 	if (old_size <= new_size)
 		return;
-	old_mhi = old_size > 64 ?
-		  (old_size >= 128 ? ~0ULL : bits_mask(old_size - 64)) : 0;
-	old_mlo = old_size >= 64 ? ~0ULL : bits_mask(old_size);
-	new_mhi = new_size > 64 ?
-		  (new_size >= 128 ? ~0ULL : bits_mask(new_size - 64)) : 0;
-	new_mlo = new_size >= 64 ? ~0ULL : bits_mask(new_size);
+	old_mhi = bits_mask_hi(old_size);
+	old_mlo = bits_mask_lo(old_size);
+	new_mhi = bits_mask_hi(new_size);
+	new_mlo = bits_mask_lo(new_size);
 	new_hi &= new_mhi;
 	drop_hi = old_mhi & ~new_mhi;
 	drop_lo = old_mlo & ~new_mlo;
@@ -262,10 +263,10 @@ static void check_cast_truncate(const struct expression *old,
 	if (!dropped_hi && !dropped_lo)
 		return;
 	old_sign = old_size > 64 ?
-		   (old_hi & sign_bit(old_size - 64)) != 0 :
+		   (old_hi & sign_bit_hi(old_size)) != 0 :
 		   (old_lo & sign_bit(old_size)) != 0;
 	new_sign = new_size > 64 ?
-		   (new_hi & sign_bit(new_size - 64)) != 0 :
+		   (new_hi & sign_bit_hi(new_size)) != 0 :
 		   (new_lo & sign_bit(new_size)) != 0;
 	if (old_sign && dropped_hi == drop_hi && dropped_lo == drop_lo &&
 	    (new_sign || is_unfouling_cast(old->ctype, newtype)))
@@ -319,7 +320,8 @@ void cast_value(struct expression *expr, struct symbol *newtype, struct expressi
 	expr->taint = old->taint;
 	expr->fvalue_b128 = 0;
 	expr->fvalue_dd = 0;
-	if (old_size == new_size && old_size <= 64 && !is_bool_type(newtype)) {
+	if (old_size == new_size && old_size > 0 && old_size <= 64 &&
+	    !is_bool_type(newtype)) {
 		expr->value = old->value & bits_mask(new_size);
 		expr->value_hi = 0;
 		expr->value_neg = 0;
@@ -2484,7 +2486,7 @@ static int expand_dereference(struct expression *expr)
 #endif
 				} else {
 					expr_set_value(expr,
-						       value->value & bits_mask(clamp_mask_bits(w)));
+						       value->value & bits_mask(w));
 				}
 				if (sym->ctype.modifiers & MOD_CONSTEXPR)
 					expr->flags = is_int_or_restricted_type(ctype) ? CEF_SET_ICE : CEF_ADDR;

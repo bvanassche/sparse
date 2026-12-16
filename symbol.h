@@ -917,9 +917,11 @@ static inline bool in_decl_chain(const struct symbol *head,
 static inline long long extend_value(long long val, struct symbol *ctype)
 {
 	int is_signed = !(ctype->ctype.modifiers & MOD_UNSIGNED);
-	unsigned size = effective_int_width(ctype);
+	int size = effective_int_width(ctype);
 
-	return bits_extend(val, size, is_signed);
+	if (size <= 0 || size > 64)
+		return val;
+	return bits_extend(val, (unsigned)size, is_signed);
 }
 
 static inline struct symbol *lookup_keyword(struct ident *ident, enum namespace ns)
