@@ -7,6 +7,6 @@ enum E1 : bool {
  * check-command: sparse -m64 -std=c23 -Wno-decl $file
  *
  * check-error-start
-expand/cast-bool-128.c:2:38: warning: odd constant _Bool cast (10000000000000000 becomes 1)
+expand/cast-bool-128.c:2:9: error: enumerator value outside the range of underlying type
  * check-error-end
  */

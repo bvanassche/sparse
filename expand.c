@@ -4205,8 +4205,18 @@ static long long __get_expression_value(struct expression *expr, int strict)
 	}
 
 	value = expr->value;
-	if (effective_int_width(ctype) > 64)
+	if (effective_int_width(ctype) > 64) {
+		unsigned long long hi = (expr->value_neg && !expr->value_hi) ?
+					~0ULL : expr->value_hi;
+
+		if (!expr->value_neg &&
+		    (expr->value_hi || (expr->value & (1ULL << 63))))
+			return LLONG_MAX;
+		if (expr->value_neg &&
+		    (hi != ~0ULL || !(expr->value & (1ULL << 63))))
+			return LLONG_MIN;
 		return value;
+	}
 	bits = clamp_mask_bits(effective_int_width(ctype));
 	if (!bits)
 		return value;

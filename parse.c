@@ -852,17 +852,64 @@ static struct token *parse_isolated_typename(struct token *token,
 	return token;
 }
 
+static bool expr_is_power_of_two(const struct expression *eval)
+{
+	if (!eval || eval->type != EXPR_VALUE)
+		return true;
+	if (eval->value_neg)
+		return false;
+	if (eval->value_hi)
+		return !eval->value &&
+		       !(eval->value_hi & (eval->value_hi - 1));
+	return !eval->value || !(eval->value & (eval->value - 1));
+}
+
+static bool expr_value_lt(const struct expression *a,
+			  const struct expression *b,
+			  long long aval, long long bval)
+{
+	if (a && b && a->type == EXPR_VALUE && b->type == EXPR_VALUE &&
+	    a->ctype && b->ctype) {
+		bool aneg = a->value_neg ||
+			    (is_signed_type(a->ctype) && !a->value_hi &&
+			     (long long)a->value < 0);
+		bool bneg = b->value_neg ||
+			    (is_signed_type(b->ctype) && !b->value_hi &&
+			     (long long)b->value < 0);
+		unsigned long long ahi, bhi;
+
+		if (aneg != bneg)
+			return aneg;
+		ahi = (aneg && !a->value_hi &&
+		       effective_int_width(a->ctype) <= 64) ?
+		      ~0ULL : a->value_hi;
+		bhi = (bneg && !b->value_hi &&
+		       effective_int_width(b->ctype) <= 64) ?
+		      ~0ULL : b->value_hi;
+		if (ahi != bhi)
+			return ahi < bhi;
+		return a->value < b->value;
+	}
+	return aval < bval;
+}
+
 static struct token *parse_parens_const_value(struct token *token,
 					      const char *where,
 					      long long *val,
-					      bool *has_expr)
+					      bool *has_expr,
+					      bool *is_pow2)
 {
 	struct expression *expr = NULL;
 	unsigned int saved = context_dependent_exprs;
 
 	token = parens_expression(token, &expr, where);
-	if (expr)
+	if (expr) {
 		*val = const_expression_value(expr);
+		if (is_pow2)
+			*is_pow2 = expr_is_power_of_two(expr);
+	} else if (is_pow2) {
+		*is_pow2 = true;
+	}
 	context_dependent_exprs = saved;
 	if (has_expr)
 		*has_expr = expr != NULL;
@@ -1988,7 +2035,7 @@ static struct token *attribute_aligned(struct token *token, struct symbol *attr,
 
 	if (match_op(token, '('))
 		token = parse_parens_const_value(token, "in attribute",
-						 &alignment, NULL);
+						 &alignment, NULL, NULL);
 	if (alignment <= 0 || alignment > INT_MAX || (alignment & (alignment - 1))) {
 		warning(token->pos, "I don't like non-power-of-2 alignments");
 		return token;
@@ -2354,6 +2401,7 @@ static struct token *attribute_force(struct token *token, struct symbol *attr, s
 static struct token *alignas_specifier(struct token *token, struct symbol *sym, struct decl_state *ctx)
 {
 	long long alignment = 0;
+	bool is_pow2 = true;
 
 	ctx->has_alignas = 1;
 	if (!match_op(token, '(')) {
@@ -2365,13 +2413,14 @@ static struct token *alignas_specifier(struct token *token, struct symbol *sym, 
 
 		token = parse_isolated_typename(token->next, &sym);
 		alignment = sym->ctype.alignment;
+		is_pow2 = !(alignment & (alignment - 1));
 		token = expect(token, ')', "after _Alignas(...");
 	} else {
 		long long val = 0;
 		bool has_expr;
 
 		token = parse_parens_const_value(token, "after _Alignas",
-						 &val, &has_expr);
+						 &val, &has_expr, &is_pow2);
 		if (!has_expr)
 			return token;
 		alignment = val;
@@ -2381,7 +2430,7 @@ static struct token *alignas_specifier(struct token *token, struct symbol *sym, 
 		warning(token->pos, "non-positive alignment");
 		return token;
 	}
-	if (alignment & (alignment - 1)) {
+	if (!is_pow2) {
 		warning(token->pos, "non-power-of-2 alignment");
 		return token;
 	}
@@ -4356,7 +4405,7 @@ static struct expression *index_expression(struct expression *from, struct expre
 	idx_to = idx_from;
 	if (to) {
 		idx_to = const_expression_value(to);
-		if (idx_to < idx_from || idx_from < 0)
+		if (expr_value_lt(to, from, idx_to, idx_from) || idx_from < 0)
 			warning(from->pos, "nonsense array initializer index range");
 	}
 	if (idx_from < 0 || idx_to < 0)
