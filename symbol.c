@@ -2918,6 +2918,226 @@ static struct symbol *examine_enum_type(struct symbol *sym)
 	return sym;
 }
 
+static void examine_fn_deferred_typeof_args(struct symbol *sym)
+{
+	struct symbol *arg;
+	int n = 0;
+	bool has_typeof_arg = false;
+	bool drop_void_arg = false;
+
+	if (!sym->arguments)
+		return;
+	FOR_EACH_PTR(sym->arguments, arg) {
+		n++;
+		if (has_deferred_typeof_param(arg))
+			has_typeof_arg = true;
+	} END_FOR_EACH_PTR(arg);
+	if (!has_typeof_arg)
+		return;
+	FOR_EACH_PTR(sym->arguments, arg) {
+		bool was_unqual;
+		bool was_deferred_typeof;
+		bool was_examined;
+		bool invalid_restrict;
+
+		if (!has_deferred_typeof_param(arg))
+			continue;
+		was_deferred_typeof = is_deferred_typeof(arg->ctype.base_type);
+		was_unqual = !(arg->ctype.modifiers &
+			       (MOD_QUALIFIER | MOD_STORAGE | MOD_ATOMIC));
+		was_examined = arg->examined;
+		examine_symbol_type(arg);
+		if (was_examined)
+			continue;
+		invalid_restrict = arg->ctype.base_type &&
+				   arg->ctype.base_type->type == SYM_RESTRICT &&
+				   arg->ctype.base_type->ctype.base_type == &bad_ctype;
+		if (arg->ctype.base_type == &void_ctype) {
+			if (n == 1 && !sym->variadic && !arg->ident &&
+			    !(arg->ctype.modifiers &
+			      (MOD_QUALIFIER | MOD_STORAGE | MOD_ATOMIC))) {
+				drop_void_arg = true;
+				continue;
+			}
+			sparse_error(arg->pos, "'void' must be the only parameter");
+			arg->ctype.base_type = &bad_ctype;
+		} else if (standard < STANDARD_C23 && !arg->ident &&
+			   n == 1 && !sym->variadic &&
+			   (sym->stmt || sym->inline_stmt) &&
+			   was_deferred_typeof &&
+			   was_unqual &&
+			   !invalid_restrict &&
+			   arg->ctype.base_type != &bad_ctype) {
+			sparse_error(arg->pos,
+				     "omitting parameter name in function definition is a C23 feature");
+		}
+	} END_FOR_EACH_PTR(arg);
+	if (drop_void_arg)
+		free_ptr_list(&sym->arguments);
+}
+
+static bool has_deferred_typeof_restrict_vis(struct symbol *s,
+					     struct sym_visit_set *vis,
+					     struct sym_visit_set *param_vis,
+					     int depth)
+{
+	struct symbol *arg;
+
+	if (!s || depth > 32)
+		return false;
+	for (;;) {
+		if (s->type == SYM_RESTRICT) {
+			if (!s->examined &&
+			    is_deferred_typeof(s->ctype.base_type))
+				return true;
+			return s->suppressed_type_warn && !type_warn_blocked();
+		}
+		if (s->type == SYM_FN) {
+			if (!sym_visit_insert(vis, s))
+				return false;
+			if (has_deferred_typeof_restrict_vis(s->ctype.base_type,
+							     vis, param_vis,
+							     depth + 1))
+				return true;
+			FOR_EACH_PTR(s->arguments, arg) {
+				if ((!s->examined &&
+				     has_deferred_typeof_param_vis(
+					     arg->ctype.base_type, param_vis,
+					     depth + 1)) ||
+				    (arg->suppressed_type_warn &&
+				     !type_warn_blocked() &&
+				     has_deferred_typeof_param_vis(
+					     arg, param_vis, depth + 1)))
+					return true;
+				if (has_deferred_typeof_restrict_vis(
+					    arg, vis, param_vis, depth + 1))
+					return true;
+			} END_FOR_EACH_PTR(arg);
+			return false;
+		}
+		if ((s->type == SYM_TYPEOF || s->type == SYM_TYPEOF_UNQUAL) &&
+		    !s->initializer) {
+			s = s->ctype.base_type;
+			if (!s)
+				return false;
+			continue;
+		}
+		if (s->type != SYM_NODE && s->type != SYM_PTR &&
+		    s->type != SYM_ARRAY)
+			return false;
+		s = s->ctype.base_type;
+		if (!s)
+			return false;
+	}
+}
+
+bool has_deferred_typeof_restrict(struct symbol *s, int depth)
+{
+	struct sym_visit_set vis, param_vis;
+	bool res;
+
+	sym_visit_init(&vis);
+	sym_visit_init(&param_vis);
+	res = has_deferred_typeof_restrict_vis(s, &vis, &param_vis, depth);
+	sym_visit_free(&param_vis);
+	sym_visit_free(&vis);
+	return res;
+}
+
+static bool examine_deferred_typeof_restrict_vis(struct symbol *s,
+						 struct sym_visit_set *vis,
+						 int depth)
+{
+	struct symbol *orig = s;
+	struct symbol *arg;
+	bool any_sup = false;
+	bool res = false;
+
+	if (!s || depth > 32)
+		return false;
+	for (;;) {
+		if (s->type == SYM_RESTRICT) {
+			if ((!s->examined &&
+			     is_deferred_typeof(s->ctype.base_type)) ||
+			    (s->suppressed_type_warn && !type_warn_blocked()))
+				examine_symbol_type(s);
+			res = s->suppressed_type_warn;
+			break;
+		}
+		if (s->type == SYM_FN) {
+			bool sup = false;
+
+			if (!sym_visit_insert(vis, s)) {
+				res = s->suppressed_type_warn;
+				break;
+			}
+			if (!s->examined)
+				examine_fn_deferred_typeof_args(s);
+			if (has_deferred_typeof_restrict(s->ctype.base_type,
+							 depth + 1) &&
+			    examine_deferred_typeof_restrict_vis(
+				    s->ctype.base_type, vis, depth + 1))
+				sup = true;
+			FOR_EACH_PTR(s->arguments, arg) {
+				if (arg->suppressed_type_warn &&
+				    !type_warn_blocked() &&
+				    has_deferred_typeof_param(arg))
+					examine_symbol_type(arg);
+				if (has_deferred_typeof_restrict(arg,
+								 depth + 1) &&
+				    examine_deferred_typeof_restrict_vis(
+					    arg, vis, depth + 1))
+					sup = true;
+				if (arg->suppressed_type_warn)
+					sup = true;
+			} END_FOR_EACH_PTR(arg);
+			if (s->ctype.base_type &&
+			    s->ctype.base_type->suppressed_type_warn)
+				sup = true;
+			if (sup)
+				s->suppressed_type_warn = 1;
+			else if (!type_warn_blocked() && !s->raw_type_expr &&
+				 !s->typeof_warn_src)
+				s->suppressed_type_warn = 0;
+			res = sup || s->suppressed_type_warn;
+			break;
+		}
+		if (s->suppressed_type_warn)
+			any_sup = true;
+		if ((s->type == SYM_TYPEOF || s->type == SYM_TYPEOF_UNQUAL) &&
+		    !s->initializer) {
+			s = s->ctype.base_type;
+			if (!s)
+				break;
+			continue;
+		}
+		if (s->type != SYM_NODE && s->type != SYM_PTR &&
+		    s->type != SYM_ARRAY)
+			break;
+		s = s->ctype.base_type;
+		if (!s)
+			break;
+	}
+	if (res) {
+		struct symbol *p;
+
+		for (p = orig; p && p != s; p = p->ctype.base_type)
+			p->suppressed_type_warn = 1;
+	}
+	return res || any_sup;
+}
+
+static bool examine_deferred_typeof_restrict(struct symbol *s, int depth)
+{
+	struct sym_visit_set vis;
+	bool res;
+
+	sym_visit_init(&vis);
+	res = examine_deferred_typeof_restrict_vis(s, &vis, depth);
+	sym_visit_free(&vis);
+	return res;
+}
+
 static struct symbol *examine_pointer_type(struct symbol *sym)
 {
 	/*
@@ -2943,6 +3163,12 @@ static struct symbol *examine_pointer_type(struct symbol *sym)
 		sym->deferred_f_modifiers = 0;
 	}
 	resolve_deferred_f_fallback(sym);
+	if (sym->ctype.base_type &&
+	    has_deferred_typeof_restrict(sym->ctype.base_type, 0) &&
+	    examine_deferred_typeof_restrict(sym->ctype.base_type, 0)) {
+		sym->suppressed_type_warn = 1;
+		mark_type_warn_stack();
+	}
 	return sym;
 }
 
@@ -3220,62 +3446,21 @@ static struct symbol *__examine_symbol_type(struct symbol *sym)
 	case SYM_FN: {
 		unsigned int saved_expanding = sym->expanding;
 		struct symbol *res;
+		struct symbol *arg;
 
 		sym->expanding = 1;
 		res = examine_node_type(sym);
-		if (sym->arguments) {
-			struct symbol *arg;
-			int n = 0;
-			bool has_typeof_arg = false;
-
-			FOR_EACH_PTR(sym->arguments, arg) {
-				n++;
-				if (is_deferred_typeof(arg->ctype.base_type))
-					has_typeof_arg = true;
-			} END_FOR_EACH_PTR(arg);
-			if (has_typeof_arg) {
-				bool drop_void_arg = false;
-
-				FOR_EACH_PTR(sym->arguments, arg) {
-					bool was_unqual;
-
-					if (!is_deferred_typeof(arg->ctype.base_type))
-						continue;
-					was_unqual = !(arg->ctype.modifiers &
-						       (MOD_QUALIFIER | MOD_STORAGE | MOD_ATOMIC));
-					examine_symbol_type(arg);
-					if (arg->ctype.base_type == &void_ctype) {
-						if (n == 1 && !sym->variadic && !arg->ident &&
-						    !(arg->ctype.modifiers &
-						      (MOD_QUALIFIER | MOD_STORAGE | MOD_ATOMIC))) {
-							drop_void_arg = true;
-							continue;
-						}
-						sparse_error(arg->pos, "'void' must be the only parameter");
-						arg->ctype.base_type = &bad_ctype;
-					} else if (standard < STANDARD_C23 && !arg->ident &&
-						   n == 1 && !sym->variadic &&
-						   (sym->stmt || sym->inline_stmt) &&
-						   was_unqual &&
-						   arg->ctype.base_type != &bad_ctype) {
-						sparse_error(arg->pos,
-							     "omitting parameter name in function definition is a C23 feature");
-					}
-				} END_FOR_EACH_PTR(arg);
-				if (drop_void_arg)
-					free_ptr_list(&sym->arguments);
-			}
-			FOR_EACH_PTR(sym->arguments, arg) {
-				if (arg->examined && arg->needs_reexam &&
-				    arg->examined_gen != tag_def_gen &&
-				    !is_layout_frozen(arg))
-					examine_symbol_type(arg);
-				if (arg->needs_reexam ||
-				    (arg->decayed_array &&
-				     arg->decayed_array->needs_reexam))
-					sym->needs_reexam = 1;
-			} END_FOR_EACH_PTR(arg);
-		}
+		examine_fn_deferred_typeof_args(sym);
+		FOR_EACH_PTR(sym->arguments, arg) {
+			if (arg->examined && arg->needs_reexam &&
+			    arg->examined_gen != tag_def_gen &&
+			    !is_layout_frozen(arg))
+				examine_symbol_type(arg);
+			if (arg->needs_reexam ||
+			    (arg->decayed_array &&
+			     arg->decayed_array->needs_reexam))
+				sym->needs_reexam = 1;
+		} END_FOR_EACH_PTR(arg);
 		sym->expanding = saved_expanding;
 		return res;
 	}

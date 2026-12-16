@@ -115,6 +115,7 @@ typeof-nested-errors.c:37:19: error: void declaration
 typeof-nested-errors.c:38:19: error: void declaration
 typeof-nested-errors.c:52:34: error: function 'f_ce' cannot be declared constexpr
 typeof-nested-errors.c:53:34: error: function 'f_ce_init' cannot be declared constexpr
+typeof-nested-errors.c:63:28: error: 'void' must be the only parameter
 typeof-nested-errors.c:72:26: error: 'void' must be the only parameter
 typeof-nested-errors.c:102:64: error: don't know how to apply mode to restricted int
 typeof-nested-errors.c:8:28: error: symbol 'h_blk' redeclared with different type (different argument counts):
@@ -157,7 +158,6 @@ typeof-nested-errors.c:60:5: error: symbol 'cb_d3' redeclared with different typ
 typeof-nested-errors.c:60:5:    int extern [addressable] [signed] [toplevel] cb_d3( ... )
 typeof-nested-errors.c:59:50: note: previously declared as:
 typeof-nested-errors.c:59:50:    void extern cb_d3( ... )
-typeof-nested-errors.c:63:28: error: 'void' must be the only parameter
 typeof-nested-errors.c:64:32: error: 'void' must be the only parameter
 typeof-nested-errors.c:65:38: error: 'void' must be the only parameter
 typeof-nested-errors.c:66:29: error: 'void' must be the only parameter

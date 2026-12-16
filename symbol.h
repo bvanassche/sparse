@@ -291,6 +291,7 @@ struct symbol {
 			unsigned int typeof_resolving : 1;
 			unsigned int for_loop_decl : 1;
 			unsigned int deferred_typeof_check : 1;
+			unsigned int live_file_decl : 1;
 			unsigned int deferred_dup_done : 1;
 			unsigned int had_deferred_f : 1;
 			unsigned int deferred_f_was_fn : 1;
@@ -580,6 +581,7 @@ extern void bind_symbol_with_scope(struct symbol *, struct ident *, enum namespa
 
 extern struct symbol *strip_array_qualifiers(struct symbol *);
 extern struct symbol *examine_symbol_type(struct symbol *);
+extern bool has_deferred_typeof_restrict(struct symbol *s, int depth);
 extern struct symbol *typeof_unwrap_target(struct symbol *type);
 extern bool typeof_reaches_resolving(struct symbol *sym, int depth);
 extern unsigned int tag_def_gen;
@@ -824,6 +826,50 @@ static inline bool is_deferred_typeof(const struct symbol *s)
 		s = s->ctype.base_type;
 	}
 	return false;
+}
+
+static inline bool has_deferred_typeof_param_vis(struct symbol *s,
+						 struct sym_visit_set *vis,
+						 int depth)
+{
+	struct symbol *arg;
+
+	if (!s || depth > 32)
+		return false;
+	while (s) {
+		if (s->type == SYM_TYPEOF || s->type == SYM_TYPEOF_UNQUAL ||
+		    s->typeof_resolved || s->typeof_warn_src)
+			return true;
+		if (s->type == SYM_FN) {
+			if (!sym_visit_insert(vis, s))
+				return false;
+			if (has_deferred_typeof_param_vis(s->ctype.base_type,
+							  vis, depth + 1))
+				return true;
+			FOR_EACH_PTR(s->arguments, arg) {
+				if (has_deferred_typeof_param_vis(arg, vis,
+								  depth + 1))
+					return true;
+			} END_FOR_EACH_PTR(arg);
+			return false;
+		}
+		if (s->type != SYM_NODE && s->type != SYM_RESTRICT &&
+		    s->type != SYM_PTR && s->type != SYM_ARRAY)
+			return false;
+		s = s->ctype.base_type;
+	}
+	return false;
+}
+
+static inline bool has_deferred_typeof_param(struct symbol *s)
+{
+	struct sym_visit_set vis;
+	bool res;
+
+	sym_visit_init(&vis);
+	res = has_deferred_typeof_param_vis(s, &vis, 0);
+	sym_visit_free(&vis);
+	return res;
 }
 
 static inline int is_int_type(const struct symbol *type)

@@ -6060,13 +6060,15 @@ static bool probe_has_member_ident(const struct probe_sym_map *map,
 	return false;
 }
 
-static bool sym_type_has_ptr(const struct symbol *sym)
+static bool sym_type_has_ptr(struct symbol *sym)
 {
 	bool saw_ptr = false;
 	int depth = 0;
 
 	while (sym && depth++ < 64) {
 		if (sym->type == SYM_PTR) {
+			if (has_deferred_typeof_restrict(sym->ctype.base_type, 0))
+				return false;
 			saw_ptr = true;
 			sym = sym->ctype.base_type;
 			continue;
@@ -10443,11 +10445,17 @@ static void check_one_deferred_duplicate(struct symbol *sym)
 			current_fn = saved_fn;
 			return;
 		}
+		if ((sym->type == SYM_FN || sym->type == SYM_RESTRICT) &&
+		    sym->suppressed_type_warn && !sym->live_file_decl) {
+			current_fn = saved_fn;
+			return;
+		}
 		if (!current_fn && sym->scope)
 			current_fn = scope_enclosing_fn(sym->scope);
 		translation_unit_used_list = NULL;
 		clear_curr_phase_error();
-		if (!sym->examined)
+		if (!sym->examined ||
+		    (sym->live_file_decl && sym->suppressed_type_warn))
 			examine_symbol_type(sym);
 		if (sym->type == SYM_NODE) {
 			if (!sym->is_param && sym->namespace == NS_SYMBOL &&

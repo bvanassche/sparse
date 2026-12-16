@@ -6080,11 +6080,16 @@ static void queue_deferred_typeof_checks(struct symbol *sym)
 	struct symbol **stack = NULL;
 	size_t nr = 0, cap = 0;
 	bool saved_is_member;
+	bool live_file_decl;
 
 	if (!sym)
 		return;
 	saved_is_member = current_defer_is_member;
 	current_defer_is_member = sym->is_member;
+	live_file_decl = sym->type == SYM_NODE &&
+			 ((sym->namespace == NS_SYMBOL && !sym->is_member &&
+			   toplevel(sym->scope)) ||
+			  (sym->is_member && toplevel(block_scope)));
 	sym_visit_init(&visited);
 	push_deferred_typeof_sym(&stack, &nr, &cap, sym);
 	while (nr > 0) {
@@ -6106,15 +6111,21 @@ static void queue_deferred_typeof_checks(struct symbol *sym)
 							 cur->ctype.base_type);
 			break;
 		case SYM_RESTRICT:
-			if (needs_deferred_typeof_mode(cur->ctype.base_type))
+			if (needs_deferred_typeof_mode(cur->ctype.base_type)) {
+				if (live_file_decl)
+					cur->live_file_decl = 1;
 				defer_typeof_check_sym(cur);
+			}
 			push_deferred_typeof_sym(&stack, &nr, &cap,
 						 cur->ctype.base_type);
 			break;
 		case SYM_TYPEOF:
 		case SYM_TYPEOF_UNQUAL:
-			if (cur->typeof_mode)
+			if (cur->typeof_mode) {
+				if (live_file_decl)
+					cur->live_file_decl = 1;
 				defer_typeof_check_sym(cur);
+			}
 			if (!cur->initializer)
 				push_deferred_typeof_sym(&stack, &nr, &cap,
 							 cur->ctype.base_type);
@@ -6125,13 +6136,16 @@ static void queue_deferred_typeof_checks(struct symbol *sym)
 			push_deferred_typeof_sym(&stack, &nr, &cap,
 						 cur->ctype.base_type);
 			FOR_EACH_PTR(cur->arguments, arg) {
-				if (is_deferred_typeof(arg->ctype.base_type))
+				if (has_deferred_typeof_param(arg->ctype.base_type))
 					has_typeof = true;
 				push_deferred_typeof_sym(&stack, &nr, &cap,
 							 arg);
 			} END_FOR_EACH_PTR(arg);
-			if (has_typeof)
+			if (has_typeof) {
+				if (live_file_decl)
+					cur->live_file_decl = 1;
 				defer_typeof_check_sym(cur);
+			}
 			break;
 		}
 		default:
@@ -6621,6 +6635,8 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 			       (current_fn &&
 				(current_fn->ctype.modifiers & MOD_INLINE) &&
 				!(decl->ctype.modifiers & MOD_EXTERN)))))) {
+				if (toplevel(block_scope))
+					decl->live_file_decl = 1;
 				decl->deferred_typeof_check = 1;
 				defer_check_duplicates(decl);
 			}
