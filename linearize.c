@@ -1765,9 +1765,13 @@ static pseudo_t linearize_call_expression(struct entrypoint *ep, struct expressi
 			}
 			if (!post_call) {
 				struct basic_block *set_context;
+				pseudo_t cond = retval;
+
+				if (expr->ctype && is_float_type(expr->ctype))
+					cond = add_convert_to_bool(ep, retval, expr->ctype);
 				post_call = alloc_basic_block(ep, expr->pos);
 				set_context = alloc_basic_block(ep, expr->pos);
-				add_branch(ep, retval, set_context, post_call);
+				add_branch(ep, cond, set_context, post_call);
 				set_activeblock(ep, set_context);
 			}
 			insn = alloc_instruction(OP_CONTEXT, 0);
