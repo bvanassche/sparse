@@ -946,12 +946,12 @@ static int expand_object_size(struct expression *expr, int cost)
 {
 	struct expression *arg = first_expression(expr->args);
 	int type = get_expression_value_silent(ptr_list_nth(expr->args, 1));
-	unsigned long val = -1, off = 0;
+	unsigned long long val = ~0ULL, off = 0;
 	int hops = 0;
 
 	while (arg) {
 		if (++hops > 64) {
-			val = -1;
+			val = ~0ULL;
 			break;
 		}
 		switch (arg->type) {
@@ -964,7 +964,14 @@ static int expand_object_size(struct expression *expr, int cost)
 			// a constant add is (maybe) an offset
 			if (!arg->right || arg->op != '+' || arg->right->type != EXPR_VALUE)
 				break;
-			off += arg->right->value;
+			if (arg->right->ctype && arg->right->ctype->bit_size > 0 &&
+			    arg->right->ctype->bit_size < 64 &&
+			    is_signed_type(arg->right->ctype))
+				off += (unsigned long long)sign_extend(
+					arg->right->value,
+					arg->right->ctype->bit_size);
+			else
+				off += arg->right->value;
 			arg = arg->left;
 			continue;
 		case EXPR_PREOP:
@@ -986,7 +993,7 @@ static int expand_object_size(struct expression *expr, int cost)
 						// stop at self-initialized vars
 						// and do not expand them.
 						arg = NULL;
-						val = -1;
+						val = ~0ULL;
 						break;
 					}
 					continue;
@@ -996,13 +1003,16 @@ static int expand_object_size(struct expression *expr, int cost)
 				}
 			}
 			break;
-		case EXPR_SYMBOL:
+		case EXPR_SYMBOL: {
 			// the symbol we're looking after
+			int bytes;
 			if (!arg->symbol)
 				break;
 			examine_symbol_type(arg->symbol);
-			val = bits_to_bytes(arg->symbol->bit_size);
+			bytes = bits_to_bytes(arg->symbol->bit_size);
+			val = bytes >= 0 ? (unsigned long long)bytes : ~0ULL;
 			break;
+		}
 		case EXPR_CALL:
 			// use alloc_size() attribute but only after linearization.
 			return UNSAFE;
@@ -1012,13 +1022,15 @@ static int expand_object_size(struct expression *expr, int cost)
 		break;
 	}
 
-	if (val == -1)
+	if (val == ~0ULL)
 		val = (type & 2) ? 0 : val;
 	else if (type & 1)
 		return UNSAFE;
 	else
 		val = (off > val) ? 0 : val - off;
 
+	if (expr->ctype && expr->ctype->bit_size > 0)
+		val &= bits_mask(expr->ctype->bit_size);
 	expr->flags |= CEF_SET_ICE;
 	expr_set_value(expr, val);
 	return 0;
