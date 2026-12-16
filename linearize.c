@@ -28,6 +28,7 @@
 static pseudo_t linearize_statement(struct entrypoint *ep, struct statement *stmt);
 static pseudo_t linearize_expression(struct entrypoint *ep, struct expression *expr);
 
+static pseudo_t add_unop(struct entrypoint *ep, struct symbol *ctype, int op, pseudo_t src);
 static pseudo_t add_cast(struct entrypoint *ep, struct symbol *to, struct symbol *from, int op, pseudo_t src);
 static pseudo_t add_binary_op(struct entrypoint *ep, struct symbol *ctype, int op, pseudo_t left, pseudo_t right);
 static pseudo_t linearize_one_symbol(struct entrypoint *ep, struct symbol *sym);
@@ -1062,20 +1063,72 @@ static void add_store(struct entrypoint *ep, struct access_data *ad, pseudo_t va
 	add_one_insn(ep, store);
 }
 
+static pseudo_t const_128_pseudo(struct entrypoint *ep, struct symbol *type,
+				 unsigned long long lo, unsigned long long hi,
+				 bool is_neg)
+{
+	if (hi != (is_neg ? ~0ULL : 0ULL) ||
+	    (is_neg && !(lo & (1ULL << 63)))) {
+		pseudo_t p = cast_pseudo(ep, value_pseudo(hi),
+					 &ullong_ctype, type);
+		p = add_binary_op(ep, type, OP_SHL, p, value_pseudo(64));
+		if (lo) {
+			pseudo_t p_lo = cast_pseudo(ep, value_pseudo(lo),
+						    &ullong_ctype, type);
+			p = add_binary_op(ep, type, OP_OR, p, p_lo);
+		}
+		return p;
+	}
+	if (!is_neg && (lo & (1ULL << 63)))
+		return cast_pseudo(ep, value_pseudo(lo), &ullong_ctype, type);
+	return value_pseudo(lo);
+}
+
 static pseudo_t linearize_bitfield_insert(struct entrypoint *ep,
 	pseudo_t ori, pseudo_t val, struct symbol *ctype, struct symbol *btype)
 {
 	unsigned int shift = ctype->bit_offset;
 	unsigned int size = ctype->bit_size;
-	unsigned long long mask = bits_mask(size);
-	unsigned long long smask= bits_mask(btype->bit_size);
+	pseudo_t keep_mask;
 
 	val = add_cast(ep, btype, ctype, OP_ZEXT, val);
-	if (shift) {
+	if (shift)
 		val = add_binary_op(ep, btype, OP_SHL, val, value_pseudo(shift));
-		mask <<= shift;
+	if (btype->bit_size > 128) {
+		pseudo_t one = cast_pseudo(ep, value_pseudo(1),
+					   &ullong_ctype, btype);
+		pseudo_t mask = add_binary_op(ep, btype, OP_SHL, one,
+					      value_pseudo(size));
+
+		mask = add_binary_op(ep, btype, OP_SUB, mask, one);
+		if (shift)
+			mask = add_binary_op(ep, btype, OP_SHL, mask,
+					     value_pseudo(shift));
+		keep_mask = add_unop(ep, btype, OP_NOT, mask);
+	} else if (btype->bit_size > 64) {
+		unsigned long long m_lo, m_hi, s_lo, s_hi;
+
+		m_lo = size >= 64 ? ~0ULL : bits_mask(size);
+		m_hi = size > 64 ? bits_mask(size - 64) : 0ULL;
+		if (shift >= 64) {
+			m_hi = shift < 128 ? (m_lo << (shift - 64)) : 0ULL;
+			m_lo = 0;
+		} else if (shift) {
+			m_hi = (m_hi << shift) | (m_lo >> (64 - shift));
+			m_lo <<= shift;
+		}
+		s_lo = ~0ULL;
+		s_hi = btype->bit_size >= 128 ? ~0ULL :
+						bits_mask(btype->bit_size - 64);
+		keep_mask = const_128_pseudo(ep, btype,
+					     ~m_lo & s_lo, ~m_hi & s_hi, false);
+	} else {
+		unsigned long long mask = bits_mask(size) << shift;
+		unsigned long long smask = bits_mask(btype->bit_size);
+
+		keep_mask = value_pseudo(~mask & smask);
 	}
-	ori = add_binary_op(ep, btype, OP_AND, ori, value_pseudo(~mask & smask));
+	ori = add_binary_op(ep, btype, OP_AND, ori, keep_mask);
 	val = add_binary_op(ep, btype, OP_OR, ori, val);
 
 	return val;
@@ -3294,27 +3347,9 @@ static pseudo_t linearize_expression(struct entrypoint *ep, struct expression *e
 		return add_symbol_address(ep, expr);
 
 	case EXPR_VALUE:
-		if (effective_int_width(expr->ctype) > 64) {
-			if (expr->value_hi != (expr->value_neg ? ~0ULL : 0ULL) ||
-			    (expr->value_neg && !(expr->value & (1ULL << 63)))) {
-				pseudo_t hi = cast_pseudo(
-					ep, value_pseudo(expr->value_hi),
-					&ullong_ctype, expr->ctype);
-				hi = add_binary_op(ep, expr->ctype, OP_SHL, hi,
-						   value_pseudo(64));
-				if (expr->value) {
-					pseudo_t lo = cast_pseudo(
-						ep, value_pseudo(expr->value),
-						&ullong_ctype, expr->ctype);
-					hi = add_binary_op(ep, expr->ctype,
-							   OP_OR, hi, lo);
-				}
-				return hi;
-			}
-			if (!expr->value_neg && (expr->value & (1ULL << 63)))
-				return cast_pseudo(ep, value_pseudo(expr->value),
-						   &ullong_ctype, expr->ctype);
-		}
+		if (effective_int_width(expr->ctype) > 64)
+			return const_128_pseudo(ep, expr->ctype, expr->value,
+						expr->value_hi, expr->value_neg);
 		return value_pseudo(expr->value);
 
 	case EXPR_STRING:
