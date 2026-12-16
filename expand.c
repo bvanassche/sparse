@@ -322,9 +322,7 @@ static void check_cast_truncate(const struct expression *old,
 
 static inline bool is_bool_value_type(struct symbol *type)
 {
-	while (type && type->type == SYM_RESTRICT)
-		type = type->ctype.base_type;
-	return is_bool_type(type);
+	return is_bool_underlying_type(type);
 }
 
 void cast_value(struct expression *expr, struct symbol *newtype, struct expression *old)

@@ -910,7 +910,8 @@ static struct symbol *cast_to_bool(struct expression *expr);
  * This gets called for implicit casts in assignments and
  * integer promotion.
  */
-static struct expression * cast_to(struct expression *old, struct symbol *type)
+static struct expression *cast_to_no_bool(struct expression *old,
+					  struct symbol *type)
 {
 	struct expression *expr;
 
@@ -924,8 +925,14 @@ static struct expression * cast_to(struct expression *old, struct symbol *type)
 	expr->cast_type = type;
 	expr->cast_expression = old;
 	expr->flags = cast_flags(expr, old);
+	return expr;
+}
 
-	if (is_bool_type(type))
+static struct expression * cast_to(struct expression *old, struct symbol *type)
+{
+	struct expression *expr = cast_to_no_bool(old, type);
+
+	if (expr != old && is_bool_underlying_type(type))
 		cast_to_bool(expr);
 
 	return expr;
@@ -941,7 +948,8 @@ static struct expression *force_cast_to(struct expression *old, struct symbol *t
 	expr->cast_expression = old;
 	expr->flags = cast_flags(expr, old);
 
-	if (is_bool_type(type) && !is_bool_type(old->ctype))
+	if (is_bool_underlying_type(type) &&
+	    !is_bool_underlying_type(old->ctype))
 		cast_to_bool(expr);
 
 	return expr;
@@ -1081,6 +1089,26 @@ static bool is_unsigned_restricted_or_int(struct symbol *sym)
  *   above, except a nonzero value that is cast to an unsigned type that is
  *   narrower than @type.
  */
+/* A two's complement integer of up to 128 bits. */
+struct wide_int {
+	unsigned long long lo, hi;
+};
+
+static bool cast_constant_value(struct expression *v, struct wide_int *val);
+
+static int restricted_value_width(struct symbol *type)
+{
+	struct symbol *base = type;
+
+	while (base && (base->type == SYM_NODE ||
+			base->type == SYM_RESTRICT ||
+			base->type == SYM_ENUM))
+		base = base->ctype.base_type;
+	if (base && is_bool_type(base))
+		return 1;
+	return effective_int_width(type);
+}
+
 static int restricted_value(struct expression *v, struct symbol *type)
 {
 	if (v->type == EXPR_CAST || v->type == EXPR_FORCE_CAST) {
@@ -1100,7 +1128,42 @@ static int restricted_value(struct expression *v, struct symbol *type)
 		if (leaf && leaf->type == EXPR_VALUE &&
 		    leaf->value == 0 && leaf->value_hi == 0)
 			return 0;
-		if (effective_int_width(ctype) < effective_int_width(type) &&
+		if (restricted_value_width(ctype) < restricted_value_width(type) &&
+		    is_unsigned_restricted_or_int(ctype))
+			return 1;
+		return 0;
+	}
+	if (v->type == EXPR_COMPARE) {
+		struct symbol *ctype;
+		int cclass = v->ctype ? classify_type(v->ctype, &ctype) : 0;
+		struct expression *inner;
+		struct wide_int rval, lval;
+
+		/* cast_to_bool() lowers non-forced _Bool casts to x != 0. */
+		if (v->op != SPECIAL_NOTEQUAL || !is_bool_underlying_type(v->ctype))
+			return 1;
+		if (!is_int(cclass))
+			return 1;
+		if (is_bool_type(v->ctype) ||
+		    (is_enum_type(v->ctype) && !(cclass & TYPE_RESTRICT)))
+			return 1;
+		if (!cast_constant_value(v->right, &rval) ||
+		    rval.lo != 0 || rval.hi != 0)
+			return 1;
+		inner = v->left;
+		while (inner && inner->type == EXPR_IMPLIED_CAST) {
+			if (is_bool_type(inner->ctype) ||
+			    (is_enum_type(inner->ctype) &&
+			     !is_restricted_type(inner->ctype)))
+				return 1;
+			inner = inner->cast_expression;
+		}
+		if (!inner || restricted_value(inner, ctype))
+			return 1;
+		if (cast_constant_value(v->left, &lval) &&
+		    lval.lo == 0 && lval.hi == 0)
+			return 0;
+		if (restricted_value_width(ctype) < restricted_value_width(type) &&
 		    is_unsigned_restricted_or_int(ctype))
 			return 1;
 		return 0;
@@ -1120,8 +1183,8 @@ static int restricted_value(struct expression *v, struct symbol *type)
 			return 1;
 	}
 	if (v->value != 0 || v->value_hi != 0) {
-		int vbits = v->ctype ? effective_int_width(v->ctype) : 0;
-		int tbits = type ? effective_int_width(type) : 0;
+		int vbits = v->ctype ? restricted_value_width(v->ctype) : 0;
+		int tbits = type ? restricted_value_width(type) : 0;
 		bool vsigned = v->ctype && !is_unsigned_restricted_or_int(v->ctype);
 		unsigned long long lo, hi, tlo, thi, vlo, vhi;
 
@@ -1166,11 +1229,6 @@ static int restricted_value(struct expression *v, struct symbol *type)
  * signed bitwise types if both operands are integer constant expressions, as
  * is the case for the Linux kernel is_signed_type() macro.
  */
-/* A two's complement integer of up to 128 bits. */
-struct wide_int {
-	unsigned long long lo, hi;
-};
-
 /*
  * Convert @val into an integer that is @width bits wide: truncate it and
  * next extend it to 128 bits according to @is_signed.
@@ -1248,7 +1306,7 @@ static bool cast_constant_value(struct expression *v, struct wide_int *val)
 		struct wide_int rval;
 
 		/* cast_to_bool() lowers non-forced _Bool casts to x != 0. */
-		if (v->op != SPECIAL_NOTEQUAL || !is_bool_type(v->ctype))
+		if (v->op != SPECIAL_NOTEQUAL || !is_bool_underlying_type(v->ctype))
 			return false;
 		if (!cast_constant_value(v->right, &rval) ||
 		    rval.lo != 0 || rval.hi != 0)
@@ -2155,6 +2213,23 @@ static struct symbol *evaluate_binop(struct expression *expr)
 			ltype = usual_conversions(op, expr->left, expr->right,
 						  lclass, rclass, ltype, rtype);
 			ctype = rtype = ltype;
+
+			if (op == '&' && is_bool_underlying_type(ctype) &&
+			    ((lclass | rclass) & TYPE_FOULED ||
+			     !((lclass & rclass) & TYPE_RESTRICT))) {
+				struct expression *inner =
+					alloc_expression(expr->pos, EXPR_BINOP);
+
+				*inner = *expr;
+				inner->left = cast_to(expr->left, &int_ctype);
+				inner->right = cast_to(expr->right, &int_ctype);
+				inner->ctype = &int_ctype;
+				expr->type = EXPR_IMPLIED_CAST;
+				expr->cast_type = ctype;
+				expr->cast_expression = inner;
+				expr->ctype = ctype;
+				return ctype;
+			}
 		}
 
 		expr->left = cast_to(expr->left, ltype);
@@ -2751,10 +2826,33 @@ static int evaluate_assign_op(struct expression *expr)
 			}
 			/* allowed assignments unfoul */
 			if (sclass & TYPE_FOULED && unfoul(s) == t) {
+				if (is_bool_underlying_type(t)) {
+					if (op != SPECIAL_AND_ASSIGN)
+						warning(expr->right->pos,
+							"%s degrades to integer",
+							show_typename(t));
+					expr->op_ctype = &int_ctype;
+					target = &int_ctype;
+					goto Cast;
+				}
 				target = t;
 				goto Cast;
 			}
 			if (!restricted_value(expr->right, t)) {
+				if (is_bool_underlying_type(t)) {
+					struct wide_int val;
+
+					if (op == SPECIAL_XOR_ASSIGN &&
+					    cast_constant_value(expr->right, &val) &&
+					    (val.hi != 0 ||
+					     (val.lo != 0 && val.lo != 1)))
+						warning(expr->right->pos,
+							"%s degrades to integer",
+							show_typename(t));
+					expr->op_ctype = &int_ctype;
+					target = &int_ctype;
+					goto Cast;
+				}
 				target = t;
 				goto Cast;
 			}
@@ -2866,8 +2964,12 @@ static int check_assignment_types(struct symbol *target, struct expression **rp,
 	if (tclass & sclass & TYPE_NUM) {
 		if (tclass & TYPE_RESTRICT) {
 			/* allowed assignments unfoul */
-			if (sclass & TYPE_FOULED && unfoul(s) == t)
+			if (sclass & TYPE_FOULED && unfoul(s) == t) {
+				if (is_bool_underlying_type(t))
+					warning((*rp)->pos, "%s degrades to integer",
+						show_typename(t));
 				goto Cast;
+			}
 			if (!restricted_value(*rp, target))
 				goto Cast;
 			if (s == t)
@@ -3803,6 +3905,9 @@ static int is_promoted(struct expression *expr)
 		case EXPR_COMMA:
 			expr = expr->right;
 			continue;
+		case EXPR_IMPLIED_CAST:
+			expr = expr->cast_expression;
+			continue;
 		case EXPR_PREOP:
 			switch (expr->op) {
 			case '(':
@@ -3879,7 +3984,7 @@ static struct symbol *evaluate_sizeof(struct expression *expr)
 		size = bits_in_char;
 	}
 
-	if (is_bool_type(type)) {
+	if (is_bool_underlying_type(type)) {
 		if (Wsizeof_bool && cbase_type(type) == &bool_ctype)
 			warning(expr->pos, "expression using sizeof _Bool");
 		size = bits_to_bytes(bits_in_bool) * bits_in_char;
@@ -4743,6 +4848,11 @@ static void normalize_constexpr_int128(const struct expression *expr, int sw,
 	}
 }
 
+static bool is_bool_or_restricted_bool(struct symbol *type)
+{
+	return is_bool_underlying_type(type);
+}
+
 static void check_constexpr_scalar_init(struct expression *orig,
 					struct symbol *target)
 {
@@ -4798,7 +4908,7 @@ static void check_constexpr_scalar_init(struct expression *orig,
 		s_unsigned = (stype->ctype.modifiers & MOD_UNSIGNED) != 0;
 		normalize_constexpr_int128(&tmp, sw, !s_unsigned, &shi, &slo);
 		s_neg = !s_unsigned && ((shi >> 63) != 0);
-		if (is_bool_type(ttype)) {
+		if (is_bool_or_restricted_bool(ttype)) {
 			unsigned long long ulo = (unsigned long long)slo;
 
 			if (s_neg || shi != 0 || (ulo != 0 && ulo != 1))
@@ -6628,8 +6738,13 @@ static struct symbol *cast_to_bool(struct expression *expr)
 		ctype = usual_conversions(expr->op, old, zero,
 				oclass, TYPE_NUM, otype, zero->ctype);
 	expr->type = EXPR_COMPARE;
-	expr->left = cast_to(old, ctype);
-	expr->right = cast_to(zero, ctype);
+	if (is_bool_underlying_type(ctype)) {
+		expr->left = cast_to_no_bool(old, ctype);
+		expr->right = cast_to_no_bool(zero, ctype);
+	} else {
+		expr->left = cast_to(old, ctype);
+		expr->right = cast_to(zero, ctype);
+	}
 
 	return expr->ctype;
 }
@@ -7248,9 +7363,11 @@ static struct symbol *evaluate_cast_expr(struct expression *expr,
 		goto out;
 	}
 	if (stype == &nullptr_ctype) {
-		if (!is_bool_type(ttype) && tclass != TYPE_PTR)
+		if (!is_bool_underlying_type(ttype) && tclass != TYPE_PTR)
 			expression_error(expr, "conversion from 'nullptr_t' to '%s'",
 					 show_typename(ctype));
+		else if (tclass & TYPE_RESTRICT)
+			warning(expr->pos, "cast to %s", show_typename(ttype));
 		goto out;
 	}
 
@@ -7302,6 +7419,9 @@ static struct symbol *evaluate_cast_expr(struct expression *expr,
 					show_typename(stype));
 			}
 		}
+	} else if ((sclass & TYPE_FOULED) && is_bool_underlying_type(ttype)) {
+		warning(expr->pos, "%s degrades to integer",
+			show_typename(stype));
 	}
 
 	if ((ttype == &ulong_ctype || ttype == uintptr_ctype) && !Wcast_from_as)
@@ -7342,7 +7462,7 @@ static struct symbol *evaluate_cast_expr(struct expression *expr,
 		}
 	}
 
-	if (is_bool_type(ttype))
+	if (is_bool_underlying_type(ttype))
 		cast_to_bool(expr);
 
 	// checks pointers to restricted
