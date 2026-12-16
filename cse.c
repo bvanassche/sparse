@@ -24,17 +24,6 @@
 #define INSN_HASH_SIZE 256
 static struct instruction_list *insn_hash_table[INSN_HASH_SIZE];
 
-static unsigned int fval_format_tag(struct symbol *ctype)
-{
-	if (is_binary128_float_type(ctype))
-		return 1;
-	if (is_extended80_float_type(ctype))
-		return 2;
-	if (is_ibm_double_double_type(ctype))
-		return 3;
-	return 0;
-}
-
 static void setfval_128_bits(const struct instruction *insn,
 			     unsigned long long *hi,
 			     unsigned long long *lo)
@@ -131,14 +120,15 @@ static unsigned long hash_cmp_type(struct symbol *type)
 	if (!type)
 		return 0;
 	h = hash_bitint_type(type);
-	h += hashval(((unsigned long)type->bit_size << 1) |
+	h += hashval(((unsigned long)type->bit_size << 4) |
+		     ((unsigned long)float_format_tag(type) << 1) |
 		     (is_float_type(type) ? 1UL : 0UL));
 	return h;
 }
 
 static int cmp_cmp_type(struct symbol *t1, struct symbol *t2)
 {
-	int cmp, f1, f2;
+	int cmp, f1, f2, fmt1, fmt2;
 
 	if (!t1 || !t2)
 		return t1 == t2 ? 0 : (t1 ? 1 : -1);
@@ -151,6 +141,10 @@ static int cmp_cmp_type(struct symbol *t1, struct symbol *t2)
 	f2 = is_float_type(t2) ? 1 : 0;
 	if (f1 != f2)
 		return f1 < f2 ? -1 : 1;
+	fmt1 = float_format_tag(t1);
+	fmt2 = float_format_tag(t2);
+	if (fmt1 != fmt2)
+		return fmt1 < fmt2 ? -1 : 1;
 	return 0;
 }
 
@@ -160,8 +154,10 @@ void cse_collect(struct instruction *insn)
 
 	hash = (insn->opcode << 3) + (insn->size >> 3);
 	hash += hash_bitint_type(insn->type);
+	hash += float_format_tag(insn->type);
 	switch (insn->opcode) {
 	case OP_BINCMP ... OP_BINCMP_END:
+	case OP_FPCMP ... OP_FPCMP_END:
 		hash += hash_cmp_type(insn->itype);
 		hash += hashval(insn->src2);
 		hash += hashval(insn->src1);
@@ -183,8 +179,7 @@ void cse_collect(struct instruction *insn)
 	/* Binary logical */
 	case OP_XOR:
 
-	/* floating-point arithmetic & comparison */
-	case OP_FPCMP ... OP_FPCMP_END:
+	/* floating-point arithmetic */
 	case OP_FADD:
 	case OP_FSUB:
 	case OP_FMUL:
@@ -210,7 +205,6 @@ void cse_collect(struct instruction *insn)
 	case OP_SETFVAL: {
 		unsigned long long hi, lo;
 
-		hash += fval_format_tag(insn->type);
 		setfval_128_bits(insn, &hi, &lo);
 		hash += fold_hash64(hi);
 		hash += fold_hash64(lo);
@@ -356,8 +350,8 @@ static int insn_compare(const void *_i1, const void *_i2)
 		break;
 
 	case OP_SETFVAL: {
-		unsigned int fmt1 = fval_format_tag(i1->type);
-		unsigned int fmt2 = fval_format_tag(i2->type);
+		int fmt1 = float_format_tag(i1->type);
+		int fmt2 = float_format_tag(i2->type);
 		unsigned long long hi1, lo1, hi2, lo2;
 
 		if (fmt1 != fmt2)
@@ -414,7 +408,15 @@ static int insn_compare(const void *_i1, const void *_i2)
 	cmp = cmp_bitint_type(i1->type, i2->type);
 	if (cmp)
 		return cmp;
-	if (opcode_table[i1->opcode].flags & OPF_COMPARE)
+	{
+		int fmt1 = float_format_tag(i1->type);
+		int fmt2 = float_format_tag(i2->type);
+
+		if (fmt1 != fmt2)
+			return fmt1 < fmt2 ? -1 : 1;
+	}
+	if ((opcode_table[i1->opcode].flags & OPF_COMPARE) ||
+	    (i1->opcode >= OP_FPCMP && i1->opcode <= OP_FPCMP_END))
 		return cmp_cmp_type(i1->itype, i2->itype);
 	return 0;
 }
