@@ -30,6 +30,12 @@ static int test(void)
 	return CALL_FOO() + CALL_FOO(1) + CALL_FOO(1, 2);
 }
 
+#define STR_(x) #x
+#define STR(x) STR_(x)
+#define M_WS(x, ...) x __VA_OPT__(y)##z
+static_assert(sizeof(STR(M_WS(1))) == 4, "va_opt concat whitespace");
+static_assert(sizeof(STR(M_WS(1, 2))) == 5, "va_opt non-empty");
+
 /*
  * check-name: c23-va-opt-compile
  * check-command: sparse -std=c23 -Wno-decl $file

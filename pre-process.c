@@ -752,6 +752,10 @@ static struct token **substitute_tokens(struct token **list,
 			}
 			added = dup_token(t, base_pos);
 			token_type(added) = TOKEN_SPECIAL;
+			if (extra_whitespace) {
+				added->pos.whitespace = 1;
+				extra_whitespace = 0;
+			}
 			tail = &added->next;
 			break;
 
@@ -782,8 +786,7 @@ static struct token **substitute_tokens(struct token **list,
 						  body->target, args,
 						  vararg_num);
 			if (eof_token(inner)) {
-				if (body->pos.whitespace && state != Concat &&
-				    token_type(body->next) != TOKEN_CONCAT)
+				if (body->pos.whitespace && state != Concat)
 					extra_whitespace = 1;
 				if (state == Concat)
 					state = Normal;

@@ -44,6 +44,20 @@ PASTE_R(bar, 1)
 CALL()
 CALL(1)
 
+#define M_WS(x, ...) x __VA_OPT__(y)##z
+#define M_WS2(x, ...) x __VA_OPT__(y)##__VA_OPT__(w)##z
+#define M_PASTE(x, ...) x ## __VA_OPT__(y)##z
+M_WS(1)
+M_WS(1, 2)
+M_WS2(1)
+M_PASTE(1)
+
+#define M_KLUDGE(x, ...) a __VA_OPT__(x),##__VA_ARGS__
+#define M_KLUDGE_WS(x, ...) a __VA_OPT__(x) ,##__VA_ARGS__
+M_KLUDGE(, 1)
+M_KLUDGE()
+M_KLUDGE_WS(, 1)
+
 /*
  * check-name: c23-va-opt
  * check-command: sparse -std=c23 -E $file
@@ -69,5 +83,12 @@ bar
 prefix_bar
 (10)
 ((10) + 1)
+1 z
+1 yz
+1 z
+1z
+a ,1
+a
+a ,1
  * check-output-end
  */
