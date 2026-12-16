@@ -960,7 +960,7 @@ static void wide_int_convert(struct wide_int *val, int width, bool is_signed)
 {
 	bool neg;
 
-	if (width >= 128)
+	if (width <= 0 || width >= 128)
 		return;
 	if (width > 64) {
 		neg = val->hi & (1ULL << (width - 65));
@@ -1398,14 +1398,13 @@ static struct symbol *evaluate_ptr_add(struct expression *expr, struct symbol *i
 
 	if (index->type == EXPR_VALUE) {
 		struct expression *val = alloc_expression(expr->pos, EXPR_VALUE);
-		unsigned long long v = index->value, mask;
+		unsigned long long v = index->value;
 		int width = effective_int_width(itype);
 
-		mask = sign_bit(width ? width : itype->bit_size);
-		if (!(itype->ctype.modifiers & MOD_UNSIGNED) && (v & mask))
-			v |= -mask;
-		else
-			v &= mask | (mask - 1);
+		if (!width)
+			width = itype->bit_size;
+		if (width > 0 && width <= 64)
+			v = bits_extend(v, width, is_signed_type(itype));
 		v *= multiply;
 		v &= bits_mask(bits_in_pointer);
 		val->value = v;

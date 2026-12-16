@@ -60,7 +60,8 @@ static inline bool is_nonzero(pseudo_t pseudo)
 
 static inline bool is_positive(pseudo_t pseudo, unsigned size)
 {
-	return pseudo->type == PSEUDO_VAL && !(pseudo->value & sign_bit(size));
+	return size && size <= 64 &&
+	       pseudo->type == PSEUDO_VAL && !(pseudo->value & sign_bit(size));
 }
 
 
