@@ -1262,6 +1262,21 @@ static void wide_int_convert(struct wide_int *val, int width, bool is_signed)
  * truncation and the zero or sign extension of each cast, starting from
  * the innermost cast. Returns false if the value of @v is not known.
  */
+static bool cast_constant_value(struct expression *v, struct wide_int *val);
+
+static int cond_const_truth(struct expression *cond)
+{
+	struct wide_int cval;
+
+	if (!cond)
+		return -1;
+	if (cast_constant_value(cond, &cval))
+		return (cval.lo || cval.hi) ? 1 : 0;
+	if (cond->flags & CEF_ICE)
+		return expr_truth_value(cond);
+	return -1;
+}
+
 static bool cast_constant_value(struct expression *v, struct wide_int *val)
 {
 	struct symbol *type = v->ctype;
@@ -1315,6 +1330,41 @@ static bool cast_constant_value(struct expression *v, struct wide_int *val)
 			return false;
 		break;
 	}
+	case EXPR_BINOP: {
+		struct wide_int rval;
+
+		if (v->op != '|' && v->op != '^' && v->op != '&')
+			return false;
+		if (!cast_constant_value(v->left, val) ||
+		    !cast_constant_value(v->right, &rval))
+			return false;
+		if (v->op == '|') {
+			val->lo |= rval.lo;
+			val->hi |= rval.hi;
+		} else if (v->op == '^') {
+			val->lo ^= rval.lo;
+			val->hi ^= rval.hi;
+		} else {
+			val->lo &= rval.lo;
+			val->hi &= rval.hi;
+		}
+		break;
+	}
+	case EXPR_CONDITIONAL:
+	case EXPR_SELECT: {
+		int truth = cond_const_truth(v->conditional);
+		struct expression *arm;
+
+		if (truth < 0)
+			return false;
+		if (truth)
+			arm = v->cond_true ?: v->conditional;
+		else
+			arm = v->cond_false;
+		if (!arm || !cast_constant_value(arm, val))
+			return false;
+		break;
+	}
 	default:
 		return false;
 	}
@@ -1345,6 +1395,89 @@ static bool cast_constant_value(struct expression *v, struct wide_int *val)
 	return true;
 }
 
+static bool fouled_expr_from_unsigned_restrict(struct expression *v,
+					       struct symbol *et, int depth)
+{
+	struct symbol *vt;
+
+	if (!v || !et || depth > 32)
+		return false;
+	while (v && v->type == EXPR_PREOP && v->op == '(')
+		v = v->unop;
+	if (!v)
+		return false;
+	if (v->type == EXPR_IMPLIED_CAST)
+		return fouled_expr_from_unsigned_restrict(v->cast_expression,
+							  et, depth + 1);
+	vt = v->ctype;
+	while (vt && (vt->type == SYM_NODE || vt->type == SYM_ENUM))
+		vt = vt->ctype.base_type;
+	if (vt == et)
+		return true;
+	switch (v->type) {
+	case EXPR_PREOP:
+		if (v->op == '~')
+			return fouled_expr_from_unsigned_restrict(v->unop, et,
+								  depth + 1);
+		return false;
+	case EXPR_BINOP: {
+		bool l_ok, r_ok;
+
+		if (v->op != '|' && v->op != '^' && v->op != '&')
+			return false;
+		l_ok = fouled_expr_from_unsigned_restrict(v->left, et, depth + 1);
+		r_ok = fouled_expr_from_unsigned_restrict(v->right, et, depth + 1);
+		if (!l_ok && !r_ok)
+			return false;
+		if (!l_ok) {
+			struct expression *l = v->left;
+
+			while (l && ((l->type == EXPR_PREOP && l->op == '(') ||
+				     l->type == EXPR_IMPLIED_CAST))
+				l = (l->type == EXPR_PREOP) ? l->unop :
+				    l->cast_expression;
+			if (!l || !l->ctype || is_fouled_type(l->ctype) ||
+			    is_restricted_type(l->ctype))
+				return false;
+		}
+		if (!r_ok) {
+			struct expression *r = v->right;
+
+			while (r && ((r->type == EXPR_PREOP && r->op == '(') ||
+				     r->type == EXPR_IMPLIED_CAST))
+				r = (r->type == EXPR_PREOP) ? r->unop :
+				    r->cast_expression;
+			if (!r || !r->ctype || is_fouled_type(r->ctype) ||
+			    is_restricted_type(r->ctype))
+				return false;
+		}
+		return true;
+	}
+	case EXPR_CONDITIONAL:
+	case EXPR_SELECT: {
+		int truth = cond_const_truth(v->conditional);
+		struct expression *arm;
+
+		if (truth < 0)
+			return false;
+		arm = truth ?
+		      (v->cond_true ?: v->conditional) : v->cond_false;
+		if (!arm)
+			return false;
+		if (fouled_expr_from_unsigned_restrict(arm, et, depth + 1))
+			return true;
+		while (arm && ((arm->type == EXPR_PREOP && arm->op == '(') ||
+			       arm->type == EXPR_IMPLIED_CAST))
+			arm = (arm->type == EXPR_PREOP) ? arm->unop :
+			      arm->cast_expression;
+		return arm && arm->ctype && !is_fouled_type(arm->ctype) &&
+		       !is_restricted_type(arm->ctype);
+	}
+	default:
+		return false;
+	}
+}
+
 /*
  * Whether the sign of the restricted constant @v of signed bitwise type
  * @type is the same in both byte orders, that is, whether the most
@@ -1360,34 +1493,14 @@ static bool sign_is_byte_order_independent(struct expression *v, struct symbol *
 	while (t && t->type == SYM_NODE)
 		t = t->ctype.base_type;
 	if (t && t->type == SYM_FOULED) {
-		struct expression *e = v;
-		bool saw_tilde = false;
+		struct symbol *et = t->ctype.base_type;
 
-		while (e) {
-			if (e->type == EXPR_PREOP &&
-			    (e->op == '(' || e->op == '~')) {
-				if (e->op == '~')
-					saw_tilde = true;
-				e = e->unop;
-			} else if (saw_tilde && e->type == EXPR_IMPLIED_CAST) {
-				e = e->cast_expression;
-			} else {
-				break;
-			}
-		}
-		if (saw_tilde && e && e->ctype) {
-			struct symbol *et = e->ctype;
-
-			while (et && et->type == SYM_NODE)
-				et = et->ctype.base_type;
-			if (et && et->type == SYM_RESTRICT && et == t->ctype.base_type) {
-				if (!cast_constant_value(v, &val))
-					return false;
-				if (is_unsigned_restricted_or_int(et))
-					return true;
-				return sign_is_byte_order_independent(e, et);
-			}
-		}
+		while (et && et->type == SYM_NODE)
+			et = et->ctype.base_type;
+		if (et && et->type == SYM_RESTRICT &&
+		    is_unsigned_restricted_or_int(et) &&
+		    fouled_expr_from_unsigned_restrict(v, et, 0))
+			return cast_constant_value(v, &val);
 	}
 
 	w = effective_int_width(type);
@@ -1503,6 +1616,84 @@ static inline struct symbol *unfoul(struct symbol *type)
 	return type->ctype.base_type;
 }
 
+static struct symbol *unrestricted_type(struct symbol *type);
+
+static bool wider_upper_bits_set(struct expression *v, struct symbol *target,
+				 struct symbol **res_type)
+{
+	struct symbol *tbase, *res;
+	struct wide_int val;
+	int twidth, rwidth;
+	unsigned long long lo, hi;
+
+	if (!v || !v->ctype || !target)
+		return false;
+	tbase = unrestricted_type(target);
+	if (!tbase || tbase->ctype.base_type != &int_type)
+		return false;
+	twidth = restricted_value_width(target);
+	res = bigger_int_type(tbase, v->ctype);
+	if (!res)
+		return false;
+	rwidth = effective_int_width(res);
+	if (twidth <= 0 || twidth > 128 || rwidth <= twidth || rwidth > 128)
+		return false;
+	if (!cast_constant_value(v, &val))
+		return false;
+	lo = val.lo & bits_mask_lo(rwidth);
+	hi = val.hi & bits_mask_hi(rwidth);
+	lo &= ~bits_mask_lo(twidth);
+	hi &= ~bits_mask_hi(twidth);
+	if (lo == 0 && hi == 0)
+		return false;
+	*res_type = res;
+	return true;
+}
+
+static bool signed_const_mismatches_type(struct expression *v,
+					 struct symbol *target)
+{
+	struct symbol *tbase, *res;
+	struct wide_int val;
+	int twidth, rwidth;
+	unsigned long long mask_lo, mask_hi;
+
+	if (!v || !v->ctype || !target)
+		return false;
+	tbase = unrestricted_type(target);
+	if (!tbase || tbase->ctype.base_type != &int_type ||
+	    !is_signed_type(tbase))
+		return false;
+	twidth = restricted_value_width(target);
+	res = bigger_int_type(tbase, v->ctype);
+	if (!res)
+		return false;
+	if (!is_signed_type(res))
+		return true;
+	if (is_zero_constant(v))
+		return false;
+	rwidth = effective_int_width(res);
+	if (twidth <= 0 || twidth > 128 || rwidth <= twidth || rwidth > 128)
+		return false;
+	if (!cast_constant_value(v, &val))
+		return false;
+	mask_lo = bits_mask_lo(rwidth) & ~bits_mask_lo(twidth);
+	mask_hi = bits_mask_hi(rwidth) & ~bits_mask_hi(twidth);
+	return (val.lo & mask_lo) != mask_lo || (val.hi & mask_hi) != mask_hi;
+}
+
+static bool const_promoted_degrades_fouled(struct expression *v)
+{
+	struct symbol *res;
+
+	if (!v || !v->ctype)
+		return false;
+	res = bigger_int_type(&int_ctype, v->ctype);
+	return !res || res->bit_size > bits_in_int ||
+	       res->rank > int_ctype.rank ||
+	       (res->ctype.modifiers & MOD_UNSIGNED);
+}
+
 static struct symbol *restricted_binop_type(int op,
 					struct expression *left,
 					struct expression *right,
@@ -1536,9 +1727,47 @@ static struct symbol *restricted_binop_type(int op,
 				struct expression *other =
 					(lclass & TYPE_FOULED) ? right : left;
 
-				if ((lclass & rclass & TYPE_RESTRICT) ||
-				    is_zero_constant(other))
+				if (lclass & rclass & TYPE_RESTRICT)
 					ctype = unfoul(ctype);
+				else if (const_promoted_degrades_fouled(other))
+					ctype = NULL;
+				else if (is_zero_constant(other))
+					ctype = unfoul(ctype);
+			} else if (!((lclass & rclass) & TYPE_RESTRICT)) {
+				struct expression *other =
+					(lclass & TYPE_RESTRICT) ? right : left;
+
+				if (signed_const_mismatches_type(other, ctype))
+					ctype = NULL;
+			}
+			break;
+		case 2:
+			if ((lclass | rclass) & TYPE_FOULED) {
+				if (!(lclass & rclass & TYPE_RESTRICT)) {
+					struct expression *other =
+						(lclass & TYPE_FOULED) ? right : left;
+
+					if (const_promoted_degrades_fouled(other))
+						ctype = NULL;
+				}
+			} else if (!((lclass & rclass) & TYPE_RESTRICT)) {
+				struct expression *other =
+					(lclass & TYPE_RESTRICT) ? right : left;
+				struct symbol *res;
+
+				if (signed_const_mismatches_type(other, ctype)) {
+					ctype = NULL;
+				} else if (wider_upper_bits_set(other, ctype, &res)) {
+					if (!is_bitint_type(ctype) &&
+					    ctype->bit_size > 0 &&
+					    ctype->bit_size < bits_in_int &&
+					    effective_int_width(res) <= bits_in_int &&
+					    res->rank <= int_ctype.rank &&
+					    !(res->ctype.modifiers & MOD_UNSIGNED))
+						ctype = befoul(ctype);
+					else
+						ctype = NULL;
+				}
 			}
 			break;
 		case 3:
