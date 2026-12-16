@@ -54,5 +54,5 @@ int s70_div_u70(signed _BitInt(70) *p)
  * check-output-contains: ^s48_div_u48:
  * check-output-contains: ^s70_div_u70:
  * check-output-contains: andl[[:space:]]*\\$65535,
- * check-output-pattern(4): andl[[:space:]]*\\$63,
+ * check-output-pattern(6): andl[[:space:]]*\\$63,
  */

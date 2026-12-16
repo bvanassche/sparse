@@ -5847,7 +5847,7 @@ static struct storage *emit_cast_expr(struct expression *expr)
 
 	if (newbits >= 64 &&
 	    (oldbits <= 64 || is_mem_storage(op) || op->type == STOR_VALUE)) {
-		struct storage *eax_edx = get_hardreg(hardreg_storage_table + EAX_EDX, 1);
+		struct storage *eax_edx;
 		int old_signed = is_signed_type(old_type);
 		int new_signed = is_signed_type(new_type);
 		unsigned int old_bytes = store_alloc_bytes(oldbits);
@@ -5855,6 +5855,13 @@ static struct storage *emit_cast_expr(struct expression *expr)
 		unsigned int sv_w[4] = { 0 };
 		unsigned int off, src_end;
 
+		if (oldbits >= 64 && op->type != STOR_VALUE &&
+		    !is_float_type(new_type) &&
+		    is_subcontainer_bitint(old_type) &&
+		    (oldbits < newbits ||
+		     effective_int_width(old_type) < new_width))
+			op = norm_bitint_storage(op, old_type, old_type);
+		eax_edx = get_hardreg(hardreg_storage_table + EAX_EDX, 1);
 		if (op->type == STOR_VALUE)
 			stor_value_words(op, old_type, sv_w);
 		new = stack_alloc(nbytes);
@@ -7369,6 +7376,17 @@ static int compound_assign_binop(int op)
 	}
 }
 
+static bool same_bitint_type(struct symbol *a, struct symbol *b)
+{
+	if (a == b)
+		return true;
+	if (!a || !b || !is_bitint_type(a) || !is_bitint_type(b))
+		return false;
+	return a->bit_size == b->bit_size &&
+	       effective_int_width(a) == effective_int_width(b) &&
+	       is_signed_type(a) == is_signed_type(b);
+}
+
 static struct storage *widen_for_compound(struct storage *old,
 					  struct symbol *from_ctype,
 					  struct symbol *to_ctype)
@@ -7383,6 +7401,12 @@ static struct storage *widen_for_compound(struct storage *old,
 	to_width = effective_int_width(to_ctype);
 	from_signed = is_signed_type(from_ctype);
 	to_signed = is_signed_type(to_ctype);
+
+	if (old->type != STOR_VALUE && from_bits > 32 && to_bits >= 64 &&
+	    !is_float_type(to_ctype) &&
+	    is_subcontainer_bitint(from_ctype) &&
+	    !same_bitint_type(from_ctype, to_ctype))
+		old = norm_bitint_storage(old, from_ctype, from_ctype);
 
 	if (to_bits <= 32) {
 		if (from_signed && !to_signed && to_width > 0 && to_width < 32 &&
@@ -7485,11 +7509,10 @@ static struct storage *widen_for_compound(struct storage *old,
 						  &int_ctype, NULL);
 			}
 			put_reg(eax_edx);
-			if (from_signed && !to_signed) {
+			if (from_signed && !to_signed)
 				emit_norm_128_bitint(tmp, to_ctype);
-				if (is_bitint_type(to_ctype))
-					tmp->norm_ctype = to_ctype;
-			}
+			if (is_bitint_type(to_ctype))
+				tmp->norm_ctype = to_ctype;
 			return tmp;
 		}
 		if (from_bits == to_bits && from_signed && !to_signed &&
@@ -7576,17 +7599,6 @@ static struct storage *norm_bool_storage(struct storage *val, struct symbol *cty
 	return res;
 }
 
-static bool same_bitint_type(struct symbol *a, struct symbol *b)
-{
-	if (a == b)
-		return true;
-	if (!a || !b || !is_bitint_type(a) || !is_bitint_type(b))
-		return false;
-	return a->bit_size == b->bit_size &&
-	       effective_int_width(a) == effective_int_width(b) &&
-	       is_signed_type(a) == is_signed_type(b);
-}
-
 static struct storage *norm_bitint_storage(struct storage *val,
 					   struct symbol *target_ctype,
 					   struct symbol *src_ctype)
@@ -7664,7 +7676,8 @@ static struct storage *emit_compound_assign_val(struct expression *expr,
 	struct symbol *op_ctype = is_ptr_type(target->ctype) ?
 				  target->ctype : expr->right->ctype;
 	struct symbol *lctype = (target->ctype && op_ctype &&
-				 target->ctype->bit_size < op_ctype->bit_size &&
+				 (target->ctype->bit_size < op_ctype->bit_size ||
+				  is_sub32_bitint(target->ctype)) &&
 				 op_ctype->bit_size <= 32) ?
 				target->ctype : op_ctype;
 	struct storage *conv = widen_for_compound(old, target->ctype, op_ctype);
