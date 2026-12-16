@@ -145,6 +145,7 @@ static struct symbol *merge_composite_type(struct symbol *t1,
 			return t1;
 		res = alloc_symbol(t1->pos, SYM_PTR);
 		*res = *t1;
+		res->aux = NULL;
 		res->expanding = 0;
 		res->ctype.base_type = nb;
 		return res;
@@ -158,6 +159,7 @@ static struct symbol *merge_composite_type(struct symbol *t1,
 			return t1;
 		res = alloc_symbol(t1->pos, SYM_ARRAY);
 		*res = *t1;
+		res->aux = NULL;
 		res->expanding = 0;
 		res->ctype.base_type = nb;
 		res->vla_freezes = dup_symbol_list(t1->vla_freezes);
@@ -176,12 +178,14 @@ static struct symbol *merge_composite_type(struct symbol *t1,
 					return t1;
 				res = alloc_symbol(t1->pos, SYM_FN);
 				*res = *t1;
+				res->aux = NULL;
 				res->expanding = 0;
 				res->ctype.base_type = nr;
 				return res;
 			}
 			res = alloc_symbol(t1->pos, SYM_FN);
 			*res = *t1;
+			res->aux = NULL;
 			res->expanding = 0;
 			res->ctype.base_type = nr;
 			res->arguments = preserve_fn_args ? t1->arguments
@@ -234,6 +238,7 @@ static struct symbol *merge_composite_type(struct symbol *t1,
 			}
 			res = alloc_symbol(t1->pos, SYM_FN);
 			*res = *t1;
+			res->aux = NULL;
 			res->expanding = 0;
 			res->ctype.base_type = nr;
 			if (args_changed)
@@ -246,6 +251,7 @@ static struct symbol *merge_composite_type(struct symbol *t1,
 			return t1;
 		res = alloc_symbol(t1->pos, SYM_FN);
 		*res = *t1;
+		res->aux = NULL;
 		res->expanding = 0;
 		res->ctype.base_type = nr;
 		return res;
@@ -323,6 +329,7 @@ struct symbol *inherit_composite_prototype(struct symbol *sym,
 			if (!kp) {
 				kp = alloc_symbol(cur->pos, SYM_FN);
 				*kp = *cur;
+				kp->aux = NULL;
 				kp->expanding = 0;
 				kp->arguments = pbase->arguments;
 				kp->variadic = pbase->variadic;

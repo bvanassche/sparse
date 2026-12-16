@@ -566,12 +566,32 @@ static void complete_by_value_structs(LLVMModuleRef module)
 	}
 }
 
+static LLVMTypeRef try_cached_symbol_type(struct symbol *sym)
+{
+	if (!sym->aux)
+		return NULL;
+	if (sym->type == SYM_ARRAY) {
+		if (!sym->examined)
+			examine_symbol_type(sym);
+		if (sym->bit_size > 0 &&
+		    LLVMGetTypeKind(sym->aux) == LLVMArrayTypeKind &&
+		    LLVMGetArrayLength(sym->aux) == 0) {
+			sym->aux = NULL;
+			return NULL;
+		}
+	}
+	return cached_symbol_type(sym);
+}
+
 static LLVMTypeRef symbol_type(struct symbol *sym)
 {
 	LLVMTypeRef ret = NULL;
 
-	if (sym->type != SYM_NODE && sym->aux)
-		return cached_symbol_type(sym);
+	if (sym->type != SYM_NODE && sym->aux) {
+		ret = try_cached_symbol_type(sym);
+		if (ret)
+			return ret;
+	}
 	if (!sym->examined)
 		examine_symbol_type(sym);
 
@@ -583,8 +603,11 @@ static LLVMTypeRef symbol_type(struct symbol *sym)
 			sym = sym->ctype.base_type;
 			if (!sym)
 				return NULL;
-			if (sym->type != SYM_NODE && sym->aux)
-				return cached_symbol_type(sym);
+			if (sym->type != SYM_NODE && sym->aux) {
+				ret = try_cached_symbol_type(sym);
+				if (ret)
+					return ret;
+			}
 			if (!sym->examined)
 				examine_symbol_type(sym);
 		}
@@ -592,8 +615,11 @@ static LLVMTypeRef symbol_type(struct symbol *sym)
 			return NULL;
 	}
 
-	if (sym->aux)
-		return cached_symbol_type(sym);
+	if (sym->aux) {
+		ret = try_cached_symbol_type(sym);
+		if (ret)
+			return ret;
+	}
 
 	switch (sym->type) {
 	case SYM_BITFIELD:

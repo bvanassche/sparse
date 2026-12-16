@@ -2128,6 +2128,7 @@ static void apply_constexpr_const(struct symbol *sym)
 			break;
 		struct symbol *copy = alloc_symbol(base->pos, base->type);
 		*copy = *base;
+		copy->aux = NULL;
 		copy->ctype.modifiers |= MOD_CONST;
 		if (copy->type == SYM_ARRAY)
 			copy->vla_freezes = dup_symbol_list(base->vla_freezes);
@@ -2883,6 +2884,7 @@ static struct token *declaration_specifiers(struct token *token, struct decl_sta
 			}
 			type = alloc_symbol(token->pos, SYM_BASETYPE);
 			*type = *ctx->ctype.base_type;
+			type->aux = NULL;
 			type->ctype.base_type = ctx->ctype.base_type;
 			type->type = SYM_RESTRICT;
 			type->scope = block_scope;

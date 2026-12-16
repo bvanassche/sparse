@@ -2303,6 +2303,7 @@ struct symbol *strip_array_qualifiers(struct symbol *type)
 		return type;
 	copy = alloc_symbol(type->pos, type->type);
 	*copy = *type;
+	copy->aux = NULL;
 	copy->ctype.base_type = elem;
 	copy->ctype.modifiers &= ~MOD_QUALIFIER;
 	copy->ctype.as = NULL;
@@ -2326,6 +2327,7 @@ static struct symbol *strip_kr_fn_type(struct symbol *sym, int depth)
 			return sym;
 		res = alloc_symbol(sym->pos, sym->type);
 		*res = *sym;
+		res->aux = NULL;
 		res->ctype.base_type = nb;
 		if (res->type == SYM_ARRAY)
 			res->vla_freezes = dup_symbol_list(sym->vla_freezes);
@@ -2336,6 +2338,7 @@ static struct symbol *strip_kr_fn_type(struct symbol *sym, int depth)
 				return sym->kr_proto;
 			res = alloc_symbol(sym->pos, SYM_FN);
 			*res = *sym;
+			res->aux = NULL;
 			res->ctype.base_type = strip_kr_fn_type(
 				sym->ctype.base_type, depth + 1);
 			res->arguments = NULL;
@@ -2351,6 +2354,7 @@ static struct symbol *strip_kr_fn_type(struct symbol *sym, int depth)
 			return sym;
 		res = alloc_symbol(sym->pos, SYM_FN);
 		*res = *sym;
+		res->aux = NULL;
 		res->ctype.base_type = nb;
 		return res;
 	default:
@@ -2471,6 +2475,7 @@ static struct symbol *examine_typeof_helper(struct symbol *sym, bool qual)
 	if (base->type == SYM_FN && (base->stmt || base->inline_stmt)) {
 		struct symbol *fn = alloc_symbol(base->pos, SYM_FN);
 		*fn = *base;
+		fn->aux = NULL;
 		fn->stmt = NULL;
 		fn->inline_stmt = NULL;
 		base = fn;
@@ -2704,6 +2709,7 @@ void create_fouled(struct symbol *type)
 	if (!is_bitint_type(type) && type->bit_size < bits_in_int) {
 		struct symbol *new = alloc_symbol(type->pos, type->type);
 		*new = *type;
+		new->aux = NULL;
 		new->bit_size = bits_in_int;
 		new->ctype.alignment = int_ctype.ctype.alignment;
 		new->rank = 0;

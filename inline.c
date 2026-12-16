@@ -889,6 +889,7 @@ static struct symbol *copy_type(struct symbol *type)
 			return type;
 		arr = alloc_symbol(type->pos, SYM_ARRAY);
 		*arr = *type;
+		arr->aux = NULL;
 		arr->accessed_syms = NULL;
 		arr->called_syms = NULL;
 		arr->call_replayed_gen = 0;
@@ -912,6 +913,7 @@ static struct symbol *copy_type(struct symbol *type)
 			return type;
 		ptr = alloc_symbol(type->pos, SYM_PTR);
 		*ptr = *type;
+		ptr->aux = NULL;
 		ptr->accessed_syms = NULL;
 		ptr->called_syms = NULL;
 		ptr->call_replayed_gen = 0;
