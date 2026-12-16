@@ -531,7 +531,8 @@ struct symbol *inherit_composite_prototype(struct symbol *sym,
 				kp->inline_stmt = NULL;
 				kp->kr_proto = NULL;
 			}
-			cur->kr_proto = merge_composite_type(kp, pbase, false, 0);
+			kp = merge_composite_type(kp, pbase, false, 0);
+			cur->kr_proto = merge_composite_type(kp, cur, false, 0);
 		}
 		if (!check_align && !has_unprototyped_fn(cur, 0) &&
 		    (!is_kr || (cur->kr_proto &&
@@ -6769,6 +6770,8 @@ static bool ptr_or_array_has_restricted(struct symbol *sym, int depth,
 		if (sym->type == SYM_FN) {
 			bool sub_cutoff = false;
 
+			if (sym->kr_args && sym->kr_proto)
+				sym = sym->kr_proto;
 			if (!bw_pair_enter(vis, sym, NULL, depth, hit_cutoff))
 				return false;
 			if (ptr_or_array_has_restricted(sym->ctype.base_type,
@@ -6857,6 +6860,10 @@ static int bitwise_ptr_mismatch_rec(struct symbol *ttype, struct symbol *stype,
 			bool sub_cutoff = false;
 			int r;
 
+			if (t->kr_args && t->kr_proto)
+				t = t->kr_proto;
+			if (s->kr_args && s->kr_proto)
+				s = s->kr_proto;
 			if (!bw_pair_enter(pairs, t, s, depth, hit_cutoff))
 				return 0;
 			r = bitwise_ptr_mismatch_rec(t->ctype.base_type,
@@ -7229,17 +7236,24 @@ static struct symbol *evaluate_call(struct expression *expr)
 		if (!sym->op->args(expr))
 			return NULL;
 	} else {
-		if (!evaluate_fn_arguments(ctype->arguments, arglist, ctype->kr_args))
+		struct symbol *call_ctype =
+			(ctype->kr_args && ctype->kr_proto) ? ctype->kr_proto :
+							      ctype;
+
+		if (call_ctype != ctype)
+			examine_fn_arguments(call_ctype);
+		if (!evaluate_fn_arguments(call_ctype->arguments, arglist,
+					   call_ctype->kr_args))
 			return NULL;
 		args = expression_list_size(expr->args);
-		fnargs = symbol_list_size(ctype->arguments);
+		fnargs = symbol_list_size(call_ctype->arguments);
 		if (args < fnargs) {
 			expression_error(expr,
 				     "not enough arguments for function %s",
 				     show_ident(sym->ident));
 			return NULL;
 		}
-		if (args > fnargs && !ctype->variadic)
+		if (args > fnargs && !call_ctype->variadic)
 			expression_error(expr,
 				     "too many arguments for function %s",
 				     show_ident(sym->ident));
