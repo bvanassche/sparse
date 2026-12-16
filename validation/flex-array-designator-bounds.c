@@ -76,6 +76,7 @@ flex-array-designator-bounds.c:7:39: error: index out of bounds in initializer
 flex-array-designator-bounds.c:8:35: error: index out of bounds in initializer
 flex-array-designator-bounds.c:9:35: error: index out of bounds in initializer
 flex-array-designator-bounds.c:12:37: error: index out of bounds in initializer
+flex-array-designator-bounds.c:13:12: error: array is too large
 flex-array-designator-bounds.c:13:35: error: index out of bounds in initializer
 flex-array-designator-bounds.c:14:31: error: index out of bounds in initializer
 flex-array-designator-bounds.c:32:58: error: index out of bounds in initializer

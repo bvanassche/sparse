@@ -1146,18 +1146,23 @@ static struct symbol *examine_base_type(struct symbol *sym)
 }
 
 static unsigned long array_total_bits(struct symbol *sym, int base_bits,
-				      unsigned long count, bool *valid_size)
+				      unsigned long long count, bool is_signed,
+				      bool *valid_size)
 {
 	unsigned long long elem_bits = base_bits;
 	unsigned int fragment;
 
-	if ((long long)count < 0)
-		return array_element_offset(base_bits, count);
 	if (!elem_bits || !count)
 		return 0;
 	fragment = elem_bits % bits_in_char;
 	if (fragment)
 		elem_bits += bits_in_char - fragment;
+	if (is_signed && (long long)count < 0) {
+		unsigned long long neg = -count;
+
+		if (neg <= (unsigned long long)INT_MAX / elem_bits)
+			return array_element_offset(base_bits, count);
+	}
 	if (count > (unsigned long long)INT_MAX / elem_bits) {
 		sparse_error(sym->pos, "array is too large");
 		*valid_size = false;
@@ -1193,7 +1198,7 @@ static struct symbol * examine_array_type(struct symbol *sym)
 			   (unevaluated_expr_depth || parse_uneval_depth)) {
 			struct expression *probe;
 			int saved_error = has_error;
-			unsigned long count;
+			unsigned long long count;
 
 			array_probe_depth++;
 			probe = clone_probe_expr(array_size);
@@ -1215,9 +1220,10 @@ static struct symbol * examine_array_type(struct symbol *sym)
 				if (valid_size && base_type->bit_size >= 0 &&
 				    probe->type == EXPR_VALUE)
 					bit_size = array_total_bits(sym, base_type->bit_size,
-								    count, &valid_size);
-				else if (base_type->bit_size >= 0)
-					bit_size = array_element_offset(base_type->bit_size, count);
+								    count,
+								    probe->ctype &&
+								    is_signed_type(probe->ctype),
+								    &valid_size);
 				if (valid_type(probe->ctype) &&
 				    !is_int_type(probe->ctype) &&
 				    !is_restricted_type(probe->ctype) &&
@@ -1258,7 +1264,7 @@ static struct symbol * examine_array_type(struct symbol *sym)
 			struct expression *eval_expr = array_size;
 			bool reexam_expr = expr_has_reexam_type(array_size);
 			int saved_error = has_error;
-			unsigned long count;
+			unsigned long long count;
 
 			if (reexam_expr && array_size->type != EXPR_VALUE) {
 				struct expression *probe = clone_probe_expr(array_size);
@@ -1279,9 +1285,10 @@ static struct symbol * examine_array_type(struct symbol *sym)
 			if (valid_size && base_type->bit_size >= 0 &&
 			    eval_expr->type == EXPR_VALUE)
 				bit_size = array_total_bits(sym, base_type->bit_size,
-							    count, &valid_size);
-			else if (base_type->bit_size >= 0)
-				bit_size = array_element_offset(base_type->bit_size, count);
+							    count,
+							    eval_expr->ctype &&
+							    is_signed_type(eval_expr->ctype),
+							    &valid_size);
 			if (valid_type(eval_expr->ctype) &&
 			    !is_int_type(eval_expr->ctype) &&
 			    !is_restricted_type(eval_expr->ctype) &&
@@ -1444,9 +1451,10 @@ static bool is_wstring_expr(struct expression *expr)
 	return 0;
 }
 
-static int count_array_initializer(struct symbol *t, struct expression *expr)
+static unsigned long long count_array_initializer(struct symbol *t,
+						  struct expression *expr)
 {
-	int nr = 0;
+	unsigned long long nr = 0;
 	int is_char = 0;
 
 	/*
@@ -1473,7 +1481,7 @@ static int count_array_initializer(struct symbol *t, struct expression *expr)
 				if (!entry->idx_neg && !entry->idx_huge &&
 				    entry->idx_from <= entry->idx_to &&
 				    entry->idx_to >= nr)
-					nr = entry->idx_to+1;
+					nr = (unsigned long long)entry->idx_to + 1;
 				break;
 			case EXPR_PREOP: {
 				struct expression *e = entry;
@@ -1491,7 +1499,8 @@ static int count_array_initializer(struct symbol *t, struct expression *expr)
 				}
 			}
 			default:
-				nr++;
+				if (nr < ULLONG_MAX)
+					nr++;
 			}
 		} END_FOR_EACH_PTR(entry);
 		if (count == 1 && str_len)
@@ -1526,15 +1535,21 @@ static struct expression *get_symbol_initializer(struct symbol *sym)
 	return NULL;
 }
 
-static unsigned int implicit_array_size(struct symbol *node, unsigned int count)
+static int implicit_array_size(struct symbol *node, unsigned long long count,
+			       bool *valid_size)
 {
 	struct symbol *arr_ori = node->ctype.base_type;
 	struct symbol *arr_new = alloc_symbol(node->pos, SYM_ARRAY);
 	struct symbol *elem_type = arr_ori->ctype.base_type;
-	struct expression *size = alloc_const_expression(node->pos, count);
-	unsigned int bit_size = array_element_offset(elem_type->bit_size, count);
+	struct expression *size = alloc_const_expression(node->pos, 0);
+	unsigned long bit_size = array_total_bits(node, elem_type->bit_size,
+						  count, false, valid_size);
 
+	size->value = count;
+	if (count > (unsigned long long)INT_MAX)
+		size->ctype = size_t_ctype;
 	*arr_new = *arr_ori;
+	arr_new->aux = NULL;
 	arr_new->bit_size = bit_size;
 	arr_new->array_size = size;
 	node->array_size = size;
@@ -1927,7 +1942,7 @@ static struct symbol * examine_node_type(struct symbol *sym)
 		struct expression *initializer = get_symbol_initializer(sym);
 		if (initializer) {
 			struct symbol *node_type = base_type->ctype.base_type;
-			int count = count_array_initializer(node_type, initializer);
+			unsigned long long count = count_array_initializer(node_type, initializer);
 
 			if (standard >= STANDARD_C23 &&
 			    initializer->type == EXPR_INITIALIZER &&
@@ -1938,7 +1953,7 @@ static struct symbol * examine_node_type(struct symbol *sym)
 			}
 
 			if (node_type && node_type->bit_size >= 0)
-				bit_size = implicit_array_size(sym, count);
+				bit_size = implicit_array_size(sym, count, &valid_init);
 			else
 				valid_init = false;
 		}

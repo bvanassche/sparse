@@ -22,6 +22,8 @@ static int foo(unsigned long long a)
  * check-name: constness of pure/const builtins
  *
  * check-error-start
+constexpr-pure-builtin.c:2:12: error: array is too large
+constexpr-pure-builtin.c:3:27: error: index out of bounds in initializer
 constexpr-pure-builtin.c:4:27: error: index out of bounds in initializer
 constexpr-pure-builtin.c:5:27: error: index out of bounds in initializer
  * check-error-end
