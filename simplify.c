@@ -2751,6 +2751,7 @@ static int simplify_select(struct instruction *insn)
 			// both values must be non-zero
 			return replace_with_pseudo(insn, src1);
 		}
+		break;
 	case OP_AND:
 		if (is_pow2(def->src2) && is_pow2(src1) && is_zero(src2) &&
 		    insn->size == def->size &&
