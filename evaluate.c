@@ -782,10 +782,12 @@ static inline int classify_type(struct symbol *type, struct symbol **base)
 		type = type->ctype.base_type;
 	if ((type->type == SYM_RESTRICT || type->type == SYM_FOULED) &&
 	    (!type->ctype.base_type || type->ctype.base_type == &bad_ctype)) {
-		*base = &bad_ctype;
+		if (base)
+			*base = &bad_ctype;
 		return 0;
 	}
-	*base = type;
+	if (base)
+		*base = type;
 	if (type->type == SYM_BASETYPE) {
 		if (type->ctype.base_type == &int_type)
 			return TYPE_NUM;
@@ -888,6 +890,9 @@ static int restricted_value(struct expression *v, struct symbol *type)
 
 		if (!is_int(cclass))
 			return 1;
+		if (is_bool_type(v->ctype) ||
+		    (is_enum_type(v->ctype) && !(cclass & TYPE_RESTRICT)))
+			return 1;
 		if (restricted_value(v->cast_expression, ctype))
 			return 1;
 		while (leaf && (leaf->type == EXPR_CAST || leaf->type == EXPR_FORCE_CAST))
@@ -903,9 +908,15 @@ static int restricted_value(struct expression *v, struct symbol *type)
 	if (v->type != EXPR_VALUE)
 		return 1;
 	{
-		struct symbol *vt;
+		int vclass;
 
-		if (!v->ctype || !is_int(classify_type(v->ctype, &vt)))
+		if (!v->ctype)
+			return 1;
+		vclass = classify_type(v->ctype, NULL);
+		if (!is_int(vclass))
+			return 1;
+		if (is_bool_type(v->ctype) ||
+		    (is_enum_type(v->ctype) && !(vclass & TYPE_RESTRICT)))
 			return 1;
 	}
 	if (v->value != 0 || v->value_hi != 0) {
