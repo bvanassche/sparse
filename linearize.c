@@ -14,6 +14,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <limits.h>
 #include <assert.h>
 
 #include "parse.h"
@@ -4196,18 +4197,100 @@ static pseudo_t linearize_return(struct entrypoint *ep, struct statement *stmt)
 	return VOID;
 }
 
+static bool clip_switch_range_to_src(struct symbol *src, struct symbol *promo,
+				       long long *begin, unsigned long long *begin_hi,
+				       long long *end, unsigned long long *end_hi,
+				       bool *out_signed)
+{
+	int sw = effective_int_width(src);
+	bool src_signed = is_signed_type(src);
+	bool promo_signed = is_signed_type(promo);
+	long long smin, smax;
+	unsigned long long smin_hi, smax_hi;
+
+	if (sw <= 0 && src->bit_size > 0)
+		sw = src->bit_size;
+	if (sw <= 0 || sw >= 128) {
+		*out_signed = promo_signed;
+		return true;
+	}
+	if (sw < 64) {
+		if (src_signed) {
+			smin = -(1LL << (sw - 1));
+			smin_hi = ~0ULL;
+			smax = (long long)((1ULL << (sw - 1)) - 1);
+			smax_hi = 0ULL;
+		} else {
+			smin = 0;
+			smin_hi = 0ULL;
+			smax = (long long)((1ULL << sw) - 1);
+			smax_hi = 0ULL;
+		}
+	} else if (sw == 64) {
+		if (src_signed) {
+			smin = LLONG_MIN;
+			smin_hi = ~0ULL;
+			smax = LLONG_MAX;
+			smax_hi = 0ULL;
+		} else {
+			smin = 0;
+			smin_hi = 0ULL;
+			smax = -1LL;
+			smax_hi = 0ULL;
+		}
+	} else {
+		unsigned int hi_bits = sw - 64;
+
+		if (src_signed) {
+			smin = 0;
+			smin_hi = -(1ULL << (hi_bits - 1));
+			smax = -1LL;
+			smax_hi = (1ULL << (hi_bits - 1)) - 1;
+		} else {
+			smin = 0;
+			smin_hi = 0ULL;
+			smax = -1LL;
+			smax_hi = (1ULL << hi_bits) - 1;
+		}
+	}
+	if (multijmp_cmp_128(*end_hi, *end, smin_hi, smin, promo_signed) < 0 ||
+	    multijmp_cmp_128(*begin_hi, *begin, smax_hi, smax, promo_signed) > 0)
+		return false;
+	if (multijmp_cmp_128(*begin_hi, *begin, smin_hi, smin, promo_signed) < 0) {
+		*begin = smin;
+		*begin_hi = smin_hi;
+	}
+	if (multijmp_cmp_128(*end_hi, *end, smax_hi, smax, promo_signed) > 0) {
+		*end = smax;
+		*end_hi = smax_hi;
+	}
+	if (sw <= 64) {
+		if (!src_signed) {
+			*begin_hi = 0ULL;
+			*end_hi = 0ULL;
+		} else {
+			*begin_hi = (*begin < 0) ? ~0ULL : 0ULL;
+			*end_hi = (*end < 0) ? ~0ULL : 0ULL;
+		}
+	}
+	*out_signed = src_signed;
+	return true;
+}
+
 static pseudo_t linearize_switch(struct entrypoint *ep, struct statement *stmt)
 {
 	struct symbol *sym;
 	struct instruction *switch_ins;
 	struct basic_block *switch_end = alloc_basic_block(ep, stmt->pos);
 	struct basic_block *active, *default_case;
+	struct symbol *ctype;
 	struct expression *expr = stmt->switch_expression;
 	struct multijmp *jmp;
 	pseudo_t pseudo;
 
 	if (!expr || !expr->ctype)
 		return VOID;
+	ctype = integer_promotion(expr->ctype);
 	pseudo = linearize_expression(ep, expr);
 	active = ep->active;
 	if (!active) {
@@ -4249,7 +4332,6 @@ static pseudo_t linearize_switch(struct entrypoint *ep, struct statement *stmt)
 			continue;
 		} else {
 			struct expression *case_to = case_stmt->case_to;
-			struct symbol *ctype = expr->ctype;
 			bool is_signed = is_signed_type(ctype);
 			long long begin, end;
 			unsigned long long begin_hi, end_hi;
@@ -4265,6 +4347,12 @@ static pseudo_t linearize_switch(struct entrypoint *ep, struct statement *stmt)
 			}
 			if (multijmp_cmp_128(begin_hi, begin, end_hi, end,
 					     is_signed) > 0)
+				continue;
+			if (ctype != expr->ctype &&
+			    !clip_switch_range_to_src(expr->ctype, ctype,
+						      &begin, &begin_hi,
+						      &end, &end_hi,
+						      &is_signed))
 				continue;
 			jmp = alloc_multijmp(bb_case, begin, end,
 					     begin_hi, end_hi,

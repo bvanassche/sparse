@@ -83,6 +83,7 @@ struct statement {
 			struct expression *case_to;
 			struct statement *case_statement;
 			struct symbol *case_label;
+			unsigned int case_matched : 1;
 		};
 		struct /* switch_struct */ {
 			struct expression *switch_expression;

@@ -524,34 +524,7 @@ static struct symbol *evaluate_string(struct expression *expr)
 	return sym;
 }
 
-/* type has come from classify_type and is an integer type */
-static inline struct symbol *integer_promotion(struct symbol *type)
-{
-	unsigned long mod =  type->ctype.modifiers;
-	int width = type->bit_size;
-
-	/*
-	 * Bitfields always promote to the base type,
-	 * even if the bitfield might be bigger than
-	 * an "int".
-	 */
-	if (type->type == SYM_BITFIELD) {
-		type = type->ctype.base_type;
-	}
-	mod = type->ctype.modifiers;
-	if (is_bitint_type(type))
-		return type;
-	if (width < bits_in_int)
-		return &int_ctype;
-
-	/* If char/short has as many bits as int, it still gets "promoted" */
-	if (type->rank < 0) {
-		if (mod & MOD_UNSIGNED)
-			return &uint_ctype;
-		return &int_ctype;
-	}
-	return type;
-}
+/* Integer promotion helper lives in symbol.h so linearize_switch matches. */
 
 /*
  * After integer promotons:
@@ -6016,6 +5989,26 @@ bool end_readonly_probe(const struct readonly_probe_state *state)
 	return ok;
 }
 
+static struct expression *probe_expr_conservative(struct expression *expr,
+						  bool need_eval)
+{
+	struct readonly_probe_state state;
+	struct expression *probe;
+	bool ok;
+
+	if (!expr)
+		return NULL;
+	probe = clone_probe_expr_readonly(expr);
+	if (!probe)
+		return NULL;
+
+	begin_readonly_probe(&state);
+	if (!need_eval || evaluate_expression(probe))
+		expand_expression_const_conservative(probe);
+	ok = end_readonly_probe(&state);
+	return ok ? probe : NULL;
+}
+
 struct symbol *clone_probe_symbol(struct symbol *sym)
 {
 	struct probe_sym_map map;
@@ -8558,6 +8551,51 @@ static struct symbol *evaluate_return_expression(struct statement *stmt)
 	return NULL;
 }
 
+/*
+ * Recursively check whether @stmt contains @target (STMT_LABEL or STMT_CASE).
+ * When looking for STMT_CASE, nested STMT_SWITCH statements own their cases.
+ */
+static bool stmt_contains(struct statement *stmt, enum statement_type target,
+			  int depth)
+{
+	struct statement *s;
+
+	if (!stmt)
+		return false;
+	if (depth > 256)
+		return true;
+	if (stmt->type == target)
+		return true;
+
+	switch (stmt->type) {
+	case STMT_COMPOUND:
+		if (stmt_contains(stmt->args, target, depth + 1))
+			return true;
+		FOR_EACH_PTR(stmt->stmts, s) {
+			if (stmt_contains(s, target, depth + 1))
+				return true;
+		} END_FOR_EACH_PTR(s);
+		return false;
+	case STMT_IF:
+		return stmt_contains(stmt->if_true, target, depth + 1) ||
+		       stmt_contains(stmt->if_false, target, depth + 1);
+	case STMT_ITERATOR:
+		return stmt_contains(stmt->iterator_pre_statement, target, depth + 1) ||
+		       stmt_contains(stmt->iterator_statement, target, depth + 1) ||
+		       stmt_contains(stmt->iterator_post_statement, target, depth + 1);
+	case STMT_SWITCH:
+		if (target == STMT_CASE)
+			return false;
+		return stmt_contains(stmt->switch_statement, target, depth + 1);
+	case STMT_CASE:
+		return stmt_contains(stmt->case_statement, target, depth + 1);
+	case STMT_LABEL:
+		return stmt_contains(stmt->label_statement, target, depth + 1);
+	default:
+		return false;
+	}
+}
+
 static void evaluate_if_statement(struct statement *stmt)
 {
 	if (!stmt->if_conditional)
@@ -8826,6 +8864,273 @@ Bad:
 	expression_error(case_expr, "incompatible types for 'case' statement");
 }
 
+/*
+ * Probe a switch selector or case expression without mutating the AST or
+ * emitting diagnostics, converting a constant integer result to 128 bits.
+ */
+static bool probe_switch_expr(struct expression *expr, bool need_eval,
+			      struct symbol *target_ctype,
+			      long long *lo, unsigned long long *hi)
+{
+	struct expression *probe;
+	int ew;
+
+	if (!expr)
+		return false;
+	if (!need_eval && expr->type == EXPR_VALUE)
+		probe = expr;
+	else
+		probe = probe_expr_conservative(expr, need_eval);
+
+	if (!probe || probe->type != EXPR_VALUE ||
+	    !valid_type(probe->ctype) || !is_int_or_restricted_type(probe->ctype))
+		return false;
+	ew = effective_int_width(probe->ctype);
+	if (ew <= 0 || ew > 128)
+		return false;
+	case_expr_to_128(probe, target_ctype, lo, hi);
+	return true;
+}
+
+static bool stmt_always_exits(struct statement *stmt, int depth);
+
+static bool expr_call_noreturn(const struct expression *expr)
+{
+	struct symbol *t;
+	int depth = 0;
+
+	if (!expr || expr->type != EXPR_CALL || !expr->fn)
+		return false;
+	t = expr->fn->ctype;
+	while (t && depth++ < 64) {
+		if (t->ctype.modifiers & MOD_NORETURN)
+			return true;
+		if (t->type == SYM_FN)
+			break;
+		t = t->ctype.base_type;
+	}
+	return false;
+}
+
+static bool expr_always_exits(struct expression *expr, int depth)
+{
+	if (!expr || depth > 64)
+		return false;
+
+	switch (expr->type) {
+	case EXPR_CALL:
+		return expr_call_noreturn(expr);
+	case EXPR_CAST:
+	case EXPR_FORCE_CAST:
+	case EXPR_IMPLIED_CAST:
+		return expr_always_exits(expr->cast_expression, depth + 1);
+	case EXPR_COMMA:
+		return expr_always_exits(expr->left, depth + 1) ||
+		       expr_always_exits(expr->right, depth + 1);
+	case EXPR_CONDITIONAL:
+	case EXPR_SELECT:
+		return expr_always_exits(expr->conditional, depth + 1) ||
+		       (expr_always_exits(expr->cond_true, depth + 1) &&
+			expr_always_exits(expr->cond_false, depth + 1));
+	case EXPR_STATEMENT:
+		return stmt_always_exits(expr->statement, depth + 1);
+	default:
+		return false;
+	}
+}
+
+/*
+ * Only safe when the enclosing switch contains no STMT_LABEL targets;
+ * inner loops/switches return false so their break/continue do not confuse us.
+ */
+static bool stmt_always_exits(struct statement *stmt, int depth)
+{
+	struct statement *s;
+
+	if (!stmt || depth > 64)
+		return false;
+
+	switch (stmt->type) {
+	case STMT_RETURN:
+	case STMT_GOTO:
+		return true;
+	case STMT_EXPRESSION:
+		return expr_always_exits(stmt->expression, depth + 1);
+	case STMT_IF:
+		return stmt->if_true && stmt->if_false &&
+		       stmt_always_exits(stmt->if_true, depth + 1) &&
+		       stmt_always_exits(stmt->if_false, depth + 1);
+	case STMT_COMPOUND:
+		FOR_EACH_PTR(stmt->stmts, s) {
+			if (stmt_always_exits(s, depth + 1))
+				return true;
+		} END_FOR_EACH_PTR(s);
+		return false;
+	default:
+		return false;
+	}
+}
+
+static bool const_case_matches(struct statement *cs, struct symbol *ctype,
+			       long long slo, unsigned long long shi,
+			       int is_signed, bool *matched)
+{
+	long long clo = 0, hi_lo = 0;
+	unsigned long long chi = 0, hi_hi = 0;
+
+	if (!probe_switch_expr(cs->case_expression, true, ctype, &clo, &chi))
+		return false;
+	if (!cs->case_to) {
+		*matched = cmp_int_128(shi, slo, chi, clo, is_signed) == 0;
+		return true;
+	}
+	if (!probe_switch_expr(cs->case_to, true, ctype, &hi_lo, &hi_hi))
+		return false;
+	*matched = cmp_int_128(shi, slo, chi, clo, is_signed) >= 0 &&
+		   cmp_int_128(shi, slo, hi_hi, hi_lo, is_signed) <= 0;
+	return true;
+}
+
+static void eval_const_switch_item(struct statement *s, bool any_case_matched,
+				   bool *reachable, bool *seen_case, int depth)
+{
+	bool suppress;
+
+	if (!s)
+		return;
+	if (s->type == STMT_CASE) {
+		*seen_case = true;
+		evaluate_expression(s->case_expression);
+		evaluate_expression(s->case_to);
+		if (s->case_expression ? s->case_matched : !any_case_matched)
+			*reachable = true;
+		eval_const_switch_item(s->case_statement, any_case_matched,
+				       reachable, seen_case, depth);
+		return;
+	}
+	if (s->type == STMT_COMPOUND) {
+		bool inner_reach = *reachable;
+		struct statement *sub;
+
+		evaluate_symbol(s->ret);
+		if (s->args)
+			eval_const_switch_item(s->args, any_case_matched,
+					       &inner_reach, seen_case,
+					       depth + 1);
+		FOR_EACH_PTR(s->stmts, sub) {
+			eval_const_switch_item(sub, any_case_matched,
+					       &inner_reach, seen_case,
+					       depth + 1);
+		} END_FOR_EACH_PTR(sub);
+		*reachable = inner_reach;
+		return;
+	}
+	suppress = !*reachable &&
+		   (s->type != STMT_DECLARATION || depth > 0 || *seen_case);
+	if (suppress)
+		suppress_warnings++;
+	evaluate_statement(s);
+	if (suppress)
+		suppress_warnings--;
+	if (stmt_always_exits(s, 0))
+		*reachable = false;
+}
+
+static bool count_flat_switch_cases(struct statement *s, int *nr_cases)
+{
+	while (s && s->type == STMT_CASE) {
+		(*nr_cases)++;
+		s = s->case_statement;
+	}
+	return !stmt_contains(s, STMT_CASE, 0);
+}
+
+/*
+ * When a flat switch selector folds to a constant integer and all case labels
+ * are valid constant expressions with no gotos/nested cases into the body,
+ * still evaluate every statement for errors/types but suppress warnings in
+ * unreachable arms.
+ */
+static bool evaluate_const_switch(struct statement *stmt)
+{
+	struct expression *sel = stmt->switch_expression;
+	struct statement *body = stmt->switch_statement;
+	struct symbol *ctype, *sym;
+	struct statement *s;
+	long long slo = 0;
+	unsigned long long shi = 0;
+	bool any_case_matched = false;
+	bool reachable = false;
+	bool seen_case = false;
+	int nr_top_cases = 0;
+	int cw, is_signed;
+
+	if (!sel || !valid_type(sel->ctype) ||
+	    !is_int_or_restricted_type(sel->ctype))
+		return false;
+	if (!body || !stmt->switch_case)
+		return false;
+
+	ctype = integer_promotion(sel->ctype);
+	cw = effective_int_width(ctype);
+	if (cw <= 0 && ctype->bit_size > 0)
+		cw = ctype->bit_size;
+	if (cw <= 0 || cw > 128)
+		return false;
+	if (!probe_switch_expr(sel, false, ctype, &slo, &shi))
+		return false;
+
+	if (body->type == STMT_COMPOUND) {
+		if (body->args &&
+		    (stmt_contains(body->args, STMT_LABEL, 0) ||
+		     stmt_contains(body->args, STMT_CASE, 0)))
+			return false;
+		FOR_EACH_PTR(body->stmts, s) {
+			if (!count_flat_switch_cases(s, &nr_top_cases))
+				return false;
+		} END_FOR_EACH_PTR(s);
+	} else {
+		if (!count_flat_switch_cases(body, &nr_top_cases))
+			return false;
+	}
+	if (nr_top_cases != symbol_list_size(stmt->switch_case->symbol_list))
+		return false;
+	if (stmt_contains(body, STMT_LABEL, 0))
+		return false;
+
+	is_signed = is_signed_type(ctype);
+	FOR_EACH_PTR(stmt->switch_case->symbol_list, sym) {
+		struct statement *cs = sym->stmt;
+		bool matched = false;
+
+		if (!cs || cs->type != STMT_CASE)
+			return false;
+		cs->case_matched = 0;
+		if (!cs->case_expression)
+			continue;
+		if (!const_case_matches(cs, ctype, slo, shi, is_signed,
+					&matched))
+			return false;
+		if (matched) {
+			cs->case_matched = 1;
+			any_case_matched = true;
+		}
+	} END_FOR_EACH_PTR(sym);
+
+	if (body->type == STMT_COMPOUND) {
+		evaluate_symbol(body->ret);
+		evaluate_statement(body->args);
+		FOR_EACH_PTR(body->stmts, s) {
+			eval_const_switch_item(s, any_case_matched,
+					       &reachable, &seen_case, 0);
+		} END_FOR_EACH_PTR(s);
+	} else {
+		eval_const_switch_item(body, any_case_matched, &reachable,
+				       &seen_case, 0);
+	}
+	return true;
+}
+
 static void evaluate_switch_statement(struct statement *stmt)
 {
 	struct symbol *sym;
@@ -8834,7 +9139,8 @@ static void evaluate_switch_statement(struct statement *stmt)
 	struct expression *sel = stmt->switch_expression;
 
 	evaluate_expression(sel);
-	evaluate_statement(stmt->switch_statement);
+	if (!evaluate_const_switch(stmt))
+		evaluate_statement(stmt->switch_statement);
 	if (!sel)
 		return;
 	if (valid_type(sel->ctype) && !is_int_type(sel->ctype) &&

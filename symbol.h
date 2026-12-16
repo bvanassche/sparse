@@ -667,7 +667,8 @@ static inline int is_signed_type(struct symbol *sym)
 
 static inline int is_bitint_type(const struct symbol *sym)
 {
-	while (sym && (sym->type == SYM_NODE || sym->type == SYM_RESTRICT))
+	while (sym && (sym->type == SYM_NODE || sym->type == SYM_RESTRICT ||
+		       sym->type == SYM_BITFIELD))
 		sym = sym->ctype.base_type;
 	return sym && (sym->ctype.modifiers & MOD_BITINT);
 }
@@ -774,6 +775,41 @@ static inline struct symbol *kr_promoted_param_type(const struct symbol *sym)
 	     sym->bit_size > 0 && sym->bit_size < bits_in_int))
 		return &int_ctype;
 	return NULL;
+}
+
+static inline struct symbol *integer_promotion(struct symbol *type)
+{
+	unsigned long mod;
+	int width;
+
+	while (type->type == SYM_NODE)
+		type = type->ctype.base_type;
+	mod = type->ctype.modifiers;
+	width = type->bit_size;
+
+	/*
+	 * Bitfields always promote to the base type,
+	 * even if the bitfield might be bigger than
+	 * an "int".
+	 */
+	if (type->type == SYM_BITFIELD) {
+		type = type->ctype.base_type;
+		while (type->type == SYM_NODE)
+			type = type->ctype.base_type;
+		mod = type->ctype.modifiers;
+	}
+	if (is_bitint_type(type))
+		return type;
+	if (width < bits_in_int)
+		return &int_ctype;
+
+	/* If char/short has as many bits as int, it still gets "promoted" */
+	if (type->rank < 0) {
+		if (mod & MOD_UNSIGNED)
+			return &uint_ctype;
+		return &int_ctype;
+	}
+	return type;
 }
 
 static inline int is_byte_type(struct symbol *type)
