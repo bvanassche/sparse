@@ -24,6 +24,7 @@
 #include "expression.h"
 #include "linearize.h"
 #include "evaluate.h"
+#include "expand.h"
 #include "flow.h"
 #include "utils.h"
 
@@ -1512,8 +1513,18 @@ static LLVMValueRef constant_value(unsigned long long val, LLVMTypeRef dtype)
 
 static struct symbol *strip_int_type_nodes(struct symbol *type)
 {
-	while (type && (type->type == SYM_NODE || type->type == SYM_RESTRICT))
-		type = type->ctype.base_type;
+	while (type) {
+		if (type->type == SYM_NODE || type->type == SYM_RESTRICT) {
+			type = type->ctype.base_type;
+			continue;
+		}
+		if (type->type == SYM_ENUM && type->ctype.base_type &&
+		    type->ctype.base_type != &incomplete_ctype) {
+			type = type->ctype.base_type;
+			continue;
+		}
+		break;
+	}
 	return type;
 }
 
@@ -4245,6 +4256,11 @@ static bool eval_wide_int_const(struct expression *expr,
 		if (!eval_wide_int_const(expr->cast_expression, &inner_lo,
 					 &inner_hi))
 			return false;
+		if (is_bool_type(dst_type)) {
+			*lo = (inner_lo || inner_hi) ? 1 : 0;
+			*hi = 0;
+			return true;
+		}
 		extend_int128(&inner_lo, &inner_hi,
 			      effective_int_width(dst_type),
 			      is_signed_type(dst_type));
@@ -4268,11 +4284,36 @@ static LLVMValueRef wide_int_cast_const(struct symbol *sym, LLVMTypeRef dtype,
 		return NULL;
 	if (!eval_wide_int_const(expr->cast_expression, &lo, &hi))
 		return NULL;
-	extend_int128(&lo, &hi, effective_int_width(dst_type),
-		      is_signed_type(dst_type));
+	if (is_bool_type(dst_type)) {
+		lo = (lo || hi) ? 1 : 0;
+		hi = 0;
+	} else {
+		extend_int128(&lo, &hi, effective_int_width(dst_type),
+			      is_signed_type(dst_type));
+	}
+	if (LLVMGetIntTypeWidth(dtype) <= 64)
+		return constant_value(extend_const_value(lo, sym), dtype);
 	words[0] = lo;
 	words[1] = hi;
 	return LLVMConstIntOfArbitraryPrecision(dtype, 2, words);
+}
+
+static LLVMValueRef fold_const_initializer(LLVMModuleRef module,
+					   struct symbol *sym,
+					   struct expression *initializer)
+{
+	struct expression folded = *initializer;
+	LLVMTypeRef dtype = symbol_type(sym);
+	LLVMTypeKind kind = LLVMGetTypeKind(dtype);
+
+	expand_constexpr_initializer(&folded);
+	if ((folded.type == EXPR_VALUE &&
+	     (kind == LLVMIntegerTypeKind || kind == LLVMPointerTypeKind)) ||
+	    (folded.type == EXPR_FVALUE && is_llvm_fp_type(dtype)))
+		return expr_to_const_val(module, sym, &folded);
+	warning(initializer->pos, "can't initialize type: %s",
+		show_typename(sym));
+	return NULL;
 }
 
 static LLVMValueRef expr_to_const_val(LLVMModuleRef module, struct symbol *sym,
@@ -4285,6 +4326,11 @@ static LLVMValueRef expr_to_const_val(LLVMModuleRef module, struct symbol *sym,
 
 	switch (initializer->type) {
 	case EXPR_VALUE:
+		if (LLVMGetTypeKind(dtype) == LLVMIntegerTypeKind &&
+		    is_bool_type(sym))
+			return constant_value((initializer->value ||
+					       initializer->value_hi) ? 1 : 0,
+					      dtype);
 		if (LLVMGetTypeKind(dtype) == LLVMIntegerTypeKind &&
 		    LLVMGetIntTypeWidth(dtype) > 64) {
 			unsigned long long lo = initializer->value, hi = 0;
@@ -4313,16 +4359,20 @@ static LLVMValueRef expr_to_const_val(LLVMModuleRef module, struct symbol *sym,
 	case EXPR_IMPLIED_CAST:
 	case EXPR_CAST:
 	case EXPR_FORCE_CAST:
-		if (effective_int_width(sym) > 64 &&
-		    LLVMGetTypeKind(dtype) == LLVMIntegerTypeKind) {
+		if (LLVMGetTypeKind(dtype) == LLVMIntegerTypeKind) {
 			LLVMValueRef res = wide_int_cast_const(sym, dtype,
 							       initializer);
 
 			if (res)
 				return res;
 		}
-		warning(initializer->pos, "can't initialize type: %s", show_typename(sym));
-		return NULL;
+		return fold_const_initializer(module, sym, initializer);
+	case EXPR_BINOP:
+	case EXPR_COMPARE:
+	case EXPR_LOGICAL:
+	case EXPR_CONDITIONAL:
+	case EXPR_SELECT:
+		return fold_const_initializer(module, sym, initializer);
 	case EXPR_FVALUE:
 		if (!is_llvm_fp_type(dtype)) {
 			warning(initializer->pos, "can't initialize type: %s", show_typename(sym));
@@ -4390,8 +4440,7 @@ static LLVMValueRef expr_to_const_val(LLVMModuleRef module, struct symbol *sym,
 				return LLVMConstInt(dtype, (unsigned long long)ch, 0);
 			}
 		}
-		warning(initializer->pos, "can't initialize type: %s", show_typename(sym));
-		return NULL;
+		return fold_const_initializer(module, sym, initializer);
 	case EXPR_STRING: {
 		const char *s = initializer->string->data;
 		size_t len = initializer->string->length;
