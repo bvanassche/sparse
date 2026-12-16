@@ -41,8 +41,8 @@ int test_vla_union_cast(int n, int v)
  * check-command: test-linearize -std=gnu23 -Wno-decl -Wno-vla $file
  *
  * check-output-ignore
- * check-output-pattern(2): store\\.32 *%arg1 -> 0\\[
- * check-output-contains: add\\.32.*%arg1, %arg2
+ * check-output-pattern(2): ret\\.32 *%arg1$
+ * check-output-contains: add\.32.*%arg1, %arg2
  * check-output-excludes: store *VOID
  * check-output-excludes: ret\\.32 *\\$0$
  */

@@ -1,5 +1,7 @@
 enum ef : unsigned char;
 
+void use_cl_box(const void *p);
+
 static inline int f_cl_reexam(int a)
 {
 	struct local_box {
@@ -8,7 +10,9 @@ static inline int f_cl_reexam(int a)
 	};
 	auto r = (struct local_box){ .c = a, .e = (enum ef)2 };
 	_Static_assert(sizeof(r) > 0, "cl_reexam");
-	return r.e;
+	int v = r.e;
+	use_cl_box(&r);
+	return v;
 }
 
 static inline int f_cl_uninline(int a)
@@ -19,7 +23,9 @@ static inline int f_cl_uninline(int a)
 	};
 	auto r = (struct local_box2){ .c = a, .e = (enum ef)3 };
 	_Static_assert(sizeof(r) > 0, "cl_uninline");
-	return r.e;
+	int v = r.e;
+	use_cl_box(&r);
+	return v;
 }
 
 static inline int f_union_cast(int a)
@@ -56,6 +62,8 @@ int call_reexam(int a)
  * check-output-ignore
  * check-output-contains: store\.8.*\$2.*16\\[
  * check-output-contains: store\.8.*\$3.*16\\[
+ * check-output-contains: add\.32.*\$2$
+ * check-output-contains: ret\.32.*\$3$
  * check-output-excludes: store\.16.*\$0.*0\\[<anon
  * check-output-excludes: [[:space:]]1\\[<anon
  */

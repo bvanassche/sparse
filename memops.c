@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <stddef.h>
+#include <limits.h>
 #include <assert.h>
 
 #include "parse.h"
@@ -58,55 +59,6 @@ static bool compatible_loads(struct instruction *a, struct instruction *b)
 	return compatible_memop_insn(b, a);
 }
 
-static int find_dominating_parents(struct instruction *insn,
-	struct basic_block *bb, struct pseudo_list **dominators,
-	int local)
-{
-	struct basic_block *parent;
-
-	FOR_EACH_PTR(bb->parents, parent) {
-		struct instruction *phisrc;
-		struct instruction *one;
-		pseudo_t phi;
-
-		FOR_EACH_PTR_REVERSE(parent->insns, one) {
-			int dominance;
-			if (!one->bb)
-				continue;
-			if (one == insn)
-				goto no_dominance;
-			dominance = dominates(insn, one, local);
-			if (dominance < 0) {
-				if (one->opcode == OP_LOAD)
-					continue;
-				return 0;
-			}
-			if (!dominance)
-				continue;
-			if (!compatible_loads(insn, one))
-				return 0;
-			goto found_dominator;
-		} END_FOR_EACH_PTR_REVERSE(one);
-no_dominance:
-		if (parent->generation == bb->generation)
-			continue;
-		parent->generation = bb->generation;
-
-		if (!find_dominating_parents(insn, parent, dominators, local))
-			return 0;
-		continue;
-
-found_dominator:
-		phisrc = alloc_phisrc(one->target, one->type);
-		phisrc->phi_node = insn;
-		insert_last_instruction(parent, phisrc);
-		phi = phisrc->target;
-		phi->ident = phi->ident ? : one->target->ident;
-		use_pseudo(insn, phi, add_pseudo(dominators, phi));
-	} END_FOR_EACH_PTR(parent);
-	return 1;
-}		
-
 static int address_taken(pseudo_t pseudo)
 {
 	struct pseudo_user *pu;
@@ -126,6 +78,314 @@ static int local_pseudo(pseudo_t pseudo)
 		&& !(pseudo->sym->ctype.modifiers & (MOD_STATIC | MOD_NONLOCAL))
 		&& !address_taken(pseudo);
 }
+
+static bool store_covers_range(struct instruction *store, long long off,
+			       unsigned int sz)
+{
+	unsigned long long dist, off_bits;
+
+	if (!sz || off < store->offset)
+		return false;
+	dist = (unsigned long long)(off - store->offset);
+	if (dist > ULLONG_MAX / 8)
+		return false;
+	off_bits = dist * 8;
+	return sz <= store->size &&
+	       off_bits <= (unsigned long long)store->size - sz;
+}
+
+static bool zero_store_compatible(struct instruction *store, struct symbol *type,
+				  unsigned int sz)
+{
+	if (!type)
+		return false;
+	if (is_float_type(unwrap_single_struct_field(type)))
+		return false;
+	if (store->type &&
+	    is_float_type(unwrap_single_struct_field(store->type)))
+		return false;
+	if (is_aggregate_type(type) && sz > 128)
+		return false;
+	return true;
+}
+
+/*
+ * Check whether copying src_load -> store with `type` preserves the
+ * subrange [bit_off, bit_off + sz) intact for a later load of `probe_type`.
+ */
+static bool subrange_preserved_by_type(struct symbol *type,
+				       unsigned long long bit_off,
+				       unsigned int sz,
+				       struct symbol *probe_type)
+{
+	struct symbol *unwrapped_probe = probe_type;
+	int depth = 0;
+
+	while (unwrapped_probe && unwrapped_probe->type == SYM_NODE)
+		unwrapped_probe = unwrapped_probe->ctype.base_type;
+
+	while (type && depth++ < 16) {
+		if (type->type == SYM_NODE) {
+			type = type->ctype.base_type;
+			continue;
+		}
+		if (type->bit_size <= 0 || !sz ||
+		    bit_off > (unsigned long long)type->bit_size ||
+		    sz > (unsigned long long)type->bit_size - bit_off)
+			return false;
+
+		switch (type->type) {
+		case SYM_UNION:
+			return true;
+
+		case SYM_STRUCT: {
+			struct symbol *m, *hit = NULL;
+			unsigned long long m_off = 0;
+
+			if (bit_off == 0 && sz == (unsigned int)type->bit_size &&
+			    type == unwrapped_probe)
+				return true;
+
+			FOR_EACH_PTR(type->symbol_list, m) {
+				unsigned long long cur_off;
+
+				if (m->bit_size <= 0 || is_bitfield_type(m))
+					continue;
+				cur_off = (unsigned long long)m->offset *
+					  bits_in_char;
+				if (bit_off >= cur_off &&
+				    cur_off <= ULLONG_MAX -
+					       (unsigned long long)m->bit_size &&
+				    bit_off + sz <= cur_off +
+						    (unsigned long long)m->bit_size) {
+					hit = m;
+					m_off = cur_off;
+					break;
+				}
+			} END_FOR_EACH_PTR(m);
+			if (!hit)
+				return false;
+			type = hit;
+			bit_off -= m_off;
+			continue;
+		}
+
+		case SYM_ARRAY: {
+			struct symbol *elem = type->ctype.base_type;
+			unsigned long long stride, elem_idx, rel_off;
+
+			if (!elem || elem->bit_size <= 0)
+				return false;
+			stride = (unsigned long long)bits_to_bytes(elem->bit_size) *
+				 bits_in_char;
+			if (!stride)
+				return false;
+			elem_idx = bit_off / stride;
+			rel_off = bit_off - elem_idx * stride;
+			if (sz > stride - rel_off)
+				return false;
+			type = elem;
+			bit_off = rel_off;
+			continue;
+		}
+
+		default:
+			if (is_float_type(type) ||
+			    is_subcontainer_bitint(type) ||
+			    is_bool_underlying_type(type)) {
+				struct symbol *unwrapped_sub;
+
+				if (bit_off != 0 ||
+				    sz != (unsigned int)type->bit_size ||
+				    !compatible_memop_types(type, probe_type))
+					return false;
+				unwrapped_sub = probe_type ?
+					unwrap_single_struct_field(probe_type) :
+					NULL;
+				return is_bool_underlying_type(type) ==
+				       (unwrapped_sub &&
+					is_bool_underlying_type(unwrapped_sub));
+			}
+			return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * Walk backwards through intra-block aggregate copies and covering zero stores
+ * without a fixed depth or 64-bit scalar size cap.
+ */
+static pseudo_t resolve_stored_subload(struct instruction *store, long long off,
+				       unsigned int sz, struct symbol *type)
+{
+	bool at_root = true;
+
+	for (;;) {
+		struct instruction *src_load, *mid, *dom_hit = NULL;
+		struct instruction probe = { .opcode = OP_LOAD };
+		bool seen_store = false;
+		bool seen_load = false;
+		struct basic_block *bb;
+		unsigned long long rel_bit_off;
+		long long sub_off = 0;
+		int src_local, sub_local = 0;
+
+		if (!store || !store->bb || store->opcode != OP_STORE ||
+		    store->is_volatile)
+			return NULL;
+		if (!store_covers_range(store, off, sz))
+			return NULL;
+		if (store->target == value_pseudo(0)) {
+			if (at_root && store->size <= 64)
+				return NULL;
+			if (!zero_store_compatible(store, type, sz))
+				return NULL;
+			return value_pseudo(0);
+		}
+		if (!store->target || store->target->type != PSEUDO_REG)
+			return NULL;
+
+		src_load = store->target->def;
+		if (!src_load || src_load->bb != store->bb ||
+		    src_load->opcode != OP_LOAD || src_load->is_volatile ||
+		    src_load->size != store->size || !src_load->src)
+			return NULL;
+		rel_bit_off = (unsigned long long)(off - store->offset) *
+			      bits_in_char;
+		if (!subrange_preserved_by_type(store->type, rel_bit_off, sz,
+						type) ||
+		    !subrange_preserved_by_type(src_load->type, rel_bit_off, sz,
+						type))
+			return NULL;
+
+		bb = store->bb;
+		src_local = local_pseudo(src_load->src);
+		FOR_EACH_PTR_REVERSE(bb->insns, mid) {
+			if (!seen_store) {
+				if (mid == store)
+					seen_store = true;
+				continue;
+			}
+			if (!mid->bb)
+				continue;
+			if (!seen_load) {
+				if (mid == src_load) {
+					sub_off = src_load->offset +
+						  (off - store->offset);
+					probe = (struct instruction){
+						.opcode = OP_LOAD,
+						.addr = src_load->src,
+						.offset = sub_off,
+						.size = sz,
+						.type = type,
+					};
+					sub_local = local_pseudo(src_load->src);
+					seen_load = true;
+					continue;
+				}
+				if (mid->opcode == OP_LOAD)
+					continue;
+				if (dominates(src_load, mid, src_local))
+					return NULL;
+				continue;
+			}
+			{
+				int dominance = dominates(&probe, mid, sub_local);
+				if (!dominance)
+					continue;
+				if (dominance < 0) {
+					if (mid->opcode == OP_LOAD)
+						continue;
+					if (mid->opcode == OP_STORE &&
+					    mid->src == src_load->src) {
+						dom_hit = mid;
+						goto next_store;
+					}
+					return NULL;
+				}
+				if (mid->is_volatile ||
+				    !compatible_loads(&probe, mid))
+					return NULL;
+				if (mid->opcode == OP_STORE &&
+				    mid->target == value_pseudo(0) &&
+				    !zero_store_compatible(mid, probe.type,
+							   probe.size))
+					return NULL;
+				return mid->target;
+			}
+		} END_FOR_EACH_PTR_REVERSE(mid);
+next_store:
+		if (!seen_load || !dom_hit)
+			return NULL;
+
+		store = dom_hit;
+		off = sub_off;
+		at_root = false;
+	}
+}
+
+static int find_dominating_parents(struct instruction *insn,
+	struct basic_block *bb, struct pseudo_list **dominators,
+	int local)
+{
+	struct basic_block *parent;
+
+	FOR_EACH_PTR(bb->parents, parent) {
+		struct instruction *phisrc;
+		struct instruction *one;
+		struct symbol *ptype;
+		pseudo_t val;
+		pseudo_t phi;
+
+		FOR_EACH_PTR_REVERSE(parent->insns, one) {
+			int dominance;
+			if (!one->bb)
+				continue;
+			if (one == insn)
+				goto no_dominance;
+			dominance = dominates(insn, one, local);
+			if (dominance < 0) {
+				if (one->opcode == OP_LOAD)
+					continue;
+				if (one->opcode == OP_STORE && one->src == insn->src) {
+					val = resolve_stored_subload(
+						one, insn->offset, insn->size,
+						insn->type);
+					if (val) {
+						ptype = insn->type;
+						goto found_dominator;
+					}
+				}
+				return 0;
+			}
+			if (!dominance)
+				continue;
+			if (!compatible_loads(insn, one))
+				return 0;
+			val = one->target;
+			ptype = one->type;
+			goto found_dominator;
+		} END_FOR_EACH_PTR_REVERSE(one);
+no_dominance:
+		if (parent->generation == bb->generation)
+			continue;
+		parent->generation = bb->generation;
+
+		if (!find_dominating_parents(insn, parent, dominators, local))
+			return 0;
+		continue;
+
+found_dominator:
+		phisrc = alloc_phisrc(val, ptype);
+		phisrc->phi_node = insn;
+		insert_last_instruction(parent, phisrc);
+		phi = phisrc->target;
+		phi->ident = phi->ident ? : val->ident;
+		use_pseudo(insn, phi, add_pseudo(dominators, phi));
+	} END_FOR_EACH_PTR(parent);
+	return 1;
+}		
 
 static void simplify_loads(struct basic_block *bb)
 {
@@ -156,8 +416,19 @@ static void simplify_loads(struct basic_block *bb)
 				if (dominance) {
 					/* possible partial dominance? */
 					if (dominance < 0)  {
+						pseudo_t val;
+
 						if (dom->opcode == OP_LOAD)
 							continue;
+						if (dom->opcode == OP_STORE &&
+						    dom->src == insn->src) {
+							val = resolve_stored_subload(
+								dom, insn->offset,
+								insn->size,
+								insn->type);
+							if (val)
+								replace_with_pseudo(insn, val);
+						}
 						goto next_load;
 					}
 					if (!compatible_loads(insn, dom))

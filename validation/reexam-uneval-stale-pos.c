@@ -106,9 +106,10 @@ __SIZE_TYPE__ test_vla_elem_grew(int n, int m)
  * check-command: test-linearize -std=gnu23 -Wno-decl -Wno-vla $file
  *
  * check-output-ignore
- * check-output-pattern(4): store\\.8 *\\$2 -> 16\\[<anon
+ * check-output-pattern(4): ret\\.32 *\\$2$
+ * check-output-contains: add\\.32.*%arg1, \\$2$
+ * check-output-contains: and\\.32.*%arg1, \\$255$
  * check-output-contains: store\\.8 *%r[0-9][0-9]* -> 16\\[<anon
- * check-output-contains: ret\\.32 *\\$2$
  * check-output-excludes: store\\.8 .* -> 1\\[<anon
  * check-output-excludes: ret\\.32 *\\$0$
  */
