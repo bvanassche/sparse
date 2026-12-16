@@ -38,7 +38,9 @@ void expand_constexpr_initializer(struct expression *expr);
 int expand_expression_cost_conservative(struct expression *expr);
 int expand_expression_const_conservative(struct expression *expr);
 int expand_expression_const_vla_probe(struct expression *expr);
+int expand_expression_const_inline_conservative(struct expression *expr);
 bool expand_conservative_const_only(void);
 bool expand_conservative_const_mode(void);
+bool expand_conservative_const_blocked(void);
 
 #endif

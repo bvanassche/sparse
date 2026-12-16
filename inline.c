@@ -1397,7 +1397,10 @@ static void copy_eval_cl_initializer(struct symbol *sym, struct symbol *orig,
 			sym->raw_initializer = clone_probe_expr_replay(sym->initializer);
 		if (unevaluated_expr_depth)
 			sym->uneval_decl = 1;
-		evaluate_symbol(sym);
+		if (!suppress_errors)
+			evaluate_symbol(sym);
+		else
+			copy_saw_reeval = true;
 	} else {
 		sym->initializer = copy_expression(orig->initializer);
 		if (orig->evaluated) {
@@ -1429,12 +1432,14 @@ static struct expression * copy_expression(struct expression *expr)
 
 		if (orig && !orig->ident &&
 		    orig->initializer && !orig->replace &&
-		    !(orig->ctype.modifiers & (MOD_STATIC | MOD_EXTERN | MOD_TOPLEVEL))) {
+		    (suppress_errors ||
+		     !(orig->ctype.modifiers & (MOD_STATIC | MOD_EXTERN | MOD_TOPLEVEL)))) {
 			sym = create_copy_symbol(orig);
 			add_symbol(&current_copied_types, sym);
 			sym->ctype.base_type = copy_type(orig->ctype.base_type);
 			copy_eval_cl_initializer(sym, orig, false);
-		} else if (orig && !orig->ident && orig->initializer &&
+		} else if (!suppress_errors && orig && !orig->ident &&
+			   orig->initializer &&
 			   (orig->ctype.modifiers & (MOD_STATIC | MOD_TLS))) {
 			sym = tu_shared_static_cl(orig);
 			if (sym != orig && !sym->initializer)
@@ -1472,7 +1477,8 @@ static struct expression * copy_expression(struct expression *expr)
 		if (expr->type == EXPR_PREOP && expr->op == '*') {
 			if (expr->ctype && expr->ctype->replace)
 				expr->ctype = expr->ctype->replace;
-			else if (expr->ctype && !expr->ctype->ident &&
+			else if (!suppress_errors && expr->ctype &&
+				 !expr->ctype->ident &&
 				 expr->ctype->initializer &&
 				 (expr->ctype->ctype.modifiers &
 				  (MOD_STATIC | MOD_TLS)))
@@ -1536,7 +1542,8 @@ static struct expression * copy_expression(struct expression *expr)
 			struct expression *cast = expr->cast_expression;
 			struct symbol *sym;
 
-			if (expr->cast_expression->type == EXPR_INITIALIZER &&
+			if (!suppress_errors &&
+			    expr->cast_expression->type == EXPR_INITIALIZER &&
 			    expr->cast_type &&
 			    (expr->cast_type->ctype.modifiers &
 			     (MOD_STATIC | MOD_TLS))) {
@@ -2347,7 +2354,7 @@ int inline_function(struct expression *expr, struct symbol *sym)
 	if (fn->expanding)
 		return 0;
 
-	{
+	if (!suppress_errors) {
 		struct symbol *orig_fn = fn;
 
 		orig_fn->expanding = 1;

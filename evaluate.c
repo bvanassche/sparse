@@ -5949,6 +5949,12 @@ static struct expression *clone_probe_expr_rec(struct probe_sym_map *map,
 	case EXPR_PREOP:
 	case EXPR_POSTOP:
 		dup->unop = clone_probe_expr_rec(map, expr->unop, depth + 1);
+		if (expr->type == EXPR_PREOP && expr->op == '*' && dup->ctype) {
+			struct symbol *mapped = probe_sym_map_find(map, dup->ctype);
+
+			if (mapped)
+				dup->ctype = mapped;
+		}
 		break;
 	case EXPR_DEREF:
 		dup->deref = clone_probe_expr_rec(map, expr->deref, depth + 1);
@@ -7851,8 +7857,12 @@ static void reevaluate_pending_calls(struct expression *expr)
 	switch (expr->type) {
 	case EXPR_SYMBOL:
 		if (expr->symbol && !expr->symbol->ident &&
-		    expr->symbol->initializer)
-			reevaluate_child(expr->symbol->initializer);
+		    expr->symbol->initializer) {
+			if (!expr->symbol->evaluated)
+				evaluate_symbol(expr->symbol);
+			else
+				reevaluate_child(expr->symbol->initializer);
+		}
 		break;
 	case EXPR_PREOP:
 	case EXPR_POSTOP:

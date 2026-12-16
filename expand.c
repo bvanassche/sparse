@@ -59,6 +59,8 @@ static int expand_statement(struct statement *);
 // without creating any side-effects (e.g.: is_zero_constant()).
 static int conservative;
 static int conservative_const_only;
+static bool conservative_const_blocked;
+static unsigned int no_inline_const_collapse;
 static int silent_override;
 static int fold_wide_neg_cast;
 static int saw_wide_neg_cast;
@@ -2301,11 +2303,16 @@ static struct expression *constant_symbol_value(struct symbol *sym, int offset,
 	if ((sym->ctype.modifiers & MOD_ACCESS) &&
 	    !(sym->ctype.modifiers & MOD_CONSTEXPR))
 		return NULL;
-	if (((sym->ctype.modifiers & (MOD_TOPLEVEL | MOD_STATIC)) ||
-	     conservative_const_only) &&
-	    !(sym->ctype.modifiers & (MOD_CONST | MOD_CONSTEXPR)) &&
-	    !sym->string && sym->ident)
-		return NULL;
+	if (!(sym->ctype.modifiers & (MOD_CONST | MOD_CONSTEXPR)) &&
+	    !sym->string && sym->ident) {
+		if (sym->ctype.modifiers & (MOD_TOPLEVEL | MOD_STATIC))
+			return NULL;
+		if (conservative_const_only) {
+			if (sym->initializer)
+				conservative_const_blocked = true;
+			return NULL;
+		}
+	}
 	value = sym->initializer;
 	if (!value)
 		return NULL;
@@ -2850,6 +2857,19 @@ static bool is_static_inline_redecl(struct symbol *sym)
  * expand a call expression with a symbol. This
  * should expand builtins.
  */
+static void mark_mode2_const_inline_args(struct statement *stmt)
+{
+	struct symbol *a;
+
+	if (!stmt || stmt->type != STMT_COMPOUND ||
+	    !stmt->args || stmt->args->type != STMT_DECLARATION)
+		return;
+	FOR_EACH_PTR(stmt->args->declaration, a) {
+		if (a && !(a->ctype.modifiers &
+			   (MOD_ACCESS | MOD_VOLATILE | MOD_WEAK)))
+			a->ctype.modifiers |= MOD_CONST;
+	} END_FOR_EACH_PTR(a);
+}
 static int expand_symbol_call(struct expression *expr, int cost)
 {
 	struct expression *fn = expr->fn;
@@ -2860,34 +2880,72 @@ static int expand_symbol_call(struct expression *expr, int cost)
 	if (fn->type != EXPR_PREOP)
 		return SIDE_EFFECTS;
 
-	if ((ctype->ctype.modifiers & MOD_INLINE) ||
-	    is_static_inline_redecl(ctype)) {
+	if (conservative_const_only != 1 && conservative_const_only != 3 &&
+	    (conservative_const_only == 2 || !suppress_errors) &&
+	    ((ctype->ctype.modifiers & MOD_INLINE) ||
+	     is_static_inline_redecl(ctype))) {
 		struct symbol *def;
+		bool probe_only = conservative_const_only == 2 ||
+				  expand_uneval_depth;
 
 		def = current_tu_definition(ctype);
 		if (!def)
 			def = ctype;
-		if (!in_preamble(def)) {
+		if (conservative_const_only == 2) {
+			struct symbol *arg;
+
+			if (!def->examined || def->needs_reexam ||
+			    (def->ctype.base_type &&
+			     (!def->ctype.base_type->examined ||
+			      def->ctype.base_type->needs_reexam)))
+				return SIDE_EFFECTS;
+			if (def->ctype.base_type &&
+			    def->ctype.base_type->type == SYM_FN) {
+				FOR_EACH_PTR(def->ctype.base_type->arguments, arg) {
+					if (!arg->examined || arg->needs_reexam)
+						return SIDE_EFFECTS;
+				} END_FOR_EACH_PTR(arg);
+			}
+		}
+		if (!in_preamble(def) || probe_only) {
 			struct access_frame_state saved;
 			int ok;
 
-			if (in_preamble(ctype))
+			if (!probe_only && in_preamble(ctype))
 				record_call_frames(ctype);
 			isolate_access_frames(&saved);
+			if (probe_only)
+				expand_uneval_depth++;
 			ok = inline_function(expr, def);
+			if (ok && conservative_const_only == 2) {
+				struct expression *cloned =
+					clone_probe_expr_readonly(expr);
+
+				if (cloned)
+					expr->statement = cloned->statement;
+				else
+					ok = 0;
+			}
 			if (ok) {
 				struct symbol *fn = def->ctype.base_type;
 				struct symbol *curr = current_fn;
 				unsigned int saved_expanding = fn->expanding;
+				bool saved_blocked = conservative_const_blocked;
 
 				fn->expanding = 1;
 				current_fn = def;
 				evaluate_statement(expr->statement);
 				current_fn = curr;
+				if (conservative_const_only == 2)
+					mark_mode2_const_inline_args(expr->statement);
 
 				cost = expand_expression(expr);
+				if (conservative_const_only == 2)
+					conservative_const_blocked = saved_blocked;
 				fn->expanding = saved_expanding;
 			}
+			if (probe_only)
+				expand_uneval_depth--;
 			restore_access_frames(&saved);
 			if (ok)
 				return cost;
@@ -2938,30 +2996,54 @@ static int expand_call(struct expression *expr)
 	struct symbol *sym;
 	struct expression *fn = expr->fn;
 	bool uneval;
+	bool track_blocked;
+	const bool saved_blocked = conservative_const_blocked;
 
 	if (expr->raw_args && expr->raw_args_gen != tag_def_gen)
 		reexamine_uneval_builtin_args(expr);
 	sym = fn->ctype;
 	uneval = is_uneval_builtin_call(expr);
+	track_blocked = uneval || builtin_no_mode2_collapse(expr) != 0;
 	if (uneval)
 		unevaluated_expr_depth++;
-	if (is_constant_p_call(expr)) {
-		const int saved_fold = fold_wide_neg_cast;
+	if (track_blocked)
+		conservative_const_blocked = false;
+	{
+		int no_collapse = conservative_const_only == 2 ?
+				  builtin_no_mode2_collapse(expr) : 0;
 
-		fold_wide_neg_cast = 1;
-		cost = expand_arguments(expr->args);
-		fold_wide_neg_cast = saved_fold;
-	} else {
-		cost = expand_arguments(expr->args);
+		if (no_collapse < 0)
+			no_inline_const_collapse++;
+		if (is_constant_p_call(expr)) {
+			const int saved_fold = fold_wide_neg_cast;
+
+			fold_wide_neg_cast = 1;
+			cost = expand_arguments(expr->args);
+			fold_wide_neg_cast = saved_fold;
+		} else {
+			cost = expand_arguments(expr->args);
+		}
+		if (no_collapse < 0)
+			no_inline_const_collapse--;
 	}
 	if (uneval)
 		unevaluated_expr_depth--;
 	if (!sym) {
+		if (track_blocked)
+			conservative_const_blocked = saved_blocked;
 		expression_error(expr, "function has no type");
 		return SIDE_EFFECTS;
 	}
-	if (sym->type == SYM_NODE)
-		return expand_symbol_call(expr, cost);
+	if (sym->type == SYM_NODE) {
+		cost = expand_symbol_call(expr, cost);
+		if (track_blocked)
+			conservative_const_blocked = saved_blocked ||
+				(expr->type == EXPR_CALL &&
+				 conservative_const_blocked);
+		return cost;
+	}
+	if (track_blocked)
+		conservative_const_blocked = saved_blocked;
 
 	/* e.g. f()(x), s.get()(x) or tbl[i](x) */
 	expand_expression(fn);
@@ -4165,7 +4247,7 @@ static int expand_asm_statement(struct statement *stmt)
 static int expand_compound(struct statement *stmt)
 {
 	struct statement *s, *last;
-	int cost, statements;
+	int cost, statements, body_stmts = 0;
 
 	if (stmt->ret)
 		expand_symbol(stmt->ret);
@@ -4175,12 +4257,43 @@ static int expand_compound(struct statement *stmt)
 	statements = last != NULL;
 	FOR_EACH_PTR(stmt->stmts, s) {
 		statements++;
+		body_stmts++;
 		last = s;
 		cost += expand_statement(s);
 	} END_FOR_EACH_PTR(s);
 
 	if (statements == 1 && !stmt->ret)
 		*stmt = *last;
+	else if (conservative_const_only == 2 && !no_inline_const_collapse &&
+		 stmt->inline_fn &&
+		 body_stmts == 1 && last && last->type == STMT_RETURN &&
+		 last->ret_value && last->ret_value->type == EXPR_VALUE) {
+		bool args_const = true;
+
+		if (stmt->args && stmt->args->type == STMT_DECLARATION) {
+			struct symbol *sym;
+
+			FOR_EACH_PTR(stmt->args->declaration, sym) {
+				if (sym->initializer &&
+				    sym->initializer->type != EXPR_VALUE) {
+					args_const = false;
+					break;
+				}
+			} END_FOR_EACH_PTR(sym);
+		} else if (stmt->args) {
+			args_const = false;
+		}
+		if (args_const) {
+			struct expression *val = alloc_expression(
+				last->ret_value->pos, EXPR_VALUE);
+
+			*val = *last->ret_value;
+			val->flags &= ~CEF_ICE;
+			stmt->type = STMT_EXPRESSION;
+			stmt->expression = val;
+			return cost;
+		}
+	}
 
 	return cost;
 }
@@ -4363,17 +4476,23 @@ static int expand_conservative_mode(struct expression *expr, int const_mode)
 {
 	const int saved = conservative;
 	const int saved_const_only = conservative_const_only;
+	const bool saved_const_blocked = conservative_const_blocked;
+	const unsigned int saved_no_collapse = no_inline_const_collapse;
 	const int saved_override = silent_override;
 	const int saved_fold = fold_wide_neg_cast;
 	int cost;
 
 	conservative = 1;
 	conservative_const_only = const_mode;
+	conservative_const_blocked = false;
+	no_inline_const_collapse = 0;
 	silent_override = 1;
 	fold_wide_neg_cast = 1;
 	cost = expand_expression(expr);
 	fold_wide_neg_cast = saved_fold;
 	silent_override = saved_override;
+	no_inline_const_collapse = saved_no_collapse;
+	conservative_const_blocked = saved_const_blocked;
 	conservative_const_only = saved_const_only;
 	conservative = saved;
 	return cost;
@@ -4381,7 +4500,7 @@ static int expand_conservative_mode(struct expression *expr, int const_mode)
 
 static int expand_conservative(struct expression *expr)
 {
-	return expand_conservative_mode(expr, 0);
+	return expand_conservative_mode(expr, false);
 }
 
 int expr_truth_value(struct expression *expr)
@@ -4457,9 +4576,20 @@ int expand_expression_const_vla_probe(struct expression *expr)
 	return expand_conservative_mode(expr, 3);
 }
 
+int expand_expression_const_inline_conservative(struct expression *expr)
+{
+	return expand_conservative_mode(expr, 2);
+}
+
 bool expand_conservative_const_only(void)
 {
-	return conservative_const_only == 1;
+	return conservative_const_only == 1 ||
+	       (conservative_const_only == 2 && conservative_const_blocked);
+}
+
+bool expand_conservative_const_blocked(void)
+{
+	return conservative_const_only && conservative_const_blocked;
 }
 
 bool expand_conservative_const_mode(void)

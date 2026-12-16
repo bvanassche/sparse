@@ -62,6 +62,7 @@ bool bos_arg1_is_uneval(struct expression *arg1);
 bool is_uneval_builtin_name(const char *name);
 bool is_uneval_builtin_call(struct expression *expr);
 bool is_constant_p_call(struct expression *expr);
+int builtin_no_mode2_collapse(struct expression *expr);
 void reexamine_uneval_builtin_args(struct expression *expr);
 struct symbol *degenerate(struct expression *expr);
 

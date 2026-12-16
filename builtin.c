@@ -122,7 +122,7 @@ static int probe_truth_value(struct expression *cond)
 		return -1;
 	begin_readonly_probe(&state);
 	if (probe->ctype || evaluate_expression(probe)) {
-		expand_expression_cost_conservative(probe);
+		expand_expression_const_conservative(probe);
 		if (probe->type == EXPR_VALUE)
 			ret = probe->value || probe->value_hi;
 		else if (probe->type == EXPR_FVALUE)
@@ -1041,6 +1041,9 @@ static int expand_object_size(struct expression *expr, int cost)
 		break;
 	}
 
+	if (val == ~0ULL && expand_conservative_const_blocked())
+		return UNSAFE;
+
 	if (val == ~0ULL)
 		val = (type & 2) ? 0 : val;
 	else if (type & 1)
@@ -1069,7 +1072,7 @@ bool bos_arg1_is_uneval(struct expression *arg1)
 	if (!probe)
 		return false;
 	begin_readonly_probe(&state);
-	expand_expression_cost_conservative(probe);
+	expand_expression_const_inline_conservative(probe);
 	ok = end_readonly_probe(&state);
 	return ok && probe->type == EXPR_VALUE && !(probe->value & 1);
 }
@@ -1175,6 +1178,21 @@ bool is_constant_p_call(struct expression *expr)
 		return false;
 	sym = expr->fn->ctype;
 	return sym && sym->op == &constant_p_op;
+}
+
+int builtin_no_mode2_collapse(struct expression *expr)
+{
+	struct symbol *sym;
+
+	if (!expr || expr->type != EXPR_CALL || !expr->fn)
+		return 0;
+	sym = expr->fn->ctype;
+	if (!sym)
+		return 0;
+	if (sym->op == &constant_p_op || sym->op == &safe_p_op ||
+	    sym->op == &object_size_op)
+		return -1;
+	return 0;
 }
 
 void reexamine_uneval_builtin_args(struct expression *expr)
