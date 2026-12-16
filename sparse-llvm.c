@@ -46,6 +46,7 @@ struct function {
 };
 
 static LLVMContextRef context;
+static LLVMModuleRef llvm_module;
 
 static inline LLVMBuilderRef create_builder(LLVMModuleRef module)
 {
@@ -162,6 +163,25 @@ static LLVMTypeRef sym_array_type(struct symbol *sym)
 }
 
 static const struct sym_visit_frame *struct_fill_stack;
+static unsigned int indirect_type_depth;
+static struct symbol_list *deferred_agg_bodies;
+
+static LLVMTypeRef cached_symbol_type(struct symbol *sym);
+
+static void flush_deferred_agg_bodies(void)
+{
+	while (deferred_agg_bodies && !struct_fill_stack &&
+	       !indirect_type_depth) {
+		struct symbol_list *pending = deferred_agg_bodies;
+		struct symbol *s;
+
+		deferred_agg_bodies = NULL;
+		FOR_EACH_PTR(pending, s) {
+			cached_symbol_type(s);
+		} END_FOR_EACH_PTR(s);
+		free_ptr_list(&pending);
+	}
+}
 
 /* Structs whose LLVM type was created without a body. */
 static struct symbol_list *opaque_structs;
@@ -204,6 +224,74 @@ static bool struct_has_bitfield(struct symbol *base)
 	return struct_has_bitfield_rec(base, NULL);
 }
 
+static bool type_contains_cycle(struct symbol *sym,
+				const struct sym_visit_frame *active);
+static bool struct_layout_matches(LLVMModuleRef module, struct symbol *sym,
+				  struct symbol *base, LLVMTypeRef dtype);
+
+static void set_opaque_bytes_body(struct symbol *sym, LLVMTypeRef ret)
+{
+	unsigned size = sym->bit_size > 0 ? bits_to_bytes(sym->bit_size) : 0;
+	LLVMTypeRef bytes;
+
+	bytes = LLVMArrayType(LLVMInt8TypeInContext(context), size);
+	LLVMStructSetBody(ret, &bytes, 1, 0 /* packed? */);
+}
+
+static bool type_needs_opaque_layout_fallback(struct symbol *sym,
+					      const struct sym_visit_frame *active)
+{
+	const struct sym_visit_frame *f;
+	struct sym_visit_frame frame;
+	struct symbol *member;
+
+	if (!sym)
+		return false;
+	if (sym->packed || sym->explicit_alignment || sym->typedef_alignment)
+		return true;
+	while (sym && sym->type == SYM_NODE) {
+		sym = sym->ctype.base_type;
+		if (sym && (sym->packed || sym->explicit_alignment ||
+			    sym->typedef_alignment))
+			return true;
+	}
+	if (!sym)
+		return false;
+	if (sym->type == SYM_ARRAY)
+		return type_needs_opaque_layout_fallback(sym->ctype.base_type,
+							 active);
+	if (sym->type == SYM_PTR || sym == &nullptr_ctype)
+		return sym->bit_size != 64;
+	if (sym->type == SYM_ENUM || sym->type == SYM_RESTRICT ||
+	    sym->type == SYM_FOULED)
+		return type_needs_opaque_layout_fallback(sym->ctype.base_type,
+							 active);
+	if (is_bitint_type(sym))
+		return sym->bit_size > 64 ||
+		       (sym->bit_size == 64 && sym->ctype.alignment != 8);
+	if (sym->type == SYM_BASETYPE) {
+		if (sym->bit_size == 64 && sym->ctype.alignment != 8)
+			return true;
+		if (sym->bit_size > 64 &&
+		    (sym->bit_size == 96 || sym->ctype.alignment != 16))
+			return true;
+		return false;
+	}
+	if (sym->type != SYM_STRUCT && sym->type != SYM_UNION)
+		return false;
+	for (f = active; f; f = f->prev) {
+		if (f->sym == sym)
+			return false;
+	}
+	frame.sym = sym;
+	frame.prev = active;
+	FOR_EACH_PTR(sym->symbol_list, member) {
+		if (type_needs_opaque_layout_fallback(member, &frame))
+			return true;
+	} END_FOR_EACH_PTR(member);
+	return false;
+}
+
 static void sym_struct_set_body(struct symbol *sym, LLVMTypeRef ret)
 {
 	unsigned n_memb = symbol_list_size(sym->symbol_list);
@@ -213,6 +301,7 @@ static void sym_struct_set_body(struct symbol *sym, LLVMTypeRef ret)
 	};
 	struct symbol *member;
 	unsigned nr = 0;
+	bool mismatch = false;
 
 	/*
 	 * Give structs with bitfields (including nested bitfield structs) an
@@ -223,25 +312,44 @@ static void sym_struct_set_body(struct symbol *sym, LLVMTypeRef ret)
 	 * sparse.
 	 */
 	if (struct_has_bitfield(sym)) {
-		unsigned size = sym->bit_size > 0 ?
-			bits_to_bytes(sym->bit_size) : 0;
-		LLVMTypeRef bytes;
-
-		bytes = LLVMArrayType(LLVMInt8TypeInContext(context), size);
-		LLVMStructSetBody(ret, &bytes, 1, 0 /* packed? */);
+		set_opaque_bytes_body(sym, ret);
 		return;
 	}
 
-	elem_types = n_memb ? xcalloc(n_memb, sizeof(LLVMTypeRef)) : NULL;
-	struct_fill_stack = &frame;
-	FOR_EACH_PTR(sym->symbol_list, member) {
-		LLVMTypeRef member_type = symbol_type(member);
+	{
+		unsigned int saved_indirect = indirect_type_depth;
 
-		elem_types[nr++] = member_type;
-	} END_FOR_EACH_PTR(member);
-	struct_fill_stack = frame.prev;
+		indirect_type_depth = 0;
+		elem_types = n_memb ? xcalloc(n_memb, sizeof(LLVMTypeRef)) : NULL;
+		struct_fill_stack = &frame;
+		FOR_EACH_PTR(sym->symbol_list, member) {
+			LLVMTypeRef member_type = symbol_type(member);
 
-	LLVMStructSetBody(ret, elem_types, nr, 0 /* packed? */);
+			elem_types[nr++] = member_type;
+		} END_FOR_EACH_PTR(member);
+		struct_fill_stack = frame.prev;
+		indirect_type_depth = saved_indirect;
+	}
+
+	if (sym->bit_size >= 0 && !type_contains_cycle(sym, NULL)) {
+		const char *dl_str = llvm_module ?
+			LLVMGetDataLayoutStr(llvm_module) : NULL;
+
+		if (dl_str && dl_str[0]) {
+			LLVMTypeRef probe = LLVMStructTypeInContext(context,
+							elem_types, nr, 0);
+
+			mismatch = !struct_layout_matches(llvm_module, sym,
+							  sym, probe);
+		} else {
+			mismatch = type_needs_opaque_layout_fallback(sym, NULL);
+		}
+	}
+
+	if (mismatch && (nr || sym->bit_size > 0))
+		set_opaque_bytes_body(sym, ret);
+	else
+		LLVMStructSetBody(ret, elem_types, nr, 0 /* packed? */);
 	free(elem_types);
 }
 
@@ -284,7 +392,12 @@ static LLVMTypeRef sym_aggregate_type(struct symbol *sym)
 		return ret;
 	}
 
-	sym_aggregate_set_body(sym, ret);
+	if (struct_fill_stack && indirect_type_depth) {
+		add_symbol(&deferred_agg_bodies, sym);
+	} else {
+		sym_aggregate_set_body(sym, ret);
+		flush_deferred_agg_bodies();
+	}
 	return ret;
 }
 
@@ -293,10 +406,15 @@ static LLVMTypeRef sym_ptr_type(struct symbol *sym)
 	LLVMTypeRef type;
 
 	/* 'void *' is treated like 'char *' */
-	if (is_void_type(sym->ctype.base_type))
+	if (is_void_type(sym->ctype.base_type)) {
 		type = LLVMInt8TypeInContext(context);
-	else
+	} else {
+		indirect_type_depth++;
 		type = symbol_type(sym->ctype.base_type);
+		indirect_type_depth--;
+		if (!indirect_type_depth)
+			flush_deferred_agg_bodies();
+	}
 
 	return LLVMPointerType(type, 0);
 }
@@ -372,9 +490,14 @@ static LLVMTypeRef cached_symbol_type(struct symbol *sym)
 	if ((sym->type == SYM_STRUCT || sym->type == SYM_UNION) &&
 	    sym->defined && LLVMIsOpaqueStruct(sym->aux) &&
 	    !sym_visit_active(struct_fill_stack, sym)) {
-		if (!sym->examined)
-			examine_symbol_type(sym);
-		sym_aggregate_set_body(sym, sym->aux);
+		if (struct_fill_stack && indirect_type_depth) {
+			add_symbol(&deferred_agg_bodies, sym);
+		} else {
+			if (!sym->examined)
+				examine_symbol_type(sym);
+			sym_aggregate_set_body(sym, sym->aux);
+			flush_deferred_agg_bodies();
+		}
 	}
 	return sym->aux;
 }
@@ -3066,6 +3189,12 @@ static bool struct_layout_matches(LLVMModuleRef module, struct symbol *sym,
 
 	if (sym->packed || base->packed)
 		return false;
+	if (LLVMGetTypeKind(dtype) != LLVMStructTypeKind ||
+	    LLVMIsOpaqueStruct(dtype) || !LLVMTypeIsSized(dtype))
+		return false;
+	if (LLVMCountStructElementTypes(dtype) !=
+	    (unsigned int)symbol_list_size(base->symbol_list))
+		return false;
 	FOR_EACH_PTR(base->symbol_list, member) {
 		if (member->packed)
 			return false;
@@ -3079,12 +3208,17 @@ static bool struct_layout_matches(LLVMModuleRef module, struct symbol *sym,
 	if (!dl_str || !dl_str[0])
 		return false;
 	td = LLVMGetModuleDataLayout(module);
+	if (base->ctype.alignment > 0 &&
+	    LLVMABIAlignmentOfType(td, dtype) >
+	    (unsigned long long)base->ctype.alignment)
+		return false;
 	if (sym->bit_size >= 0 &&
 	    LLVMABISizeOfType(td, dtype) !=
 	    (unsigned long long)bits_to_bytes(sym->bit_size))
 		return false;
 	FOR_EACH_PTR(base->symbol_list, member) {
-		if (LLVMOffsetOfElement(td, dtype, i) !=
+		if (LLVMStructGetTypeAtIndex(dtype, i) != symbol_type(member) ||
+		    LLVMOffsetOfElement(td, dtype, i) !=
 		    (unsigned long long)member->offset)
 			return false;
 		i++;
@@ -4634,6 +4768,7 @@ int main(int argc, char **argv)
 	context = LLVMContextCreate();
 	module = LLVMModuleCreateWithNameInContext("sparse", context);
 	set_target(module);
+	llvm_module = module;
 
 	int tu_idx = 0;
 
@@ -4670,7 +4805,9 @@ out:
 	free_ptr_list(&preamble_local_statics);
 	free_ptr_list(&tu_static_fn_vals);
 	free_ptr_list(&static_fn_vals);
+	free_ptr_list(&deferred_agg_bodies);
 	free_ptr_list(&opaque_structs);
+	llvm_module = NULL;
 	if (module)
 		LLVMDisposeModule(module);
 	if (context)
