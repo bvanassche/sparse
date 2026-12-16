@@ -1390,8 +1390,7 @@ done_size:
 		sym->flex_array_warned = 1;
 	}
 	alignment = sym->typedef_alignment ? : base_type->ctype.alignment;
-	if (!sym->ctype.alignment || sym->ctype.alignment < alignment)
-		sym->ctype.alignment = alignment;
+	sym->ctype.alignment = alignment;
 	elem_size = bits_to_bytes(base_type->bit_size);
 	if (elem_size > 0 && sym->ctype.alignment &&
 	    (elem_size % sym->ctype.alignment)) {

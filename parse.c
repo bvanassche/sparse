@@ -3663,6 +3663,16 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 	struct symbol *innermost_array = NULL;
 	while (match_op(token, '[') && !match_c23_attribute(token)) {
 		struct symbol *array;
+		if (ctype_owner &&
+		    (ctype_owner->type == SYM_ARRAY ||
+		     ctype_owner->type == SYM_PTR)) {
+			ctype_owner->typedef_alignment = 0;
+			if (ctype_owner->type == SYM_ARRAY &&
+			    !ctype_owner->packed &&
+			    !ctype_owner->has_aligned &&
+			    !ctype_owner->has_alignas)
+				ctype_owner->ctype.alignment = 0;
+		}
 		array = alloc_declarator_symbol(token->pos, ctype, ctype_owner,
 						SYM_ARRAY, 0);
 		token = abstract_array_declarator(token->next, array);
