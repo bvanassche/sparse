@@ -1947,12 +1947,12 @@ static pseudo_t linearize_select(struct entrypoint *ep, struct expression *expr)
 	valt = linearize_expression(ep, expr->cond_true);
 	valf = linearize_expression(ep, expr->cond_false);
 	cond = linearize_expression(ep, expr->conditional);
+	if (!expr->cond_true)
+		valt = cond;
 	if (expr->conditional && is_float_type(expr->conditional->ctype))
 		cond = add_convert_to_bool(ep, cond, expr->conditional->ctype);
 
 	insn = alloc_typed_instruction(OP_SEL, expr->ctype);
-	if (!expr->cond_true)
-		valt = cond;
 	use_pseudo(insn, cond, &insn->src1);
 	use_pseudo(insn, valt, &insn->src2);
 	use_pseudo(insn, valf, &insn->src3);
@@ -2007,7 +2007,13 @@ static pseudo_t linearize_short_conditional(struct entrypoint *ep, struct expres
 
 	src1 = linearize_expression(ep, cond);
 	phi1 = alloc_phi(ep->active, src1, expr->ctype);
-	add_branch(ep, src1, merge, bb_false);
+	{
+		pseudo_t bcond = src1;
+
+		if (cond->ctype && is_float_type(cond->ctype))
+			bcond = add_convert_to_bool(ep, src1, cond->ctype);
+		add_branch(ep, bcond, merge, bb_false);
+	}
 
 	set_activeblock(ep, bb_false);
 	src2 = linearize_expression(ep, expr_false);
