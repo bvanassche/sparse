@@ -2148,10 +2148,11 @@ static struct expression *cast_kr_inline_arg(struct expression *arg,
 		return arg;
 	if (!target->examined)
 		examine_symbol_type(target);
-	promoted = kr_promoted_param_type(target);
+	promoted = kr_promoted_param_type_abi(target);
 	if (!promoted)
 		return arg;
-	if (is_bool_type(target) && !is_bool_type(arg->ctype)) {
+	if (is_bool_underlying_type(target) &&
+	    !is_bool_underlying_type(arg->ctype)) {
 		struct expression *cmp = alloc_expression(arg->pos, EXPR_COMPARE);
 		struct expression *zero = alloc_const_expression(arg->pos, 0);
 

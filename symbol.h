@@ -677,7 +677,8 @@ static inline int effective_int_width(const struct symbol *type)
 {
 	if (!type)
 		return 0;
-	while (type->type == SYM_NODE || type->type == SYM_RESTRICT) {
+	while (type->type == SYM_NODE || type->type == SYM_RESTRICT ||
+	       (type->type == SYM_ENUM && type->ctype.base_type)) {
 		type = type->ctype.base_type;
 		if (!type)
 			return 0;
@@ -758,13 +759,16 @@ static inline int is_float_type(struct symbol *type)
 	return type->ctype.base_type == &fp_type;
 }
 
-static inline struct symbol *kr_promoted_param_type(const struct symbol *sym)
+static inline struct symbol *kr_promoted_param_type_ex(const struct symbol *sym,
+						       bool unwrap_restrict)
 {
-	while (sym && sym->type == SYM_NODE)
+	while (sym && (sym->type == SYM_NODE ||
+		       (unwrap_restrict && sym->type == SYM_RESTRICT)))
 		sym = sym->ctype.base_type;
 	if (sym && sym->type == SYM_ENUM) {
 		sym = sym->ctype.base_type;
-		while (sym && sym->type == SYM_NODE)
+		while (sym && (sym->type == SYM_NODE ||
+			       (unwrap_restrict && sym->type == SYM_RESTRICT)))
 			sym = sym->ctype.base_type;
 	}
 	if (sym == &float_ctype)
@@ -775,6 +779,16 @@ static inline struct symbol *kr_promoted_param_type(const struct symbol *sym)
 	     sym->bit_size > 0 && sym->bit_size < bits_in_int))
 		return &int_ctype;
 	return NULL;
+}
+
+static inline struct symbol *kr_promoted_param_type(const struct symbol *sym)
+{
+	return kr_promoted_param_type_ex(sym, false);
+}
+
+static inline struct symbol *kr_promoted_param_type_abi(const struct symbol *sym)
+{
+	return kr_promoted_param_type_ex(sym, true);
 }
 
 static inline struct symbol *integer_promotion(struct symbol *type)
@@ -840,7 +854,7 @@ static inline int is_bool_type(struct symbol *type)
 	return type == &bool_ctype;
 }
 
-static inline int is_bool_underlying_type(struct symbol *type)
+static inline int is_bool_underlying_type(const struct symbol *type)
 {
 	while (type && (type->type == SYM_NODE || type->type == SYM_ENUM ||
 			type->type == SYM_BITFIELD ||

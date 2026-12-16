@@ -34,7 +34,9 @@ static pseudo_t add_cast(struct entrypoint *ep, struct symbol *to, struct symbol
 static pseudo_t add_binary_op(struct entrypoint *ep, struct symbol *ctype, int op, pseudo_t left, pseudo_t right);
 static pseudo_t linearize_one_symbol(struct entrypoint *ep, struct symbol *sym);
 
+static int get_cast_opcode(struct symbol *dst, struct symbol *src);
 static pseudo_t cast_pseudo(struct entrypoint *ep, pseudo_t src, struct symbol *from, struct symbol *to);
+static inline pseudo_t add_convert_to_bool(struct entrypoint *ep, pseudo_t src, struct symbol *type);
 
 struct pseudo void_pseudo = {};
 
@@ -1350,6 +1352,7 @@ static pseudo_t linearize_bitfield_extract(struct entrypoint *ep,
 		pseudo_t val, struct symbol *ctype, struct symbol *btype)
 {
 	unsigned int off;
+	int opcode;
 
 	if (ctype->bit_size <= 0 || !btype || btype->bit_size <= 0)
 		return VOID;
@@ -1359,8 +1362,12 @@ static pseudo_t linearize_bitfield_extract(struct entrypoint *ep,
 		pseudo_t shift = value_pseudo(off);
 		val = add_binary_op(ep, btype, OP_LSR, val, shift);
 	}
-	val = cast_pseudo(ep, val, btype, ctype);
-	return val;
+	opcode = get_cast_opcode(ctype, btype);
+	if (opcode == OP_NOP)
+		return val;
+	if (opcode == OP_BADOP)
+		return VOID;
+	return add_cast(ep, ctype, btype, opcode, val);
 }
 
 static pseudo_t linearize_load_gen(struct entrypoint *ep, struct access_data *ad)
@@ -1421,11 +1428,18 @@ static pseudo_t linearize_inc_dec(struct entrypoint *ep, struct expression *expr
 	} else {
 		one = value_pseudo(expr->op_value);
 	}
-	if (ad.btype != ad.type)
-		old = cast_pseudo(ep, old, ad.type, ad.btype);
-	new = add_binary_op(ep, ad.btype, op, old, one);
-	if (ad.btype != ad.type)
-		new = cast_pseudo(ep, new, ad.btype, ad.type);
+	if (is_bool_underlying_type(ad.type)) {
+		pseudo_t val = cast_pseudo(ep, old, ad.type, &int_ctype);
+
+		new = add_binary_op(ep, &int_ctype, op, val, one);
+		new = cast_pseudo(ep, new, &int_ctype, ad.type);
+	} else {
+		if (ad.btype != ad.type)
+			old = cast_pseudo(ep, old, ad.type, ad.btype);
+		new = add_binary_op(ep, ad.btype, op, old, one);
+		if (ad.btype != ad.type)
+			new = cast_pseudo(ep, new, ad.btype, ad.type);
+	}
 	linearize_store_gen(ep, new, &ad);
 	return postop ? old : new;
 }
@@ -1654,6 +1668,14 @@ static pseudo_t cast_pseudo(struct entrypoint *ep, pseudo_t src, struct symbol *
 	if (from->bit_size < 0 || to->bit_size < 0)
 		return VOID;
 	opcode = get_cast_opcode(to, from);
+	if (opcode == OP_BADOP)
+		return VOID;
+	if (is_bool_underlying_type(to) && !is_bool_underlying_type(from)) {
+		result = add_convert_to_bool(ep, src, from);
+		if (to->bit_size == bool_ctype.bit_size)
+			return result;
+		return cast_pseudo(ep, result, &bool_ctype, to);
+	}
 	switch (opcode) {
 	case OP_NOP:
 		return src;
@@ -1676,8 +1698,6 @@ static pseudo_t cast_pseudo(struct entrypoint *ep, pseudo_t src, struct symbol *
 			break;
 		src = cast_pseudo(ep, src, from, size_t_ctype);
 		return cast_pseudo(ep, src, size_t_ctype, to);
-	case OP_BADOP:
-		return VOID;
 	default:
 		break;
 	}
@@ -1710,7 +1730,7 @@ static inline pseudo_t add_convert_to_bool(struct entrypoint *ep, pseudo_t src, 
 
 	if (!type || src == VOID)
 		return VOID;
-	if (is_bool_type(type))
+	if (is_bool_underlying_type(type))
 		return src;
 	if (src->type == PSEUDO_VAL && (src->value == 0 || src->value == 1))
 		return src;
@@ -1810,11 +1830,31 @@ static pseudo_t linearize_call_expression(struct entrypoint *ep, struct expressi
 
 	insn = alloc_typed_instruction(OP_CALL, expr->ctype);
 	add_symbol(&insn->fntypes, fntype);
-	FOR_EACH_PTR(expr->args, arg) {
-		pseudo_t new = linearize_expression(ep, arg);
-		use_pseudo(insn, new, add_pseudo(&insn->arguments, new));
-		add_symbol(&insn->fntypes, arg->ctype);
-	} END_FOR_EACH_PTR(arg);
+	{
+		struct symbol *kr_fn = cbase_type(fntype);
+
+		if (kr_fn && kr_fn->type == SYM_PTR)
+			kr_fn = cbase_type(kr_fn->ctype.base_type);
+		if (!kr_fn || kr_fn->type != SYM_FN || !kr_fn->kr_args)
+			kr_fn = NULL;
+		FOR_EACH_PTR(expr->args, arg) {
+			struct symbol *arg_ctype = arg->ctype;
+			pseudo_t new = linearize_expression(ep, arg);
+
+			if (kr_fn && arg_ctype) {
+				struct symbol *promoted =
+					kr_promoted_param_type_abi(arg_ctype);
+
+				if (promoted) {
+					new = cast_pseudo(ep, new, arg_ctype,
+							  promoted);
+					arg_ctype = promoted;
+				}
+			}
+			use_pseudo(insn, new, add_pseudo(&insn->arguments, new));
+			add_symbol(&insn->fntypes, arg_ctype);
+		} END_FOR_EACH_PTR(arg);
+	}
 
 	if (fn->type == EXPR_PREOP && fn->op == '*' && is_func_type(fn->ctype))
 		fn = fn->unop;
@@ -3440,9 +3480,9 @@ static void linearize_argument(struct entrypoint *ep, struct symbol *arg, int nr
 	pseudo_t val = argument_pseudo(ep, nr);
 
 	if (fntype && fntype->kr_args) {
-		struct symbol *promoted = kr_promoted_param_type(arg);
+		struct symbol *promoted = kr_promoted_param_type_abi(arg);
 		if (promoted) {
-			if (is_bool_type(arg))
+			if (is_bool_underlying_type(arg))
 				val = add_cmp_op(ep, arg, OP_SET_NE, promoted,
 						 val, value_pseudo(0));
 			else

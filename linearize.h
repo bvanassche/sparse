@@ -206,7 +206,7 @@ static inline bool is_subcontainer_bitint(const struct symbol *type)
 static inline unsigned int type_effective_width(const struct symbol *type,
 						unsigned int size)
 {
-	if (is_subcontainer_bitint(type))
+	if (is_subcontainer_bitint(type) || is_bool_underlying_type(type))
 		return effective_int_width(type);
 	return size;
 }
@@ -325,7 +325,7 @@ static inline bool compatible_memop_types(struct symbol *a, struct symbol *b)
 		return false;
 	if (is_float_type(a) && is_float_type(b) && !same_float_format(a, b))
 		return false;
-	if (is_bool_type(a) != is_bool_type(b))
+	if (is_bool_underlying_type(a) != is_bool_underlying_type(b))
 		return false;
 	if (is_subcontainer_bitint(a) || is_subcontainer_bitint(b)) {
 		if (!is_integral_type(a) || !is_integral_type(b))

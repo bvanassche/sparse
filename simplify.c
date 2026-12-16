@@ -2684,7 +2684,9 @@ static int simplify_cast(struct instruction *insn)
 		break;
 	case OP_ZEXT:
 		if (def_sub || (def->orig_type &&
-				def->size <= def->orig_type->bit_size))
+				def->size <= (is_bool_underlying_type(def->orig_type) ?
+					      effective_int_width(def->orig_type) :
+					      def->orig_type->bit_size)))
 			break;
 		switch (insn->opcode) {
 		case OP_SEXT:
@@ -2701,7 +2703,9 @@ static int simplify_cast(struct instruction *insn)
 		/* fall through */
 	case OP_SEXT:
 		if (def_sub || (def->orig_type &&
-				def->size <= def->orig_type->bit_size))
+				def->size <= (is_bool_underlying_type(def->orig_type) ?
+					      effective_int_width(def->orig_type) :
+					      def->orig_type->bit_size)))
 			break;
 		switch (insn->opcode) {
 		case OP_TRUNC:

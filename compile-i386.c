@@ -575,15 +575,18 @@ static const char *pretty_offset(int ofs)
 }
 
 /*
- * Strip the SYM_NODE, SYM_RESTRICT and SYM_FOULED wrappers from a scalar
+ * Strip the SYM_NODE, SYM_ENUM and SYM_RESTRICT wrappers from a scalar
  * type such that the underlying integer or pointer type can be examined.
+ * SYM_FOULED values have promoted signed int representation.
  */
 static struct symbol *unwrap_scalar_type(struct symbol *ctype)
 {
 	while (ctype && (ctype->type == SYM_NODE ||
-			 ctype->type == SYM_RESTRICT ||
-			 ctype->type == SYM_FOULED))
+			 ctype->type == SYM_ENUM ||
+			 ctype->type == SYM_RESTRICT))
 		ctype = ctype->ctype.base_type;
+	if (ctype && ctype->type == SYM_FOULED)
+		return &int_ctype;
 	return ctype;
 }
 
@@ -793,7 +796,7 @@ static void apply_scalar_cast_step(struct symbol *ctype, long long *lo,
 	ctype = unwrap_scalar_type(ctype);
 	if (!ctype)
 		return;
-	if (is_bool_type(ctype)) {
+	if (is_bool_underlying_type(ctype)) {
 		*lo = (*lo != 0 || *hi != 0) ? 1 : 0;
 		*hi = 0;
 		return;
@@ -2104,7 +2107,7 @@ static void emit_func_pre(struct symbol *sym)
 			unsigned int abytes;
 
 			if (base_type->kr_args)
-				slot_type = kr_promoted_param_type(arg) ?: arg;
+				slot_type = kr_promoted_param_type_abi(arg) ?: arg;
 			if (slot_type->bit_size == 0)
 				abytes = 0;
 			else if (slot_type->bit_size > 0)
@@ -2128,7 +2131,7 @@ static void emit_func_pre(struct symbol *sym)
 
 	if (base_type->kr_args) {
 		for (i = 0; i < f->argc; i++) {
-			if (is_bool_type(f->argv[i])) {
+			if (is_bool_underlying_type(f->argv[i])) {
 				struct storage *arg_stor = &storage_base[i];
 				struct storage *reg_res = get_reg(&regclass_32_8);
 				struct storage *reg_val = get_reg(&regclass_32);
@@ -5121,7 +5124,7 @@ static struct storage *emit_inc_dec(struct expression *expr, int postop)
 	addr->reg = NULL;
 	addr->norm_ctype = NULL;
 
-	if (is_bool_type(expr->ctype)) {
+	if (is_bool_underlying_type(expr->ctype)) {
 		if (expr->op == SPECIAL_INCREMENT)
 			emit_move(new_val(1), addr, &bool_ctype, NULL);
 		else
@@ -5789,7 +5792,7 @@ static struct storage *emit_cast_expr(struct expression *expr)
 			!is_float_type(new_type) &&
 			get_sym_type(new_type) != SYM_PTR;
 	if (oldbits <= 0 || (oldbits >= newbits && !need_subwidth) ||
-	    (newbits > 0 && is_bool_type(new_type))) {
+	    (newbits > 0 && is_bool_underlying_type(new_type))) {
 		if (op->type == STOR_VALUE && newbits > 0 &&
 		    !is_float_type(new_type)) {
 			unsigned int sv_w[4];
@@ -5801,7 +5804,7 @@ static struct storage *emit_cast_expr(struct expression *expr)
 			lo = (long long)(((unsigned long long)sv_w[1] << 32) |
 					 sv_w[0]);
 			hi = ((unsigned long long)sv_w[3] << 32) | sv_w[2];
-			if (is_bool_type(new_type)) {
+			if (is_bool_underlying_type(new_type)) {
 				nv = new_val((lo != 0 || hi != 0) ? 1 : 0);
 				nv->ctype = new_type;
 				return nv;
@@ -5836,7 +5839,7 @@ static struct storage *emit_cast_expr(struct expression *expr)
 				return nv;
 			}
 		}
-		if (newbits > 0 && is_bool_type(new_type))
+		if (newbits > 0 && is_bool_underlying_type(new_type))
 			return norm_bool_storage(op, old_type);
 		if (!is_void_type(new_type) && newbits > 0 &&
 		    is_subcontainer_bitint(old_type) &&
@@ -7692,7 +7695,7 @@ static struct storage *emit_compound_assign_val(struct expression *expr,
 				expr->right->ctype, rhs);
 	if (!res)
 		return NULL;
-	if (is_bool_type(target->ctype))
+	if (is_bool_underlying_type(target->ctype))
 		return norm_bool_storage(res, op_ctype);
 	return norm_bitint_storage(res, target->ctype, op_ctype);
 }
@@ -8355,7 +8358,7 @@ static void store_bitfield_value(struct storage *ptr, struct storage *tmp,
 	unsigned int nbytes = bitfield_container_bytes(ctype);
 	unsigned int nwords = ((unsigned int)ctype->bit_size + 31) / 32;
 
-	if (is_bool_type(ctype)) {
+	if (is_bool_underlying_type(ctype)) {
 		val = norm_bool_storage(val, vtype);
 		vtype = &bool_ctype;
 	}
@@ -8423,7 +8426,7 @@ static struct storage *emit_bitfield_inc_dec(struct expression *expr, int postop
 	if (!old)
 		return NULL;
 	new = bitfield_widen(old, ctype, nwords);
-	if (is_bool_type(ctype)) {
+	if (is_bool_underlying_type(ctype)) {
 		if (inc)
 			emit_move(new_val(1), new, &uint_ctype, NULL);
 		else

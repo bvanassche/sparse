@@ -1476,7 +1476,7 @@ static unsigned int cond_native_width(const struct vrp_ctx *ctx, pseudo_t cond)
 			    !is_aggregate_type(arg)) {
 				if (fntype->kr_args) {
 					struct symbol *promoted =
-						kr_promoted_param_type(arg);
+						kr_promoted_param_type_abi(arg);
 					if (promoted)
 						arg = promoted;
 				}
@@ -1654,7 +1654,7 @@ static bool vrp_pseudo_is_signed(const struct vrp_ctx *ctx, pseudo_t p)
 			if (arg) {
 				if (fntype->kr_args) {
 					struct symbol *promoted =
-						kr_promoted_param_type(arg);
+						kr_promoted_param_type_abi(arg);
 					if (promoted)
 						arg = promoted;
 				}

@@ -136,7 +136,7 @@ static LLVMTypeRef sym_func_type(struct symbol *sym)
 		struct symbol *arg_sym = arg->ctype.base_type;
 		struct symbol *promoted;
 
-		if (sym->kr_args && (promoted = kr_promoted_param_type(arg_sym)))
+		if (sym->kr_args && (promoted = kr_promoted_param_type_abi(arg_sym)))
 			arg_sym = promoted;
 		arg_type[idx++] = symbol_type(arg_sym);
 	} END_FOR_EACH_PTR(arg);
@@ -4331,7 +4331,7 @@ static bool eval_wide_int_const(struct expression *expr,
 		if (!eval_wide_int_const(expr->cast_expression, &inner_lo,
 					 &inner_hi))
 			return false;
-		if (is_bool_type(dst_type)) {
+		if (is_bool_underlying_type(dst_type)) {
 			*lo = (inner_lo || inner_hi) ? 1 : 0;
 			*hi = 0;
 			return true;
@@ -4359,7 +4359,7 @@ static LLVMValueRef wide_int_cast_const(struct symbol *sym, LLVMTypeRef dtype,
 		return NULL;
 	if (!eval_wide_int_const(expr->cast_expression, &lo, &hi))
 		return NULL;
-	if (is_bool_type(dst_type)) {
+	if (is_bool_underlying_type(dst_type)) {
 		lo = (lo || hi) ? 1 : 0;
 		hi = 0;
 	} else {
@@ -4492,7 +4492,7 @@ static LLVMValueRef expr_to_const_val(LLVMModuleRef module, struct symbol *sym,
 	switch (initializer->type) {
 	case EXPR_VALUE:
 		if (LLVMGetTypeKind(dtype) == LLVMIntegerTypeKind &&
-		    is_bool_type(sym))
+		    is_bool_underlying_type(sym))
 			return constant_value((initializer->value ||
 					       initializer->value_hi) ? 1 : 0,
 					      dtype);
