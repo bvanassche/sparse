@@ -9810,12 +9810,13 @@ static bool has_non_preamble_callee(struct symbol *sym,
  */
 static bool is_emitted_preamble_extern_def(const struct symbol *sym)
 {
-	const struct symbol *base_type = sym->ctype.base_type;
 	const struct symbol *s;
 
-	if (input_stream_tu_gen <= 1 || !in_preamble(sym) ||
-	    (sym->ctype.modifiers & MOD_STATIC) || !sym->evaluated ||
-	    !base_type || base_type->type != SYM_FN || !base_type->stmt)
+	if (!input_stream_tu_gen || !in_preamble(sym) ||
+	    (sym->ctype.modifiers & MOD_STATIC) || !sym->evaluated)
+		return false;
+	if (!sym->preamble_extern_emitted &&
+	    !(sym->definition && sym->definition->preamble_extern_emitted))
 		return false;
 	if (sym->extern_def)
 		return true;

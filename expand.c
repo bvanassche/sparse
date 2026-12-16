@@ -4212,6 +4212,11 @@ int expand_symbol(struct symbol *sym)
 		}
 		if (base_type && base_type->type == SYM_FN && base_type->stmt) {
 			unsigned int saved_expanding = base_type->expanding;
+			if (in_preamble(sym) &&
+			    !(sym->ctype.modifiers & MOD_STATIC) &&
+			    (sym->extern_def ||
+			     is_current_tu_promoted_extern_def(sym)))
+				sym->preamble_extern_emitted = 1;
 			base_type->expanding = 1;
 			expand_statement(base_type->stmt);
 			base_type->expanding = saved_expanding;

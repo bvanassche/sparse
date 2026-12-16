@@ -296,6 +296,7 @@ struct symbol {
 			unsigned int is_member : 1;
 			unsigned int explicit_extern : 1;
 			unsigned int extern_def : 1;
+			unsigned int preamble_extern_emitted : 1;
 			unsigned int typeof_resolved : 1;
 			unsigned int typeof_unqual_resolved : 1;
 			unsigned int typeof_resolving : 1;
