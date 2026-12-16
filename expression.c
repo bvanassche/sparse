@@ -1129,6 +1129,10 @@ static void check_compound_literal_storage(struct symbol *sym, int is_force)
 			*basep = &int_ctype;
 		return;
 	}
+	if (mods & MOD_INLINE) {
+		sparse_error(sym->pos, "'inline' is not allowed in compound literal");
+		return;
+	}
 	if ((mods & MOD_TOPLEVEL) && (mods & MOD_REGISTER)) {
 		sparse_error(sym->pos,
 			     "file-scope compound literal cannot specify 'register'");
