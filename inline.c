@@ -58,9 +58,22 @@ static bool copy_allow_unreplaced;
 static struct scope *current_copy_fn_scope;
 static struct symbol_list *current_copied_types;
 static bool copy_saw_reeval;
-static unsigned int static_cl_tu_gen;
+static unsigned int static_cl_tu_gen = ~0U;
 static struct symbol_list *static_cl_orig;
 static struct symbol_list *static_cl_clone;
+static struct symbol_list *static_cl_tu0_orig;
+static struct symbol_list *static_cl_tu0_clone;
+
+static void reset_static_cl_caches(void)
+{
+	free_ptr_list(&static_cl_orig);
+	free_ptr_list(&static_cl_clone);
+	if (!input_stream_tu_gen) {
+		free_ptr_list(&static_cl_tu0_orig);
+		free_ptr_list(&static_cl_tu0_clone);
+	}
+	static_cl_tu_gen = input_stream_tu_gen;
+}
 static void set_replace(struct symbol *old, struct symbol *new);
 static struct symbol *create_copy_symbol(struct symbol *orig);
 static void unset_replace_list(struct symbol_list *list);
@@ -95,6 +108,7 @@ static void clone_symbol_fields(struct symbol *dst, const struct symbol *src)
 	dst->init_has_wide_cast = 0;
 	dst->probe_initializer = NULL;
 	dst->folded_initializer = NULL;
+	dst->raw_initializer = NULL;
 	dst->expanding = 0;
 	dst->init_cost = 0;
 	dst->vla_freezes = NULL;
@@ -103,6 +117,9 @@ static void clone_symbol_fields(struct symbol *dst, const struct symbol *src)
 	dst->call_replayed_gen = 0;
 	dst->type_accessed_syms = NULL;
 	dst->replace = NULL;
+	dst->pseudo = NULL;
+	dst->cleanup_scope = NULL;
+	dst->aux = NULL;
 }
 
 static void clone_local_symbol(struct symbol *dst, const struct symbol *src)
@@ -110,8 +127,6 @@ static void clone_local_symbol(struct symbol *dst, const struct symbol *src)
 	clone_symbol_fields(dst, src);
 	dst->type_accessed_syms = dup_symbol_list(src->type_accessed_syms);
 	dst->bb_target = NULL;
-	dst->pseudo = NULL;
-	dst->cleanup_scope = NULL;
 }
 
 static bool is_ctx_dep_block_extern(struct symbol *sym)
@@ -1139,29 +1154,39 @@ static void reset_cl_eval_state(struct symbol *sym, const struct symbol *orig)
 	sym->ctype.alignment = node_init_alignment(orig);
 }
 
+static struct symbol *find_mapped_symbol(struct symbol_list *keys,
+					 struct symbol_list *vals,
+					 const struct symbol *key)
+{
+	struct symbol *k;
+	unsigned int idx = 0;
+
+	FOR_EACH_PTR(keys, k) {
+		if (k == key)
+			return ptr_list_nth(vals, idx);
+		idx++;
+	} END_FOR_EACH_PTR(k);
+	return NULL;
+}
+
 static struct symbol *tu_shared_static_cl(struct symbol *orig)
 {
-	struct symbol *s, *c;
-	int idx = 0, cur = 0;
+	struct symbol *c;
 
-	if (!in_preamble(orig) || !input_stream_tu_gen)
+	if (copy_allow_unreplaced || !in_preamble(orig))
 		return orig;
 
-	if (static_cl_tu_gen != input_stream_tu_gen) {
-		free_ptr_list(&static_cl_orig);
-		free_ptr_list(&static_cl_clone);
-		static_cl_tu_gen = input_stream_tu_gen;
-	}
+	if (static_cl_tu_gen != input_stream_tu_gen)
+		reset_static_cl_caches();
 
-	FOR_EACH_PTR(static_cl_orig, s) {
-		if (s == orig) {
-			FOR_EACH_PTR(static_cl_clone, c) {
-				if (cur++ == idx)
-					return c;
-			} END_FOR_EACH_PTR(c);
-		}
-		idx++;
-	} END_FOR_EACH_PTR(s);
+	c = find_mapped_symbol(static_cl_orig, static_cl_clone, orig);
+	if (c)
+		return c;
+
+	FOR_EACH_PTR(static_cl_clone, c) {
+		if (c == orig)
+			return orig;
+	} END_FOR_EACH_PTR(c);
 
 	{
 		struct symbol *sym = copy_type(orig);
@@ -1171,17 +1196,14 @@ static struct symbol *tu_shared_static_cl(struct symbol *orig)
 		clone->type_accessed_syms =
 			dup_symbol_list(sym->type_accessed_syms);
 		clone->vla_freezes = copy_vla_freezes(sym->vla_freezes);
-		clone->evaluated = 0;
-		clone->uneval_decl = 0;
-		clone->examined = 0;
-		clone->examined_once = 0;
-		clone->needs_reexam = 0;
-		clone->layout_frozen = 0;
-		clone->bit_size = 0;
+		reset_cl_eval_state(clone, orig);
 		clone->initializer = NULL;
-		clone->ctype.alignment = node_init_alignment(orig);
 		add_symbol(&static_cl_orig, orig);
 		add_symbol(&static_cl_clone, clone);
+		if (!input_stream_tu_gen) {
+			add_symbol(&static_cl_tu0_orig, orig);
+			add_symbol(&static_cl_tu0_clone, clone);
+		}
 		return clone;
 	}
 }
@@ -1189,28 +1211,27 @@ static struct symbol *tu_shared_static_cl(struct symbol *orig)
 /*
  * If @sym is a static compound literal in the -include preamble for which
  * tu_shared_static_cl() made a copy for the current translation unit, return
- * that copy. If @sym is such a copy, return the compound literal it has been
- * copied from. Otherwise return NULL.
+ * that copy. If @sym is such a copy, return its preamble partner (preferring
+ * the active TU clone over the uncloned template when both exist).
  */
 struct symbol *tu_static_cl_partner(struct symbol *sym)
 {
-	struct symbol *s;
-	unsigned int idx = 0;
+	struct symbol *tmpl, *partner;
 
 	if (!sym || static_cl_tu_gen != input_stream_tu_gen)
 		return NULL;
-	FOR_EACH_PTR(static_cl_orig, s) {
-		if (s == sym)
-			return ptr_list_nth(static_cl_clone, idx);
-		idx++;
-	} END_FOR_EACH_PTR(s);
-	idx = 0;
-	FOR_EACH_PTR(static_cl_clone, s) {
-		if (s == sym)
-			return ptr_list_nth(static_cl_orig, idx);
-		idx++;
-	} END_FOR_EACH_PTR(s);
-	return NULL;
+	tmpl = find_mapped_symbol(static_cl_clone, static_cl_orig, sym);
+	if (tmpl) {
+		if (!input_stream_tu_gen)
+			return tmpl;
+		partner = find_mapped_symbol(static_cl_tu0_orig,
+					     static_cl_tu0_clone, tmpl);
+		return partner ? : tmpl;
+	}
+	tmpl = find_mapped_symbol(static_cl_tu0_clone, static_cl_tu0_orig, sym);
+	if (tmpl)
+		return find_mapped_symbol(static_cl_orig, static_cl_clone, tmpl);
+	return find_mapped_symbol(static_cl_orig, static_cl_clone, sym);
 }
 
 static struct symbol *find_cloned_union_member(struct symbol *orig_union,
@@ -1306,24 +1327,8 @@ static struct expression * copy_expression(struct expression *expr)
 		} else if (orig && !orig->ident && orig->initializer &&
 			   (orig->ctype.modifiers & (MOD_STATIC | MOD_TLS))) {
 			sym = tu_shared_static_cl(orig);
-			if (sym != orig && !sym->initializer) {
-				struct expression *src = orig->raw_initializer ?
-					orig->raw_initializer : orig->initializer;
-
-				sym->initializer = copy_expression(src);
-				if (orig->raw_initializer) {
-					sym->raw_initializer = clone_probe_expr(
-						sym->initializer);
-					if (unevaluated_expr_depth)
-						sym->uneval_decl = 1;
-					evaluate_symbol(sym);
-				} else if (orig->evaluated) {
-					sym->evaluated = 1;
-					sym->examined = orig->examined;
-					sym->bit_size = orig->bit_size;
-					sym->ctype.alignment = orig->ctype.alignment;
-				}
-			}
+			if (sym != orig && !sym->initializer)
+				copy_eval_cl_initializer(sym, orig, true);
 		} else {
 			sym = copy_symbol(expr->pos, orig);
 		}
