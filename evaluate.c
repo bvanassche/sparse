@@ -2911,6 +2911,7 @@ static struct symbol *create_pointer(struct expression *expr, struct symbol *sym
 		sym->ctype.modifiers &= ~MOD_REGISTER;
 	}
 	unsigned int td_align = 0;
+	bool td_locked = false;
 
 	if (degenerate &&
 	    (sym->type == SYM_ARRAY ||
@@ -2924,11 +2925,12 @@ static struct symbol *create_pointer(struct expression *expr, struct symbol *sym
 	}
 	if (sym->type == SYM_NODE) {
 		td_align = sym->typedef_alignment;
+		td_locked = sym->typedef_align_locked;
 		combine_address_space(sym->pos, &ptr->ctype.as, sym->ctype.as);
 		ptr->ctype.modifiers |= sym->ctype.modifiers & MOD_PTRINHERIT;
 		sym = sym->ctype.base_type;
 	}
-	inherit_target_typedef_alignment(ptr, sym, td_align);
+	inherit_target_typedef_alignment(ptr, sym, td_align, td_locked);
 	ptr->ctype.base_type = sym;
 
 	return node;
@@ -3082,7 +3084,7 @@ static struct symbol *evaluate_dereference(struct expression *expr)
 		return expr->ctype;
 	case SYM_PTR:
 		examine_symbol_type(target);
-		if (target->type == SYM_NODE)
+		if (!ctype->typedef_align_locked && target->type == SYM_NODE)
 			td_align = node_resolved_typedef_alignment(target);
 		node = alloc_symbol(expr->pos, SYM_NODE);
 		node->ctype.modifiers = target->ctype.modifiers & MOD_SPECIFIER;
@@ -3123,8 +3125,11 @@ static struct symbol *evaluate_dereference(struct expression *expr)
 	if (ctype->typedef_alignment > td_align)
 		td_align = ctype->typedef_alignment;
 	if (td_align && node->ctype.base_type &&
-	    node->ctype.base_type->type != SYM_FN)
+	    node->ctype.base_type->type != SYM_FN) {
 		set_node_typedef_alignment(node, td_align);
+		if (ctype->typedef_align_locked)
+			node->typedef_align_locked = 1;
+	}
 	if (ctype->container_align &&
 	    (!node->container_align ||
 	     ctype->container_align < node->container_align))

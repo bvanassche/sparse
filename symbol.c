@@ -1143,6 +1143,8 @@ static struct symbol *examine_base_type(struct symbol *sym)
 			while (type->type == SYM_NODE) {
 				propagate_typedef_alignment(sym,
 							    type->typedef_alignment);
+				if (type->typedef_align_locked)
+					sym->typedef_align_locked = 1;
 				type = type->ctype.base_type;
 			}
 			if (sym->typedef_alignment)
@@ -1182,7 +1184,8 @@ static struct symbol *examine_base_type(struct symbol *sym)
 			unsigned int node_align =
 				node_resolved_typedef_alignment(base_type);
 
-			if (node_align > sym->typedef_alignment)
+			if (!sym->typedef_align_locked &&
+			    node_align > sym->typedef_alignment)
 				sym->typedef_alignment = node_align;
 		}
 		base_type = base_type->ctype.base_type;
@@ -1190,6 +1193,8 @@ static struct symbol *examine_base_type(struct symbol *sym)
 	} else if (base_type->type == SYM_BITFIELD && sym->type == SYM_NODE) {
 		propagate_typedef_alignment(sym,
 					    base_type->typedef_alignment);
+		if (base_type->typedef_align_locked)
+			sym->typedef_align_locked = 1;
 	}
 	return base_type;
 }
@@ -2431,12 +2436,16 @@ static struct symbol *examine_typeof_helper(struct symbol *sym, bool qual)
 				concat_ptr_list((struct ptr_list *)base->ctype.contexts,
 						(struct ptr_list **)&sym->ctype.contexts);
 			propagate_typedef_alignment(sym, node_align);
+			if (base->typedef_align_locked)
+				sym->typedef_align_locked = 1;
 		} else {
 			mod |= base->ctype.modifiers & MOD_TYPEOF;
 			if (base->typedef_alignment) {
 				mod |= base->ctype.modifiers & MOD_ALIGNED;
 				propagate_typedef_alignment(sym,
 							    base->typedef_alignment);
+				if (base->typedef_align_locked)
+					sym->typedef_align_locked = 1;
 			}
 		}
 		base = base->ctype.base_type;

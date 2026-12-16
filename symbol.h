@@ -131,6 +131,7 @@ struct decl_state {
 	unsigned char forced;
 	unsigned char packed;
 	unsigned char has_aligned;
+	unsigned char typedef_align_locked;
 	unsigned char has_auto;
 	unsigned char has_alignas;
 	unsigned char is_constexpr;
@@ -274,6 +275,7 @@ struct symbol {
 			unsigned int deferred_dup_done : 1;
 			unsigned int had_deferred_f : 1;
 			unsigned int deferred_f_was_fn : 1;
+			unsigned int typedef_align_locked : 1;
 			int		rank:3;	// arithmetic's rank
 			struct expression *array_size;
 			struct symbol_list *vla_freezes;
@@ -629,7 +631,7 @@ node_resolved_typedef_alignment(const struct symbol *sym)
 static inline void propagate_typedef_alignment(struct symbol *sym,
 					       unsigned int node_align)
 {
-	if (!node_align)
+	if (!node_align || sym->typedef_align_locked)
 		return;
 	if (!node_allows_reduced_align(sym) &&
 	    node_align > sym->ctype.alignment)
@@ -640,12 +642,17 @@ static inline void propagate_typedef_alignment(struct symbol *sym,
 
 static inline void inherit_target_typedef_alignment(struct symbol *dst,
 						  const struct symbol *target,
-						  unsigned int td_align)
+						  unsigned int td_align,
+						  bool td_locked)
 {
 	if (td_align && target &&
 	    target->type != SYM_ARRAY && target->type != SYM_FN &&
-	    td_align > dst->typedef_alignment)
+	    !dst->typedef_align_locked &&
+	    td_align > dst->typedef_alignment) {
 		dst->typedef_alignment = td_align;
+		if (td_locked)
+			dst->typedef_align_locked = 1;
+	}
 }
 
 static inline void set_node_typedef_alignment(struct symbol *node,
@@ -1160,7 +1167,8 @@ static inline void init_decayed_array_ptr(struct symbol *ptr,
 	ptr->bit_size = bits_in_pointer;
 	ptr->ctype.alignment = pointer_alignment;
 	inherit_target_typedef_alignment(ptr, array->ctype.base_type,
-					 array->typedef_alignment);
+					 array->typedef_alignment,
+					 array->typedef_align_locked);
 	set_decayed_array_ptr_align(ptr, node, array);
 }
 

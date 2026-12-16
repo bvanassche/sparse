@@ -2251,11 +2251,15 @@ static inline void merge_ctx_typedef_alignment(struct decl_state *ctx,
 
 	if (td_align > ctx->typedef_alignment)
 		ctx->typedef_alignment = td_align;
+	if ((sym->has_aligned && !sym->has_alignas) ||
+	    sym->typedef_align_locked)
+		ctx->typedef_align_locked = 1;
 }
 
 static inline void clear_ctx_transient_alignment(struct decl_state *ctx)
 {
 	ctx->typedef_alignment = 0;
+	ctx->typedef_align_locked = 0;
 	if (!ctx->packed && !ctx->has_aligned && !ctx->has_alignas)
 		ctx->ctype.alignment = 0;
 }
@@ -3467,6 +3471,7 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 	struct token *next;
 	struct ident **p = ctx->ident;
 	unsigned int elem_td_align = ctx->typedef_alignment;
+	unsigned char elem_td_locked = ctx->typedef_align_locked;
 	unsigned long inner_f_mods = 0;
 	bool nested_fn = false;
 
@@ -3601,18 +3606,22 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 	if (match_op(token, '(')) {
 		enum kind kind = which_func(token, p, ctx->prefer_abstract);
 		unsigned int ret_td_align = 0;
+		unsigned char ret_td_locked = 0;
 		struct symbol *fn, *walk;
 		if (ctype == &ctx->ctype) {
 			ret_td_align = ctx->typedef_alignment;
+			ret_td_locked = ctx->typedef_align_locked;
 			clear_ctx_transient_alignment(ctx);
 		} else if (ctype_owner) {
 			ret_td_align = ctype_owner->typedef_alignment;
+			ret_td_locked = ctype_owner->typedef_align_locked;
 			ctype_owner->typedef_alignment = 0;
+			ctype_owner->typedef_align_locked = 0;
 		}
 		fn = alloc_declarator_symbol(token->pos, ctype, ctype_owner,
 					     SYM_FN, MOD_FUN_ATTR);
 		inherit_target_typedef_alignment(fn, fn->ctype.base_type,
-						 ret_td_align);
+						 ret_td_align, ret_td_locked);
 		/*
 		 * Function attributes apply to the declared function. If the
 		 * nested declarator declares a function, e.g. 'f' in
@@ -3667,6 +3676,7 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 		    (ctype_owner->type == SYM_ARRAY ||
 		     ctype_owner->type == SYM_PTR)) {
 			ctype_owner->typedef_alignment = 0;
+			ctype_owner->typedef_align_locked = 0;
 			if (ctype_owner->type == SYM_ARRAY &&
 			    !ctype_owner->packed &&
 			    !ctype_owner->has_aligned &&
@@ -3703,6 +3713,7 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 	if (saw_array) {
 		if (elem_td_align) {
 			innermost_array->typedef_alignment = elem_td_align;
+			innermost_array->typedef_align_locked = elem_td_locked;
 			if (elem_td_align > ctype->alignment)
 				ctype->alignment = elem_td_align;
 		}
@@ -3722,6 +3733,7 @@ static void apply_decl_alignment(struct symbol *decl, const struct decl_state *c
 	decl->is_member = is_member;
 	decl->explicit_alignment = ctx->explicit_alignment;
 	decl->typedef_alignment = ctx->typedef_alignment;
+	decl->typedef_align_locked = ctx->typedef_align_locked;
 	align = node_init_alignment(decl);
 	if (node_allows_reduced_align(decl))
 		decl->ctype.alignment = align;
@@ -3751,8 +3763,10 @@ static struct token *pointer(struct token *token, struct decl_state *ctx,
 		ptr->ctype.as = ctx->ctype.as;
 		ptr->ctype.contexts = ctx->ctype.contexts;
 		if (ctx->ctype.base_type &&
-		    ctx->ctype.base_type->type != SYM_FN)
+		    ctx->ctype.base_type->type != SYM_FN) {
 			ptr->typedef_alignment = ctx->typedef_alignment;
+			ptr->typedef_align_locked = ctx->typedef_align_locked;
+		}
 		can_fn = ptr_targets_fn(ptr, paren_base);
 		ctx->ctype.modifiers = 0;
 		ctx->ctype.base_type = ptr;
@@ -3761,6 +3775,7 @@ static struct token *pointer(struct token *token, struct decl_state *ctx,
 		ctx->ctype.alignment = 0;
 		ctx->explicit_alignment = 0;
 		ctx->typedef_alignment = 0;
+		ctx->typedef_align_locked = 0;
 		ctx->has_aligned = 0;
 		ctx->has_alignas = 0;
 		ctx->f_modifiers = 0;
@@ -3937,6 +3952,7 @@ static struct token *declaration_list(struct token *token, struct symbol_list **
 	struct symbol_op *saved_mode;
 	unsigned int saved_explicit_alignment, saved_td_align;
 	unsigned char saved_packed, saved_has_aligned, saved_has_alignas;
+	unsigned char saved_td_align_locked;
 	unsigned int ctx_exprs = context_dependent_exprs;
 	bool spec_ctx_dep;
 
@@ -3953,6 +3969,7 @@ static struct token *declaration_list(struct token *token, struct symbol_list **
 	saved_has_alignas = ctx.has_alignas;
 	saved_explicit_alignment = ctx.explicit_alignment;
 	saved_td_align = ctx.typedef_alignment;
+	saved_td_align_locked = ctx.typedef_align_locked;
 	saved_f_modifiers = ctx.f_modifiers;
 	saved_deferred_f_fallback_mods = ctx.deferred_f_fallback_mods;
 	saved_mode = ctx.mode;
@@ -3965,6 +3982,7 @@ static struct token *declaration_list(struct token *token, struct symbol_list **
 		ctx.has_alignas = saved_has_alignas;
 		ctx.explicit_alignment = saved_explicit_alignment;
 		ctx.typedef_alignment = saved_td_align;
+		ctx.typedef_align_locked = saved_td_align_locked;
 		ctx.f_modifiers = saved_f_modifiers;
 		ctx.deferred_f_fallback_mods = saved_deferred_f_fallback_mods;
 		ctx.mode = saved_mode;
@@ -4146,6 +4164,10 @@ struct token *typename(struct token *token, struct symbol **p, int *forced)
 		free_ptr_list(&ctx.type_accessed_syms);
 	}
 	apply_decl_alignment(sym, &ctx, false);
+	if (sym->has_aligned && !sym->has_alignas) {
+		sym->typedef_alignment = sym->explicit_alignment;
+		sym->typedef_align_locked = 1;
+	}
 	sym->c23_auto = ctx.autotype && ctx.has_auto;
 	sym->endpos = token->pos;
 	if (ctx.storage_class == MOD_USERTYPE)
@@ -5447,6 +5469,7 @@ match:
 		arg->has_alignas = type->has_alignas;
 		arg->explicit_alignment = type->explicit_alignment;
 		arg->typedef_alignment = type->typedef_alignment;
+		arg->typedef_align_locked = type->typedef_align_locked;
 		arg->deferred_f_modifiers |= type->deferred_f_modifiers;
 		arg->deferred_f_fallback_mods |= type->deferred_f_fallback_mods;
 		if (type->type_accessed_syms)
@@ -5816,6 +5839,7 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 	struct symbol_op *saved_mode;
 	unsigned int saved_explicit_alignment, saved_td_align;
 	unsigned char saved_packed, saved_has_aligned, saved_has_alignas;
+	unsigned char saved_td_align_locked;
 	int is_typedef;
 	bool delay_bind = false;
 	unsigned int ctx_exprs = context_dependent_exprs;
@@ -5875,6 +5899,7 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 	saved_has_alignas = ctx.has_alignas;
 	saved_explicit_alignment = ctx.explicit_alignment;
 	saved_td_align = ctx.typedef_alignment;
+	saved_td_align_locked = ctx.typedef_align_locked;
 	saved_f_modifiers = ctx.f_modifiers;
 	saved_deferred_f_fallback_mods = ctx.deferred_f_fallback_mods;
 	saved_mode = ctx.mode;
@@ -5894,8 +5919,11 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 	is_typedef = ctx.storage_class == MOD_USERTYPE;
 
 	/* Typedefs don't have meaningful storage */
-	if (is_typedef)
+	if (is_typedef) {
 		decl->ctype.modifiers |= MOD_USERTYPE;
+		if (decl->has_aligned && !decl->has_alignas)
+			decl->typedef_align_locked = 1;
+	}
 
 	base_type = decl->ctype.base_type;
 	if (ctx.is_constexpr && !is_typedef &&
@@ -6191,6 +6219,7 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 		ctx.has_alignas = saved_has_alignas;
 		ctx.explicit_alignment = saved_explicit_alignment;
 		ctx.typedef_alignment = saved_td_align;
+		ctx.typedef_align_locked = saved_td_align_locked;
 		ctx.f_modifiers = saved_f_modifiers;
 		ctx.deferred_f_fallback_mods = saved_deferred_f_fallback_mods;
 		ctx.mode = saved_mode;
@@ -6206,8 +6235,11 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 			return token;
 		}
 
-		if (is_typedef)
+		if (is_typedef) {
 			decl->ctype.modifiers |= MOD_USERTYPE;
+			if (decl->has_aligned && !decl->has_alignas)
+				decl->typedef_align_locked = 1;
+		}
 
 		base_type = decl->ctype.base_type;
 		if (ctx.is_constexpr && !is_typedef &&
