@@ -501,7 +501,7 @@ static struct symbol *evaluate_string(struct expression *expr)
 
 	sym->array_size = alloc_const_expression(expr->pos, length);
 	sym->bit_size = length * char_type->bit_size;
-	sym->ctype.alignment = 1;
+	sym->ctype.alignment = char_type->ctype.alignment;
 	sym->string = 1;
 	sym->ctype.modifiers = MOD_STATIC;
 	sym->ctype.base_type = array;

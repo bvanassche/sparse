@@ -931,6 +931,77 @@ static struct symbol_list *preamble_local_statics;
 /* Static functions created while compiling the current translation unit. */
 static struct llvm_value_list *tu_static_fn_vals;
 
+struct interned_str_global {
+	char *data;
+	unsigned int length;
+	bool wide;
+	LLVMTypeRef type;
+	unsigned int align;
+	LLVMValueRef gv;
+	struct interned_str_global *next;
+};
+static struct interned_str_global *interned_str_globals;
+
+static LLVMValueRef find_interned_str_global(struct symbol *sym,
+					     LLVMTypeRef type,
+					     unsigned int align)
+{
+	struct interned_str_global *e;
+	struct string *str;
+	bool wide;
+
+	if (!sym || sym->ident || !sym->string || !sym->initializer ||
+	    sym->initializer->type != EXPR_STRING || !sym->initializer->string)
+		return NULL;
+	str = sym->initializer->string;
+	wide = !!sym->initializer->wide;
+	for (e = interned_str_globals; e; e = e->next) {
+		if (e->type == type && e->align == align && e->wide == wide &&
+		    e->length == (unsigned int)str->length &&
+		    (!e->length || !memcmp(e->data, str->data, e->length)))
+			return e->gv;
+	}
+	return NULL;
+}
+
+static void record_interned_str_global(struct symbol *sym, LLVMTypeRef type,
+				       unsigned int align, LLVMValueRef gv)
+{
+	struct interned_str_global *e;
+	struct string *str;
+
+	if (!sym || sym->ident || !sym->string || !sym->initializer ||
+	    sym->initializer->type != EXPR_STRING || !sym->initializer->string ||
+	    !gv)
+		return;
+	str = sym->initializer->string;
+	e = xcalloc(1, sizeof(*e));
+	e->length = (unsigned int)str->length;
+	e->data = e->length ? xcalloc(1, e->length) : NULL;
+	if (e->length)
+		memcpy(e->data, str->data, e->length);
+	e->wide = !!sym->initializer->wide;
+	e->type = type;
+	e->align = align;
+	e->gv = gv;
+	e->next = interned_str_globals;
+	interned_str_globals = e;
+}
+
+static void free_interned_str_globals(void)
+{
+	struct interned_str_global *e = interned_str_globals;
+
+	while (e) {
+		struct interned_str_global *next = e->next;
+
+		free(e->data);
+		free(e);
+		e = next;
+	}
+	interned_str_globals = NULL;
+}
+
 static void record_preamble_local_static(struct symbol *sym)
 {
 	struct symbol *base, *s;
@@ -1385,6 +1456,32 @@ static LLVMValueRef get_static_cl_global(LLVMModuleRef module,
 	return g;
 }
 
+static LLVMValueRef get_interned_str_global(LLVMModuleRef module,
+					    struct symbol *sym)
+{
+	LLVMTypeRef stype = symbol_type(sym);
+	unsigned int salign = max_decl_alignment(sym);
+	LLVMValueRef res;
+
+	res = sym->aux;
+	if (!res)
+		res = find_interned_str_global(sym, stype, salign);
+	if (res) {
+		set_global_aux(sym, res);
+		return res;
+	}
+	res = output_data(module, sym);
+	if (!res && stype) {
+		res = LLVMAddGlobal(module, stype, "");
+		apply_global_attrs_align(res, sym, salign);
+		LLVMSetGlobalConstant(res, 1);
+		LLVMSetInitializer(res, LLVMConstNull(stype));
+		record_interned_str_global(sym, stype, salign, res);
+		set_global_aux(sym, res);
+	}
+	return res;
+}
+
 static LLVMValueRef get_sym_value(LLVMModuleRef module, struct symbol *sym)
 {
 	const char *name = show_ident(sym->ident);
@@ -1395,20 +1492,13 @@ static LLVMValueRef get_sym_value(LLVMModuleRef module, struct symbol *sym)
 	assert(sym->namespace != NS_LABEL);
 
 	expr = sym->initializer;
-	if (expr && !sym->ident) {
+	if (expr && !sym->ident && sym->string) {
 		switch (expr->type) {
 		case EXPR_STRING: {
-			const char *s = expr->string->data;
-			size_t len = expr->string->length;
 #if LLVM_VERSION_MAJOR <= 14
 			LLVMValueRef indices[] = { LLVMConstInt(LLVMInt64TypeInContext(context), 0, 0), LLVMConstInt(LLVMInt64TypeInContext(context), 0, 0) };
 #endif
-			LLVMValueRef data;
-
-			data = LLVMAddGlobal(module, LLVMArrayType(LLVMInt8TypeInContext(context), len), ".str");
-			LLVMSetLinkage(data, LLVMPrivateLinkage);
-			LLVMSetGlobalConstant(data, 1);
-			LLVMSetInitializer(data, const_string(s, len));
+			LLVMValueRef data = get_interned_str_global(module, sym);
 
 #if LLVM_VERSION_MAJOR > 14
 			result = data;
@@ -4576,7 +4666,10 @@ static LLVMValueRef expr_to_const_val(LLVMModuleRef module, struct symbol *sym,
 		LLVMValueRef res;
 
 		if (!isym->ident) {
-			res = get_static_cl_global(module, isym);
+			if (isym->string)
+				res = get_interned_str_global(module, isym);
+			else
+				res = get_static_cl_global(module, isym);
 		} else if (LLVMGetTypeKind(itype) == LLVMFunctionTypeKind) {
 			res = get_fn_value(module, isym, itype);
 		} else if (isym->aux) {
@@ -4933,6 +5026,20 @@ static LLVMValueRef output_data_init(LLVMModuleRef module, struct symbol *sym,
 			data = LLVMAddGlobal(module, vtype, name);
 			apply_global_attrs_align(data, sym, max_align);
 		}
+	}
+	if (!sym->ident && sym->string && initial_value) {
+		LLVMTypeRef str_type = LLVMGlobalGetValueType(data);
+		LLVMValueRef interned;
+
+		interned = find_interned_str_global(sym, str_type, max_align);
+		if (interned) {
+			LLVMDeleteGlobal(data);
+			set_global_aux(sym, interned);
+			return interned;
+		}
+		LLVMSetGlobalConstant(data, 1);
+		record_interned_str_global(sym, str_type, max_align, data);
+		set_global_aux(sym, data);
 	}
 	if (sym->ident && (sym->ctype.modifiers & (MOD_TOPLEVEL | MOD_STATIC))) {
 		set_global_aux(sym, data);
@@ -5493,6 +5600,7 @@ int main(int argc, char **argv)
 err:
 	ret = 1;
 out:
+	free_interned_str_globals();
 	free_ptr_list(&preamble_local_statics);
 	free_ptr_list(&tu_static_fn_vals);
 	free_ptr_list(&static_fn_vals);
