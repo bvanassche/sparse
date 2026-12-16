@@ -2346,9 +2346,11 @@ static LLVMValueRef cmp_adjust_operand(struct function *fn,
 {
 	LLVMValueRef val = unwrap_single_agg_value(fn,
 				pseudo_to_value(fn, itype, p));
+	LLVMTypeRef vtype = LLVMTypeOf(val);
 
-	if (is_llvm_agg_type(LLVMTypeOf(val)) ||
-	    (itype && is_float_type(itype) != is_llvm_fp_type(LLVMTypeOf(val))))
+	if (is_llvm_agg_type(vtype) ||
+	    (itype && (is_float_type(itype) ? vtype != symbol_type(itype) :
+					       is_llvm_fp_type(vtype))))
 		return itype ? adjust_type(fn, itype, val, stype) :
 			       value_to_ivalue(fn, NULL, val, stype);
 	return val;
@@ -2450,6 +2452,8 @@ static void output_op_compare(struct function *fn, struct instruction *insn)
 	case LLVMPPC_FP128TypeKind: {
 		LLVMRealPredicate op = translate_fop(insn->opcode);
 
+		if (LLVMTypeOf(rhs) != LLVMTypeOf(lhs))
+			rhs = alloca_cast_value(fn, rhs, LLVMTypeOf(lhs));
 		target = LLVMBuildFCmp(fn->builder, op, lhs, rhs, target_name);
 		break;
 	}
@@ -2614,7 +2618,10 @@ static LLVMValueRef bool_pseudo_value(struct function *fn,
 	LLVMValueRef val = pseudo_to_value(fn, ctype, p);
 
 	val = unwrap_single_agg_value(fn, val);
-	if (ctype && is_float_type(ctype) && !is_llvm_fp_type(LLVMTypeOf(val)))
+	if ((src_type && !is_aggregate_type(src_type) &&
+	     is_llvm_agg_type(LLVMTypeOf(val))) ||
+	    (ctype && is_float_type(ctype) &&
+	     LLVMTypeOf(val) != symbol_type(ctype)))
 		val = adjust_type(fn, ctype, val, src_type);
 	if (ctype)
 		val = normalize_bitint_value(fn, ctype, val);
