@@ -1337,21 +1337,52 @@ static struct symbol *preamble_static_def(struct symbol *sym)
 	return tentative;
 }
 
-/*
- * A static compound literal in a preamble inline function and the copy of it
- * made for the current translation unit when inlining that function denote
- * the same object. Make @sym use the LLVM global of the other one if that
- * global has already been created for the current translation unit.
- */
-static void share_tu_static_cl_global(struct symbol *sym)
+static LLVMValueRef expr_to_const_val(LLVMModuleRef module, struct symbol *sym,
+				      struct expression *initializer);
+static LLVMValueRef output_data(LLVMModuleRef module, struct symbol *sym);
+static LLVMValueRef output_data_init(LLVMModuleRef module, struct symbol *sym,
+				     bool have_init, LLVMValueRef initial_value);
+
+static LLVMValueRef get_static_cl_global(LLVMModuleRef module,
+					 struct symbol *sym)
 {
 	struct symbol *partner;
+	LLVMValueRef g = NULL;
 
 	if (sym->aux)
-		return;
+		return sym->aux;
+	expand_symbol(sym);
 	partner = tu_static_cl_partner(sym);
-	if (partner && partner->aux)
-		set_global_aux(sym, partner->aux);
+	if (partner && partner->aux) {
+		LLVMValueRef pg = partner->aux;
+		LLVMTypeRef dtype = symbol_type(sym);
+		LLVMValueRef init = sym->initializer ?
+			expr_to_const_val(module, sym, sym->initializer) :
+			LLVMConstNull(dtype);
+		LLVMTypeRef etype = init ? LLVMTypeOf(init) : dtype;
+		LLVMValueRef pinit = LLVMGetInitializer(pg);
+
+		if (LLVMGlobalGetValueType(pg) == etype &&
+		    pinit && init && pinit == init &&
+		    !!LLVMIsThreadLocal(pg) == !!(sym->ctype.modifiers & MOD_TLS) &&
+		    !!LLVMIsGlobalConstant(pg) == !!(sym->ctype.modifiers & MOD_CONST) &&
+		    LLVMGetAlignment(pg) >= max_decl_alignment(sym)) {
+			set_global_aux(sym, pg);
+			return pg;
+		}
+		g = output_data_init(module, sym, true, init);
+	} else {
+		g = output_data(module, sym);
+	}
+	if (!g) {
+		LLVMTypeRef type = symbol_type(sym);
+
+		g = LLVMAddGlobal(module, type, "");
+		apply_global_attrs_align(g, sym, max_decl_alignment(sym));
+		LLVMSetInitializer(g, LLVMConstNull(type));
+	}
+	set_global_aux(sym, g);
+	return g;
 }
 
 static LLVMValueRef get_sym_value(LLVMModuleRef module, struct symbol *sym)
@@ -1391,22 +1422,8 @@ static LLVMValueRef get_sym_value(LLVMModuleRef module, struct symbol *sym)
 		}
 	}
 
-	if (!sym->ident && (sym->ctype.modifiers & (MOD_STATIC | MOD_TOPLEVEL | MOD_TLS))) {
-		share_tu_static_cl_global(sym);
-		if (!sym->aux) {
-			LLVMValueRef g;
-
-			expand_symbol(sym);
-			g = output_data(module, sym);
-			if (!g) {
-				g = LLVMAddGlobal(module, type, "");
-				LLVMSetLinkage(g, data_linkage(sym));
-				LLVMSetInitializer(g, LLVMConstNull(type));
-			}
-			set_global_aux(sym, g);
-		}
-		return sym->aux;
-	}
+	if (!sym->ident && (sym->ctype.modifiers & (MOD_STATIC | MOD_TOPLEVEL | MOD_TLS)))
+		return get_static_cl_global(module, sym);
 
 	if (LLVMGetTypeKind(type) == LLVMFunctionTypeKind) {
 		result = get_fn_value(module, sym, type);
@@ -1449,7 +1466,8 @@ static LLVMValueRef get_sym_value(LLVMModuleRef module, struct symbol *sym)
 			if (!result) {
 				result = LLVMAddGlobal(module, type, name);
 				if (is_static) {
-					apply_global_attrs(result, sym);
+					apply_global_attrs_align(result, sym,
+								 max_decl_alignment(sym));
 					LLVMSetInitializer(result, LLVMConstNull(type));
 				} else if (is_global) {
 					unsigned int al = max_decl_alignment(sym);
@@ -4558,12 +4576,7 @@ static LLVMValueRef expr_to_const_val(LLVMModuleRef module, struct symbol *sym,
 		LLVMValueRef res;
 
 		if (!isym->ident) {
-			share_tu_static_cl_global(isym);
-			if (!isym->aux) {
-				expand_symbol(isym);
-				set_global_aux(isym, output_data(module, isym));
-			}
-			res = isym->aux;
+			res = get_static_cl_global(module, isym);
 		} else if (LLVMGetTypeKind(itype) == LLVMFunctionTypeKind) {
 			res = get_fn_value(module, isym, itype);
 		} else if (isym->aux) {
@@ -4723,13 +4736,13 @@ static LLVMValueRef upgrade_prior_global(LLVMModuleRef module,
 	return existing;
 }
 
-static LLVMValueRef output_data(LLVMModuleRef module, struct symbol *sym)
+static LLVMValueRef output_data_init(LLVMModuleRef module, struct symbol *sym,
+				     bool have_init, LLVMValueRef initial_value)
 {
 	struct expression *initializer = sym->initializer;
 	struct symbol *base = sym->type == SYM_NODE ? sym->ctype.base_type : sym;
 	LLVMTypeRef dtype = symbol_type(sym);
 	LLVMValueRef existing = find_prior_global(sym);
-	LLVMValueRef initial_value;
 	LLVMValueRef data = NULL;
 	const char *name = sym->ident ? show_ident(sym->ident) : "";
 	int dtype_bits = sym->bit_size;
@@ -4829,7 +4842,7 @@ static LLVMValueRef output_data(LLVMModuleRef module, struct symbol *sym)
 		return existing;
 	}
 
-	if (base &&
+	if (!have_init && base &&
 	    ((base->type == SYM_STRUCT &&
 	      LLVMGetTypeKind(dtype) == LLVMStructTypeKind) ||
 	     (base->type == SYM_ARRAY && dtype_bits > 0 &&
@@ -4847,9 +4860,10 @@ static LLVMValueRef output_data(LLVMModuleRef module, struct symbol *sym)
 		}
 	}
 
-	initial_value = initializer ?
-		expr_to_const_val(module, sym, initializer) :
-		LLVMConstNull(dtype);
+	if (!have_init)
+		initial_value = initializer ?
+			expr_to_const_val(module, sym, initializer) :
+			LLVMConstNull(dtype);
 	if (!initial_value) {
 		if (precreated) {
 			if (reused) {
@@ -4930,6 +4944,11 @@ static LLVMValueRef output_data(LLVMModuleRef module, struct symbol *sym)
 	if (data && type_has_incomplete_enum(sym))
 		record_incomplete_enum_global(sym, data);
 	return data;
+}
+
+static LLVMValueRef output_data(LLVMModuleRef module, struct symbol *sym)
+{
+	return output_data_init(module, sym, false, NULL);
 }
 
 static int is_prototype(struct symbol *sym)
