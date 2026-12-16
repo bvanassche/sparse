@@ -149,8 +149,12 @@ extern void uninline(struct symbol *sym);
 extern struct symbol *tu_static_cl_partner(struct symbol *sym);
 extern struct expression *copy_cleanup_expression(struct expression *expr);
 extern void init_parser(int);
-extern void reset_tu_preamble_enums(void);
 extern void init_parser_finalize(void);
+extern void record_tu_collapsed_restrict(struct symbol *sym, struct symbol *f);
+extern void record_tu_preamble_node(struct symbol *sym, bool suspend_only);
+extern void reset_tu_preamble_enums(void);
+extern int tu_preamble_enum_kind(const struct symbol *esym);
+extern bool is_tu_preamble_enum(const struct symbol *esym);
 
 struct token *expect(struct token *, int, const char *);
 

@@ -573,6 +573,7 @@ static void examine_anonymous_member(struct symbol *sym)
 }
 
 unsigned int tag_def_gen = 1;
+unsigned int preamble_tag_def_gen = 1;
 static bool tu_layout_frozen;
 
 void bump_tag_def_gen(void)
@@ -1517,6 +1518,81 @@ static void replay_suppressed_type_warnings(struct symbol *sym)
 	replay_suppressed_type_warnings_rec(sym, root_will_reexam);
 }
 
+static int type_uses_tu_undef_enum_vis(struct symbol *s,
+				       struct sym_visit_set *vis, int depth)
+{
+	struct symbol *m;
+	int best = 0;
+
+	if (!s || depth > 32)
+		return 0;
+	if (s->tu_collapsed_restrict)
+		return 2;
+	switch (s->type) {
+	case SYM_ENUM:
+		if (in_preamble(s) && !s->defined)
+			return 2;
+		return tu_preamble_enum_kind(s);
+	case SYM_NODE:
+	case SYM_RESTRICT:
+	case SYM_FOULED:
+	case SYM_ARRAY:
+	case SYM_BITFIELD:
+		return type_uses_tu_undef_enum_vis(s->ctype.base_type, vis,
+						   depth + 1);
+	case SYM_FN:
+		if (!sym_visit_insert(vis, s))
+			return 0;
+		best = type_uses_tu_undef_enum_vis(s->ctype.base_type, vis,
+						   depth + 1);
+		if (best == 2)
+			return 2;
+		FOR_EACH_PTR(s->arguments, m) {
+			int k = type_uses_tu_undef_enum_vis(m, vis, depth + 1);
+
+			if (k > best)
+				best = k;
+			if (best == 2)
+				return 2;
+		} END_FOR_EACH_PTR(m);
+		return best;
+	case SYM_STRUCT:
+	case SYM_UNION:
+		best = tu_preamble_enum_kind(s);
+		if (!s->defined || !s->symbol_list || best == 2)
+			return best;
+		if (!sym_visit_insert(vis, s))
+			return best;
+		FOR_EACH_PTR(s->symbol_list, m) {
+			int k = type_uses_tu_undef_enum_vis(m, vis, depth + 1);
+
+			if (k > best)
+				best = k;
+			if (best == 2)
+				return 2;
+		} END_FOR_EACH_PTR(m);
+		return best;
+	default:
+		return 0;
+	}
+}
+
+int type_uses_tu_undef_enum_kind(struct symbol *s, int depth)
+{
+	struct sym_visit_set vis;
+	int res;
+
+	sym_visit_init(&vis);
+	res = type_uses_tu_undef_enum_vis(s, &vis, depth);
+	sym_visit_free(&vis);
+	return res;
+}
+
+bool type_uses_tu_undef_enum(struct symbol *s, int depth)
+{
+	return type_uses_tu_undef_enum_kind(s, depth) != 0;
+}
+
 static struct symbol * examine_struct_union_type(struct symbol *sym, int advance)
 {
 	unsigned int saved_sizeof = sizeof_type_info_depth;
@@ -1537,6 +1613,18 @@ static struct symbol * examine_struct_union_type(struct symbol *sym, int advance
 	if (!sym->defined) {
 		sym->bit_size = -1;
 		return sym;
+	}
+	if (input_stream_tu_gen > 0 && in_preamble(sym)) {
+		int kind = type_uses_tu_undef_enum_kind(sym, 0);
+
+		if (kind) {
+			bool suspend_only = (kind == 1);
+
+			record_tu_preamble_node(sym, suspend_only);
+			FOR_EACH_PTR(sym->symbol_list, member) {
+				record_tu_preamble_node(member, suspend_only);
+			} END_FOR_EACH_PTR(member);
+		}
 	}
 	sizeof_type_info_depth = 0;
 
@@ -1730,6 +1818,12 @@ static struct symbol *examine_base_type(struct symbol *sym)
 	}
 	if (!base_type || base_type->type == SYM_PTR)
 		return base_type;
+	if (input_stream_tu_gen > 0 && in_preamble(sym)) {
+		int kind = type_uses_tu_undef_enum_kind(base_type, 0);
+
+		if (kind)
+			record_tu_preamble_node(sym, kind == 1);
+	}
 	combine_address_space(sym->pos, &sym->ctype.as, base_type->ctype.as);
 	sym->ctype.modifiers |= base_type->ctype.modifiers & MOD_PTRINHERIT;
 	if (!sym->examined_once) {
@@ -3522,6 +3616,14 @@ static struct symbol *__examine_symbol_type(struct symbol *sym)
 				struct symbol *f = befoul(sym);
 				struct symbol *tag_r = base->ctype.base_type;
 
+				if (input_stream_tu_gen > 0 &&
+				    (in_preamble(sym) ||
+				     in_earlier_translation_unit(sym))) {
+					record_tu_collapsed_restrict(sym, f);
+					sym->tu_collapsed_restrict = 1;
+					if (f)
+						f->tu_collapsed_restrict = 1;
+				}
 				if (f) {
 					struct symbol *tag_f = befoul(tag_r);
 
@@ -3534,6 +3636,17 @@ static struct symbol *__examine_symbol_type(struct symbol *sym)
 						f->ident = NULL;
 						f->type = SYM_NODE;
 						f->ctype.base_type = tag_f;
+						f->ctype.modifiers &= ~MOD_SIGNEDNESS;
+						f->examined = 0;
+					} else if (!tag_f &&
+						   (is_bitint_type(tag_r) ||
+						    tag_r->bit_size >= bits_in_int)) {
+						f->ident = NULL;
+						f->type = SYM_NODE;
+						f->ctype.base_type = base;
+						f->ctype.modifiers &= ~MOD_SIGNEDNESS;
+						f->bit_size = 0;
+						f->ctype.alignment = 0;
 						f->examined = 0;
 					} else {
 						f->ctype.base_type = tag_r;
@@ -3544,6 +3657,7 @@ static struct symbol *__examine_symbol_type(struct symbol *sym)
 				sym->ident = NULL;
 				sym->type = SYM_NODE;
 				sym->ctype.base_type = base;
+				sym->ctype.modifiers &= ~MOD_SIGNEDNESS;
 				return examine_node_type(sym);
 			}
 			if (sym->type == SYM_RESTRICT &&
@@ -3576,6 +3690,34 @@ static struct symbol *__examine_symbol_type(struct symbol *sym)
 				    !is_bitint_type(sym) && !befoul(sym))
 					create_fouled(sym);
 			} else {
+				if (base == &bad_ctype) {
+					sym->ctype.base_type = &bad_ctype;
+					return sym;
+				}
+				if (is_bitint_type(base) ||
+				    base->bit_size >= bits_in_int) {
+					sym->ident = NULL;
+					sym->type = SYM_NODE;
+					sym->ctype.base_type = base;
+					sym->ctype.modifiers &= ~MOD_SIGNEDNESS;
+					sym->bit_size = 0;
+					sym->ctype.alignment = 0;
+					return examine_node_type(sym);
+				}
+				{
+					struct symbol *canon = befoul(base);
+
+					if (canon && canon != sym) {
+						sym->ident = NULL;
+						sym->type = SYM_NODE;
+						sym->ctype.base_type = canon;
+						sym->ctype.modifiers &= ~MOD_SIGNEDNESS;
+						sym->bit_size = 0;
+						sym->ctype.alignment = 0;
+						return examine_node_type(sym);
+					}
+				}
+				sym->bit_size = bits_in_int;
 				sym->ctype.alignment = int_ctype.ctype.alignment;
 				sym->ctype.modifiers &= ~MOD_SIGNEDNESS;
 				sym->ctype.modifiers |= MOD_SIGNED;
@@ -3695,6 +3837,42 @@ void create_fouled(struct symbol *type)
 	}
 }
 
+struct symbol *get_lazy_fouled(struct symbol *type)
+{
+	struct symbol *t1, *t2;
+
+	while (type && type->type == SYM_NODE)
+		type = type->ctype.base_type;
+	if (!type)
+		return NULL;
+	PREPARE_PTR_LIST(restr, t1);
+	PREPARE_PTR_LIST(fouled, t2);
+	for (;;) {
+		if (t1 == type)
+			return t2;
+		if (!t1)
+			break;
+		NEXT_PTR_LIST(t1);
+		NEXT_PTR_LIST(t2);
+	}
+	FINISH_PTR_LIST(t2);
+	FINISH_PTR_LIST(t1);
+	t2 = alloc_symbol(type->pos, type->type);
+	*t2 = *type;
+	t2->aux = NULL;
+	t2->bit_size = bits_in_int;
+	t2->ctype.alignment = int_ctype.ctype.alignment;
+	t2->rank = 0;
+	t2->type = SYM_FOULED;
+	t2->examined = 0;
+	t2->examined_once = 0;
+	clear_suppressed_type_warnings(t2);
+	t2->ctype.base_type = type;
+	add_symbol(&restr, type);
+	add_symbol(&fouled, t2);
+	return t2;
+}
+
 struct symbol *befoul(struct symbol *type)
 {
 	struct symbol *t1, *t2;
@@ -3703,8 +3881,13 @@ struct symbol *befoul(struct symbol *type)
 	PREPARE_PTR_LIST(restr, t1);
 	PREPARE_PTR_LIST(fouled, t2);
 	for (;;) {
-		if (t1 == type)
-			return examine_symbol_type(t2);
+		if (t1 == type) {
+			struct symbol *res = examine_symbol_type(t2);
+
+			if (res->type == SYM_NODE && res->ctype.base_type == t1)
+				return NULL;
+			return res;
+		}
 		if (!t1)
 			break;
 		NEXT_PTR_LIST(t1);

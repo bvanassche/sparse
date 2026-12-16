@@ -6558,6 +6558,10 @@ static struct symbol *probe_clone_outer_sym(struct probe_sym_map *map,
 	     orig->initializer->ctype))
 		copy->initializer = clone_probe_expr_rec(map, orig->initializer,
 							 depth + 1);
+	if (orig->visible_same && in_preamble(orig))
+		copy->visible_same = probe_clone_outer_sym(map,
+							   orig->visible_same,
+							   depth + 1);
 	if (map->failed)
 		return NULL;
 	return copy;
@@ -6983,8 +6987,7 @@ static struct expression *clone_probe_expr_rec(struct probe_sym_map *map,
 	switch (expr->type) {
 	case EXPR_VALUE:
 		if (expr->ctype)
-			dup->ctype = probe_clone_type(map, expr->ctype,
-						      depth + 1);
+			dup->ctype = probe_clone_type(map, expr->ctype, depth + 1);
 		break;
 	case EXPR_SYMBOL:
 		if (expr->symbol) {
@@ -7003,9 +7006,15 @@ static struct expression *clone_probe_expr_rec(struct probe_sym_map *map,
 				 (map_type_needs_probe_clone(map,
 						expr->symbol->ctype.base_type,
 						false) ||
+				  (in_preamble(expr->symbol) &&
+				   expr->symbol->visible_same &&
+				   has_unprototyped_fn(
+					expr->symbol->ctype.base_type, 0)) ||
 				  (map->clone_outer_locals &&
 				   !expr->symbol->evaluated &&
-				   (expr->symbol->ctype.base_type == &autotype_ctype ||
+				   ((expr->symbol->ctype.modifiers &
+				     MOD_CONSTEXPR) ||
+				    expr->symbol->ctype.base_type == &autotype_ctype ||
 				    (!(expr->symbol->ctype.modifiers &
 				       (MOD_TOPLEVEL | MOD_EXTERN)) &&
 				     expr->symbol->ctype.base_type &&
@@ -7427,12 +7436,38 @@ recurse:
 		break;
 	case SYM_ARRAY:
 	case SYM_RESTRICT:
-	case SYM_FOULED:
 		if (!type->ident)
 			type->ctype.base_type =
 				unprobe_type_rec(map, type->ctype.base_type,
 						 vis, in_ptr, depth + 1);
 		break;
+	case SYM_FOULED: {
+		struct symbol *ob = probe_sym_map_find_orig(map,
+						type->ctype.base_type);
+
+		if (ob) {
+			struct symbol *of;
+
+			if (!ob->examined)
+				return get_lazy_fouled(ob) ?: type;
+			of = befoul(ob);
+			if (of)
+				return of;
+			if (!is_bitint_type(ob) && ob->bit_size < bits_in_int) {
+				create_fouled(ob);
+				of = befoul(ob);
+				if (of)
+					return of;
+			}
+			type->ctype.base_type = ob;
+			return type;
+		}
+		if (!type->ident)
+			type->ctype.base_type =
+				unprobe_type_rec(map, type->ctype.base_type,
+						 vis, in_ptr, depth + 1);
+		break;
+	}
 	case SYM_FN:
 		if (!type->ident) {
 			type->ctype.base_type =
@@ -7477,6 +7512,26 @@ void free_probe_map(struct probe_sym_map *map)
 struct expression *clone_probe_expr_readonly(struct expression *expr)
 {
 	return __clone_probe_expr(expr, true, true, false, NULL);
+}
+
+struct expression *clone_probe_expr_readonly_map(struct expression *expr,
+						 struct probe_sym_map **out_map)
+{
+	struct probe_sym_map *map;
+	struct expression *res;
+
+	*out_map = NULL;
+	if (!expr)
+		return NULL;
+	map = xcalloc(1, sizeof(*map));
+	res = __clone_probe_expr(expr, true, true, false, map);
+	if (!res) {
+		probe_sym_map_free(map);
+		free(map);
+		return NULL;
+	}
+	*out_map = map;
+	return res;
 }
 
 void begin_readonly_probe(struct readonly_probe_state *state)
@@ -7551,6 +7606,20 @@ struct symbol *clone_probe_symbol(struct symbol *sym)
 	if (!sym)
 		return NULL;
 	probe_sym_map_init(&map, true, false, false);
+	res = probe_clone_symbol_map(&map, sym);
+	probe_sym_map_free(&map);
+	return res;
+}
+
+struct symbol *clone_probe_symbol_readonly(struct symbol *sym)
+{
+	struct probe_sym_map map;
+	struct symbol *res;
+
+	if (!sym)
+		return NULL;
+	probe_sym_map_init(&map, true, true, false);
+	map.filter_members = false;
 	res = probe_clone_symbol_map(&map, sym);
 	probe_sym_map_free(&map);
 	return res;

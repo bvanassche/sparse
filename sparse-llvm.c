@@ -5693,7 +5693,7 @@ static void reexamine_completed_enum_sym_rec(struct symbol *sym, int depth)
 }
 
 static void complete_incomplete_enum_decls(LLVMModuleRef module,
-					   bool static_only)
+					   bool tu_boundary)
 {
 	struct incomplete_enum_entry *e;
 
@@ -5705,10 +5705,8 @@ static void complete_incomplete_enum_decls(LLVMModuleRef module,
 
 		if (!sym || !old)
 			continue;
-		if (static_only && !(sym->ctype.modifiers & MOD_STATIC))
-			continue;
 		if (type_has_incomplete_enum(sym)) {
-			if (static_only)
+			if (tu_boundary && (sym->ctype.modifiers & MOD_STATIC))
 				e->detached = true;
 			continue;
 		}
@@ -5763,9 +5761,6 @@ static void complete_incomplete_enum_decls(LLVMModuleRef module,
 		e->val = NULL;
 	}
 
-	if (static_only)
-		return;
-
 	for (e = incomplete_enum_fns; e; e = e->next) {
 		struct symbol *sym = e->sym;
 		LLVMValueRef old = e->val;
@@ -5784,6 +5779,7 @@ static void complete_incomplete_enum_decls(LLVMModuleRef module,
 			continue;
 		}
 		replace_decl_fn(module, sym, old, ftype);
+		e->val = NULL;
 	}
 }
 

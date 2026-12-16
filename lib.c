@@ -537,6 +537,7 @@ struct symbol_list *sparse_initialize(int argc, char **argv, struct string_list 
 	concat_symbol_list(list, &preamble_syms);
 	run_deferred_duplicate_checks();
 	end_evaluation_phase();
+	preamble_tag_def_gen = tag_def_gen;
 	return list;
 }
 

@@ -948,6 +948,16 @@ static bool has_enum_type_specifier(struct token *token)
 	return lookup_type(next) != 0;
 }
 
+static struct expression *preamble_eval_expr(struct expression *expr)
+{
+	if (expr && first_file_stream == INT_MAX) {
+		struct expression *probe = clone_probe_expr_readonly(expr);
+		if (probe)
+			return probe;
+	}
+	return expr;
+}
+
 static struct token *parse_isolated_typename(struct token *token,
 					     struct symbol **sym)
 {
@@ -955,6 +965,11 @@ static struct token *parse_isolated_typename(struct token *token,
 
 	token = typename(token, sym, NULL);
 	check_typename_storage(*sym);
+	if (*sym && first_file_stream == INT_MAX) {
+		struct symbol *probe = clone_probe_symbol_readonly(*sym);
+		if (probe)
+			*sym = probe;
+	}
 	*sym = examine_symbol_type(*sym);
 	context_dependent_exprs = saved;
 	return token;
@@ -1012,9 +1027,11 @@ static struct token *parse_parens_const_value(struct token *token,
 
 	token = parens_expression(token, &expr, where);
 	if (expr) {
-		*val = const_expression_value(expr);
+		struct expression *eval = preamble_eval_expr(expr);
+
+		*val = const_expression_value(eval);
 		if (is_pow2)
-			*is_pow2 = expr_is_power_of_two(expr);
+			*is_pow2 = expr_is_power_of_two(eval);
 	} else if (is_pow2) {
 		*is_pow2 = true;
 	}
@@ -1130,23 +1147,125 @@ static void propagate_or_reject_tag_bitwise(struct position pos, enum type type,
 
 struct tu_bitwise_enum {
 	struct symbol *sym;
+	struct position orig_pos;
+	struct position orig_endpos;
 	struct symbol *orig_base;
+	struct symbol_list *orig_symbol_list;
+	struct range orig_range;
+	int orig_bit_size;
+	int orig_rank;
+	unsigned long orig_modifiers;
+	struct ident *orig_as;
+	unsigned long orig_alignment;
+	unsigned int orig_explicit_alignment;
+	unsigned int orig_has_aligned:1;
+	unsigned int orig_packed:1;
+	unsigned int orig_fixed_type:1;
+	unsigned int orig_has_mode:1;
+	unsigned int orig_designated_init:1;
+	unsigned int orig_transparent_union:1;
+	unsigned int orig_defined:1;
+	unsigned int orig_examined:1;
+	unsigned int orig_examined_once:1;
+	unsigned int orig_enum_mix_bitwise:1;
+	unsigned int orig_enum_bitwise:1;
+	unsigned int suspend_only:1;
+	unsigned int post_def_attrs_saved:1;
+	unsigned int post_def_designated_init:1;
+	unsigned int post_def_transparent_union:1;
+	unsigned int orig_enum_bitwise_tu_gen;
+	unsigned int orig_defined_gen;
+	unsigned int post_def_defined_gen;
 };
 
 static struct tu_bitwise_enum *tu_bitwise_enums;
 static unsigned int nr_tu_bitwise_enums;
 static unsigned int cap_tu_bitwise_enums;
 
-static void save_tu_preamble_enum(struct symbol *esym)
+static void snapshot_tu_preamble_enum(struct tu_bitwise_enum *dst,
+				      struct symbol *esym)
+{
+	*dst = (struct tu_bitwise_enum){
+		.sym = esym,
+		.orig_pos = esym->pos,
+		.orig_endpos = esym->endpos,
+		.orig_base = esym->ctype.base_type,
+		.orig_symbol_list = esym->symbol_list,
+		.orig_range = esym->range,
+		.orig_bit_size = esym->bit_size,
+		.orig_rank = esym->rank,
+		.orig_modifiers = esym->ctype.modifiers,
+		.orig_as = esym->ctype.as,
+		.orig_alignment = esym->ctype.alignment,
+		.orig_explicit_alignment = esym->explicit_alignment,
+		.orig_has_aligned = esym->has_aligned,
+		.orig_packed = esym->packed,
+		.orig_fixed_type = esym->fixed_type,
+		.orig_has_mode = esym->has_mode,
+		.orig_designated_init = esym->designated_init,
+		.orig_transparent_union = esym->transparent_union,
+		.orig_defined = esym->defined,
+		.orig_examined = esym->examined,
+		.orig_examined_once = esym->examined_once,
+		.orig_enum_mix_bitwise = esym->enum_mix_bitwise,
+		.orig_enum_bitwise = esym->enum_bitwise,
+		.orig_enum_bitwise_tu_gen = esym->enum_bitwise_tu_gen,
+		.orig_defined_gen = esym->defined_gen,
+	};
+}
+
+static void restore_tu_preamble_enum_full(struct symbol *esym,
+					  const struct tu_bitwise_enum *e,
+					  bool restore_examined)
+{
+	esym->pos = e->orig_pos;
+	esym->endpos = e->orig_endpos;
+	esym->ctype.base_type = e->orig_base;
+	esym->symbol_list = e->orig_symbol_list;
+	esym->range = e->orig_range;
+	esym->bit_size = e->orig_bit_size;
+	esym->rank = e->orig_rank;
+	esym->ctype.modifiers = e->orig_modifiers;
+	esym->ctype.as = e->orig_as;
+	esym->ctype.alignment = e->orig_alignment;
+	esym->explicit_alignment = e->orig_explicit_alignment;
+	esym->has_aligned = e->orig_has_aligned;
+	esym->packed = e->orig_packed;
+	esym->fixed_type = e->orig_fixed_type;
+	esym->has_mode = e->orig_has_mode;
+	esym->designated_init = e->orig_designated_init;
+	esym->transparent_union = e->orig_transparent_union;
+	esym->defined = e->orig_defined;
+	esym->enum_mix_bitwise = e->orig_enum_mix_bitwise;
+	esym->enum_bitwise = e->orig_enum_bitwise;
+	esym->enum_bitwise_tu_gen = e->orig_enum_bitwise_tu_gen;
+	esym->defined_gen = e->orig_defined_gen;
+	esym->examined = restore_examined ? e->orig_examined : 0;
+	esym->examined_once = restore_examined ? e->orig_examined_once : 0;
+}
+
+static void save_tu_preamble_enum_snap(const struct tu_bitwise_enum *snap)
 {
 	unsigned int i;
 
-	if (!esym || esym->defined || !input_stream_tu_gen ||
-	    (!in_preamble(esym) && !in_earlier_translation_unit(esym)))
+	if (!snap || !snap->sym || !input_stream_tu_gen)
 		return;
 	for (i = 0; i < nr_tu_bitwise_enums; i++) {
-		if (tu_bitwise_enums[i].sym == esym)
+		struct tu_bitwise_enum *e = &tu_bitwise_enums[i];
+
+		if (e->sym == snap->sym) {
+			if (e->suspend_only && !snap->suspend_only &&
+			    snap->orig_defined && !e->post_def_attrs_saved) {
+				e->post_def_attrs_saved = 1;
+				e->post_def_designated_init =
+					snap->orig_designated_init;
+				e->post_def_transparent_union =
+					snap->orig_transparent_union;
+				e->post_def_defined_gen =
+					snap->orig_defined_gen;
+			}
 			return;
+		}
 	}
 	if (nr_tu_bitwise_enums == cap_tu_bitwise_enums) {
 		unsigned int ncap = cap_tu_bitwise_enums ?
@@ -1158,32 +1277,344 @@ static void save_tu_preamble_enum(struct symbol *esym)
 		tu_bitwise_enums = n;
 		cap_tu_bitwise_enums = ncap;
 	}
-	tu_bitwise_enums[nr_tu_bitwise_enums++] = (struct tu_bitwise_enum){
-		.sym = esym,
-		.orig_base = esym->ctype.base_type,
-	};
+	tu_bitwise_enums[nr_tu_bitwise_enums++] = *snap;
+}
+
+static bool promote_tu_preamble_enum_suspend_only(const struct symbol *esym)
+{
+	unsigned int i;
+
+	if (!esym || !input_stream_tu_gen)
+		return false;
+	for (i = 0; i < nr_tu_bitwise_enums; i++) {
+		struct tu_bitwise_enum *e = &tu_bitwise_enums[i];
+
+		if (e->sym == esym && !e->suspend_only && !e->orig_defined) {
+			e->suspend_only = 1;
+			return true;
+		}
+	}
+	return false;
+}
+
+static void save_tu_preamble_enum(struct symbol *esym)
+{
+	struct tu_bitwise_enum snap;
+
+	if (!esym || !input_stream_tu_gen ||
+	    (!in_preamble(esym) && !in_earlier_translation_unit(esym)))
+		return;
+	snapshot_tu_preamble_enum(&snap, esym);
+	save_tu_preamble_enum_snap(&snap);
+}
+
+int tu_preamble_enum_kind(const struct symbol *esym)
+{
+	unsigned int i;
+
+	if (!esym)
+		return 0;
+	for (i = 0; i < nr_tu_bitwise_enums; i++) {
+		if (tu_bitwise_enums[i].sym == esym &&
+		    !tu_bitwise_enums[i].orig_defined)
+			return tu_bitwise_enums[i].suspend_only ? 1 : 2;
+	}
+	return 0;
+}
+
+bool is_tu_preamble_enum(const struct symbol *esym)
+{
+	return tu_preamble_enum_kind(esym) != 0;
+}
+
+struct tu_collapsed_restrict {
+	struct symbol *sym;
+	struct ident *orig_ident;
+	struct ctype orig_ctype;
+	int orig_bit_size;
+	int orig_rank;
+	unsigned int orig_explicit_alignment;
+	unsigned int orig_typedef_alignment;
+	unsigned int orig_container_align;
+	unsigned int orig_has_aligned:1;
+	unsigned int orig_has_alignas:1;
+	unsigned int orig_packed:1;
+	unsigned int orig_typedef_align_locked:1;
+	struct symbol *f;
+	struct ident *f_orig_ident;
+	struct ctype f_orig_ctype;
+	int f_orig_bit_size;
+	int f_orig_rank;
+	unsigned int f_orig_explicit_alignment;
+	unsigned int f_orig_typedef_alignment;
+	unsigned int f_orig_container_align;
+	unsigned int f_orig_has_aligned:1;
+	unsigned int f_orig_has_alignas:1;
+	unsigned int f_orig_packed:1;
+	unsigned int f_orig_typedef_align_locked:1;
+};
+
+static struct tu_collapsed_restrict *tu_collapsed_restricts;
+static unsigned int nr_tu_collapsed_restricts;
+static unsigned int cap_tu_collapsed_restricts;
+
+struct tu_preamble_node {
+	struct symbol *sym;
+	struct ctype orig_ctype;
+	int orig_bit_size;
+	int orig_rank;
+	unsigned long orig_offset;
+	unsigned int orig_explicit_alignment;
+	unsigned int orig_typedef_alignment;
+	unsigned int orig_container_align;
+	unsigned int orig_has_aligned:1;
+	unsigned int orig_has_alignas:1;
+	unsigned int orig_packed:1;
+	unsigned int orig_typedef_align_locked:1;
+	unsigned int orig_needs_reexam:1;
+	unsigned int suspend_only:1;
+};
+
+static struct tu_preamble_node *tu_preamble_nodes;
+static unsigned int nr_tu_preamble_nodes;
+static unsigned int cap_tu_preamble_nodes;
+
+void record_tu_collapsed_restrict(struct symbol *sym, struct symbol *f)
+{
+	unsigned int i;
+
+	if (!sym)
+		return;
+	for (i = 0; i < nr_tu_collapsed_restricts; i++) {
+		if (tu_collapsed_restricts[i].sym == sym)
+			return;
+	}
+	if (nr_tu_collapsed_restricts == cap_tu_collapsed_restricts) {
+		unsigned int ncap = cap_tu_collapsed_restricts ?
+				    cap_tu_collapsed_restricts * 2 : 8;
+		struct tu_collapsed_restrict *n =
+			realloc(tu_collapsed_restricts, ncap * sizeof(*n));
+		if (!n)
+			return;
+		tu_collapsed_restricts = n;
+		cap_tu_collapsed_restricts = ncap;
+	}
+	{
+		struct tu_collapsed_restrict rec = {
+			.sym = sym,
+			.orig_ident = sym->ident,
+			.orig_ctype = sym->ctype,
+			.orig_bit_size = sym->bit_size,
+			.orig_rank = sym->rank,
+			.orig_explicit_alignment = sym->explicit_alignment,
+			.orig_typedef_alignment = sym->typedef_alignment,
+			.orig_container_align = sym->container_align,
+			.orig_has_aligned = sym->has_aligned,
+			.orig_has_alignas = sym->has_alignas,
+			.orig_packed = sym->packed,
+			.orig_typedef_align_locked = sym->typedef_align_locked,
+			.f = f,
+		};
+
+		rec.orig_ctype.contexts = NULL;
+		concat_ptr_list((struct ptr_list *)sym->ctype.contexts,
+				(struct ptr_list **)&rec.orig_ctype.contexts);
+		if (f) {
+			rec.f_orig_ident = f->ident;
+			rec.f_orig_ctype = f->ctype;
+			rec.f_orig_ctype.contexts = NULL;
+			concat_ptr_list((struct ptr_list *)f->ctype.contexts,
+					(struct ptr_list **)&rec.f_orig_ctype.contexts);
+			rec.f_orig_bit_size = f->bit_size;
+			rec.f_orig_rank = f->rank;
+			rec.f_orig_explicit_alignment = f->explicit_alignment;
+			rec.f_orig_typedef_alignment = f->typedef_alignment;
+			rec.f_orig_container_align = f->container_align;
+			rec.f_orig_has_aligned = f->has_aligned;
+			rec.f_orig_has_alignas = f->has_alignas;
+			rec.f_orig_packed = f->packed;
+			rec.f_orig_typedef_align_locked = f->typedef_align_locked;
+		}
+		tu_collapsed_restricts[nr_tu_collapsed_restricts++] = rec;
+	}
+}
+
+void record_tu_preamble_node(struct symbol *sym, bool suspend_only)
+{
+	unsigned int i;
+
+	if (!sym)
+		return;
+	for (i = 0; i < nr_tu_preamble_nodes; i++) {
+		if (tu_preamble_nodes[i].sym == sym) {
+			if (!suspend_only)
+				tu_preamble_nodes[i].suspend_only = 0;
+			return;
+		}
+	}
+	if (nr_tu_preamble_nodes == cap_tu_preamble_nodes) {
+		unsigned int ncap = cap_tu_preamble_nodes ?
+				    cap_tu_preamble_nodes * 2 : 8;
+		struct tu_preamble_node *n =
+			realloc(tu_preamble_nodes, ncap * sizeof(*n));
+		if (!n)
+			return;
+		tu_preamble_nodes = n;
+		cap_tu_preamble_nodes = ncap;
+	}
+	{
+		struct tu_preamble_node rec = {
+			.sym = sym,
+			.orig_ctype = sym->ctype,
+			.orig_bit_size = sym->bit_size,
+			.orig_rank = sym->rank,
+			.orig_offset = sym->offset,
+			.orig_explicit_alignment = sym->explicit_alignment,
+			.orig_typedef_alignment = sym->typedef_alignment,
+			.orig_container_align = sym->container_align,
+			.orig_has_aligned = sym->has_aligned,
+			.orig_has_alignas = sym->has_alignas,
+			.orig_packed = sym->packed,
+			.orig_typedef_align_locked = sym->typedef_align_locked,
+			.orig_needs_reexam = sym->needs_reexam,
+			.suspend_only = suspend_only,
+		};
+
+		rec.orig_ctype.contexts = NULL;
+		concat_ptr_list((struct ptr_list *)sym->ctype.contexts,
+				(struct ptr_list **)&rec.orig_ctype.contexts);
+		tu_preamble_nodes[nr_tu_preamble_nodes++] = rec;
+	}
 }
 
 void reset_tu_preamble_enums(void)
 {
 	bool reverted = false;
-	unsigned int i;
+	unsigned int i, keep = 0;
 
 	for (i = 0; i < nr_tu_bitwise_enums; i++) {
-		struct symbol *esym = tu_bitwise_enums[i].sym;
+		struct tu_bitwise_enum *e = &tu_bitwise_enums[i];
+		struct symbol *esym = e->sym;
 
-		if (!esym->defined && esym->ctype.base_type &&
-		    esym->ctype.base_type->type == SYM_RESTRICT &&
-		    esym->ctype.base_type->enum_tag_restrict) {
-			esym->ctype.base_type = tu_bitwise_enums[i].orig_base;
-			esym->examined = 0;
+		if (e->suspend_only) {
+			if (e->post_def_attrs_saved) {
+				if (esym->designated_init != e->post_def_designated_init ||
+				    esym->transparent_union != e->post_def_transparent_union ||
+				    esym->defined_gen != e->post_def_defined_gen) {
+					esym->designated_init = e->post_def_designated_init;
+					esym->transparent_union = e->post_def_transparent_union;
+					esym->defined_gen = e->post_def_defined_gen;
+					reverted = true;
+				}
+				e->post_def_attrs_saved = 0;
+			}
+			if (keep != i)
+				tu_bitwise_enums[keep] = *e;
+			keep++;
+			continue;
+		}
+		if (!e->orig_defined) {
+			restore_tu_preamble_enum_full(esym, e, false);
+			esym->aux = NULL;
+			reverted = true;
+		} else if (esym->designated_init != e->orig_designated_init ||
+			   esym->transparent_union != e->orig_transparent_union ||
+			   esym->defined_gen != e->orig_defined_gen) {
+			esym->designated_init = e->orig_designated_init;
+			esym->transparent_union = e->orig_transparent_union;
+			esym->defined_gen = e->orig_defined_gen;
 			reverted = true;
 		}
 	}
-	free(tu_bitwise_enums);
-	tu_bitwise_enums = NULL;
-	nr_tu_bitwise_enums = 0;
-	cap_tu_bitwise_enums = 0;
+	nr_tu_bitwise_enums = keep;
+	if (!keep) {
+		free(tu_bitwise_enums);
+		tu_bitwise_enums = NULL;
+		cap_tu_bitwise_enums = 0;
+	}
+
+	for (i = 0; i < nr_tu_collapsed_restricts; i++) {
+		struct tu_collapsed_restrict *r = &tu_collapsed_restricts[i];
+		struct symbol *sym = r->sym;
+
+		sym->type = SYM_RESTRICT;
+		sym->ident = r->orig_ident;
+		sym->ctype = r->orig_ctype;
+		sym->bit_size = r->orig_bit_size;
+		sym->rank = r->orig_rank;
+		sym->explicit_alignment = r->orig_explicit_alignment;
+		sym->typedef_alignment = r->orig_typedef_alignment;
+		sym->container_align = r->orig_container_align;
+		sym->has_aligned = r->orig_has_aligned;
+		sym->has_alignas = r->orig_has_alignas;
+		sym->packed = r->orig_packed;
+		sym->typedef_align_locked = r->orig_typedef_align_locked;
+		sym->tu_collapsed_restrict = 0;
+		sym->examined = 0;
+		sym->examined_once = 0;
+		sym->needs_reexam = 1;
+		if (r->f) {
+			r->f->type = SYM_FOULED;
+			r->f->ident = r->f_orig_ident;
+			r->f->ctype = r->f_orig_ctype;
+			r->f->bit_size = r->f_orig_bit_size;
+			r->f->rank = r->f_orig_rank;
+			r->f->explicit_alignment = r->f_orig_explicit_alignment;
+			r->f->typedef_alignment = r->f_orig_typedef_alignment;
+			r->f->container_align = r->f_orig_container_align;
+			r->f->has_aligned = r->f_orig_has_aligned;
+			r->f->has_alignas = r->f_orig_has_alignas;
+			r->f->packed = r->f_orig_packed;
+			r->f->typedef_align_locked = r->f_orig_typedef_align_locked;
+			r->f->tu_collapsed_restrict = 0;
+			r->f->examined = 0;
+			r->f->examined_once = 0;
+			r->f->needs_reexam = 1;
+		}
+		reverted = true;
+	}
+	free(tu_collapsed_restricts);
+	tu_collapsed_restricts = NULL;
+	nr_tu_collapsed_restricts = 0;
+	cap_tu_collapsed_restricts = 0;
+
+	keep = 0;
+	for (i = 0; i < nr_tu_preamble_nodes; i++) {
+		struct tu_preamble_node *n = &tu_preamble_nodes[i];
+		struct symbol *sym = n->sym;
+
+		if (n->suspend_only) {
+			if (keep != i)
+				tu_preamble_nodes[keep] = *n;
+			keep++;
+			continue;
+		}
+		if (sym->layout_frozen && sym->frozen_tu_gen == 0)
+			continue;
+		sym->ctype = n->orig_ctype;
+		sym->bit_size = n->orig_bit_size;
+		sym->rank = n->orig_rank;
+		sym->offset = n->orig_offset;
+		sym->aux = NULL;
+		sym->explicit_alignment = n->orig_explicit_alignment;
+		sym->typedef_alignment = n->orig_typedef_alignment;
+		sym->container_align = n->orig_container_align;
+		sym->has_aligned = n->orig_has_aligned;
+		sym->has_alignas = n->orig_has_alignas;
+		sym->packed = n->orig_packed;
+		sym->typedef_align_locked = n->orig_typedef_align_locked;
+		sym->needs_reexam = n->orig_needs_reexam;
+		sym->examined = 0;
+		sym->examined_once = 0;
+		reverted = true;
+	}
+	nr_tu_preamble_nodes = keep;
+	if (!keep) {
+		free(tu_preamble_nodes);
+		tu_preamble_nodes = NULL;
+		cap_tu_preamble_nodes = 0;
+	}
+
 	if (reverted)
 		bump_tag_def_gen();
 }
@@ -1216,6 +1647,8 @@ static bool apply_enum_tag_bitwise(struct symbol *esym, bool allow_wrap)
 		create_fouled(r);
 	esym->ctype.base_type = r;
 	esym->examined = 0;
+	bump_tag_def_gen();
+	esym->defined_gen = tag_def_gen;
 	FOR_EACH_PTR(esym->symbol_list, m) {
 		if (m->initializer && m->initializer->ctype &&
 		    is_int_type(m->initializer->ctype) &&
@@ -1226,6 +1659,13 @@ static bool apply_enum_tag_bitwise(struct symbol *esym, bool allow_wrap)
 	return true;
 }
 
+static bool enum_bitwise_active(const struct symbol *sym)
+{
+	return sym && sym->enum_bitwise &&
+	       (sym->enum_bitwise_tu_gen == 0 ||
+		sym->enum_bitwise_tu_gen == input_stream_tu_gen);
+}
+
 static struct token *struct_union_enum_specifier(enum type type,
 	struct token *token, struct decl_state *ctx,
 	struct token *(*parse)(struct token *, struct symbol *))
@@ -1233,6 +1673,8 @@ static struct token *struct_union_enum_specifier(enum type type,
 	struct decl_state attr = { };
 	struct symbol *sym;
 	struct position *repos;
+	struct tu_bitwise_enum pre_def_snap = { };
+	bool has_pre_def_snap = false;
 	unsigned long pre_bitwise, bitwise_mod;
 
 	token = handle_attributes(token, &attr);
@@ -1256,6 +1698,11 @@ static struct token *struct_union_enum_specifier(enum type type,
 		ctx->ctype.base_type = sym;
 		if (type == SYM_ENUM)
 			ctx->has_enum_spec = 1;
+		if (!sym->defined && input_stream_tu_gen &&
+		    (in_preamble(sym) || in_earlier_translation_unit(sym))) {
+			snapshot_tu_preamble_enum(&pre_def_snap, sym);
+			has_pre_def_snap = true;
+		}
 		repos = &token->pos;
 		token = token->next;
 
@@ -1280,8 +1727,37 @@ static struct token *struct_union_enum_specifier(enum type type,
 				set_enum_fixed_type(sym, underlying);
 			}
 			token = handle_attributes(token, &attr);
-			sym->packed |= attr.packed;
-			sym->has_aligned |= attr.has_aligned;
+			if (!match_op(token, '{') && !sym->defined) {
+				unsigned long saved_mods = sym->ctype.modifiers;
+				struct ident *saved_as = sym->ctype.as;
+				bool changed = (attr.packed && !sym->packed) ||
+					       (attr.has_aligned && !sym->has_aligned) ||
+					       (attr.explicit_alignment > sym->explicit_alignment);
+				unsigned long saved_bw = attr.ctype.modifiers & MOD_BITWISE;
+
+				if (attr.ctype.alignment || attr.ctype.as ||
+				    (attr.ctype.modifiers & ~MOD_BITWISE) ||
+				    changed)
+					save_tu_preamble_enum(sym);
+				if (attr.ctype.alignment || attr.ctype.as ||
+				    (attr.ctype.modifiers & ~MOD_BITWISE)) {
+					attr.ctype.modifiers &= ~MOD_BITWISE;
+					apply_ctype(token->pos, &sym->ctype, &attr.ctype);
+					attr.ctype.modifiers |= saved_bw;
+					if (sym->ctype.modifiers != saved_mods ||
+					    sym->ctype.as != saved_as)
+						changed = true;
+				}
+				if (attr.explicit_alignment > sym->explicit_alignment)
+					sym->explicit_alignment = attr.explicit_alignment;
+				if (changed) {
+					sym->packed |= attr.packed;
+					sym->has_aligned |= attr.has_aligned;
+					sym->examined = 0;
+					bump_tag_def_gen();
+					sym->defined_gen = tag_def_gen;
+				}
+			}
 			if (!match_op(token, '{')) {
 				ctx->opaque_fixed_enum = 1;
 				ctx->opaque_fixed_enum_pos = colon_pos;
@@ -1297,29 +1773,48 @@ static struct token *struct_union_enum_specifier(enum type type,
 			if (sym->context_dependent)
 				context_dependent_exprs++;
 			if (attr.designated_init) {
-				if (sym->type == SYM_STRUCT)
-					sym->designated_init = 1;
-				else
+				if (sym->type == SYM_STRUCT) {
+					if (!sym->designated_init) {
+						save_tu_preamble_enum(sym);
+						sym->designated_init = 1;
+						bump_tag_def_gen();
+						sym->defined_gen = tag_def_gen;
+					}
+				} else {
 					warning(token->pos, "attribute designated_init applied to non-structure type");
+				}
 			}
 			if (attr.transparent_union) {
-				if (sym->type == SYM_UNION)
-					sym->transparent_union = 1;
-				else
+				if (sym->type == SYM_UNION) {
+					if (!sym->transparent_union) {
+						save_tu_preamble_enum(sym);
+						sym->transparent_union = 1;
+						bump_tag_def_gen();
+						sym->defined_gen = tag_def_gen;
+					}
+				} else {
 					warning(token->pos, "attribute __transparent_union__ applied to non-union type");
+				}
 			}
 			if (type == SYM_ENUM && (attr.ctype.modifiers & MOD_BITWISE)) {
 				if (!(input_stream_tu_gen > 0 &&
-				      in_preamble(sym) &&
+				      (in_preamble(sym) ||
+				       in_earlier_translation_unit(sym)) &&
 				      (!match_op(token, ';') || sym->defined)) &&
 				    !apply_enum_tag_bitwise(sym,
 							    !sym->enum_mix_bitwise) &&
 				    (!sym->ctype.base_type ||
-				     sym->ctype.base_type == &incomplete_ctype))
-					sym->enum_bitwise = 1;
+				     sym->ctype.base_type == &incomplete_ctype)) {
+					if (!enum_bitwise_active(sym)) {
+						save_tu_preamble_enum(sym);
+						sym->enum_bitwise = 1;
+						sym->enum_bitwise_tu_gen =
+							input_stream_tu_gen;
+					}
+				}
 			}
 			if (!(type == SYM_ENUM &&
-			      (sym->enum_bitwise || sym->enum_mix_bitwise)))
+			      (enum_bitwise_active(sym) || sym->enum_mix_bitwise)))
 				propagate_or_reject_tag_bitwise(token->pos, type, ctx,
 								attr.ctype.modifiers);
 			return token;
@@ -1365,8 +1860,11 @@ static struct token *struct_union_enum_specifier(enum type type,
 	sym->has_aligned |= attr.has_aligned;
 	pre_bitwise = attr.ctype.modifiers & MOD_BITWISE;
 	attr.ctype.modifiers &= ~MOD_BITWISE;
-	if (sym->type == SYM_ENUM && sym->fixed_type && pre_bitwise)
+	if (sym->type == SYM_ENUM && sym->fixed_type && pre_bitwise) {
+		if (has_pre_def_snap)
+			save_tu_preamble_enum_snap(&pre_def_snap);
 		apply_enum_tag_bitwise(sym, true);
+	}
 	{
 		unsigned int ctx_exprs = context_dependent_exprs;
 
@@ -1436,10 +1934,14 @@ static struct token *struct_union_enum_specifier(enum type type,
 			sym->ctype.modifiers |= (base->ctype.modifiers & MOD_SIGNEDNESS);
 		}
 	}
-	if (sym->type == SYM_ENUM && (pre_bitwise || bitwise_mod || sym->enum_bitwise)) {
-		bool had_deferred = sym->enum_bitwise || (pre_bitwise != 0);
+	if (sym->type == SYM_ENUM &&
+	    (pre_bitwise || bitwise_mod || enum_bitwise_active(sym))) {
+		bool had_deferred = enum_bitwise_active(sym) || (pre_bitwise != 0);
 
+		if (has_pre_def_snap)
+			save_tu_preamble_enum_snap(&pre_def_snap);
 		sym->enum_bitwise = 0;
+		sym->enum_bitwise_tu_gen = 0;
 		if (!apply_enum_tag_bitwise(sym, !sym->enum_mix_bitwise) &&
 		    had_deferred && !bitwise_mod && !sym->enum_mix_bitwise) {
 			if (!sym->ctype.base_type ||
@@ -1447,11 +1949,44 @@ static struct token *struct_union_enum_specifier(enum type type,
 			    !sym->ctype.base_type->enum_tag_restrict)
 				sparse_error(token->pos, "invalid modifier");
 		}
+	} else if (sym->type == SYM_ENUM && has_pre_def_snap) {
+		if (sym->enum_mix_bitwise ||
+		    (sym->ctype.base_type &&
+		     (is_restricted_type(sym->ctype.base_type) ||
+		      is_fouled_type(sym->ctype.base_type)))) {
+			save_tu_preamble_enum_snap(&pre_def_snap);
+		} else if (!promote_tu_preamble_enum_suspend_only(sym) &&
+			   (sym->packed != pre_def_snap.orig_packed ||
+			    sym->has_aligned != pre_def_snap.orig_has_aligned ||
+			    sym->explicit_alignment !=
+			    pre_def_snap.orig_explicit_alignment ||
+			    sym->ctype.alignment != pre_def_snap.orig_alignment ||
+			    (sym->ctype.modifiers & ~MOD_SIGNEDNESS) !=
+			    (pre_def_snap.orig_modifiers & ~MOD_SIGNEDNESS) ||
+			    sym->ctype.as != pre_def_snap.orig_as ||
+			    sym->has_mode != pre_def_snap.orig_has_mode)) {
+			pre_def_snap.suspend_only = 1;
+			save_tu_preamble_enum_snap(&pre_def_snap);
+		}
+	} else if ((sym->type == SYM_STRUCT || sym->type == SYM_UNION) &&
+		   has_pre_def_snap &&
+		   !promote_tu_preamble_enum_suspend_only(sym) &&
+		   (sym->designated_init != pre_def_snap.orig_designated_init ||
+		    sym->transparent_union != pre_def_snap.orig_transparent_union ||
+		    sym->packed != pre_def_snap.orig_packed ||
+		    sym->has_aligned != pre_def_snap.orig_has_aligned ||
+		    sym->explicit_alignment != pre_def_snap.orig_explicit_alignment ||
+		    sym->ctype.alignment != pre_def_snap.orig_alignment ||
+		    sym->ctype.modifiers != pre_def_snap.orig_modifiers ||
+		    sym->ctype.as != pre_def_snap.orig_as)) {
+		pre_def_snap.suspend_only = 1;
+		save_tu_preamble_enum_snap(&pre_def_snap);
 	}
 
 	sym->defined = 1;
 	sym->examined = 0;
 	bump_tag_def_gen();
+	sym->defined_gen = tag_def_gen;
 	sym->endpos = token->pos;
 
 	return token;
@@ -1515,24 +2050,49 @@ static struct symbol *enum_unwrapped_type(struct symbol *ctype)
 
 static void enum_expr_value(struct expression *expr, struct enum_val *v)
 {
+	struct probe_sym_map *map = NULL;
+	struct expression *eval = expr;
 	struct symbol *ctype;
 
-	v->lo = get_expression_value(expr);
+	if (expr && first_file_stream == INT_MAX) {
+		struct expression *probe =
+			clone_probe_expr_readonly_map(expr, &map);
+		if (probe)
+			eval = probe;
+	}
+	v->lo = get_expression_value(eval);
 	v->hi = 0;
 	v->neg = false;
-	if (!expr || expr->type != EXPR_VALUE || !expr->ctype)
+	if (!eval || eval->type != EXPR_VALUE || !eval->ctype) {
+		free_probe_map(map);
 		return;
-	ctype = enum_unwrapped_type(expr->ctype);
+	}
+	ctype = enum_unwrapped_type(eval->ctype);
+	if (eval != expr) {
+		struct symbol *ectype = unprobe_type(map, eval->ctype);
+
+		if (ectype && ectype->type == SYM_NODE && !ectype->ident &&
+		    ectype->ctype.base_type &&
+		    (is_restricted_type(ectype->ctype.base_type) ||
+		     is_fouled_type(ectype->ctype.base_type)))
+			ectype = ectype->ctype.base_type;
+		expr->type = EXPR_VALUE;
+		expr->value = eval->value;
+		expr->value_hi = eval->value_hi;
+		expr->value_neg = eval->value_neg;
+		expr->ctype = ectype;
+	}
+	free_probe_map(map);
 	if (!ctype || !is_int_type(ctype))
 		return;
 	if (effective_int_width(ctype) > 64) {
-		v->lo = expr->value;
-		v->hi = (expr->value_neg && !expr->value_hi) ?
-			~0ULL : expr->value_hi;
-		v->neg = is_signed_type(ctype) && expr->value_neg;
+		v->lo = eval->value;
+		v->hi = (eval->value_neg && !eval->value_hi) ?
+			~0ULL : eval->value_hi;
+		v->neg = is_signed_type(ctype) && eval->value_neg;
 		return;
 	}
-	v->lo = extend_value(expr->value, ctype);
+	v->lo = extend_value(eval->value, ctype);
 	if (is_signed_type(ctype) && (long long)v->lo < 0) {
 		v->neg = true;
 		v->hi = ~0ULL;
@@ -1666,7 +2226,10 @@ static void cast_enum_list(struct symbol_list *list, struct symbol *base_type,
 		}
 		if (!is_int_type(ctype) && is_int_type(etype))
 			continue;
-		cast_value_const(expr, etype, expr);
+		if (!(ctype == etype &&
+		      (is_restricted_type(etype) || is_fouled_type(etype)) &&
+		      !etype->examined))
+			cast_value_const(expr, etype, expr);
 		expr->ctype = etype;
 	} END_FOR_EACH_PTR(sym);
 }
@@ -2796,7 +3359,8 @@ static struct token *bitint_specifier(struct token *token, struct symbol *sym,
 				     "expected expression for _BitInt width");
 			ctx->bitint_width = -1;
 		} else {
-			ctx->bitint_width = const_expression_value(expr);
+			ctx->bitint_width =
+				const_expression_value(preamble_eval_expr(expr));
 		}
 		context_dependent_exprs = saved;
 	}
@@ -3074,8 +3638,8 @@ static struct token *attribute_context(struct token *token, struct symbol *attr,
 	} else {
 		token = expect(token, ')', "after context 2nd argument");
 	}
-	context->in =  get_expression_value(args[idx++]);
-	context->out = get_expression_value(args[idx++]);
+	context->in =  get_expression_value(preamble_eval_expr(args[idx++]));
+	context->out = get_expression_value(preamble_eval_expr(args[idx++]));
 	add_ptr_list(&ctx->ctype.contexts, context);
 	/*
 	 * The context expression is not evaluated when the type of the
@@ -3087,9 +3651,14 @@ static struct token *attribute_context(struct token *token, struct symbol *attr,
 
 static struct token *attribute_designated_init(struct token *token, struct symbol *attr, struct decl_state *ctx)
 {
-	if (ctx->ctype.base_type && ctx->ctype.base_type->type == SYM_STRUCT)
-		ctx->ctype.base_type->designated_init = 1;
-	else if (!ctx->ctype.base_type)
+	if (ctx->ctype.base_type && ctx->ctype.base_type->type == SYM_STRUCT) {
+		if (!ctx->ctype.base_type->designated_init) {
+			save_tu_preamble_enum(ctx->ctype.base_type);
+			ctx->ctype.base_type->designated_init = 1;
+			bump_tag_def_gen();
+			ctx->ctype.base_type->defined_gen = tag_def_gen;
+		}
+	} else if (!ctx->ctype.base_type)
 		ctx->designated_init = 1;
 	else
 		warning(token->pos, "attribute designated_init applied to non-structure type");
@@ -3101,9 +3670,14 @@ static struct token *attribute_transparent_union(struct token *token, struct sym
 	if (Wtransparent_union)
 		warning(token->pos, "attribute __transparent_union__");
 
-	if (ctx->ctype.base_type && ctx->ctype.base_type->type == SYM_UNION)
-		ctx->ctype.base_type->transparent_union = 1;
-	else if (!ctx->ctype.base_type)
+	if (ctx->ctype.base_type && ctx->ctype.base_type->type == SYM_UNION) {
+		if (!ctx->ctype.base_type->transparent_union) {
+			save_tu_preamble_enum(ctx->ctype.base_type);
+			ctx->ctype.base_type->transparent_union = 1;
+			bump_tag_def_gen();
+			ctx->ctype.base_type->defined_gen = tag_def_gen;
+		}
+	} else if (!ctx->ctype.base_type)
 		ctx->transparent_union = 1;
 	else
 		warning(token->pos, "attribute __transparent_union__ applied to non-union type");
@@ -4242,7 +4816,7 @@ static struct token *handle_bitfield(struct token *token, struct decl_state *ctx
 		sparse_error(token->pos, "alignment specified for bitfield '%s'",
 			show_ident(*ctx->ident));
 	token = conditional_expression(token->next, &expr);
-	width = const_expression_value(expr);
+	width = const_expression_value(preamble_eval_expr(expr));
 	context_dependent_exprs = saved;
 	bitfield->bit_size = width;
 
@@ -4698,14 +5272,24 @@ static struct token *parse_static_assert(struct token *token, struct symbol_list
 	token = expect(token, ')', "after diagnostic message in _Static_assert");
 	token = expect(token, ';', "after _Static_assert()");
 
-	if (cond && !const_expression_value(cond) && cond->type == EXPR_VALUE) {
-		const char *sep = "", *msg = "";
+	if (cond) {
+		struct expression *eval_cond = cond;
 
-		if (message) {
-			sep = ": ";
-			msg = show_string(message->string);
+		if (inline_fn_body_depth || first_file_stream == INT_MAX) {
+			struct expression *probe = clone_probe_expr_readonly(cond);
+			if (probe)
+				eval_cond = probe;
 		}
-		sparse_error(cond->pos, "static assertion failed%s%s", sep, msg);
+		if (!const_expression_value(eval_cond) &&
+		    eval_cond->type == EXPR_VALUE) {
+			const char *sep = "", *msg = "";
+
+			if (message) {
+				sep = ": ";
+				msg = show_string(message->string);
+			}
+			sparse_error(cond->pos, "static assertion failed%s%s", sep, msg);
+		}
 	}
 
 	context_dependent_exprs = saved;
@@ -5450,14 +6034,17 @@ static struct expression *identifier_expression(struct token *token)
 
 static struct expression *index_expression(struct expression *from, struct expression *to)
 {
+	struct expression *efrom, *eto;
 	long long idx_from, idx_to;
 	struct expression *expr = alloc_expression(from->pos, EXPR_INDEX);
 
-	idx_from = const_expression_value(from);
+	efrom = preamble_eval_expr(from);
+	idx_from = const_expression_value(efrom);
 	idx_to = idx_from;
 	if (to) {
-		idx_to = const_expression_value(to);
-		if (expr_value_lt(to, from, idx_to, idx_from) || idx_from < 0)
+		eto = preamble_eval_expr(to);
+		idx_to = const_expression_value(eto);
+		if (expr_value_lt(eto, efrom, idx_to, idx_from) || idx_from < 0)
 			warning(from->pos, "nonsense array initializer index range");
 	}
 	if (idx_from < 0 || idx_to < 0)
@@ -5769,6 +6356,7 @@ static struct token *parse_function_body(struct token *token, struct symbol *dec
 
 	stmt = start_function(decl);
 	*p = stmt;
+	base_type->defined_gen = tag_def_gen;
 
 	FOR_EACH_PTR (base_type->arguments, arg) {
 		declare_argument(arg, base_type);
@@ -5974,9 +6562,21 @@ static bool sym_contains_deferred_typeof_rec(struct symbol *sym,
 	if (!sym_visit_insert(visited, sym))
 		return false;
 	switch (sym->type) {
+	case SYM_ARRAY:
+		if (first_file_stream == INT_MAX && sym->array_size)
+			return true;
+		return sym_contains_deferred_typeof_rec(sym->ctype.base_type,
+							visited, depth + 1);
+	case SYM_STRUCT:
+	case SYM_UNION:
+		FOR_EACH_PTR(sym->symbol_list, arg) {
+			if (sym_contains_deferred_typeof_rec(arg, visited,
+							     depth + 1))
+				return true;
+		} END_FOR_EACH_PTR(arg);
+		return false;
 	case SYM_NODE:
 	case SYM_PTR:
-	case SYM_ARRAY:
 	case SYM_RESTRICT:
 	case SYM_FOULED:
 	case SYM_BITFIELD:
@@ -6352,6 +6952,7 @@ static struct token *finish_declarator(struct token *token, struct symbol *decl,
 		}
 	}
 	apply_fn_ptr_modifiers(decl, ctx->f_modifiers);
+	decl->defined_gen = tag_def_gen;
 	decl->endpos = token->pos;
 	return token;
 }
@@ -6411,14 +7012,21 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 				ctx.ctype.base_type->ctype.base_type;
 
 			if (!(input_stream_tu_gen > 0 && esym &&
-			      in_preamble(esym) && esym->defined)) {
+			      (in_preamble(esym) ||
+			       in_earlier_translation_unit(esym)) &&
+			      esym->defined)) {
 				if (!apply_enum_tag_bitwise(esym,
 							    !esym ||
 							    !esym->enum_mix_bitwise) &&
 				    esym &&
 				    (!esym->ctype.base_type ||
-				     esym->ctype.base_type == &incomplete_ctype))
-					esym->enum_bitwise = 1;
+				     esym->ctype.base_type == &incomplete_ctype)) {
+					if (!enum_bitwise_active(esym)) {
+						esym->enum_bitwise = 1;
+						esym->enum_bitwise_tu_gen =
+							input_stream_tu_gen;
+					}
+				}
 			}
 		}
 		free_ptr_list(&ctx.type_accessed_syms);

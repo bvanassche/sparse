@@ -218,7 +218,9 @@ struct symbol {
 			unsigned int explicit_alignment;
 			unsigned int typedef_alignment;
 			unsigned int container_align;
+			unsigned int enum_bitwise_tu_gen;
 			unsigned int examined_gen;
+			unsigned int defined_gen;
 			unsigned int probe_clean_tag_gen;
 			unsigned int frozen_tu_gen;
 			unsigned int replayed_gen;
@@ -273,6 +275,7 @@ struct symbol {
 			unsigned int enum_bitwise : 1;
 			unsigned int enum_mix_bitwise : 1;
 			unsigned int enum_tag_restrict : 1;
+			unsigned int tu_collapsed_restrict : 1;
 			unsigned int explicit_typedef : 1;
 			unsigned int has_alignas : 1;
 			unsigned int kr_args : 1;
@@ -582,9 +585,12 @@ extern void bind_symbol_with_scope(struct symbol *, struct ident *, enum namespa
 extern struct symbol *strip_array_qualifiers(struct symbol *);
 extern struct symbol *examine_symbol_type(struct symbol *);
 extern bool has_deferred_typeof_restrict(struct symbol *s, int depth);
+extern int type_uses_tu_undef_enum_kind(struct symbol *s, int depth);
+extern bool type_uses_tu_undef_enum(struct symbol *s, int depth);
 extern struct symbol *typeof_unwrap_target(struct symbol *type);
 extern bool typeof_reaches_resolving(struct symbol *sym, int depth);
 extern unsigned int tag_def_gen;
+extern unsigned int preamble_tag_def_gen;
 extern void bump_tag_def_gen(void);
 extern void unfreeze_tu_layouts(void);
 extern void freeze_aggregate_layout(struct symbol *sym, unsigned int tu_gen);
@@ -1255,6 +1261,7 @@ static inline bool is_int_or_restricted_type(struct symbol *type)
 }
 
 void create_fouled(struct symbol *type);
+struct symbol *get_lazy_fouled(struct symbol *type);
 struct symbol *befoul(struct symbol *type);
 
 

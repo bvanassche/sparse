@@ -46,6 +46,8 @@ struct expression *clone_probe_expr_replay(struct expression *expr);
 struct expression *clone_probe_expr_map(struct expression *expr,
 					struct probe_sym_map **out_map);
 struct expression *clone_probe_expr_readonly(struct expression *expr);
+struct expression *clone_probe_expr_readonly_map(struct expression *expr,
+						 struct probe_sym_map **out_map);
 struct readonly_probe_state {
 	int saved_has_error;
 	int saved_show_info;
@@ -59,6 +61,7 @@ bool is_unreachable_branch_arm(struct statement *arm);
 struct symbol *unprobe_type(struct probe_sym_map *map, struct symbol *type);
 void free_probe_map(struct probe_sym_map *map);
 struct symbol *clone_probe_symbol(struct symbol *sym);
+struct symbol *clone_probe_symbol_readonly(struct symbol *sym);
 bool expr_has_call_or_stmt(struct expression *expr, int depth);
 bool bos_arg1_is_uneval(struct expression *arg1);
 bool is_uneval_builtin_name(const char *name);
