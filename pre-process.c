@@ -894,15 +894,20 @@ static void reject_outside_directive(struct token *token)
 		     show_token(token));
 	next = scan_next(&token->next);
 	if (match_op(next, '(')) {
+		struct token **p = &next->next;
 		int depth = 1;
 
-		next = next->next;
-		while (!eof_token(next) && depth > 0) {
-			if (match_op(next, '('))
+		while (!stream_end_token(next = scan_next(p))) {
+			if (next->pos.newline && match_op(next, '#') &&
+			    !next->pos.noexpand)
+				break;
+			if (match_op(next, '(')) {
 				depth++;
-			else if (match_op(next, ')'))
-				depth--;
-			next = next->next;
+			} else if (match_op(next, ')') && !--depth) {
+				next = next->next;
+				break;
+			}
+			p = &next->next;
 		}
 	}
 	token_type(token) = TOKEN_NUMBER;
@@ -1237,18 +1242,20 @@ static int check_has_include(struct stream *stream, const char *filename,
 
 static struct token *skip_balanced_parens(struct token *lparen)
 {
+	struct token **p;
 	struct token *t;
 	int depth = 1;
 
 	if (!match_op(lparen, '('))
 		return lparen;
-	t = lparen->next;
-	while (!eof_token(t) && depth > 0) {
-		if (match_op(t, '('))
+	p = &lparen->next;
+	while (!stream_end_token(t = scan_next(p))) {
+		if (match_op(t, '(')) {
 			depth++;
-		else if (match_op(t, ')'))
-			depth--;
-		t = t->next;
+		} else if (match_op(t, ')') && !--depth) {
+			return scan_next(&t->next);
+		}
+		p = &t->next;
 	}
 	return t;
 }
