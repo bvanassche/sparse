@@ -28,7 +28,8 @@
 #include "flow.h"
 #include "utils.h"
 
-#define MAX_ARGS	64
+#define MAX_ARGS		64
+#define MAX_LLVM_INT_BITS	((1U << 23) - 1)
 
 struct dead_label {
 	struct basic_block		*bb;
@@ -574,7 +575,8 @@ static LLVMTypeRef sym_basetype_type(struct symbol *sym)
 			ret = LLVMInt1TypeInContext(context);
 			break;
 		default:
-			if (sym->bit_size >= 8 && sym->bit_size <= 128 &&
+			if (sym->bit_size >= 8 &&
+			    (unsigned int)sym->bit_size <= MAX_LLVM_INT_BITS &&
 			    (sym->bit_size & 7) == 0)
 				ret = LLVMIntTypeInContext(context,
 							   sym->bit_size);
@@ -854,7 +856,8 @@ static LLVMTypeRef insn_symbol_type(struct instruction *insn)
 		case 128:	return LLVMIntTypeInContext(context, insn->size);
 
 		default:
-			if (insn->size >= 8 && insn->size <= 128 &&
+			if (insn->size >= 8 &&
+			    (unsigned int)insn->size <= MAX_LLVM_INT_BITS &&
 			    (insn->size & 7) == 0)
 				return LLVMIntTypeInContext(context,
 							    insn->size);
