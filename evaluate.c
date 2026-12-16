@@ -9137,6 +9137,7 @@ static void evaluate_switch_statement(struct statement *stmt)
 	struct expression *enumcase = NULL;
 	struct expression **enumcase_holder = &enumcase;
 	struct expression *sel = stmt->switch_expression;
+	bool seen_case_expr = false;
 
 	evaluate_expression(sel);
 	if (!evaluate_const_switch(stmt))
@@ -9153,9 +9154,22 @@ static void evaluate_switch_statement(struct statement *stmt)
 		struct statement *case_stmt = sym->stmt;
 		int op = case_stmt->case_to ? SPECIAL_LTE : SPECIAL_EQUAL;
 
+		if (case_stmt->case_expression)
+			seen_case_expr = true;
 		check_case_type(sel, case_stmt->case_expression, enumcase_holder, op);
 		check_case_type(sel, case_stmt->case_to, enumcase_holder, SPECIAL_GTE);
 	} END_FOR_EACH_PTR(sym);
+
+	if (!seen_case_expr && valid_type(sel->ctype)) {
+		struct symbol *stype;
+		int sclass = classify_type(sel->ctype, &stype);
+
+		if (sclass & TYPE_FOULED) {
+			unrestrict(sel, sclass, &stype);
+			stmt->switch_expression = cast_to(sel,
+							  integer_promotion(stype));
+		}
+	}
 }
 
 static void evaluate_goto_statement(struct statement *stmt)
