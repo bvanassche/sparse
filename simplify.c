@@ -2692,10 +2692,12 @@ static int simplify_cast(struct instruction *insn)
 			break;
 		switch (insn->opcode) {
 		case OP_TRUNC:
-			if (dst_sub)
+			if (dst_sub || !def->orig_type)
 				break;
-			osize = def->orig_type->bit_size;
-			if (size == osize)
+			osize = effective_int_width(def->orig_type);
+			if (osize <= 0)
+				break;
+			if (size == osize && !is_subcontainer_bitint(def->orig_type))
 				return replace_with_pseudo(insn, def->src);
 			if (size > osize)
 				insn->opcode = def->opcode;
