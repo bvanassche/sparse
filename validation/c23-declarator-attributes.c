@@ -38,6 +38,34 @@ static_assert(_Alignof(q_arr) == _Alignof(void *) && _Alignof(*q_arr) == 16 &&
 	      _Alignof((*q_arr)[0]) == 4,
 	      "pointer to aligned 2D array");
 
+typedef long long __attribute__((aligned(4))) s4;
+static s4 s4_arr[2] [[gnu::aligned(16)]];
+static_assert(_Alignof(s4_arr) == 16 && sizeof(s4_arr) == 16,
+	      "aligned array of reduced-align typedef");
+static_assert(_Alignof(s4 [2] [[gnu::aligned(16)]]) == 16,
+	      "abstract aligned array of reduced-align typedef");
+
+struct Box {
+	char c;
+	s4 m[2] [[gnu::aligned(16)]];
+};
+static_assert(_Alignof(struct Box) == 16 &&
+	      __builtin_offsetof(struct Box, m) == 16,
+	      "struct member aligned array of reduced-align typedef");
+
+static long long red_arr[2] [[gnu::aligned(4)]];
+static_assert(_Alignof(red_arr) == 4, "c23 aligned reduced array");
+
+typedef s4 arr16_t[2] [[gnu::aligned(16)]];
+static s4 s4_2d[2] [[gnu::aligned(16)]][4];
+static_assert(_Alignof(arr16_t) == 16 && _Alignof(s4_2d) == 16 &&
+	      _Alignof(s4_2d[0]) == 4,
+	      "typedef and 2d aligned array of reduced-align typedef");
+
+static s4 s4_c1[2] [[gnu::aligned(16)]], s4_c2;
+static_assert(_Alignof(s4_c1) == 16 && _Alignof(s4_c2) == 4,
+	      "comma declarator keeps typedef align on later declarator");
+
 /*
  * check-name: c23-declarator-attributes
  * check-command: sparse -std=c23 -Wno-decl -Wbitwise $file

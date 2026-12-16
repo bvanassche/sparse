@@ -3451,19 +3451,27 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 
 			while (match_c23_attribute(token))
 				token = c23_attribute_specifier(token, &attr);
-			if (attr.explicit_alignment >
-			    array->explicit_alignment)
-				array->explicit_alignment =
-					attr.explicit_alignment;
+			if (attr.has_aligned) {
+				array->has_aligned = 1;
+				if (attr.explicit_alignment >
+				    array->explicit_alignment)
+					array->explicit_alignment =
+						attr.explicit_alignment;
+			}
 			attr.ctype.alignment = 0;
 			attr.ctype.modifiers &= ~MOD_DECLARE;
 			apply_ctype(token->pos, ctype, &attr.ctype);
 		}
 	}
-	if (saw_array && elem_td_align) {
-		innermost_array->typedef_alignment = elem_td_align;
-		if (elem_td_align > ctype->alignment)
-			ctype->alignment = elem_td_align;
+	if (saw_array) {
+		if (elem_td_align) {
+			innermost_array->typedef_alignment = elem_td_align;
+			if (elem_td_align > ctype->alignment)
+				ctype->alignment = elem_td_align;
+		}
+		ctx->typedef_alignment = 0;
+		if (!ctx->packed && !ctx->has_aligned && !ctx->has_alignas)
+			ctx->ctype.alignment = 0;
 	}
 	return token;
 }
