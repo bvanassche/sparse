@@ -4980,7 +4980,8 @@ void check_inline_extern_def_promotion(struct symbol *decl)
 
 	if (!def || !is_extern_inline(def) ||
 	    !promotes_inline_extern_def(def, decl) ||
-	    in_earlier_translation_unit(def) || def->extern_def)
+	    in_earlier_translation_unit(def) || def->extern_def ||
+	    decl->extern_def)
 		return;
 
 	if (!in_preamble(def) || in_preamble(decl)) {
@@ -5100,6 +5101,16 @@ static struct token *parse_function_body(struct token *token, struct symbol *dec
 			    promotes_inline_extern_def(decl, prev)) {
 				decl->extern_def = 1;
 				break;
+			}
+		}
+		if (!decl->extern_def) {
+			for (prev = decl->same_symbol; prev;
+			     prev = prev->same_symbol) {
+				if (!in_earlier_translation_unit(prev) &&
+				    is_deferred_typeof(prev->ctype.base_type)) {
+					defer_check_duplicates(decl);
+					break;
+				}
 			}
 		}
 	}

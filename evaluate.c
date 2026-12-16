@@ -7972,6 +7972,18 @@ static void check_one_deferred_duplicate(struct symbol *sym)
 	 * translation unit and from the preamble.
 	 */
 	__check_duplicates(sym, true);
+	if (sym->type == SYM_NODE && !sym->is_param &&
+	    sym->namespace == NS_SYMBOL && is_fn_sym(sym)) {
+		struct symbol *p;
+
+		check_inline_extern_def_promotion(sym);
+		for (p = sym->same_symbol; p && !in_earlier_translation_unit(p);
+		     p = p->same_symbol) {
+			if (p->definition == sym &&
+			    p->namespace == NS_SYMBOL && is_fn_sym(p))
+				check_inline_extern_def_promotion(p);
+		}
+	}
 	/*
 	 * Inline functions whose address is taken while evaluating or
 	 * examining a deferred declaration were not evaluated in
