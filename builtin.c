@@ -860,20 +860,39 @@ static int eval_atomic_common(struct expression *expr)
 			if (!ctype)
 				return 0;
 			if (ctype->type != SYM_PTR && ctype->ctype.base_type != &int_type &&
-			    !is_int_type(ctype) && !is_restricted_type(ctype))
+			    !is_int_type(ctype) && !is_restricted_type(ctype) &&
+			    !(ptr_arith && is_fouled_type(ctype)))
 				goto err;
 			valtype = ctype;
+			{
+				struct symbol *rc = ctype;
+
+				while (rc && (rc->type == SYM_NODE ||
+					      rc->type == SYM_ENUM))
+					rc = rc->ctype.base_type;
+				if (is_restricted_type(rc) || is_fouled_type(rc)) {
+					if (ptr_arith) {
+						if (Wbitwise)
+							warning(arg->pos,
+								"%s degrades to integer",
+								show_typename(ctype));
+						valtype = rc->type == SYM_FOULED ?
+							  &int_ctype :
+							  rc->ctype.base_type;
+					}
+				}
+			}
 			if (aptr->ctype.modifiers & MOD_NOCAST) {
 				struct symbol *node = alloc_symbol(arg->pos, SYM_NODE);
-				node->bit_size = ctype->bit_size;
-				node->bitint_width = ctype->bitint_width;
-				node->rank = ctype->rank;
-				node->ctype.alignment = ctype->ctype.alignment;
-				node->ctype.base_type = ctype;
+				node->bit_size = valtype->bit_size;
+				node->bitint_width = valtype->bitint_width;
+				node->rank = valtype->rank;
+				node->ctype.alignment = valtype->ctype.alignment;
+				node->ctype.base_type = valtype;
 				node->ctype.modifiers = MOD_NOCAST;
-				if (ctype->type != SYM_PTR)
+				if (valtype->type != SYM_PTR)
 					node->ctype.modifiers |=
-						ctype->ctype.modifiers &
+						valtype->ctype.modifiers &
 						(MOD_SPECIFIER | MOD_UNSIGNED | MOD_SIGNED);
 				valtype = node;
 			}
