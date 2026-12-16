@@ -4052,41 +4052,6 @@ static int multijmp_cmp(const void *_a, const void *_b)
 				a->is_signed);
 }
 
-static void case_expr_to_128(const struct expression *e, struct symbol *ctype,
-			     long long *lo, unsigned long long *hi)
-{
-	int ew = effective_int_width(e->ctype);
-	bool esigned = e->ctype ? is_signed_type(e->ctype) : true;
-	int cw = effective_int_width(ctype);
-	bool csigned = is_signed_type(ctype);
-	unsigned long long elo, ehi;
-
-	if (ew > 64) {
-		elo = e->value;
-		ehi = (e->value_neg && !e->value_hi) ? ~0ULL : e->value_hi;
-		if (ew < 128)
-			ehi = (unsigned long long)bits_extend((long long)ehi,
-							      ew - 64, esigned);
-	} else {
-		elo = ew > 0 ?
-		      (unsigned long long)bits_extend(e->value, ew, esigned) :
-		      0ULL;
-		ehi = (esigned && (long long)elo < 0) ? ~0ULL : 0ULL;
-	}
-	if (cw <= 0 && ctype->bit_size > 0)
-		cw = ctype->bit_size;
-	if (cw > 64) {
-		if (cw < 128)
-			ehi = (unsigned long long)bits_extend((long long)ehi,
-							      cw - 64, csigned);
-	} else if (cw > 0) {
-		elo = (unsigned long long)bits_extend(elo, cw, csigned);
-		ehi = (csigned && (long long)elo < 0) ? ~0ULL : 0ULL;
-	}
-	*lo = (long long)elo;
-	*hi = ehi;
-}
-
 static void sort_switch_cases(struct instruction *insn)
 {
 	sort_list((struct ptr_list **)&insn->multijmp_list, multijmp_cmp);

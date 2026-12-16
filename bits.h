@@ -11,6 +11,7 @@
 #define BITS_H
 
 #include <assert.h>
+#include <stdbool.h>
 
 static inline unsigned long long sign_bit(unsigned size)
 {
@@ -93,6 +94,20 @@ static inline int is_power_of_2(unsigned long long val)
 static inline int log2_exact(unsigned long long val)
 {
 	return 8 * sizeof(val) - __builtin_clzll(val) - 1;
+}
+
+static inline int cmp_int_128(unsigned long long hi1, long long lo1,
+			      unsigned long long hi2, long long lo2,
+			      bool is_signed)
+{
+	if (hi1 != hi2) {
+		if (is_signed)
+			return (long long)hi1 < (long long)hi2 ? -1 : 1;
+		return hi1 < hi2 ? -1 : 1;
+	}
+	if ((unsigned long long)lo1 == (unsigned long long)lo2)
+		return 0;
+	return (unsigned long long)lo1 < (unsigned long long)lo2 ? -1 : 1;
 }
 
 #endif

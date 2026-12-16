@@ -92,14 +92,7 @@ static inline int multijmp_cmp_128(unsigned long long hi1, long long lo1,
 				   unsigned long long hi2, long long lo2,
 				   bool is_signed)
 {
-	if (hi1 != hi2) {
-		if (is_signed)
-			return (long long)hi1 < (long long)hi2 ? -1 : 1;
-		return hi1 < hi2 ? -1 : 1;
-	}
-	if ((unsigned long long)lo1 == (unsigned long long)lo2)
-		return 0;
-	return (unsigned long long)lo1 < (unsigned long long)lo2 ? -1 : 1;
+	return cmp_int_128(hi1, lo1, hi2, lo2, is_signed);
 }
 
 struct asm_constraint {
