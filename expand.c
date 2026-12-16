@@ -3832,7 +3832,9 @@ static bool check_symbol_has_attr(struct symbol *sym, const char *name, bool is_
 	if (!strcmp(name, "packed"))
 		return sym->packed != 0;
 	if (!strcmp(name, "aligned"))
-		return (sym->ctype.modifiers & MOD_ALIGNED) != 0;
+		return (sym->ctype.modifiers & MOD_ALIGNED) != 0 ||
+		       (sym->type == SYM_ARRAY &&
+			(sym->has_aligned || sym->has_alignas));
 	if (!strcmp(name, "weak"))
 		return (sym->ctype.modifiers & MOD_WEAK) != 0;
 	if (!strcmp(name, "pure") || !strcmp(name, "reproducible"))

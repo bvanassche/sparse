@@ -719,6 +719,42 @@ static inline void set_decayed_array_ptr_align(struct symbol *ptr,
 		ptr->container_align = (unsigned int)arr_align;
 }
 
+static inline void apply_array_align_overrides(struct symbol *arr,
+					       const struct symbol *sym)
+{
+	if (!sym)
+		return;
+	if (sym->has_aligned) {
+		arr->has_aligned = 1;
+		arr->explicit_alignment = sym->explicit_alignment;
+	}
+	if (sym->has_alignas) {
+		arr->has_alignas = 1;
+		if (sym->explicit_alignment > arr->explicit_alignment)
+			arr->explicit_alignment = sym->explicit_alignment;
+	}
+	if (sym->packed) {
+		unsigned int align = sym->explicit_alignment ?:
+				     sym->typedef_alignment;
+
+		arr->packed = 1;
+		if (align && (!sym->has_aligned || align > arr->explicit_alignment))
+			arr->explicit_alignment = align;
+	} else if (!sym->has_aligned && !sym->has_alignas) {
+		unsigned int align = sym->explicit_alignment ?:
+				     sym->typedef_alignment;
+
+		if (sym->typedef_align_locked && align) {
+			arr->has_aligned = 1;
+			arr->explicit_alignment = align;
+		} else if (align > arr->explicit_alignment) {
+			arr->explicit_alignment = align;
+		}
+	}
+	if (sym->typedef_align_locked)
+		arr->typedef_align_locked = 1;
+}
+
 static inline struct symbol *get_base_type(const struct symbol *sym)
 {
 	return examine_symbol_type(sym->ctype.base_type);

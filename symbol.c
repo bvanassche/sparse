@@ -1165,30 +1165,61 @@ static struct symbol *examine_base_type(struct symbol *sym)
 		sym->examined_once = 1;
 	}
 	if (base_type->type == SYM_NODE) {
+		struct symbol *inner = base_type->ctype.base_type;
+
+		if (inner && inner->type == SYM_ARRAY &&
+		    (base_type->has_aligned || base_type->has_alignas ||
+		     base_type->packed || base_type->explicit_alignment ||
+		     base_type->typedef_alignment)) {
+			struct symbol *arr = alloc_symbol(base_type->pos, SYM_ARRAY);
+
+			*arr = *inner;
+			arr->aux = NULL;
+			arr->examined = 0;
+			arr->needs_reexam = 0;
+			arr->ctype.alignment = 0;
+			arr->vla_freezes = dup_symbol_list(inner->vla_freezes);
+			apply_array_align_overrides(arr, base_type);
+			examine_symbol_type(arr);
+			inner = arr;
+			base_type->ctype.base_type = arr;
+		}
 		if (sym->type != SYM_PTR && sym->type != SYM_FN) {
 			unsigned int node_align =
 				node_resolved_typedef_alignment(base_type);
-			unsigned long mask = base_type->typeof_resolved ?
+			unsigned long mask;
+
+			if (!node_align)
+				node_align = base_type->typedef_alignment;
+			mask = base_type->typeof_resolved ?
 				~(MOD_STORAGE | MOD_ACCESS | MOD_USERTYPE) :
 				(MOD_TYPEOF | (node_align ? MOD_ALIGNED : 0));
 
 			sym->ctype.modifiers |= base_type->ctype.modifiers & mask;
-			propagate_typedef_alignment(sym, node_align);
-			sym->rank = base_type->ctype.base_type->rank;
+			if (!(inner && inner->type == SYM_ARRAY)) {
+				propagate_typedef_alignment(sym, node_align);
+				if (base_type->typedef_align_locked)
+					sym->typedef_align_locked = 1;
+			}
+			sym->rank = inner->rank;
 		} else if (((sym->type == SYM_PTR &&
-			     base_type->ctype.base_type) ||
+			     inner) ||
 			    (sym->type == SYM_FN &&
-			     base_type->ctype.base_type &&
-			     base_type->ctype.base_type->type != SYM_ARRAY)) &&
-			   base_type->ctype.base_type->type != SYM_FN) {
+			     inner &&
+			     inner->type != SYM_ARRAY)) &&
+			   inner->type != SYM_FN) {
 			unsigned int node_align =
 				node_resolved_typedef_alignment(base_type);
 
+			if (!node_align)
+				node_align = base_type->typedef_alignment;
 			if (!sym->typedef_align_locked &&
 			    node_align > sym->typedef_alignment)
 				sym->typedef_alignment = node_align;
+			if (base_type->typedef_align_locked)
+				sym->typedef_align_locked = 1;
 		}
-		base_type = base_type->ctype.base_type;
+		base_type = inner;
 		sym->ctype.base_type = base_type;
 	} else if (base_type->type == SYM_BITFIELD && sym->type == SYM_NODE) {
 		propagate_typedef_alignment(sym,
@@ -2127,7 +2158,8 @@ static struct symbol * examine_node_type(struct symbol *sym)
 		sym->ctype.alignment = alignment;
 
 	/* Unsized array? The size might come from the initializer.. */
-	if (bit_size < 0 && base_type->type == SYM_ARRAY && !base_type->array_size) {
+	if (!sym->typeof_resolved && bit_size < 0 &&
+	    base_type->type == SYM_ARRAY && !base_type->array_size) {
 		struct expression *initializer = get_symbol_initializer(sym);
 		if (initializer) {
 			struct symbol *node_type = base_type->ctype.base_type;
@@ -2450,6 +2482,8 @@ static struct symbol *examine_typeof_helper(struct symbol *sym, bool qual)
 		}
 		base = base->ctype.base_type;
 	}
+	if (base->type == SYM_ARRAY && (base->has_aligned || base->has_alignas))
+		mod |= MOD_ALIGNED;
 	if (!qual) {
 		mod &= ~MOD_QUALIFIER;
 		if (base->type != SYM_ARRAY)

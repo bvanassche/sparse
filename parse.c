@@ -2264,6 +2264,63 @@ static inline void clear_ctx_transient_alignment(struct decl_state *ctx)
 		ctx->ctype.alignment = 0;
 }
 
+static void inherit_array_typedef_alignment(struct position pos,
+					    struct decl_state *ctx,
+					    const struct symbol *sym)
+{
+	struct symbol *base = ctx->ctype.base_type;
+
+	if (!base || base->type != SYM_ARRAY) {
+		struct symbol *unwrapped = base;
+
+		while (unwrapped && unwrapped->type == SYM_NODE)
+			unwrapped = unwrapped->ctype.base_type;
+		if (unwrapped &&
+		    (unwrapped->type == SYM_TYPEOF ||
+		     unwrapped->type == SYM_TYPEOF_UNQUAL ||
+		     unwrapped->type == SYM_ARRAY) &&
+		    (sym->has_aligned || sym->has_alignas || sym->packed ||
+		     sym->explicit_alignment || sym->typedef_alignment)) {
+			struct symbol *node = alloc_symbol(pos, SYM_NODE);
+
+			node->ctype.base_type = base;
+			node->ctype.alignment = sym->ctype.alignment;
+			node->typedef_alignment =
+				node_specifier_typedef_alignment(sym);
+			if ((sym->has_aligned && !sym->has_alignas) ||
+			    sym->typedef_align_locked)
+				node->typedef_align_locked = 1;
+			apply_array_align_overrides(node, sym);
+			ctx->ctype.base_type = node;
+			if (!ctx->packed && !ctx->has_aligned && !ctx->has_alignas)
+				ctx->ctype.alignment = 0;
+			return;
+		}
+		merge_ctx_typedef_alignment(ctx, sym);
+		return;
+	}
+	if (sym->has_aligned || sym->has_alignas || sym->packed ||
+	    sym->explicit_alignment || sym->typedef_alignment) {
+		struct symbol *arr = alloc_symbol(pos, SYM_ARRAY);
+
+		*arr = *base;
+		arr->aux = NULL;
+		arr->examined = 0;
+		arr->needs_reexam = 0;
+		arr->ctype.alignment = 0;
+		arr->vla_freezes = dup_symbol_list(base->vla_freezes);
+		apply_array_align_overrides(arr, sym);
+		ctx->ctype.base_type = arr;
+	}
+	/*
+	 * Array typedef alignment belongs on the array type itself rather
+	 * than propagating into ctx->typedef_alignment for outer dimensions
+	 * or pointer targets.
+	 */
+	if (!ctx->packed && !ctx->has_aligned && !ctx->has_alignas)
+		ctx->ctype.alignment = 0;
+}
+
 static struct token *typeof_specifier_helper(struct token *token, struct symbol *sym, struct decl_state *ctx, bool qual)
 {
 
@@ -2315,7 +2372,7 @@ static struct token *typeof_specifier_helper(struct token *token, struct symbol 
 			ctx->ctype.base_type = sym->ctype.base_type;
 			apply_ctype(token->pos, &ctx->ctype, &sym->ctype);
 		}
-		merge_ctx_typedef_alignment(ctx, sym);
+		inherit_array_typedef_alignment(token->pos, ctx, sym);
 	} else {
 		struct symbol *typeof_sym = alloc_symbol(token->pos, qual? SYM_TYPEOF : SYM_TYPEOF_UNQUAL);
 		parse_uneval_depth++;
@@ -3018,7 +3075,7 @@ static struct token *declaration_specifiers(struct token *token, struct decl_sta
 			}
 			ctx->typedef_mods |= (s->ctype.modifiers & ~prev_mods) &
 					     (MOD_ALIGNED | MOD_WEAK | MOD_NONSTRING);
-			merge_ctx_typedef_alignment(ctx, s);
+			inherit_array_typedef_alignment(token->pos, ctx, s);
 			if (s->context_dependent)
 				context_dependent_exprs++;
 			token = token->next;
