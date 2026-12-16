@@ -162,6 +162,13 @@ static struct expression *probe_generic_selection(struct expression *expr)
 	return probe;
 }
 
+bool is_uneval_builtin_name(const char *name)
+{
+	return !strcmp(name, "__builtin_constant_p") ||
+	       !strcmp(name, "__builtin_safe_p") ||
+	       !strcmp(name, "__builtin_infer_alloc_token");
+}
+
 /*
  * Whether evaluating @expr may involve a function call or a statement
  * expression. Subexpressions that are never evaluated, e.g. the controlling
@@ -191,8 +198,7 @@ bool expr_has_call_or_stmt(struct expression *expr, int depth)
 				name = fn->symbol_name->name;
 		}
 		if (name) {
-			if (!strcmp(name, "__builtin_constant_p") ||
-			    !strcmp(name, "__builtin_safe_p"))
+			if (is_uneval_builtin_name(name))
 				return false;
 			if (!strcmp(name, "__builtin_expect")) {
 				struct expression *arg;
@@ -1133,6 +1139,8 @@ static struct symbol_op object_size_op = {
 	.expand = expand_object_size,
 };
 
+static struct symbol_op infer_alloc_token_op;
+
 bool is_uneval_builtin_call(struct expression *expr)
 {
 	struct symbol *sym;
@@ -1142,7 +1150,8 @@ bool is_uneval_builtin_call(struct expression *expr)
 	sym = expr->fn->ctype;
 	if (!sym)
 		return false;
-	if (sym->op == &constant_p_op || sym->op == &safe_p_op)
+	if (sym->op == &constant_p_op || sym->op == &safe_p_op ||
+	    sym->op == &infer_alloc_token_op)
 		return true;
 	return sym->op == &object_size_op && expr->bos_uneval;
 }
@@ -1238,6 +1247,7 @@ static int expand_infer_alloc_token(struct expression *expr, int cost)
 }
 
 static struct symbol_op infer_alloc_token_op = {
+	.args = args_unevaluated,
 	.evaluate = evaluate_infer_alloc_token,
 	.expand = expand_infer_alloc_token,
 };

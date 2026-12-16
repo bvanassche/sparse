@@ -4742,8 +4742,7 @@ static void refreeze_uneval_expr(struct expression *expr, int depth)
 		struct expression *arg;
 		if (expr->fn && expr->fn->ctype && expr->fn->ctype->ident) {
 			const char *name = expr->fn->ctype->ident->name;
-			if (!strcmp(name, "__builtin_constant_p") ||
-			    !strcmp(name, "__builtin_safe_p"))
+			if (is_uneval_builtin_name(name))
 				break;
 			if (!strcmp(name, "__builtin_object_size") ||
 			    !strcmp(name, "__builtin_dynamic_object_size")) {

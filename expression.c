@@ -1072,8 +1072,7 @@ static struct token *postfix_expression(struct token *token, struct expression *
 
 			if (expr->type == EXPR_SYMBOL && expr->symbol_name) {
 				const char *name = expr->symbol_name->name;
-				if (!strcmp(name, "__builtin_constant_p") ||
-				    !strcmp(name, "__builtin_safe_p") ||
+				if (is_uneval_builtin_name(name) ||
 				    !strcmp(name, "__builtin_choose_expr") ||
 				    !strcmp(name, "__builtin_object_size") ||
 				    !strcmp(name, "__builtin_dynamic_object_size"))
