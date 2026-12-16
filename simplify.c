@@ -476,7 +476,7 @@ static bool is_negate_of(pseudo_t p, pseudo_t ref)
 // @pp: the address of the instruction's operand
 // @new: the new value for the operand
 // @return: REPEAT_CSE.
-static inline int replace_pseudo(struct instruction *insn, pseudo_t *pp, pseudo_t new)
+int replace_pseudo(struct instruction *insn, pseudo_t *pp, pseudo_t new)
 {
 	pseudo_t old = *pp;
 	use_pseudo(insn, new, pp);
@@ -1689,8 +1689,14 @@ static int simplify_constant_rightside(struct instruction *insn)
 	unsigned long long bits;
 	int changed = 0;
 
-	if (!size || size > 64)
+	if (!size)
 		return 0;
+	if (size > 64) {
+		if (insn->opcode == OP_ASR || insn->opcode == OP_SHL ||
+		    insn->opcode == OP_LSR)
+			check_shift_count(insn, value);
+		return 0;
+	}
 	bits = bits_mask(size);
 
 	switch (insn->opcode) {
@@ -1834,7 +1840,6 @@ static int simplify_constant_binop(struct instruction *insn)
 			return 0;
 	}
 	res = eval_insn(insn);
-
 	if (!res)
 		return 0;
 

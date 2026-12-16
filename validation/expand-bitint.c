@@ -9,6 +9,11 @@ _Static_assert(((unsigned _BitInt(37))0x1fffffffffULL +
 _Static_assert((~(_BitInt(37))0) == -1, "~s37");
 _Static_assert(-(_BitInt(128))0x8000000000000000ULL < 0, "-2^63 < 0");
 
+int cmp_u128_var(unsigned _BitInt(128) a, unsigned _BitInt(128) b)
+{
+	return a == b;
+}
+
 int cmp_u128_max(void)
 {
 	unsigned _BitInt(128) hi = (unsigned _BitInt(128))-1;
@@ -43,6 +48,7 @@ double cast_u128_max_to_double(void)
  *
  * check-output-ignore
  * check-output-contains: seteq\\.
+ * check-output-contains: ret\\.32\\s*\\$0
  * check-output-contains: ret\\.32\\s*\\$1
  * check-output-contains: neg\\.128
  * check-output-contains: ucvtf\\.64

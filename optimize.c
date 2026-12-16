@@ -17,6 +17,7 @@
 #include "cse.h"
 #include "ir.h"
 #include "ssa.h"
+#include "vrp.h"
 
 int repeat_phase;
 
@@ -106,6 +107,13 @@ repeat:
 		if (repeat_phase & REPEAT_CFG_CLEANUP)
 			cleanup_cfg(ep);
 	} while (repeat_phase);
+
+	cleanup_cfg(ep);
+	if (simplify_vrp(ep)) {
+		if (repeat_phase & REPEAT_CFG_CLEANUP)
+			cleanup_cfg(ep);
+		goto repeat;
+	}
 
 	vrfy_flow(ep);
 

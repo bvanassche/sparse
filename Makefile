@@ -91,6 +91,7 @@ LIB_OBJS += tokenize.o
 LIB_OBJS += unssa.o
 LIB_OBJS += utils.o
 LIB_OBJS += version.o
+LIB_OBJS += vrp.o
 
 PROGRAMS :=
 PROGRAMS += compile

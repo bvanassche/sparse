@@ -30,7 +30,9 @@ __int128 write_s128_bf(__int128 a, __int128 b)
 	struct {
 		__int128 x : 70;
 		__int128 y : 50;
-	} s = { 0 };
+	} s = { .x = a };
+	if (a)
+		s.y = b;
 	s.y = b;
 	s.x = a;
 	return s.y;

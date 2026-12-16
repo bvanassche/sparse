@@ -6,12 +6,11 @@ struct bf128_3 {
 	u128 c : 30;
 };
 
-u128 write_c_hi(void)
+u128 write_c_hi(struct bf128_3 *p)
 {
-	struct bf128_3 s = { 0 };
-	s.a = 1;
-	s.c = 0x123456;
-	return s.c;
+	p->a = 1;
+	p->c = 0x123456;
+	return p->c;
 }
 
 /*

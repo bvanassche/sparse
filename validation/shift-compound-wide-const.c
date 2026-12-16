@@ -10,6 +10,12 @@ int f_neg128(int x)
 	return x;
 }
 
+unsigned long long f_pos2_63(unsigned long long x)
+{
+	x <<= (__int128)0x8000000000000000ULL;
+	return x;
+}
+
 int f_cse_same(int x)
 {
 	int a = x, b = x;
@@ -47,9 +53,10 @@ int f_ok128(int x)
  * check-output-contains: shl\\.32 .*, \\$2$
  * check-error-start
 shift-compound-wide-const.c:9:16: warning: shift count is negative (-1)
-shift-compound-wide-const.c:17:16: warning: shift count is negative (-1)
-shift-compound-wide-const.c:18:16: warning: shift too big (4294967295) for type int
-shift-compound-wide-const.c:24:15: warning: shift too big (4294967297) for type unsigned int
-shift-compound-wide-const.c:30:16: warning: shift too big (4294967296) for type unsigned int
+shift-compound-wide-const.c:15:16: warning: shift too big (9223372036854775807) for type unsigned long long
+shift-compound-wide-const.c:23:16: warning: shift count is negative (-1)
+shift-compound-wide-const.c:24:16: warning: shift too big (4294967295) for type int
+shift-compound-wide-const.c:30:15: warning: shift too big (4294967297) for type unsigned int
+shift-compound-wide-const.c:36:16: warning: shift too big (4294967296) for type unsigned int
  * check-error-end
  */

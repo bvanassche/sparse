@@ -30,7 +30,7 @@ int runtime_sext_31(int z, int w)
 
 int runtime_s5_cmp(signed _BitInt(5) y)
 {
-	return ((signed char)(int)(y | (signed _BitInt(5))-16)) < -20;
+	return ((signed char)(int)(y | (signed _BitInt(5))-16)) < -10;
 }
 
 /*
