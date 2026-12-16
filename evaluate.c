@@ -1238,8 +1238,14 @@ static struct symbol *restricted_binop_type(int op,
 	if (ctype) {
 		switch (restricted_binop(op, ctype, left, right)) {
 		case 1:
-			if ((lclass ^ rclass) & TYPE_FOULED)
-				ctype = unfoul(ctype);
+			if ((lclass ^ rclass) & TYPE_FOULED) {
+				struct expression *other =
+					(lclass & TYPE_FOULED) ? right : left;
+
+				if ((lclass & rclass & TYPE_RESTRICT) ||
+				    is_zero_constant(other))
+					ctype = unfoul(ctype);
+			}
 			break;
 		case 3:
 			if (!((lclass | rclass) & TYPE_FOULED))
