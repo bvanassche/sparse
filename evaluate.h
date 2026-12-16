@@ -42,6 +42,7 @@ void freeze_symbol_list(struct symbol_list **list);
 void freeze_symbol_list_keep(struct symbol_list *list);
 struct probe_sym_map;
 struct expression *clone_probe_expr(struct expression *expr);
+struct expression *clone_probe_expr_replay(struct expression *expr);
 struct expression *clone_probe_expr_map(struct expression *expr,
 					struct probe_sym_map **out_map);
 struct expression *clone_probe_expr_readonly(struct expression *expr);

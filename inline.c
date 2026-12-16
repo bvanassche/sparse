@@ -107,12 +107,15 @@ static void clone_symbol_fields(struct symbol *dst, const struct symbol *src)
 					   src->block_extern_origin :
 					   (struct symbol *)src;
 	dst->eval_dup_checked = 0;
+	dst->suppressed_eval_warn = 0;
+	dst->suppressed_eval_err = 0;
 	dst->inline_arg = 0;
 	dst->init_expanded = 0;
 	dst->init_has_wide_cast = 0;
 	dst->probe_initializer = NULL;
 	dst->folded_initializer = NULL;
 	dst->raw_initializer = NULL;
+	dst->raw_type_expr = NULL;
 	dst->expanding = 0;
 	dst->init_cost = 0;
 	dst->vla_freezes = NULL;
@@ -953,6 +956,8 @@ static struct symbol *copy_decayed_array_type(struct symbol *old_decayed)
 	if (new_decayed && new_decayed != old_decayed) {
 		if (old_decayed->vla_warned)
 			new_decayed->vla_warned = 1;
+		if (old_decayed->flex_array_warned)
+			new_decayed->flex_array_warned = 1;
 		if (old_decayed->examined && !sym_needs_reexam(old_decayed))
 			new_decayed->examined = 1;
 	}
@@ -966,7 +971,7 @@ static struct symbol *copy_type(struct symbol *type)
 	switch (type->type) {
 	case SYM_NODE: {
 		struct symbol *base = copy_type(type->ctype.base_type);
-		struct symbol *da = copy_type(type->decayed_array);
+		struct symbol *da = copy_decayed_array_type(type->decayed_array);
 		struct symbol *n;
 		if (base == type->ctype.base_type && da == type->decayed_array)
 			return type;
@@ -979,8 +984,10 @@ static struct symbol *copy_type(struct symbol *type)
 		n->decayed_array = da;
 		n->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
 		if (!copy_allow_unreplaced && base &&
-		    (base->bit_size < 0 || !base->examined))
+		    (base->bit_size < 0 || !base->examined)) {
 			n->examined = 0;
+			clear_suppressed_type_warnings(n);
+		}
 		if (!copy_allow_unreplaced) {
 			n->deferred_typeof_check = 0;
 			if (!unevaluated_expr_depth)
@@ -1010,6 +1017,7 @@ static struct symbol *copy_type(struct symbol *type)
 		if (!copy_allow_unreplaced &&
 		    (type->array_size || elem != type->ctype.base_type)) {
 			arr->examined = 0;
+			clear_suppressed_type_warnings(arr);
 			arr->array_size_vla = 0;
 			arr->array_size_probed = 0;
 			arr->array_size_probed_error = 0;
@@ -1029,8 +1037,10 @@ static struct symbol *copy_type(struct symbol *type)
 		ptr->call_replayed_gen = 0;
 		ptr->ctype.base_type = base;
 		ptr->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
-		if (!copy_allow_unreplaced && base && !base->examined)
+		if (!copy_allow_unreplaced && base && !base->examined) {
 			ptr->examined = 0;
+			clear_suppressed_type_warnings(ptr);
+		}
 		return ptr;
 	}
 	case SYM_BITFIELD: {
@@ -1047,6 +1057,7 @@ static struct symbol *copy_type(struct symbol *type)
 		bf->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
 		if (!copy_allow_unreplaced) {
 			bf->examined = 0;
+			clear_suppressed_type_warnings(bf);
 			bf->deferred_typeof_check = 0;
 			if (!unevaluated_expr_depth)
 				type->deferred_typeof_check = 0;
@@ -1070,6 +1081,7 @@ static struct symbol *copy_type(struct symbol *type)
 			r->bit_size = 0;
 			r->ctype.alignment = node_init_alignment(r);
 			r->examined = 0;
+			clear_suppressed_type_warnings(r);
 			r->examined_once = 0;
 			r->deferred_typeof_check = 0;
 			if (!unevaluated_expr_depth)
@@ -1096,6 +1108,7 @@ static struct symbol *copy_type(struct symbol *type)
 				      (type->explicit_alignment ? : 1) :
 				      type->explicit_alignment;
 		ns->examined = 0;
+		clear_suppressed_type_warnings(ns);
 		ns->examined_once = 0;
 		ns->needs_reexam = 0;
 		ns->layout_frozen = 0;
@@ -1110,6 +1123,7 @@ static struct symbol *copy_type(struct symbol *type)
 			nm->bit_size = 0;
 			nm->ctype.alignment = node_init_alignment(m);
 			nm->examined = 0;
+			clear_suppressed_type_warnings(nm);
 			nm->examined_once = 0;
 			nm->needs_reexam = 0;
 			nm->offset = 0;
@@ -1152,6 +1166,7 @@ static struct symbol *copy_type(struct symbol *type)
 				na->type_accessed_syms = dup_symbol_list(arg->type_accessed_syms);
 				if (!copy_allow_unreplaced) {
 					na->examined = 0;
+					clear_suppressed_type_warnings(na);
 					na->evaluated = 0;
 				}
 				add_symbol(&new_args, na);
@@ -1184,6 +1199,7 @@ static struct symbol *copy_type(struct symbol *type)
 			nfn->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
 			if (!copy_allow_unreplaced) {
 				nfn->examined = 0;
+				clear_suppressed_type_warnings(nfn);
 				nfn->evaluated = 0;
 				nfn->deferred_typeof_check = 0;
 				if (!unevaluated_expr_depth)
@@ -1212,6 +1228,7 @@ static struct symbol *copy_type(struct symbol *type)
 		t->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
 		if (!copy_allow_unreplaced) {
 			t->examined = 0;
+			clear_suppressed_type_warnings(t);
 			t->deferred_typeof_check = 0;
 			if (!unevaluated_expr_depth)
 				type->deferred_typeof_check = 0;
@@ -1377,7 +1394,7 @@ static void copy_eval_cl_initializer(struct symbol *sym, struct symbol *orig,
 		reset_cl_eval_state(sym, orig);
 		sym->initializer = copy_expression(orig->raw_initializer);
 		if (keep_raw)
-			sym->raw_initializer = clone_probe_expr(sym->initializer);
+			sym->raw_initializer = clone_probe_expr_replay(sym->initializer);
 		if (unevaluated_expr_depth)
 			sym->uneval_decl = 1;
 		evaluate_symbol(sym);

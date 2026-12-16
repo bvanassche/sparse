@@ -153,6 +153,10 @@ int show_info = 1;
 unsigned int suppress_warnings;
 unsigned int suppress_errors;
 unsigned int suppressed_errors;
+unsigned int emitted_errors;
+unsigned int emitted_warnings;
+unsigned int suppress_replay_errors;
+unsigned int suppress_type_warn_defer;
 
 void info(struct position pos, const char * fmt, ...)
 {
@@ -169,8 +173,14 @@ static void do_error(struct position pos, const char * fmt, va_list args)
 {
 	static int errors = 0;
 
-	if (suppress_errors) {
-		suppressed_errors++;
+	if (suppress_errors || suppress_replay_errors) {
+		if (suppress_replay_errors) {
+			if (!suppress_errors)
+				has_error |= ERROR_CURR_PHASE;
+			show_info = 0;
+		}
+		if (suppress_errors)
+			suppressed_errors++;
 		return;
 	}
         die_if_error = 1;
@@ -180,6 +190,7 @@ static void do_error(struct position pos, const char * fmt, va_list args)
 		return;
 	/* Shut up warnings after an error */
 	has_error |= ERROR_CURR_PHASE;
+	emitted_errors++;
 	if (errors > fmax_errors) {
 		static int once = 0;
 		show_info = 0;
@@ -203,9 +214,16 @@ void warning(struct position pos, const char * fmt, ...)
 		return;
 
 	if (Wsparse_error) {
+		unsigned int saved_replay = suppress_replay_errors;
+		unsigned int saved_emitted = emitted_errors;
+
+		suppress_replay_errors = 0;
 		va_start(args, fmt);
 		do_error(pos, fmt, args);
 		va_end(args);
+		suppress_replay_errors = saved_replay;
+		if (emitted_errors != saved_emitted)
+			emitted_warnings++;
 		return;
 	}
 
@@ -215,6 +233,7 @@ void warning(struct position pos, const char * fmt, ...)
 	}
 
 	show_info = 1;
+	emitted_warnings++;
 	if (++warnings > fmax_warnings) {
 		static int once = 0;
 		show_info = 0;

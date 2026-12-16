@@ -1207,10 +1207,12 @@ void reexamine_uneval_builtin_args(struct expression *expr)
 			add_expression(&new_args, arg1);
 		suppress_warnings++;
 		suppress_errors++;
+		suppress_type_warn_defer++;
 		unevaluated_expr_depth++;
 		/* Convert the replayed arguments like args_object_size() does. */
 		rc = evaluate_arguments(fntype->arguments, new_args);
 		unevaluated_expr_depth--;
+		suppress_type_warn_defer--;
 		suppress_errors--;
 		suppress_warnings--;
 		if (!rc) {
@@ -1232,6 +1234,7 @@ void reexamine_uneval_builtin_args(struct expression *expr)
 	} END_FOR_EACH_PTR(raw);
 	suppress_warnings++;
 	suppress_errors++;
+	suppress_type_warn_defer++;
 	unevaluated_expr_depth++;
 	if (evaluate_arguments(fntype->arguments, new_args)) {
 		expr->args = new_args;
@@ -1240,6 +1243,7 @@ void reexamine_uneval_builtin_args(struct expression *expr)
 		free_ptr_list(&new_args);
 	}
 	unevaluated_expr_depth--;
+	suppress_type_warn_defer--;
 	suppress_errors--;
 	suppress_warnings--;
 }

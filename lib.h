@@ -105,7 +105,18 @@ extern void error_die(struct position, const char *, ...);
 
 extern unsigned int suppress_warnings;
 extern unsigned int suppress_errors;
+extern unsigned int suppress_replay_errors;
 extern unsigned int suppressed_errors;
+extern unsigned int emitted_errors;
+extern unsigned int emitted_warnings;
+extern unsigned int suppress_type_warn_defer;
+
+static inline bool eval_warnings_suppressed(void)
+{
+	if (!fmax_warnings && !Wsparse_error)
+		return false;
+	return suppress_warnings || (Wsparse_error && suppress_errors);
+}
 extern void info(struct position, const char *, ...) FORMAT_ATTR(2);
 extern void warning(struct position, const char *, ...) FORMAT_ATTR(2);
 extern void sparse_error(struct position, const char *, ...) FORMAT_ATTR(2);

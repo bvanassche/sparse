@@ -962,6 +962,420 @@ static bool member_contains_itself(struct symbol *member)
 	return true;
 }
 
+struct type_warn_frame {
+	struct type_warn_frame *prev;
+	bool has_suppressed;
+};
+
+static struct type_warn_frame *type_warn_stack;
+
+static bool type_warnings_suppressed(void)
+{
+	return eval_warnings_suppressed();
+}
+
+static bool type_diagnostics_suppressed(void)
+{
+	return type_warnings_suppressed() || suppress_errors;
+}
+
+static void mark_type_warn_stack(void)
+{
+	if (type_warn_stack)
+		type_warn_stack->has_suppressed = true;
+}
+
+struct replay_type_frame {
+	struct symbol *sym;
+	struct replay_type_frame *prev;
+	struct symbol_list *cycle_syms;
+	bool hit_cycle;
+};
+
+static struct replay_type_frame *replay_type_stack;
+
+static bool type_warn_blocked(void)
+{
+	return has_error && !Wsparse_error;
+}
+
+static bool on_replay_type_stack(const struct symbol *sym)
+{
+	const struct replay_type_frame *f;
+
+	for (f = replay_type_stack; f; f = f->prev) {
+		if (f->sym == sym)
+			return true;
+	}
+	return false;
+}
+
+static void warn_or_defer_flex_array(struct symbol *sym, bool nested)
+{
+	if (type_warnings_suppressed() || type_warn_blocked()) {
+		if (suppress_type_warn_defer) {
+			sym->flex_array_warned = 1;
+			return;
+		}
+		sym->suppressed_type_warn = 1;
+		if (nested)
+			sym->nested_flex_warn_pending = 1;
+		else
+			sym->array_flex_warn_pending = 1;
+		mark_type_warn_stack();
+		return;
+	}
+	warning(sym->pos, nested ? "nested flexible array" :
+				   "array of flexible structures");
+	sym->flex_array_warned = 1;
+	if (nested)
+		sym->nested_flex_warn_pending = 0;
+	else
+		sym->array_flex_warn_pending = 0;
+}
+
+static void warn_or_defer_vla(struct symbol *sym, struct position pos)
+{
+	if (type_warnings_suppressed() || type_warn_blocked()) {
+		if (suppress_type_warn_defer) {
+			sym->vla_warned = 1;
+			return;
+		}
+		sym->suppressed_type_warn = 1;
+		sym->vla_warn_pending = 1;
+		mark_type_warn_stack();
+		return;
+	}
+	warning(pos, "Variable length array is used.");
+	sym->vla_warned = 1;
+	sym->vla_warn_pending = 0;
+}
+
+static void clear_array_reexam_state(struct symbol *sym)
+{
+	if (!sym || sym->type != SYM_ARRAY)
+		return;
+	if (sym->raw_type_expr) {
+		sym->array_size = sym->raw_type_expr;
+		sym->raw_type_expr = NULL;
+		sym->raw_type_err_suppressed = 0;
+	}
+	sym->array_size_vla = 0;
+	sym->vla_warn_pending = 0;
+	sym->array_flex_warn_pending = 0;
+	sym->nested_flex_warn_pending = 0;
+}
+
+static void clear_replayed_typeof_warnings_rec(struct symbol *s,
+					       struct sym_visit_set *vis,
+					       int depth)
+{
+	struct symbol *m;
+
+	if (!s || depth > 64)
+		return;
+	if (s->ident && (s->type == SYM_STRUCT || s->type == SYM_UNION ||
+			 s->type == SYM_ENUM || s->namespace == NS_TYPEDEF))
+		return;
+	if (!sym_visit_insert(vis, s))
+		return;
+	if (s->vla_warn_pending) {
+		s->vla_warn_pending = 0;
+		s->vla_warned = 1;
+	}
+	if (s->array_flex_warn_pending) {
+		s->array_flex_warn_pending = 0;
+		s->flex_array_warned = 1;
+	}
+	if (s->nested_flex_warn_pending) {
+		s->nested_flex_warn_pending = 0;
+		s->flex_array_warned = 1;
+	}
+	if (s->bitfield_warn_pending)
+		s->bitfield_warn_pending = 0;
+	if (s->typeof_bitfield_warn_pending)
+		s->typeof_bitfield_warn_pending = 0;
+	if (s->type == SYM_ARRAY && s->raw_type_expr) {
+		s->raw_type_expr = NULL;
+		s->raw_type_err_suppressed = 0;
+	}
+	if (s->type == SYM_STRUCT || s->type == SYM_UNION) {
+		FOR_EACH_PTR(s->symbol_list, m) {
+			clear_replayed_typeof_warnings_rec(m, vis, depth + 1);
+		} END_FOR_EACH_PTR(m);
+	} else if (s->type == SYM_FN) {
+		FOR_EACH_PTR(s->arguments, m) {
+			clear_replayed_typeof_warnings_rec(m, vis, depth + 1);
+		} END_FOR_EACH_PTR(m);
+	}
+	if (s->decayed_array)
+		clear_replayed_typeof_warnings_rec(s->decayed_array, vis,
+						   depth + 1);
+	if (s->ctype.base_type && (s->type != SYM_PTR || s->ptr_cl_pointee))
+		clear_replayed_typeof_warnings_rec(s->ctype.base_type, vis,
+						   depth + 1);
+	if (!s->raw_type_expr && !s->typeof_warn_src)
+		s->suppressed_type_warn = 0;
+}
+
+static bool sym_has_suppressed_type_warn(const struct symbol *s)
+{
+	int depth = 0;
+
+	if (!s || s == &bad_ctype)
+		return true;
+	while (s && depth++ < 16) {
+		if (s->suppressed_type_warn)
+			return true;
+		if (s->type != SYM_NODE && s->type != SYM_PTR &&
+		    s->type != SYM_ARRAY && s->type != SYM_TYPEOF &&
+		    s->type != SYM_TYPEOF_UNQUAL)
+			break;
+		s = s->ctype.base_type;
+	}
+	return false;
+}
+
+static void clear_replayed_typeof_warnings(struct symbol *s)
+{
+	struct sym_visit_set vis;
+
+	if (!s)
+		return;
+	sym_visit_init(&vis);
+	clear_replayed_typeof_warnings_rec(s, &vis, 0);
+	sym_visit_free(&vis);
+}
+
+static void replay_suppressed_type_warnings_rec(struct symbol *sym,
+						bool root_will_reexam)
+{
+	struct replay_type_frame *f;
+	struct replay_type_frame frame;
+	bool will_reexam;
+	bool child_reexam;
+	bool keep = false;
+
+	if (!sym || !sym->suppressed_type_warn)
+		return;
+	for (f = replay_type_stack; f; f = f->prev) {
+		if (f->sym == sym) {
+			struct replay_type_frame *p;
+
+			for (p = replay_type_stack; p; p = p->prev) {
+				p->hit_cycle = true;
+				if (p == f)
+					break;
+			}
+			return;
+		}
+	}
+	frame.sym = sym;
+	frame.prev = replay_type_stack;
+	frame.cycle_syms = NULL;
+	frame.hit_cycle = false;
+	replay_type_stack = &frame;
+
+	will_reexam = sym->examined && sym->needs_reexam &&
+		      sym->examined_gen != tag_def_gen &&
+		      !is_layout_frozen(sym);
+	child_reexam = root_will_reexam && (!sym->examined || will_reexam);
+	if (root_will_reexam && will_reexam)
+		clear_array_reexam_state(sym);
+
+	if (!type_warn_blocked()) {
+		if (sym->nested_flex_warn_pending) {
+			sym->nested_flex_warn_pending = 0;
+			if (Wflexible_array_nested && !sym->flex_array_warned) {
+				warning(sym->pos, "nested flexible array");
+				sym->flex_array_warned = 1;
+			}
+		}
+		if (sym->vla_warn_pending) {
+			sym->vla_warn_pending = 0;
+			if (Wvla && !sym->vla_warned) {
+				struct position wpos = sym->array_size ?
+						       sym->array_size->pos : sym->pos;
+				warning(wpos, "Variable length array is used.");
+				sym->vla_warned = 1;
+			}
+		}
+		if (sym->array_flex_warn_pending) {
+			sym->array_flex_warn_pending = 0;
+			if (Wflexible_array_array && !sym->flex_array_warned) {
+				warning(sym->pos, "array of flexible structures");
+				sym->flex_array_warned = 1;
+			}
+		}
+		if (sym->bitfield_warn_pending) {
+			sym->bitfield_warn_pending = 0;
+			if (Wdefault_bitfield_sign) {
+				struct position wpos = sym->endpos.line ?
+						       sym->endpos : sym->pos;
+				warning(wpos, "dubious bitfield without explicit `signed' or `unsigned'");
+			}
+		}
+		if (sym->typeof_bitfield_warn_pending) {
+			sym->typeof_bitfield_warn_pending = 0;
+			if (sym->ctype.base_type)
+				warning(sym->ctype.base_type->pos,
+					"typeof applied to bitfield type");
+		}
+	} else if (sym->nested_flex_warn_pending || sym->vla_warn_pending ||
+		   sym->array_flex_warn_pending || sym->bitfield_warn_pending ||
+		   sym->typeof_bitfield_warn_pending) {
+		keep = true;
+	}
+	if (sym->raw_type_expr) {
+		if (!type_warn_blocked() || sym->raw_type_err_suppressed) {
+			bool warn_blocked = type_warn_blocked();
+			struct expression *raw = sym->raw_type_expr;
+			int saved_error = has_error;
+			int saved_show_info = show_info;
+			unsigned int saved_replay = suppress_replay_errors;
+			unsigned int saved_emitted = emitted_errors;
+			bool suppress_err = !sym->raw_type_err_suppressed;
+			bool replay_suppressed = false;
+
+			if (warn_blocked) {
+				struct expression *cloned =
+					clone_probe_expr_replay(raw);
+
+				if (cloned) {
+					raw = cloned;
+					keep = true;
+				} else {
+					sym->raw_type_expr = NULL;
+				}
+			} else {
+				sym->raw_type_expr = NULL;
+			}
+			sym->raw_type_err_suppressed = 0;
+			if (suppress_err) {
+				has_error &= ~ERROR_CURR_PHASE;
+				show_info = 0;
+			}
+			suppress_replay_errors = suppress_err ? saved_replay + 1 : 0;
+			if (sym->typeof_resolved) {
+				struct symbol *raw_ctype;
+
+				unevaluated_expr_depth++;
+				raw_ctype = evaluate_expression(raw);
+				unevaluated_expr_depth--;
+				replay_suppressed =
+					type_warn_blocked() &&
+					sym_has_suppressed_type_warn(raw_ctype);
+			} else {
+				bool use_conservative = unevaluated_expr_depth ||
+							parse_uneval_depth;
+
+				unevaluated_expr_depth++;
+				if (use_conservative)
+					get_expression_value_conservative(raw);
+				else
+					get_expression_value_silent(raw);
+				unevaluated_expr_depth--;
+			}
+			suppress_replay_errors = saved_replay;
+			show_info = saved_show_info;
+			if (suppress_err && emitted_errors == saved_emitted)
+				has_error = (has_error & ~ERROR_CURR_PHASE) | saved_error;
+			else
+				has_error |= saved_error;
+			if (sym->typeof_resolved && !warn_blocked &&
+			    !replay_suppressed && !type_warn_blocked())
+				clear_replayed_typeof_warnings(
+					sym->ctype.base_type);
+		} else {
+			keep = true;
+		}
+	}
+	if (sym->typeof_warn_src) {
+		struct symbol *src = sym->typeof_warn_src;
+
+		sym->typeof_warn_src = NULL;
+		replay_suppressed_type_warnings_rec(src, false);
+		if (src->suppressed_type_warn) {
+			sym->typeof_warn_src = src;
+			if (!on_replay_type_stack(src))
+				keep = true;
+		}
+	}
+
+	if (sym->type == SYM_STRUCT || sym->type == SYM_UNION) {
+		struct symbol *member;
+
+		FOR_EACH_PTR(sym->symbol_list, member) {
+			replay_suppressed_type_warnings_rec(member,
+							    child_reexam);
+			if (member && member->suppressed_type_warn &&
+			    !on_replay_type_stack(member))
+				keep = true;
+		} END_FOR_EACH_PTR(member);
+	} else if (sym->type == SYM_FN) {
+		struct symbol *arg;
+
+		FOR_EACH_PTR(sym->arguments, arg) {
+			bool arg_reexam = child_reexam && arg && arg->examined &&
+					  arg->needs_reexam &&
+					  arg->examined_gen != tag_def_gen &&
+					  !is_layout_frozen(arg);
+
+			replay_suppressed_type_warnings_rec(arg, arg_reexam);
+			if (arg && arg->suppressed_type_warn &&
+			    !on_replay_type_stack(arg))
+				keep = true;
+		} END_FOR_EACH_PTR(arg);
+	}
+	if (sym->decayed_array) {
+		replay_suppressed_type_warnings_rec(
+			sym->decayed_array,
+			sym->type == SYM_PTR ? false : child_reexam);
+		if (sym->decayed_array->suppressed_type_warn &&
+		    !on_replay_type_stack(sym->decayed_array))
+			keep = true;
+	}
+	if (sym->ctype.base_type) {
+		replay_suppressed_type_warnings_rec(
+			sym->ctype.base_type,
+			sym->type == SYM_PTR ? false : child_reexam);
+		if (sym->ctype.base_type->suppressed_type_warn &&
+		    !on_replay_type_stack(sym->ctype.base_type))
+			keep = true;
+	}
+	replay_type_stack = frame.prev;
+	sym->suppressed_type_warn = keep ? 1 : 0;
+	if (keep) {
+		struct symbol *cs;
+
+		FOR_EACH_PTR(frame.cycle_syms, cs) {
+			cs->suppressed_type_warn = 1;
+		} END_FOR_EACH_PTR(cs);
+		free_ptr_list(&frame.cycle_syms);
+	} else if (frame.hit_cycle && frame.prev) {
+		struct symbol *cs;
+
+		add_unique_symbol(&frame.prev->cycle_syms, sym);
+		FOR_EACH_PTR(frame.cycle_syms, cs) {
+			add_unique_symbol(&frame.prev->cycle_syms, cs);
+		} END_FOR_EACH_PTR(cs);
+		free_ptr_list(&frame.cycle_syms);
+	} else {
+		free_ptr_list(&frame.cycle_syms);
+	}
+}
+
+static void replay_suppressed_type_warnings(struct symbol *sym)
+{
+	bool root_will_reexam;
+
+	if (!sym || !sym->suppressed_type_warn)
+		return;
+	root_will_reexam = sym->examined && sym->needs_reexam &&
+			   sym->examined_gen != tag_def_gen &&
+			   !is_layout_frozen(sym);
+	replay_suppressed_type_warnings_rec(sym, root_will_reexam);
+}
 static struct symbol * examine_struct_union_type(struct symbol *sym, int advance)
 {
 	struct sym_visit_frame frame = {
@@ -1018,10 +1432,8 @@ static struct symbol * examine_struct_union_type(struct symbol *sym, int advance
 		if (has_flexible_array(member))
 			info.has_flex_array = 1;
 		if (has_flexible_array(member) && Wflexible_array_nested &&
-		    !member->flex_array_warned) {
-			warning(member->pos, "nested flexible array");
-			member->flex_array_warned = 1;
-		}
+		    !member->flex_array_warned)
+			warn_or_defer_flex_array(member, true);
 		fn(member, &info);
 	} END_FOR_EACH_PTR(member);
 	struct_layout_stack = frame.prev;
@@ -1082,7 +1494,18 @@ static struct symbol *examine_base_type(struct symbol *sym)
 					  (parse_uneval_depth ||
 					   unevaluated_expr_depth);
 			struct probe_sym_map *probe_map = NULL;
-			struct expression *init = probe_only ?
+			struct expression *init;
+
+			if (!probe_only &&
+			    (eval_warnings_suppressed() || type_warn_blocked() ||
+			     suppress_errors ||
+			     (in_preamble(sym) &&
+			      (sym->ctype.modifiers & (MOD_STATIC | MOD_TLS)) &&
+			      !sym->inline_clone)) &&
+			    !sym->raw_initializer)
+				sym->raw_initializer =
+					clone_probe_expr_replay(sym->initializer);
+			init = probe_only ?
 				clone_probe_expr_map(sym->initializer,
 						     &probe_map) :
 				sym->initializer;
@@ -1219,6 +1642,11 @@ static struct symbol *examine_base_type(struct symbol *sym)
 			if (base_type->typedef_align_locked)
 				sym->typedef_align_locked = 1;
 		}
+		if (base_type->typeof_bitfield_warn_pending ||
+		    base_type->raw_type_expr)
+			sym->typeof_warn_src = base_type;
+		else if (base_type->typeof_warn_src)
+			sym->typeof_warn_src = base_type->typeof_warn_src;
 		base_type = inner;
 		sym->ctype.base_type = base_type;
 	} else if (base_type->type == SYM_BITFIELD && sym->type == SYM_NODE) {
@@ -1277,6 +1705,20 @@ static struct symbol * examine_array_type(struct symbol *sym)
 			goto done_size;
 		}
 		sym->vla_sizing = 1;
+		if (!sym->array_size_vla &&
+		    array_size->type != EXPR_VALUE &&
+		    (type_diagnostics_suppressed() || type_warn_blocked()) &&
+		    !suppress_type_warn_defer && !sym->raw_type_expr) {
+			struct expression *raw =
+				clone_probe_expr_replay(array_size);
+
+			if (raw) {
+				sym->raw_type_expr = raw;
+				sym->raw_type_err_suppressed = (suppress_errors > 0);
+				sym->suppressed_type_warn = 1;
+				mark_type_warn_stack();
+			}
+		}
 		if (sym->array_size_vla) {
 			bit_size = -1;
 		} else if (array_size->type != EXPR_VALUE &&
@@ -1293,6 +1735,10 @@ static struct symbol * examine_array_type(struct symbol *sym)
 				bit_size = -1;
 				valid_size = false;
 			} else {
+				bool block_warn = saved_error && !Wsparse_error;
+
+				if (block_warn)
+					suppress_warnings++;
 				has_error &= ~ERROR_CURR_PHASE;
 				unevaluated_expr_depth++;
 				count = get_expression_value_conservative(probe);
@@ -1304,6 +1750,8 @@ static struct symbol * examine_array_type(struct symbol *sym)
 					valid_size = false;
 				}
 				has_error |= saved_error;
+				if (block_warn)
+					suppress_warnings--;
 				if (valid_size && base_type->bit_size >= 0 &&
 				    probe->type == EXPR_VALUE)
 					bit_size = array_total_bits(sym, base_type->bit_size,
@@ -1320,10 +1768,9 @@ static struct symbol * examine_array_type(struct symbol *sym)
 					bit_size = 0;
 					valid_size = false;
 				} else if (probe->type != EXPR_VALUE) {
-					if (Wvla && !sym->vla_warned) {
-						warning(probe->pos, "Variable length array is used.");
-						sym->vla_warned = 1;
-					}
+					if (Wvla && !sym->vla_warned &&
+					    valid_size && valid_type(probe->ctype))
+						warn_or_defer_vla(sym, probe->pos);
 					bit_size = -1;
 					if (valid_size && valid_type(probe->ctype)) {
 						sym->array_size_vla = 1;
@@ -1359,18 +1806,26 @@ static struct symbol * examine_array_type(struct symbol *sym)
 				if (probe)
 					eval_expr = probe;
 			}
-			has_error &= ~ERROR_CURR_PHASE;
-			unevaluated_expr_depth++;
-			vla_freeze_capture_list = &vla_freezes;
-			vla_freeze_capture_depth = unevaluated_expr_depth;
-			count = get_expression_value_silent(eval_expr);
-			vla_freeze_capture_list = saved_list;
-			vla_freeze_capture_depth = saved_depth;
-			unevaluated_expr_depth--;
-			if ((has_error & ERROR_CURR_PHASE) ||
-			    suppressed_errors != saved_suppressed)
-				valid_size = false;
-			has_error |= saved_error;
+			{
+				bool block_warn = saved_error && !Wsparse_error;
+
+				if (block_warn)
+					suppress_warnings++;
+				has_error &= ~ERROR_CURR_PHASE;
+				unevaluated_expr_depth++;
+				vla_freeze_capture_list = &vla_freezes;
+				vla_freeze_capture_depth = unevaluated_expr_depth;
+				count = get_expression_value_silent(eval_expr);
+				vla_freeze_capture_list = saved_list;
+				vla_freeze_capture_depth = saved_depth;
+				unevaluated_expr_depth--;
+				if ((has_error & ERROR_CURR_PHASE) ||
+				    suppressed_errors != saved_suppressed)
+					valid_size = false;
+				has_error |= saved_error;
+				if (block_warn)
+					suppress_warnings--;
+			}
 			if (valid_size && base_type->bit_size >= 0 &&
 			    eval_expr->type == EXPR_VALUE)
 				bit_size = array_total_bits(sym, base_type->bit_size,
@@ -1388,10 +1843,9 @@ static struct symbol * examine_array_type(struct symbol *sym)
 				valid_size = false;
 				free_ptr_list(&vla_freezes);
 			} else if (eval_expr->type != EXPR_VALUE) {
-				if (Wvla && !sym->vla_warned) {
-					warning(eval_expr->pos, "Variable length array is used.");
-					sym->vla_warned = 1;
-				}
+				if (Wvla && !sym->vla_warned &&
+				    valid_size && valid_type(eval_expr->ctype))
+					warn_or_defer_vla(sym, eval_expr->pos);
 				bit_size = -1;
 				if (valid_type(eval_expr->ctype)) {
 					sym->array_size_vla = 1;
@@ -1421,10 +1875,8 @@ static struct symbol * examine_array_type(struct symbol *sym)
 	}
 done_size:
 	if (has_flexible_array(base_type) && Wflexible_array_array &&
-	    !sym->flex_array_warned) {
-		warning(sym->pos, "array of flexible structures");
-		sym->flex_array_warned = 1;
-	}
+	    !sym->flex_array_warned)
+		warn_or_defer_flex_array(sym, false);
 	alignment = sym->typedef_alignment ? : base_type->ctype.alignment;
 	sym->ctype.alignment = alignment;
 	elem_size = bits_to_bytes(base_type->bit_size);
@@ -1485,8 +1937,18 @@ static struct symbol *examine_bitfield_type(struct symbol *sym)
 		    bitfield_type->type != SYM_ENUM &&
 		    !is_bitint_type(bitfield_type) &&
 		    !(bitfield_type->ctype.modifiers & MOD_EXPLICITLY_SIGNED) &&
-		    is_signed)
-			warning(wpos, "dubious bitfield without explicit `signed' or `unsigned'");
+		    is_signed) {
+			if (type_warnings_suppressed() || type_warn_blocked()) {
+				if (!suppress_type_warn_defer) {
+					sym->suppressed_type_warn = 1;
+					sym->bitfield_warn_pending = 1;
+					mark_type_warn_stack();
+				}
+			} else {
+				warning(wpos, "dubious bitfield without explicit `signed' or `unsigned'");
+				sym->bitfield_warn_pending = 0;
+			}
+		}
 	}
 
 	alignment = sym->typedef_alignment ? : base_type->ctype.alignment;
@@ -2183,6 +2645,11 @@ static struct symbol * examine_node_type(struct symbol *sym)
 	sym->bit_size = bit_size;
 	sym->bitint_width = base_type->bitint_width;
 	sym->rank = base_type->rank;
+	if (sym->decayed_array && sym->decayed_array->examined &&
+	    sym->decayed_array->needs_reexam &&
+	    sym->decayed_array->examined_gen != tag_def_gen &&
+	    !is_layout_frozen(sym->decayed_array))
+		examine_symbol_type(sym->decayed_array);
 	if (valid_init &&
 	    (needs_reexamination(base_type) ||
 	     (sym->decayed_array && needs_reexamination(sym->decayed_array))))
@@ -2442,6 +2909,19 @@ static struct symbol *examine_typeof_helper(struct symbol *sym, bool qual)
 	unsigned long mod = 0;
 
 	sym->typeof_resolving = 1;
+	if (!is_typename &&
+	    (type_diagnostics_suppressed() || type_warn_blocked()) &&
+	    !suppress_type_warn_defer && !sym->raw_type_expr) {
+		struct expression *raw =
+			clone_probe_expr_replay(sym->initializer);
+
+		if (raw) {
+			sym->raw_type_expr = raw;
+			sym->raw_type_err_suppressed = (suppress_errors > 0);
+			sym->suppressed_type_warn = 1;
+			mark_type_warn_stack();
+		}
+	}
 	unevaluated_expr_depth++;
 	if (!is_typename)
 		base = evaluate_expression(sym->initializer);
@@ -2480,6 +2960,10 @@ static struct symbol *examine_typeof_helper(struct symbol *sym, bool qual)
 					sym->typedef_align_locked = 1;
 			}
 		}
+		if (base->typeof_bitfield_warn_pending || base->raw_type_expr)
+			sym->typeof_warn_src = base;
+		else if (base->typeof_warn_src)
+			sym->typeof_warn_src = base->typeof_warn_src;
 		base = base->ctype.base_type;
 	}
 	if (base->type == SYM_ARRAY && (base->has_aligned || base->has_alignas))
@@ -2523,8 +3007,18 @@ static struct symbol *examine_typeof_helper(struct symbol *sym, bool qual)
 		fn->inline_stmt = NULL;
 		base = fn;
 	}
-	if (base->type == SYM_BITFIELD)
-		warning(base->pos, "typeof applied to bitfield type");
+	if (base->type == SYM_BITFIELD) {
+		if (type_warnings_suppressed() || type_warn_blocked()) {
+			if (!suppress_type_warn_defer) {
+				sym->suppressed_type_warn = 1;
+				sym->typeof_bitfield_warn_pending = 1;
+				mark_type_warn_stack();
+			}
+		} else {
+			warning(base->pos, "typeof applied to bitfield type");
+			sym->typeof_bitfield_warn_pending = 0;
+		}
+	}
 	sym->type = SYM_NODE;
 	sym->typeof_resolved = 1;
 	sym->typeof_target = typeof_target;
@@ -2598,6 +3092,16 @@ static struct symbol *__examine_symbol_type(struct symbol *sym)
 				if (drop_void_arg)
 					free_ptr_list(&sym->arguments);
 			}
+			FOR_EACH_PTR(sym->arguments, arg) {
+				if (arg->examined && arg->needs_reexam &&
+				    arg->examined_gen != tag_def_gen &&
+				    !is_layout_frozen(arg))
+					examine_symbol_type(arg);
+				if (arg->needs_reexam ||
+				    (arg->decayed_array &&
+				     arg->decayed_array->needs_reexam))
+					sym->needs_reexam = 1;
+			} END_FOR_EACH_PTR(arg);
 		}
 		sym->expanding = saved_expanding;
 		return res;
@@ -2691,6 +3195,9 @@ static struct symbol *__examine_symbol_type(struct symbol *sym)
 struct symbol *examine_symbol_type(struct symbol *sym)
 {
 	struct access_frame frame;
+	struct type_warn_frame warn_frame = {
+		.prev = type_warn_stack,
+	};
 	struct symbol *ret;
 
 	if (!sym)
@@ -2707,17 +3214,32 @@ struct symbol *examine_symbol_type(struct symbol *sym)
 		} END_FOR_EACH_PTR(s);
 	}
 
+	if (sym->suppressed_type_warn && !type_diagnostics_suppressed())
+		replay_suppressed_type_warnings(sym);
+	if (sym->type == SYM_ARRAY && sym->examined && sym->needs_reexam &&
+	    sym->examined_gen != tag_def_gen && !is_layout_frozen(sym))
+		clear_array_reexam_state(sym);
+
 	/* Already done? */
 	if (sym->examined &&
 	    (!sym->needs_reexam || sym->examined_gen == tag_def_gen ||
-	     is_layout_frozen(sym)))
+	     is_layout_frozen(sym))) {
+		if (sym->suppressed_type_warn)
+			mark_type_warn_stack();
 		return sym;
+	}
 	sym->examined = 1;
 	sym->needs_reexam = 0;
 	sym->layout_frozen = 0;
 	sym->examined_gen = tag_def_gen;
 	push_access_frame(&type_access_tracker, &frame, sym, false);
+	type_warn_stack = &warn_frame;
 	ret = __examine_symbol_type(sym);
+	type_warn_stack = warn_frame.prev;
+	if (warn_frame.has_suppressed || sym->suppressed_type_warn) {
+		sym->suppressed_type_warn = 1;
+		mark_type_warn_stack();
+	}
 	pop_access_frame(&type_access_tracker, &frame,
 			 &sym->type_accessed_syms);
 	return ret;

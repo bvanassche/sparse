@@ -3076,6 +3076,15 @@ static struct token *declaration_specifiers(struct token *token, struct decl_sta
 			ctx->typedef_mods |= (s->ctype.modifiers & ~prev_mods) &
 					     (MOD_ALIGNED | MOD_WEAK | MOD_NONSTRING);
 			inherit_array_typedef_alignment(token->pos, ctx, s);
+			if (s->suppressed_type_warn && s->typeof_warn_src) {
+				struct symbol *wrap;
+
+				wrap = alloc_symbol(token->pos, SYM_NODE);
+				wrap->ctype.base_type = ctx->ctype.base_type;
+				wrap->typeof_warn_src = s->typeof_warn_src;
+				wrap->suppressed_type_warn = 1;
+				ctx->ctype.base_type = wrap;
+			}
 			if (s->context_dependent)
 				context_dependent_exprs++;
 			token = token->next;

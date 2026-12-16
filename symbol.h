@@ -230,11 +230,23 @@ struct symbol {
 			unsigned int layout_frozen : 1;
 			unsigned int uneval_decl : 1;
 			unsigned int eval_dup_checked : 1;
+			unsigned int suppressed_eval_warn : 1;
+			unsigned int suppressed_eval_err : 1;
+			unsigned int cl_emitted_warn : 1;
+			unsigned int cl_emitted_err : 1;
+			unsigned int cl_emitted_type_err : 1;
 			unsigned int inline_clone : 1;
 			unsigned int inline_arg : 1;
 			unsigned int examined_once : 1;
 			unsigned int flex_array_warned : 1;
 			unsigned int vla_warned : 1;
+			unsigned int suppressed_type_warn : 1;
+			unsigned int nested_flex_warn_pending : 1;
+			unsigned int vla_warn_pending : 1;
+			unsigned int array_flex_warn_pending : 1;
+			unsigned int bitfield_warn_pending : 1;
+			unsigned int typeof_bitfield_warn_pending : 1;
+			unsigned int ptr_cl_pointee : 1;
 			unsigned int array_size_vla : 1;
 			unsigned int vla_sizing : 1;
 			unsigned int array_size_probed : 1;
@@ -276,6 +288,7 @@ struct symbol {
 			unsigned int had_deferred_f : 1;
 			unsigned int deferred_f_was_fn : 1;
 			unsigned int typedef_align_locked : 1;
+			unsigned int raw_type_err_suppressed : 1;
 			int		rank:3;	// arithmetic's rank
 			struct expression *array_size;
 			struct symbol_list *vla_freezes;
@@ -292,10 +305,12 @@ struct symbol {
 			struct symbol_list *type_accessed_syms;
 			struct expression *initializer;
 			struct expression *raw_initializer;
+			struct expression *raw_type_expr;
 			unsigned int probe_init_gen;
 			struct expression *probe_initializer;
 			struct expression *folded_initializer;
 			struct symbol *typeof_target;
+			struct symbol *typeof_warn_src;
 			struct symbol_op *typeof_mode;
 			unsigned long deferred_f_modifiers;
 			unsigned long deferred_f_fallback_mods;
@@ -459,6 +474,19 @@ struct access_frame_state {
 
 extern void isolate_access_frames(struct access_frame_state *state);
 extern void restore_access_frames(const struct access_frame_state *state);
+
+static inline void clear_suppressed_type_warnings(struct symbol *sym)
+{
+	sym->suppressed_type_warn = 0;
+	sym->nested_flex_warn_pending = 0;
+	sym->vla_warn_pending = 0;
+	sym->array_flex_warn_pending = 0;
+	sym->bitfield_warn_pending = 0;
+	sym->typeof_bitfield_warn_pending = 0;
+	sym->raw_type_err_suppressed = 0;
+	sym->raw_type_expr = NULL;
+	sym->typeof_warn_src = NULL;
+}
 
 /*
  * Stream numbers are assigned in increasing order. Hence, a stream number

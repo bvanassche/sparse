@@ -630,6 +630,15 @@ static struct symbol *evaluate_symbol_expression(struct expression *expr)
 		sym = probe;
 	} else {
 		examine_symbol_type(sym);
+		if (sym->evaluated && !sym->expanding &&
+		    ((sym->ctype.modifiers &
+		      (MOD_STATIC | MOD_TLS | MOD_TOPLEVEL | MOD_CONSTEXPR |
+		       MOD_EXTERN)) ||
+		     (sym->ctype.base_type &&
+		      sym->ctype.base_type->type == SYM_FN)) &&
+		    ((sym->suppressed_eval_warn && !eval_warnings_suppressed()) ||
+		     (sym->suppressed_eval_err && !suppress_errors)))
+			evaluate_symbol(sym);
 		if (sym->ctype.modifiers & MOD_CONSTEXPR) {
 			unsigned int saved_uneval = unevaluated_expr_depth;
 			if (!sym->uneval_decl)
@@ -3124,6 +3133,9 @@ static void examine_fn_arguments(struct symbol *fn)
 				break;
 			}
 		}
+		if (s->needs_reexam ||
+		    (s->decayed_array && s->decayed_array->needs_reexam))
+			fn->needs_reexam = 1;
 	} END_FOR_EACH_PTR(s);
 	fn->expanding = saved_expanding;
 	examining_fn_args = saved_examining;
@@ -3168,6 +3180,9 @@ static struct symbol *create_pointer(struct expression *expr, struct symbol *sym
 	unsigned long src_align = 0;
 	bool td_locked = false;
 
+	if (sym->type == SYM_NODE && !sym->ident && sym->initializer)
+		ptr->ptr_cl_pointee = 1;
+
 	if (degenerate &&
 	    (sym->type == SYM_ARRAY ||
 	     (sym->type == SYM_NODE && sym->ctype.base_type &&
@@ -3176,8 +3191,14 @@ static struct symbol *create_pointer(struct expression *expr, struct symbol *sym
 			sym : sym->ctype.base_type;
 
 		init_decayed_array_ptr(ptr, sym->pos, sym, array);
+		if (array->suppressed_type_warn || sym->suppressed_type_warn) {
+			ptr->decayed_array = array;
+			ptr->suppressed_type_warn = 1;
+			node->suppressed_type_warn = 1;
+		}
 		return node;
 	}
+	bool orig_sup = sym->suppressed_type_warn;
 	if (sym->type == SYM_NODE) {
 		unsigned long na = sym_access_align(sym);
 
@@ -3200,6 +3221,10 @@ static struct symbol *create_pointer(struct expression *expr, struct symbol *sym
 			ptr->container_align = (unsigned int)src_align;
 	}
 	ptr->ctype.base_type = sym;
+	if (orig_sup || (sym && sym->suppressed_type_warn)) {
+		ptr->suppressed_type_warn = 1;
+		node->suppressed_type_warn = 1;
+	}
 
 	return node;
 }
@@ -5280,18 +5305,21 @@ struct probe_sym_map {
 	unsigned int cap;
 	bool failed;
 	bool clone_outer_locals;
+	bool replay_only;
 	struct probe_sym_pair inline_buf[16];
 	struct probe_visit label_type_visited;
 };
 
 static void probe_sym_map_init(struct probe_sym_map *map,
-			       bool clone_outer_locals)
+			       bool clone_outer_locals,
+			       bool replay_only)
 {
 	map->items = map->inline_buf;
 	map->nr = 0;
 	map->cap = ARRAY_SIZE(map->inline_buf);
 	map->failed = false;
 	map->clone_outer_locals = clone_outer_locals;
+	map->replay_only = replay_only;
 	probe_visit_init(&map->label_type_visited);
 }
 
@@ -5353,7 +5381,8 @@ static struct statement *clone_probe_stmt_rec(struct probe_sym_map *map,
 
 static bool type_needs_probe_clone_rec(struct symbol *sym,
 				       struct probe_visit *vis,
-				       int depth, bool in_record)
+				       int depth, bool in_record,
+				       bool clone_tags)
 {
 	struct symbol *m;
 
@@ -5365,15 +5394,15 @@ static bool type_needs_probe_clone_rec(struct symbol *sym,
 			return (sym->array_size != NULL &&
 				sym->array_size->type != EXPR_VALUE) ||
 			       type_needs_probe_clone_rec(sym->ctype.base_type,
-							  vis, depth + 1, true);
+							  vis, depth + 1, true,
+							  clone_tags);
 		return sym->array_size != NULL ||
 		       type_needs_probe_clone_rec(sym->ctype.base_type,
-						  vis, depth + 1, false);
+						  vis, depth + 1, false,
+						  clone_tags);
 	case SYM_TYPEOF:
 	case SYM_TYPEOF_UNQUAL:
-		return sym->initializer != NULL ||
-		       type_needs_probe_clone_rec(sym->ctype.base_type,
-						  vis, depth + 1, in_record);
+		return true;
 	case SYM_RESTRICT:
 	case SYM_FOULED:
 		if (sym->ident)
@@ -5383,25 +5412,28 @@ static bool type_needs_probe_clone_rec(struct symbol *sym,
 	case SYM_PTR:
 	case SYM_BITFIELD:
 		return type_needs_probe_clone_rec(sym->ctype.base_type,
-						  vis, depth + 1, in_record);
+						  vis, depth + 1, in_record,
+						  clone_tags);
 	case SYM_FN:
 		if (!probe_visit_add(vis, sym))
 			return false;
 		if (type_needs_probe_clone_rec(sym->ctype.base_type,
-					       vis, depth + 1, in_record))
+					       vis, depth + 1, in_record,
+					       clone_tags))
 			return true;
 		FOR_EACH_PTR(sym->arguments, m) {
 			if (type_needs_probe_clone_rec(m, vis, depth + 1,
-						       in_record))
+						       in_record, clone_tags))
 				return true;
 		} END_FOR_EACH_PTR(m);
 		return false;
 	case SYM_STRUCT:
 	case SYM_UNION:
-		if (sym->examined || !probe_visit_add(vis, sym))
+		if (!clone_tags || sym->examined || !probe_visit_add(vis, sym))
 			return false;
 		FOR_EACH_PTR(sym->symbol_list, m) {
-			if (type_needs_probe_clone_rec(m, vis, depth + 1, true))
+			if (type_needs_probe_clone_rec(m, vis, depth + 1, true,
+						       clone_tags))
 				return true;
 		} END_FOR_EACH_PTR(m);
 		return false;
@@ -5410,15 +5442,22 @@ static bool type_needs_probe_clone_rec(struct symbol *sym,
 	}
 }
 
-static bool type_needs_probe_clone(struct symbol *sym, int depth)
+static bool type_needs_probe_clone_ctx(struct symbol *sym, int depth,
+				       bool in_record, bool clone_tags)
 {
 	struct probe_visit vis;
 	bool res;
 
 	probe_visit_init(&vis);
-	res = type_needs_probe_clone_rec(sym, &vis, depth, false);
+	res = type_needs_probe_clone_rec(sym, &vis, depth, in_record,
+					 clone_tags);
 	probe_visit_free(&vis);
 	return res;
+}
+
+static bool type_needs_probe_clone(struct symbol *sym, int depth)
+{
+	return type_needs_probe_clone_ctx(sym, depth, false, true);
 }
 
 static struct symbol *probe_clone_sym(struct probe_sym_map *map,
@@ -5429,7 +5468,8 @@ static struct symbol *probe_clone_type(struct probe_sym_map *map,
 {
 	struct symbol *copy, *m;
 
-	if (!orig || !type_needs_probe_clone(orig, 0))
+	if (!orig || !type_needs_probe_clone_ctx(orig, 0, false,
+						 !map->replay_only))
 		return orig;
 	if (map->failed)
 		return NULL;
@@ -5442,6 +5482,7 @@ static struct symbol *probe_clone_type(struct probe_sym_map *map,
 		return copy;
 	copy = alloc_symbol(orig->pos, orig->type);
 	*copy = *orig;
+	clear_suppressed_type_warnings(copy);
 	copy->examined = 0;
 	copy->evaluated = 0;
 	copy->init_expanded = 0;
@@ -5493,6 +5534,7 @@ static struct symbol *probe_clone_outer_sym(struct probe_sym_map *map,
 	}
 	copy = alloc_symbol(orig->pos, orig->type);
 	*copy = *orig;
+	clear_suppressed_type_warnings(copy);
 	copy->examined = 0;
 	if (!((orig->ctype.modifiers & MOD_CONSTEXPR) && orig->evaluated)) {
 		copy->evaluated = 0;
@@ -5527,6 +5569,7 @@ static struct symbol *probe_clone_sym(struct probe_sym_map *map,
 	}
 	copy = alloc_symbol(orig->pos, orig->type);
 	*copy = *orig;
+	clear_suppressed_type_warnings(copy);
 	if (!((orig->ctype.modifiers & MOD_CONSTEXPR) && orig->evaluated)) {
 		copy->evaluated = 0;
 		copy->init_expanded = 0;
@@ -5536,7 +5579,8 @@ static struct symbol *probe_clone_sym(struct probe_sym_map *map,
 	copy->folded_initializer = NULL;
 	copy->vla_freezes = NULL;
 	probe_sym_map_add(map, orig, copy);
-	if (type_needs_probe_clone(orig->ctype.base_type, 0)) {
+	if (type_needs_probe_clone_ctx(orig->ctype.base_type, 0, false,
+				       !map->replay_only)) {
 		copy->examined = 0;
 		copy->ctype.base_type = probe_clone_type(map,
 							 orig->ctype.base_type,
@@ -5870,13 +5914,19 @@ static struct expression *clone_probe_expr_rec(struct probe_sym_map *map,
 			struct symbol *mapped = probe_sym_map_find(map, expr->symbol);
 			if (mapped)
 				dup->symbol = mapped;
-			else if (!expr->symbol->ident && expr->symbol->initializer)
+			else if (!expr->symbol->ident && expr->symbol->initializer &&
+				 (!map->replay_only ||
+				  !(expr->symbol->ctype.modifiers &
+				    (MOD_STATIC | MOD_TLS))))
 				dup->symbol = probe_clone_sym(map, expr->symbol, depth + 1);
-			else if (((expr->symbol->ctype.modifiers &
+			else if (!map->replay_only &&
+				 ((expr->symbol->ctype.modifiers &
 				   (MOD_TOPLEVEL | MOD_EXTERN | MOD_STATIC)) ||
 				  (map->clone_outer_locals &&
 				   !expr->symbol->evaluated)) &&
-				 (type_needs_probe_clone(expr->symbol->ctype.base_type, 0) ||
+				 (type_needs_probe_clone_ctx(expr->symbol->ctype.base_type,
+							     0, false,
+							     !map->replay_only) ||
 				  (map->clone_outer_locals &&
 				   expr->symbol->ctype.base_type == &autotype_ctype)))
 				dup->symbol = probe_clone_outer_sym(map, expr->symbol,
@@ -5910,14 +5960,27 @@ static struct expression *clone_probe_expr_rec(struct probe_sym_map *map,
 	case EXPR_COMMA:
 	case EXPR_COMPARE:
 	case EXPR_LOGICAL:
-	case EXPR_ASSIGNMENT:
 		dup->left = clone_probe_expr_rec(map, expr->left, depth + 1);
 		dup->right = clone_probe_expr_rec(map, expr->right, depth + 1);
 		break;
+	case EXPR_ASSIGNMENT:
+		dup->left = clone_probe_expr_rec(map, expr->left, depth + 1);
+		dup->right = clone_probe_expr_rec(map, expr->right, depth + 1);
+		if (expr->op_ctype)
+			dup->op_ctype = probe_clone_type(map, expr->op_ctype,
+							 depth + 1);
+		if (expr->shift_count_type)
+			dup->shift_count_type = probe_clone_type(map,
+						expr->shift_count_type,
+						depth + 1);
+		break;
 	case EXPR_CAST:
 		if (expr->cast_expression && expr->cast_type &&
-		    (expr->cast_expression->type == EXPR_INITIALIZER ||
-		     cast_may_be_union(expr->cast_type)))
+		    ((expr->cast_expression->type == EXPR_INITIALIZER &&
+		      (!map->replay_only ||
+		       !(expr->cast_type->ctype.modifiers & (MOD_STATIC | MOD_TLS)))) ||
+		     (expr->cast_expression->type != EXPR_INITIALIZER &&
+		      cast_may_be_union(expr->cast_type))))
 			dup->cast_type = probe_clone_sym(map, expr->cast_type, depth + 1);
 		else if (expr->cast_type)
 			dup->cast_type = probe_clone_type(map, expr->cast_type, depth + 1);
@@ -6171,6 +6234,7 @@ static struct statement *clone_probe_stmt_rec(struct probe_sym_map *map,
 
 static struct expression *__clone_probe_expr(struct expression *expr,
 					       bool clone_outer_locals,
+					       bool replay_only,
 					       struct probe_sym_map *out_map)
 {
 	struct probe_sym_map local_map;
@@ -6179,7 +6243,7 @@ static struct expression *__clone_probe_expr(struct expression *expr,
 
 	if (!expr)
 		return NULL;
-	probe_sym_map_init(map, clone_outer_locals);
+	probe_sym_map_init(map, clone_outer_locals, replay_only);
 	probe_collect_local_labels_expr(map, expr, 0);
 	res = clone_probe_expr_rec(map, expr, 0);
 	if (map->failed)
@@ -6191,7 +6255,12 @@ static struct expression *__clone_probe_expr(struct expression *expr,
 
 struct expression *clone_probe_expr(struct expression *expr)
 {
-	return __clone_probe_expr(expr, false, NULL);
+	return __clone_probe_expr(expr, false, false, NULL);
+}
+
+struct expression *clone_probe_expr_replay(struct expression *expr)
+{
+	return __clone_probe_expr(expr, false, true, NULL);
 }
 
 struct expression *clone_probe_expr_map(struct expression *expr,
@@ -6204,7 +6273,7 @@ struct expression *clone_probe_expr_map(struct expression *expr,
 	if (!expr)
 		return NULL;
 	map = xcalloc(1, sizeof(*map));
-	res = __clone_probe_expr(expr, false, map);
+	res = __clone_probe_expr(expr, false, false, map);
 	if (!res) {
 		probe_sym_map_free(map);
 		free(map);
@@ -6307,7 +6376,7 @@ void free_probe_map(struct probe_sym_map *map)
 
 struct expression *clone_probe_expr_readonly(struct expression *expr)
 {
-	return __clone_probe_expr(expr, true, NULL);
+	return __clone_probe_expr(expr, true, false, NULL);
 }
 
 void begin_readonly_probe(struct readonly_probe_state *state)
@@ -6367,7 +6436,7 @@ struct symbol *clone_probe_symbol(struct symbol *sym)
 
 	if (!sym)
 		return NULL;
-	probe_sym_map_init(&map, true);
+	probe_sym_map_init(&map, true, false);
 	probe_collect_local_labels_type(&map, sym->ctype.base_type, 0);
 	probe_collect_local_labels_expr(&map, sym->initializer, 0);
 	probe_collect_local_labels_expr(&map, sym->cleanup, 0);
@@ -6402,6 +6471,11 @@ static void freeze_vm_type_vlas(struct symbol *type, int depth)
 		return;
 	switch (type->type) {
 	case SYM_NODE:
+		if (type->suppressed_type_warn && type->typeof_resolved &&
+		    !examining_fn_args && type->ctype.base_type &&
+		    type->ctype.base_type->type == SYM_ARRAY &&
+		    type->ctype.base_type->suppressed_type_warn)
+			examine_symbol_type(type);
 		if (type->decayed_array) {
 			examine_symbol_type(type->decayed_array);
 			freeze_vm_type_vlas(type->decayed_array, depth + 1);
@@ -6423,7 +6497,8 @@ static void freeze_vm_type_vlas(struct symbol *type, int depth)
 		 * so that array_size_vla and vla_freezes are up to date.
 		 * Leave the size expressions of parameter types alone.
 		 */
-		if (!type->examined && !examining_fn_args)
+		if ((!type->examined || type->suppressed_type_warn) &&
+		    !examining_fn_args)
 			examine_symbol_type(type);
 		if (type->array_size_vla && type->array_size &&
 		    !type->array_size->vla_evaluated) {
@@ -6620,15 +6695,28 @@ static struct symbol *evaluate_compound_literal(struct expression *expr, struct 
 
 	{
 		bool was_uneval = sym->uneval_decl;
+		bool is_static_cl =
+			(sym->ctype.modifiers & (MOD_STATIC | MOD_TLS)) != 0;
+		bool reeval_layout =
+			was_uneval && sym->evaluated && is_static_cl &&
+			sym->examined_gen != tag_def_gen;
+		bool quiet_warn = false;
+		bool quiet_err = false;
+		bool had_type_warn = sym->suppressed_type_warn;
 
-		if (was_uneval && sym->evaluated &&
-		    (sym->ctype.modifiers & (MOD_STATIC | MOD_TLS))) {
+		if (reeval_layout) {
+			quiet_warn = sym->cl_emitted_warn &&
+				     !sym->suppressed_eval_warn;
+			quiet_err = sym->cl_emitted_err &&
+				    !sym->suppressed_eval_err;
 			sym->evaluated = 0;
+			sym->suppressed_eval_warn = 0;
+			sym->suppressed_eval_err = 0;
 			sym->examined = 0;
 			sym->bit_size = 0;
 			sym->ctype.alignment = node_init_alignment(sym);
 			if (sym->raw_initializer)
-				source = clone_probe_expr(sym->raw_initializer);
+				source = clone_probe_expr_replay(sym->raw_initializer);
 		}
 		if (unevaluated_expr_depth) {
 			if (!sym->evaluated)
@@ -6636,15 +6724,83 @@ static struct symbol *evaluate_compound_literal(struct expression *expr, struct 
 		} else {
 			sym->uneval_decl = 0;
 		}
-		if (!((sym->ctype.modifiers & (MOD_STATIC | MOD_TLS)) &&
-		      sym->evaluated)) {
+		if (!(is_static_cl && sym->evaluated)) {
+			unsigned int saved_replay = suppress_replay_errors;
+			unsigned int saved_emitted = emitted_errors;
+			unsigned int saved_warn = emitted_warnings;
+			int saved_err = has_error;
+			int saved_show_info = show_info;
+
 			if (!sym->raw_initializer &&
-			    ((sym->ctype.modifiers & (MOD_STATIC | MOD_TLS)) ||
-			     inline_fn_body_depth) &&
+			    (is_static_cl || inline_fn_body_depth) &&
 			    source)
-				sym->raw_initializer = clone_probe_expr(source);
+				sym->raw_initializer = clone_probe_expr_replay(source);
 			sym->initializer = source;
+			if (is_static_cl) {
+				unsigned int saved_type_err = emitted_errors;
+				bool type_quiet = reeval_layout &&
+						  sym->cl_emitted_type_err;
+
+				if (type_quiet) {
+					suppress_replay_errors = saved_replay + 1;
+					has_error &= ~ERROR_CURR_PHASE;
+					show_info = 0;
+				}
+				examine_symbol_type(sym);
+				if (type_quiet) {
+					suppress_replay_errors = saved_replay;
+					show_info = saved_show_info;
+					if (emitted_errors == saved_type_err)
+						has_error = (has_error & ~ERROR_CURR_PHASE) | saved_err;
+					else
+						has_error |= saved_err;
+				}
+				if (emitted_errors != saved_type_err)
+					sym->cl_emitted_type_err = 1;
+				saved_emitted = emitted_errors;
+				saved_warn = emitted_warnings;
+				saved_err = has_error;
+				saved_show_info = show_info;
+			}
+			if (quiet_warn)
+				suppress_warnings++;
+			if (quiet_err) {
+				suppress_replay_errors = saved_replay + 1;
+				has_error &= ~ERROR_CURR_PHASE;
+				show_info = 0;
+			}
 			evaluate_symbol(sym);
+			if (quiet_err) {
+				suppress_replay_errors = saved_replay;
+				show_info = saved_show_info;
+				if (emitted_errors == saved_emitted)
+					has_error = (has_error & ~ERROR_CURR_PHASE) | saved_err;
+				else
+					has_error |= saved_err;
+			}
+			if (quiet_warn) {
+				suppress_warnings--;
+				sym->suppressed_eval_warn = 0;
+				if (!had_type_warn)
+					sym->suppressed_type_warn = 0;
+			}
+			if (is_static_cl) {
+				if (emitted_warnings != saved_warn)
+					sym->cl_emitted_warn = 1;
+				if (emitted_errors != saved_emitted)
+					sym->cl_emitted_err = 1;
+			}
+		} else {
+			if (was_uneval && !unevaluated_expr_depth) {
+				freeze_or_capture_symbol(sym);
+				if (sym->initializer)
+					refreeze_uneval_expr(sym->initializer, 0);
+			}
+			if ((sym->suppressed_eval_warn &&
+			     !eval_warnings_suppressed() &&
+			     !(has_error && !Wsparse_error)) ||
+			    (sym->suppressed_eval_err && !suppress_errors))
+				evaluate_symbol(sym);
 		}
 	}
 
@@ -7021,15 +7177,27 @@ static struct symbol *evaluate_cast_expr(struct expression *expr,
 	expr->ctype = ctype;
 	expr->cast_type = ctype;
 
-	if (suppress_warn)
-		suppress_warnings++;
-	if (suppress_err)
-		suppress_errors++;
-	evaluate_expression(source);
-	if (suppress_err)
-		suppress_errors--;
-	if (suppress_warn)
-		suppress_warnings--;
+	{
+		int saved_err = has_error;
+		int saved_show_info = show_info;
+		unsigned int saved_emitted = emitted_errors;
+
+		if (suppress_warn)
+			suppress_warnings++;
+		if (suppress_err)
+			suppress_replay_errors++;
+		evaluate_expression(source);
+		if (suppress_err) {
+			suppress_replay_errors--;
+			show_info = saved_show_info;
+			if (emitted_errors == saved_emitted)
+				has_error = (has_error & ~ERROR_CURR_PHASE) | saved_err;
+			else
+				has_error |= saved_err;
+		}
+		if (suppress_warn)
+			suppress_warnings--;
+	}
 	degenerate(source);
 
 	tclass = classify_type(ctype, &ttype);
@@ -7120,6 +7288,9 @@ static struct symbol *evaluate_cast_expr(struct expression *expr,
 	if ((ttype == &ulong_ctype || ttype == uintptr_ctype) && !Wcast_from_as)
 		tas = &bad_address_space;
 	else if (tclass == TYPE_PTR) {
+		if (ttype->ctype.base_type &&
+		    ttype->ctype.base_type->type == SYM_ARRAY)
+			ttype->ptr_cl_pointee = 1;
 		examine_pointer_target(ttype);
 		tas = ttype->ctype.as;
 	}
@@ -8257,6 +8428,62 @@ static bool is_preamble_inline_def(const struct symbol *sym)
 	       base->inline_stmt && !base->stmt;
 }
 
+static void evaluate_symbol_decl_checks(struct symbol *sym,
+					struct symbol *base_type)
+{
+	bool warn_sup = eval_warnings_suppressed() ||
+			(has_error && !Wsparse_error);
+	bool err_sup = suppress_errors != 0;
+	int err_before = has_error & ERROR_CURR_PHASE;
+	bool check_constexpr = (sym->ctype.modifiers & MOD_CONSTEXPR) &&
+			       base_type->type != SYM_FN &&
+			       sym->namespace != NS_TYPEDEF;
+
+	if ((warn_sup || err_sup) && sym->initializer && !sym->raw_initializer)
+		sym->raw_initializer = clone_probe_expr_replay(sym->initializer);
+
+	if (check_constexpr) {
+		if (check_constexpr_vm_type(sym, NULL))
+			sparse_error(
+				sym->pos,
+				"constexpr variable '%s' cannot have variably modified type",
+				show_ident(sym->ident));
+		if (has_invalid_constexpr_qualifiers(sym, NULL))
+			sparse_error(
+				sym->pos,
+				"constexpr variable '%s' cannot have volatile, atomic, or restrict type",
+				show_ident(sym->ident));
+	}
+
+	/* Evaluate the initializers */
+	if (sym->initializer) {
+		bool mark_underspec = sym->c23_auto ||
+				      (sym->ctype.modifiers & MOD_CONSTEXPR);
+		unsigned int saved_expanding = sym->expanding;
+		if (mark_underspec)
+			sym->underspecified = 1;
+		sym->expanding = 1;
+		evaluate_initializer(sym, &sym->initializer);
+		if (sym->uneval_decl)
+			refreeze_uneval_expr(sym->initializer, 0);
+		sym->expanding = saved_expanding;
+		sym->init_expanded = 0;
+		sym->init_has_wide_cast = 0;
+		sym->probe_initializer = NULL;
+		sym->folded_initializer = NULL;
+		if (mark_underspec)
+			sym->underspecified = 0;
+	}
+
+	if (sym->initializer || check_constexpr) {
+		if (err_sup)
+			sym->suppressed_eval_err = 1;
+		if (warn_sup)
+			sym->suppressed_eval_warn = 1;
+	}
+	(void)err_before;
+}
+
 struct symbol *evaluate_symbol(struct symbol *sym)
 {
 	struct access_frame frame, call_frame;
@@ -8265,6 +8492,53 @@ struct symbol *evaluate_symbol(struct symbol *sym)
 	if (!sym)
 		return sym;
 	if (sym->evaluated) {
+		examine_symbol_type(sym);
+		base_type = get_base_type(sym);
+		if (base_type &&
+		    ((sym->suppressed_eval_warn && !eval_warnings_suppressed() &&
+		      !(has_error && !Wsparse_error)) ||
+		     (sym->suppressed_eval_err && !suppress_errors))) {
+			bool err_ready = sym->suppressed_eval_err &&
+					 !suppress_errors;
+			bool warn_ready = sym->suppressed_eval_warn &&
+					  !eval_warnings_suppressed() &&
+					  !(has_error && !Wsparse_error);
+			bool err_was_sup = sym->suppressed_eval_err;
+			unsigned int saved_replay = suppress_replay_errors;
+			unsigned int saved_emitted = emitted_errors;
+			int saved_err = has_error;
+			int saved_show_info = show_info;
+
+			if (err_ready)
+				sym->suppressed_eval_err = 0;
+			if (warn_ready)
+				sym->suppressed_eval_warn = 0;
+			if (!sym->initializer || sym->raw_initializer ||
+			    sym->initializer->type != EXPR_INITIALIZER) {
+				if (sym->raw_initializer) {
+					struct expression *cloned =
+						clone_probe_expr_replay(sym->raw_initializer);
+
+					if (cloned)
+						sym->initializer = cloned;
+				}
+				suppress_replay_errors = err_was_sup ? 0 :
+							 saved_replay + 1;
+				if (!err_was_sup) {
+					has_error &= ~ERROR_CURR_PHASE;
+					show_info = 0;
+				}
+				evaluate_symbol_decl_checks(sym, base_type);
+				suppress_replay_errors = saved_replay;
+				if (!err_was_sup) {
+					show_info = saved_show_info;
+					if (emitted_errors == saved_emitted)
+						has_error = (has_error & ~ERROR_CURR_PHASE) | saved_err;
+					else
+						has_error |= saved_err;
+				}
+			}
+		}
 		if (sym->initializer && sym->initializer->needs_reeval)
 			reevaluate_child(sym->initializer);
 		if (sym->uneval_decl && sym->initializer) {
@@ -8272,7 +8546,22 @@ struct symbol *evaluate_symbol(struct symbol *sym)
 				freeze_or_capture_symbol(sym);
 			refreeze_uneval_expr(sym->initializer, 0);
 		}
-		examine_symbol_type(sym);
+		if (base_type && base_type->type == SYM_FN) {
+			struct symbol *arg;
+
+			FOR_EACH_PTR(base_type->arguments, arg) {
+				examine_symbol_type(arg);
+				if (arg->decayed_array) {
+					examine_symbol_type(arg->decayed_array);
+					if (!unevaluated_expr_depth)
+						freeze_vm_type_vlas(arg->decayed_array, 0);
+				}
+			} END_FOR_EACH_PTR(arg);
+		}
+		if (!unevaluated_expr_depth && sym->decayed_array) {
+			examine_symbol_type(sym->decayed_array);
+			freeze_vm_type_vlas(sym->decayed_array, 0);
+		}
 		if (!deferring_duplicate_checks) {
 			struct symbol *s;
 
@@ -8372,39 +8661,7 @@ struct symbol *evaluate_symbol(struct symbol *sym)
 		freeze_vm_type_vlas(base_type, 0);
 	}
 
-	if ((sym->ctype.modifiers & MOD_CONSTEXPR) &&
-	    base_type->type != SYM_FN && sym->namespace != NS_TYPEDEF) {
-		if (check_constexpr_vm_type(sym, NULL))
-			sparse_error(
-				sym->pos,
-				"constexpr variable '%s' cannot have variably modified type",
-				show_ident(sym->ident));
-		if (has_invalid_constexpr_qualifiers(sym, NULL))
-			sparse_error(
-				sym->pos,
-				"constexpr variable '%s' cannot have volatile, atomic, or restrict type",
-				show_ident(sym->ident));
-	}
-
-	/* Evaluate the initializers */
-	if (sym->initializer) {
-		bool mark_underspec = sym->c23_auto ||
-				      (sym->ctype.modifiers & MOD_CONSTEXPR);
-		unsigned int saved_expanding = sym->expanding;
-		if (mark_underspec)
-			sym->underspecified = 1;
-		sym->expanding = 1;
-		evaluate_initializer(sym, &sym->initializer);
-		if (sym->uneval_decl)
-			refreeze_uneval_expr(sym->initializer, 0);
-		sym->expanding = saved_expanding;
-		sym->init_expanded = 0;
-		sym->init_has_wide_cast = 0;
-		sym->probe_initializer = NULL;
-		sym->folded_initializer = NULL;
-		if (mark_underspec)
-			sym->underspecified = 0;
-	}
+	evaluate_symbol_decl_checks(sym, base_type);
 
 	if (sym->cleanup)
 		evaluate_cleanup(sym);
