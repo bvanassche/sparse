@@ -893,6 +893,12 @@ static int restricted_value(struct expression *v, struct symbol *type)
 	}
 	if (v->type != EXPR_VALUE)
 		return 1;
+	{
+		struct symbol *vt;
+
+		if (!v->ctype || !is_int(classify_type(v->ctype, &vt)))
+			return 1;
+	}
 	if (v->value != 0 || v->value_hi != 0) {
 		int vbits = v->ctype ? effective_int_width(v->ctype) : 0;
 		int tbits = type ? effective_int_width(type) : 0;
