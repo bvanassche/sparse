@@ -5,6 +5,7 @@ struct Sflex {
 
 static struct Sflex lf = { 1, { 2, 3 } };
 static struct Sflex lf_desig = { 4, { [2] = 9 } };
+static struct Sflex lf_rng = { 4, { [1 ... 2] = 7 } };
 static struct Sflex lf_over = { 1, .b = { 2, 3 }, .b = { 9 } };
 static struct Sflex lf_clear = { 1, .b = { 2, 3 }, .b = {} };
 static struct Sflex le = { 1 };
@@ -51,6 +52,7 @@ struct Sflex *get_cl(void)
  * check-output-ignore
  * check-output-contains: @lf = private global { i32, \\[2 x i32\\] } { i32 1, \\[2 x i32\\] \\[i32 2, i32 3\\] }, align 4
  * check-output-contains: @lf_desig = private global { i32, \\[3 x i32\\] } { i32 4, \\[3 x i32\\] \\[i32 0, i32 0, i32 9\\] }, align 4
+ * check-output-contains: @lf_rng = private global { i32, \\[3 x i32\\] } { i32 4, \\[3 x i32\\] \\[i32 0, i32 7, i32 7\\] }, align 4
  * check-output-contains: @lf_over = private global { i32, \\[1 x i32\\] } { i32 1, \\[1 x i32\\] \\[i32 9\\] }, align 4
  * check-output-contains: @lf_clear = private global %struct\\.Sflex { i32 1, \\[0 x i32\\] zeroinitializer }, align 4
  * check-output-contains: @le = private global %struct\\.Sflex { i32 1, \\[0 x i32\\] zeroinitializer }, align 4

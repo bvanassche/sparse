@@ -8,6 +8,7 @@
 #include <llvm-c/Analysis.h>
 #include <llvm-c/Target.h>
 
+#include <limits.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -3526,6 +3527,7 @@ struct agg_node {
 	struct agg_node **elems;
 	unsigned int nr;
 	bool is_flex_array;
+	bool allow_flex;
 };
 
 static struct agg_node *agg_node_new(struct symbol *sym, LLVMTypeRef dtype)
@@ -3633,19 +3635,38 @@ static bool agg_ensure_index(struct agg_node *node, unsigned int need)
 	return agg_flex_grow(node, need);
 }
 
-static bool agg_sym_has_flex_member(struct symbol *sym)
+static bool agg_ensure_range(struct agg_node *node, unsigned int idx,
+			     unsigned int cnt)
+{
+	if (!cnt || cnt > UINT_MAX - idx)
+		return false;
+	return agg_ensure_index(node, idx + cnt);
+}
+
+static bool agg_sym_has_flex_member_depth(struct symbol *sym, int depth)
 {
 	struct symbol *last = NULL, *m;
 
-	if (!sym || sym->type != SYM_STRUCT)
+	if (!sym || sym->type != SYM_STRUCT || depth > 32)
 		return false;
 	FOR_EACH_PTR(sym->symbol_list, m) {
 		last = m;
 	} END_FOR_EACH_PTR(m);
-	if (!last || last->bit_size > 0)
+	if (!last)
 		return false;
 	m = last->type == SYM_NODE ? last->ctype.base_type : last;
-	return m && m->type == SYM_ARRAY;
+	if (!m)
+		return false;
+	if (last->bit_size <= 0 && m->type == SYM_ARRAY)
+		return true;
+	if (m->type == SYM_STRUCT)
+		return agg_sym_has_flex_member_depth(m, depth + 1);
+	return false;
+}
+
+static bool agg_sym_has_flex_member(struct symbol *sym)
+{
+	return agg_sym_has_flex_member_depth(sym, 0);
 }
 
 static bool agg_node_ensure_children(LLVMModuleRef module, struct agg_node *node)
@@ -3714,9 +3735,12 @@ static bool agg_node_ensure_children(LLVMModuleRef module, struct agg_node *node
 					    member->ctype.base_type : member;
 
 			node->elems[i] = agg_node_new(member, symbol_type(member));
-			if (i == nr - 1 && member->bit_size <= 0 &&
-			    mb && mb->type == SYM_ARRAY)
-				node->elems[i]->is_flex_array = true;
+			if (node->allow_flex && i == nr - 1) {
+				node->elems[i]->allow_flex = true;
+				if (member->bit_size <= 0 &&
+				    mb && mb->type == SYM_ARRAY)
+					node->elems[i]->is_flex_array = true;
+			}
 			if (node->leaf)
 				node->elems[i]->leaf =
 					LLVMGetAggregateElement(node->leaf, i);
@@ -3744,6 +3768,15 @@ static LLVMValueRef agg_node_to_llvm(struct agg_node *node)
 	vals = xcalloc(node->nr, sizeof(*vals));
 	for (i = 0; i < node->nr; i++) {
 		vals[i] = agg_node_to_llvm(node->elems[i]);
+		if (!vals[i]) {
+			free(vals);
+			return NULL;
+		}
+		if (base->type == SYM_ARRAY &&
+		    LLVMTypeOf(vals[i]) != LLVMGetElementType(node->dtype)) {
+			free(vals);
+			return NULL;
+		}
 		if (base->type == SYM_STRUCT &&
 		    LLVMTypeOf(vals[i]) != node->elems[i]->dtype)
 			custom_layout = true;
@@ -3805,25 +3838,48 @@ static bool agg_apply_entry(LLVMModuleRef module, struct agg_node *node,
 
 		if (!entry->ctype)
 			return agg_apply_list(module, node, entry->expr_list, base_off);
+		if (sub_off == base_off && sub_bytes == agg_bytes &&
+		    !node->is_flex_array &&
+		    agg_same_type(entry->ctype, node->sym)) {
+			if (base->type == SYM_STRUCT &&
+			    (struct_has_bitfield(base) ||
+			     !struct_layout_matches(module, node->sym, base,
+						    node->dtype)))
+				return false;
+			agg_node_reset(node);
+			return agg_apply_list(module, node, entry->expr_list,
+					      base_off);
+		}
 		if (base->type == SYM_STRUCT &&
 		    LLVMGetTypeKind(node->dtype) == LLVMStructTypeKind &&
 		    agg_node_ensure_children(module, node) &&
-		    node->nr > 0 && node->elems[node->nr - 1]->is_flex_array) {
-			struct agg_node *flex = node->elems[node->nr - 1];
-			unsigned long fms = base_off + flex->sym->offset;
+		    node->nr > 0) {
+			struct agg_node *last = node->elems[node->nr - 1];
+			struct symbol *lm = last->sym;
+			struct symbol *lmb = lm->type == SYM_NODE ?
+					     lm->ctype.base_type : lm;
+			bool last_has_flex = last->is_flex_array ||
+				(last->allow_flex && lmb &&
+				 lmb->type == SYM_STRUCT &&
+				 agg_sym_has_flex_member(lmb));
 
-			if (sub_off >= fms) {
-				if (sub_off == fms && sub_bytes == 0) {
-					if (is_array_type(entry->ctype)) {
-						agg_node_reset(flex);
-						flex->is_flex_array = true;
+			if (last_has_flex) {
+				unsigned long fms = base_off + lm->offset;
+
+				if (sub_off >= fms) {
+					if (last->is_flex_array &&
+					    sub_off == fms && sub_bytes == 0) {
+						if (is_array_type(entry->ctype)) {
+							agg_node_reset(last);
+							last->is_flex_array = true;
+						}
+						return agg_apply_list(module, last,
+								      entry->expr_list,
+								      sub_off);
 					}
-					return agg_apply_list(module, flex,
-							      entry->expr_list,
-							      sub_off);
+					return agg_apply_entry(module, last,
+							       entry, fms);
 				}
-				return agg_apply_entry(module, flex, entry,
-						       fms);
 			}
 		}
 		if (node->is_flex_array) {
@@ -3831,10 +3887,16 @@ static bool agg_apply_entry(LLVMModuleRef module, struct agg_node *node,
 			    (sub_off == base_off &&
 			     is_array_type(entry->ctype) &&
 			     !agg_same_type(entry->ctype,
-					    base->ctype.base_type)))
+					    base->ctype.base_type))) {
+				if (sub_off == base_off &&
+				    is_array_type(entry->ctype)) {
+					agg_node_reset(node);
+					node->is_flex_array = true;
+				}
 				return agg_apply_list(module, node,
 						      entry->expr_list,
 						      sub_off);
+			}
 		} else if (sub_bytes == 0) {
 			return ptr_list_empty((struct ptr_list *)entry->expr_list);
 		}
@@ -3866,7 +3928,7 @@ static bool agg_apply_entry(LLVMModuleRef module, struct agg_node *node,
 			es = base_off + (unsigned long)idx * elem_bytes;
 			if (sub_off + sub_bytes > es + elem_bytes)
 				return false;
-			if (!agg_ensure_index(node, idx + 1))
+			if (!agg_ensure_range(node, idx, 1))
 				return false;
 			return agg_apply_entry(module, node->elems[idx], entry, es);
 		}
@@ -3909,7 +3971,8 @@ static bool agg_apply_entry(LLVMModuleRef module, struct agg_node *node,
 		size_t str_len;
 
 		if (!val_expr || off < base_off ||
-		    (!node->is_flex_array && !agg_sym_has_flex_member(base) &&
+		    (!node->is_flex_array &&
+		     !(node->allow_flex && agg_sym_has_flex_member(base)) &&
 		     off >= base_off + agg_bytes))
 			return false;
 
@@ -3936,7 +3999,7 @@ static bool agg_apply_entry(LLVMModuleRef module, struct agg_node *node,
 				return false;
 			idx = rel / elem_bytes;
 			rem = rel % elem_bytes;
-			if (!agg_ensure_index(node, idx + 1))
+			if (!agg_ensure_range(node, idx, 1))
 				return false;
 
 			if (elem_base && (elem_base->type == SYM_STRUCT ||
@@ -3950,7 +4013,7 @@ static bool agg_apply_entry(LLVMModuleRef module, struct agg_node *node,
 							  (!val_expr->init_base_offset &&
 							   agg_same_type(val_expr->ctype, elem_sym));
 
-					if (!agg_ensure_index(node, idx + cnt))
+					if (!agg_ensure_range(node, idx, cnt))
 						return false;
 					if (whole_elem) {
 						struct agg_node *tmp;
@@ -3986,7 +4049,7 @@ static bool agg_apply_entry(LLVMModuleRef module, struct agg_node *node,
 				}
 				if (rem == 0 && targets_elem &&
 				    val_expr->type == EXPR_POS) {
-					if (!agg_ensure_index(node, idx + cnt))
+					if (!agg_ensure_range(node, idx, cnt))
 						return false;
 					for (k = 0; k < cnt; k++) {
 						if (!agg_apply_entry(module,
@@ -3999,7 +4062,7 @@ static bool agg_apply_entry(LLVMModuleRef module, struct agg_node *node,
 				if (rem == 0 && targets_elem &&
 				    is_byte_array_type(elem_sym, elem_type) &&
 				    extract_const_string(val_expr, &str_s, &str_len)) {
-					if (!agg_ensure_index(node, idx + cnt))
+					if (!agg_ensure_range(node, idx, cnt))
 						return false;
 					for (k = 0; k < cnt; k++)
 						agg_set_byte_string(node->elems[idx + k],
@@ -4010,7 +4073,7 @@ static bool agg_apply_entry(LLVMModuleRef module, struct agg_node *node,
 						       base_off + (unsigned long)idx * elem_bytes);
 			}
 
-			if (rem != 0 || !agg_ensure_index(node, idx + cnt))
+			if (rem != 0 || !agg_ensure_range(node, idx, cnt))
 				return false;
 			{
 				LLVMValueRef v = expr_to_const_val(module, elem_sym, val_expr);
@@ -4037,12 +4100,15 @@ static bool agg_apply_entry(LLVMModuleRef module, struct agg_node *node,
 						    m->ctype.base_type : m;
 				LLVMTypeRef mtype = node->elems[i]->dtype;
 				unsigned long ms, me;
+				bool is_flex_child = node->elems[i]->is_flex_array ||
+					(node->elems[i]->allow_flex &&
+					 mb && mb->type == SYM_STRUCT &&
+					 agg_sym_has_flex_member(mb));
 
-				if (m->bit_size <= 0 &&
-				    !node->elems[i]->is_flex_array)
+				if (m->bit_size <= 0 && !is_flex_child)
 					continue;
 				ms = base_off + m->offset;
-				if (node->elems[i]->is_flex_array) {
+				if (is_flex_child) {
 					if (off < ms)
 						continue;
 				} else {
@@ -4365,6 +4431,7 @@ static LLVMValueRef expr_to_const_val(LLVMModuleRef module, struct symbol *sym,
 			struct agg_node *root = agg_node_new(sym, dtype);
 			LLVMValueRef res = NULL;
 
+			root->allow_flex = true;
 			if (agg_apply_list(module, root,
 					   initializer->expr_list, 0))
 				res = agg_node_to_llvm(root);
