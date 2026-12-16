@@ -631,7 +631,7 @@ static int simplify_int_binop(struct expression *expr, struct symbol *ctype)
 	raw_bits = effective_int_width(ctype);
 	if (raw_bits <= 0)
 		return 0;
-	is_signed = !(ctype->ctype.modifiers & MOD_UNSIGNED);
+	is_signed = is_signed_type(ctype);
 	if (raw_bits > 64) {
 #ifdef __SIZEOF_INT128__
 		unsigned __int128 ul = get_uint128(left);
@@ -2524,7 +2524,7 @@ int early_simplify_preop(struct expression *expr)
 		case '+':
 			break;
 		case '-':
-			if (!(expr->ctype->ctype.modifiers & MOD_UNSIGNED)) {
+			if (is_signed_type(expr->ctype)) {
 				unsigned __int128 mask =
 					raw_bits >= 128 ?
 						~(unsigned __int128)0 :
@@ -2560,7 +2560,7 @@ int early_simplify_preop(struct expression *expr)
 	switch (expr->op) {
 	case '+': break;
 	case '-':
-		if (v == mask && !(expr->ctype->ctype.modifiers & MOD_UNSIGNED))
+		if (v == mask && is_signed_type(expr->ctype))
 			return -1;
 		v = -v;
 		break;
@@ -2707,7 +2707,7 @@ static int expand_cast(struct expression *expr)
 
 		if (!fold_wide_neg_cast && target->type == EXPR_VALUE &&
 		    effective_int_width(expr->ctype) > 64 &&
-		    (expr->ctype->ctype.modifiers & MOD_UNSIGNED) &&
+		    !is_signed_type(expr->ctype) &&
 		    expr_is_neg_int(target)) {
 			if (Wcast_truncate && !conservative &&
 			    !suppress_inline_cast) {
@@ -4212,12 +4212,8 @@ static long long __get_expression_value(struct expression *expr, int strict)
 		return value;
 	mask = sign_bit(bits);
 
-	if (value & mask) {
-		while (ctype->type != SYM_BASETYPE)
-			ctype = ctype->ctype.base_type;
-		if (!(ctype->ctype.modifiers & MOD_UNSIGNED))
-			value = value | mask | ~(mask - 1);
-	}
+	if ((value & mask) && ctype && is_signed_type(ctype))
+		value = value | mask | ~(mask - 1);
 	return value;
 }
 
