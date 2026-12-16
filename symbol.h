@@ -225,6 +225,7 @@ struct symbol {
 			unsigned int layout_frozen : 1;
 			unsigned int uneval_decl : 1;
 			unsigned int inline_clone : 1;
+			unsigned int inline_arg : 1;
 			unsigned int examined_once : 1;
 			unsigned int flex_array_warned : 1;
 			unsigned int vla_warned : 1;

@@ -84,6 +84,7 @@ static void clone_symbol_fields(struct symbol *dst, const struct symbol *src)
 {
 	*dst = *src;
 	dst->inline_clone = 1;
+	dst->inline_arg = 0;
 	dst->init_expanded = 0;
 	dst->init_has_wide_cast = 0;
 	dst->probe_initializer = NULL;
@@ -2175,6 +2176,7 @@ int inline_function(struct expression *expr, struct symbol *sym)
 
 		if (name && name->ident) {
 			clone_local_symbol(a, name);
+			a->inline_arg = 1;
 			a->evaluated = 0;
 			set_replace(name, a);
 			add_symbol(&fn_symbol_list, a);
@@ -2182,6 +2184,7 @@ int inline_function(struct expression *expr, struct symbol *sym)
 			add_symbol(&arg_decl, a);
 		} else if (name) {
 			clone_symbol_fields(a, name);
+			a->inline_arg = 1;
 			a->type_accessed_syms =
 				dup_symbol_list(name->type_accessed_syms);
 			a->evaluated = 0;

@@ -2676,12 +2676,25 @@ static int expand_arguments(struct expression_list *head)
 	return cost;
 }
 
+static bool is_inline_arg_expr(const struct expression *expr)
+{
+	if (!expr)
+		return false;
+	if (expr->type == EXPR_PREOP && expr->op == '*')
+		expr = expr->unop;
+	return expr->type == EXPR_SYMBOL && expr->symbol &&
+	       expr->symbol->inline_arg;
+}
+
 static int expand_cast(struct expression *expr)
 {
 	int cost;
 	int saved_wide = saw_wide_neg_cast;
 	int target_wide;
 	struct expression *target = expr->cast_expression;
+	bool suppress_inline_cast =
+		(expr->type == EXPR_CAST || expr->type == EXPR_FORCE_CAST) &&
+		is_inline_arg_expr(target);
 
 	saw_wide_neg_cast = 0;
 	cost = expand_expression(target);
@@ -2690,11 +2703,14 @@ static int expand_cast(struct expression *expr)
 
 	/* Simplify normal integer casts.. */
 	if (target->type == EXPR_VALUE || target->type == EXPR_FVALUE) {
+		int saved_wct = Wcast_truncate;
+
 		if (!fold_wide_neg_cast && target->type == EXPR_VALUE &&
 		    effective_int_width(expr->ctype) > 64 &&
 		    (expr->ctype->ctype.modifiers & MOD_UNSIGNED) &&
 		    expr_is_neg_int(target)) {
-			if (Wcast_truncate && !conservative) {
+			if (Wcast_truncate && !conservative &&
+			    !suppress_inline_cast) {
 				struct expression tmp = *expr;
 				fold_wide_neg_cast = 1;
 				cast_value(&tmp, expr->ctype, target);
@@ -2703,10 +2719,13 @@ static int expand_cast(struct expression *expr)
 			saw_wide_neg_cast = 1;
 			return cost + 1;
 		}
+		if (suppress_inline_cast)
+			Wcast_truncate = 0;
 		cast_value(expr, expr->ctype, target);
+		Wcast_truncate = saved_wct;
 		if (expr->type == EXPR_VALUE || expr->type == EXPR_FVALUE)
 			return 0;
-	} else if (Wcast_truncate && !conservative &&
+	} else if (Wcast_truncate && !conservative && !suppress_inline_cast &&
 		   !fold_wide_neg_cast && target_wide) {
 		struct expression *probe = clone_probe_expr(target);
 
