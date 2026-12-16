@@ -69,250 +69,242 @@ s16s32:
 s16s64:
 .L4:
 	<entry-point>
-	trunc.32    %r17 <- (64) %arg2
-	sext.32     %r19 <- (16) %arg1
-	asr.32      %r20 <- %r19, %r17
-	trunc.16    %r21 <- (32) %r20
-	ret.16      %r21
+	sext.32     %r18 <- (16) %arg1
+	asr.32      %r19 <- %r18, %arg2
+	trunc.16    %r20 <- (32) %r19
+	ret.16      %r20
 
 
 s16u16:
 .L6:
 	<entry-point>
-	zext.32     %r25 <- (16) %arg2
-	sext.32     %r27 <- (16) %arg1
-	asr.32      %r28 <- %r27, %r25
-	trunc.16    %r29 <- (32) %r28
-	ret.16      %r29
+	zext.32     %r24 <- (16) %arg2
+	sext.32     %r26 <- (16) %arg1
+	asr.32      %r27 <- %r26, %r24
+	trunc.16    %r28 <- (32) %r27
+	ret.16      %r28
 
 
 s16u32:
 .L8:
 	<entry-point>
-	sext.32     %r34 <- (16) %arg1
-	asr.32      %r35 <- %r34, %arg2
-	trunc.16    %r36 <- (32) %r35
-	ret.16      %r36
+	sext.32     %r33 <- (16) %arg1
+	asr.32      %r34 <- %r33, %arg2
+	trunc.16    %r35 <- (32) %r34
+	ret.16      %r35
 
 
 s16u64:
 .L10:
 	<entry-point>
-	trunc.32    %r40 <- (64) %arg2
-	sext.32     %r42 <- (16) %arg1
-	asr.32      %r43 <- %r42, %r40
-	trunc.16    %r44 <- (32) %r43
-	ret.16      %r44
+	sext.32     %r40 <- (16) %arg1
+	asr.32      %r41 <- %r40, %arg2
+	trunc.16    %r42 <- (32) %r41
+	ret.16      %r42
 
 
 s32s16:
 .L12:
 	<entry-point>
-	sext.32     %r48 <- (16) %arg2
-	asr.32      %r50 <- %arg1, %r48
-	ret.32      %r50
+	sext.32     %r46 <- (16) %arg2
+	asr.32      %r48 <- %arg1, %r46
+	ret.32      %r48
 
 
 s32s32:
 .L14:
 	<entry-point>
-	asr.32      %r55 <- %arg1, %arg2
-	ret.32      %r55
+	asr.32      %r53 <- %arg1, %arg2
+	ret.32      %r53
 
 
 s32s64:
 .L16:
 	<entry-point>
-	trunc.32    %r59 <- (64) %arg2
-	asr.32      %r61 <- %arg1, %r59
-	ret.32      %r61
+	asr.32      %r58 <- %arg1, %arg2
+	ret.32      %r58
 
 
 s32u16:
 .L18:
 	<entry-point>
-	zext.32     %r65 <- (16) %arg2
-	asr.32      %r67 <- %arg1, %r65
-	ret.32      %r67
+	zext.32     %r62 <- (16) %arg2
+	asr.32      %r64 <- %arg1, %r62
+	ret.32      %r64
 
 
 s32u32:
 .L20:
 	<entry-point>
-	asr.32      %r72 <- %arg1, %arg2
-	ret.32      %r72
+	asr.32      %r69 <- %arg1, %arg2
+	ret.32      %r69
 
 
 s32u64:
 .L22:
 	<entry-point>
-	trunc.32    %r76 <- (64) %arg2
-	asr.32      %r78 <- %arg1, %r76
-	ret.32      %r78
+	asr.32      %r74 <- %arg1, %arg2
+	ret.32      %r74
 
 
 s64s64:
 .L24:
 	<entry-point>
-	asr.64      %r83 <- %arg1, %arg2
-	ret.64      %r83
+	asr.64      %r79 <- %arg1, %arg2
+	ret.64      %r79
 
 
 s64u16:
 .L26:
 	<entry-point>
-	zext.64     %r88 <- (16) %arg2
-	asr.64      %r90 <- %arg1, %r88
-	ret.64      %r90
+	zext.64     %r84 <- (16) %arg2
+	asr.64      %r86 <- %arg1, %r84
+	ret.64      %r86
 
 
 s64u32:
 .L28:
 	<entry-point>
-	zext.64     %r94 <- (32) %arg2
-	asr.64      %r96 <- %arg1, %r94
-	ret.64      %r96
+	zext.64     %r90 <- (32) %arg2
+	asr.64      %r92 <- %arg1, %r90
+	ret.64      %r92
 
 
 s64u64:
 .L30:
 	<entry-point>
-	asr.64      %r101 <- %arg1, %arg2
-	ret.64      %r101
+	asr.64      %r97 <- %arg1, %arg2
+	ret.64      %r97
 
 
 u16s16:
 .L32:
 	<entry-point>
-	sext.32     %r105 <- (16) %arg2
-	zext.32     %r107 <- (16) %arg1
-	asr.32      %r108 <- %r107, %r105
-	trunc.16    %r109 <- (32) %r108
-	ret.16      %r109
+	sext.32     %r101 <- (16) %arg2
+	zext.32     %r103 <- (16) %arg1
+	asr.32      %r104 <- %r103, %r101
+	trunc.16    %r105 <- (32) %r104
+	ret.16      %r105
 
 
 u16s32:
 .L34:
 	<entry-point>
-	zext.32     %r114 <- (16) %arg1
-	asr.32      %r115 <- %r114, %arg2
-	trunc.16    %r116 <- (32) %r115
-	ret.16      %r116
+	zext.32     %r110 <- (16) %arg1
+	asr.32      %r111 <- %r110, %arg2
+	trunc.16    %r112 <- (32) %r111
+	ret.16      %r112
 
 
 u16s64:
 .L36:
 	<entry-point>
-	trunc.32    %r120 <- (64) %arg2
-	zext.32     %r122 <- (16) %arg1
-	asr.32      %r123 <- %r122, %r120
-	trunc.16    %r124 <- (32) %r123
-	ret.16      %r124
+	zext.32     %r117 <- (16) %arg1
+	asr.32      %r118 <- %r117, %arg2
+	trunc.16    %r119 <- (32) %r118
+	ret.16      %r119
 
 
 u16u16:
 .L38:
 	<entry-point>
-	zext.32     %r128 <- (16) %arg2
-	zext.32     %r130 <- (16) %arg1
-	asr.32      %r131 <- %r130, %r128
-	trunc.16    %r132 <- (32) %r131
-	ret.16      %r132
+	zext.32     %r123 <- (16) %arg2
+	zext.32     %r125 <- (16) %arg1
+	asr.32      %r126 <- %r125, %r123
+	trunc.16    %r127 <- (32) %r126
+	ret.16      %r127
 
 
 u16u32:
 .L40:
 	<entry-point>
-	zext.32     %r137 <- (16) %arg1
-	asr.32      %r138 <- %r137, %arg2
-	trunc.16    %r139 <- (32) %r138
-	ret.16      %r139
+	zext.32     %r132 <- (16) %arg1
+	asr.32      %r133 <- %r132, %arg2
+	trunc.16    %r134 <- (32) %r133
+	ret.16      %r134
 
 
 u16u64:
 .L42:
 	<entry-point>
-	trunc.32    %r143 <- (64) %arg2
-	zext.32     %r145 <- (16) %arg1
-	asr.32      %r146 <- %r145, %r143
-	trunc.16    %r147 <- (32) %r146
-	ret.16      %r147
+	zext.32     %r139 <- (16) %arg1
+	asr.32      %r140 <- %r139, %arg2
+	trunc.16    %r141 <- (32) %r140
+	ret.16      %r141
 
 
 u32s16:
 .L44:
 	<entry-point>
-	sext.32     %r151 <- (16) %arg2
-	lsr.32      %r153 <- %arg1, %r151
-	ret.32      %r153
+	sext.32     %r145 <- (16) %arg2
+	lsr.32      %r147 <- %arg1, %r145
+	ret.32      %r147
 
 
 u32s32:
 .L46:
 	<entry-point>
-	lsr.32      %r158 <- %arg1, %arg2
-	ret.32      %r158
+	lsr.32      %r152 <- %arg1, %arg2
+	ret.32      %r152
 
 
 u32s64:
 .L48:
 	<entry-point>
-	trunc.32    %r162 <- (64) %arg2
-	lsr.32      %r164 <- %arg1, %r162
-	ret.32      %r164
+	lsr.32      %r157 <- %arg1, %arg2
+	ret.32      %r157
 
 
 u32u16:
 .L50:
 	<entry-point>
-	zext.32     %r168 <- (16) %arg2
-	lsr.32      %r170 <- %arg1, %r168
-	ret.32      %r170
+	zext.32     %r161 <- (16) %arg2
+	lsr.32      %r163 <- %arg1, %r161
+	ret.32      %r163
 
 
 u32u32:
 .L52:
 	<entry-point>
-	lsr.32      %r175 <- %arg1, %arg2
-	ret.32      %r175
+	lsr.32      %r168 <- %arg1, %arg2
+	ret.32      %r168
 
 
 u32u64:
 .L54:
 	<entry-point>
-	trunc.32    %r179 <- (64) %arg2
-	lsr.32      %r181 <- %arg1, %r179
-	ret.32      %r181
+	lsr.32      %r173 <- %arg1, %arg2
+	ret.32      %r173
 
 
 u64s64:
 .L56:
 	<entry-point>
-	lsr.64      %r186 <- %arg1, %arg2
-	ret.64      %r186
+	lsr.64      %r178 <- %arg1, %arg2
+	ret.64      %r178
 
 
 u64u16:
 .L58:
 	<entry-point>
-	zext.64     %r191 <- (16) %arg2
-	lsr.64      %r193 <- %arg1, %r191
-	ret.64      %r193
+	zext.64     %r183 <- (16) %arg2
+	lsr.64      %r185 <- %arg1, %r183
+	ret.64      %r185
 
 
 u64u32:
 .L60:
 	<entry-point>
-	zext.64     %r197 <- (32) %arg2
-	lsr.64      %r199 <- %arg1, %r197
-	ret.64      %r199
+	zext.64     %r189 <- (32) %arg2
+	lsr.64      %r191 <- %arg1, %r189
+	ret.64      %r191
 
 
 u64u64:
 .L62:
 	<entry-point>
-	lsr.64      %r204 <- %arg1, %arg2
-	ret.64      %r204
+	lsr.64      %r196 <- %arg1, %arg2
+	ret.64      %r196
 
 
  * check-output-end

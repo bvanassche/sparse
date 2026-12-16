@@ -7674,7 +7674,8 @@ static struct storage *emit_compound_assign_val(struct expression *expr,
 						struct storage *rhs)
 {
 	struct symbol *op_ctype = is_ptr_type(target->ctype) ?
-				  target->ctype : expr->right->ctype;
+				  target->ctype :
+				  (expr->op_ctype ?: expr->right->ctype);
 	struct symbol *lctype = (target->ctype && op_ctype &&
 				 (target->ctype->bit_size < op_ctype->bit_size ||
 				  is_sub32_bitint(target->ctype)) &&
@@ -8384,7 +8385,7 @@ static struct storage *emit_bitfield_assignment(struct expression *expr)
 		return NULL;
 	tmp = bitfield_container_load(ptr, nbytes);
 	if (bop) {
-		struct symbol *op_ctype = vtype;
+		struct symbol *op_ctype = expr->op_ctype ?: vtype;
 		unsigned int op_words = op_ctype->bit_size > 32 ?
 					((unsigned int)op_ctype->bit_size + 31) / 32 : 1;
 		struct storage *old = bitfield_extract_from(tmp, ctype);
@@ -8395,9 +8396,10 @@ static struct storage *emit_bitfield_assignment(struct expression *expr)
 		old->ctype = op_ctype;
 		old = norm_bitint_storage(old, op_ctype, &uint_ctype);
 		val = emit_binop_values(expr->pos, bop, op_ctype, op_ctype, old,
-					op_ctype, val);
+					vtype, val);
 		if (!val)
 			return NULL;
+		vtype = op_ctype;
 	}
 	store_bitfield_value(ptr, tmp, val, ctype, vtype);
 	return bitfield_extract_from(tmp, ctype);

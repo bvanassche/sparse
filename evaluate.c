@@ -2521,12 +2521,21 @@ static int evaluate_assign_op(struct expression *expr)
 			unrestrict(expr->right, sclass, &s);
 			source = integer_promotion(s);
 			expr->right = cast_to(expr->right, source);
+			expr->op_ctype = target;
+			expr->shift_count_type = source;
 
-			// both gcc & clang seems to do this, so ...
-			if (target->bit_size > source->bit_size)
-				expr->right = cast_to(expr->right, &uint_ctype);
+			if (!is_bitint_type(target) && !is_bitint_type(source)) {
+				// both gcc & clang seems to do this, so ...
+				if (target->bit_size > source->bit_size &&
+				    source->bit_size <= uint_ctype.bit_size)
+					expr->right = cast_to(expr->right, &uint_ctype);
 
-			goto Cast;
+				if (source->bit_size > target->bit_size)
+					return 1;
+
+				goto Cast;
+			}
+			return 1;
 		} else if (!(sclass & TYPE_RESTRICT))
 			goto usual;
 		/* source and target would better be identical restricted */

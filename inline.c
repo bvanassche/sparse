@@ -1389,9 +1389,14 @@ static struct expression * copy_expression(struct expression *expr)
 	case EXPR_ASSIGNMENT: {
 		struct expression *left = copy_expression(expr->left);
 		struct expression *right = copy_expression(expr->right);
+		struct symbol *op_ctype = copy_type(expr->op_ctype);
+		struct symbol *shift_count_type =
+			copy_type(expr->shift_count_type);
 		expr = dup_expression(expr);
 		expr->left = left;
 		expr->right = right;
+		expr->op_ctype = op_ctype;
+		expr->shift_count_type = shift_count_type;
 		break;
 	}
 

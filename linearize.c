@@ -1715,12 +1715,15 @@ static pseudo_t linearize_assignment(struct entrypoint *ep, struct expression *e
 		if (!src)
 			return VOID;
 
-		ctype = src->ctype;
+		struct symbol *shift_ctype = expr->shift_count_type ?:
+					     expr->right->ctype;
+
+		ctype = expr->op_ctype ?: src->ctype;
 		oldvalue = cast_pseudo(ep, oldvalue, target->ctype, ctype);
 		opcode = map_opcode(op_trans[expr->op - SPECIAL_BASE], ctype);
-		value = shift_count_pseudo(value, opcode, expr->right->ctype, ctype);
+		value = shift_count_pseudo(value, opcode, shift_ctype, ctype);
 		dst = add_binary_op(ep, ctype, opcode, oldvalue, value);
-		record_shift_count_type(dst->def, expr->right->ctype);
+		record_shift_count_type(dst->def, shift_ctype);
 		taint_undefined_behaviour(dst->def);
 		value = cast_pseudo(ep, dst, ctype, expr->ctype);
 	}

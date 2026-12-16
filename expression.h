@@ -221,6 +221,8 @@ struct expression {
 		// EXPR_BINOP, EXPR_COMMA, EXPR_COMPARE, EXPR_LOGICAL and EXPR_ASSIGNMENT
 		struct /* binop_arg */ {
 			struct expression *left, *right;
+			struct symbol *op_ctype;
+			struct symbol *shift_count_type;
 		};
 		// EXPR_DEREF
 		struct /* deref_arg */ {
