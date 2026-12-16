@@ -1217,7 +1217,7 @@ void reexamine_uneval_builtin_args(struct expression *expr)
 
 		int rc;
 
-		fresh = clone_probe_expr(raw0);
+		fresh = clone_probe_expr_readonly(raw0);
 		if (!fresh)
 			return;
 		add_expression(&new_args, fresh);
@@ -1243,7 +1243,7 @@ void reexamine_uneval_builtin_args(struct expression *expr)
 	}
 
 	FOR_EACH_PTR(expr->raw_args, raw) {
-		fresh = clone_probe_expr(raw);
+		fresh = clone_probe_expr_readonly(raw);
 		if (!fresh) {
 			free_ptr_list(&new_args);
 			return;

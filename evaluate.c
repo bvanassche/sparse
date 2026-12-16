@@ -5596,8 +5596,20 @@ struct probe_sym_pair {
 
 #define PROBE_CLONE_MAX_DEPTH 1024
 
+static inline unsigned int probe_ptr_hash(const void *p)
+{
+	unsigned long x = (unsigned long)p >> 3;
+
+	x ^= x >> 16;
+	x *= 0x45d9f3bU;
+	x ^= x >> 16;
+	return (unsigned int)x;
+}
+
 struct probe_visit {
 	struct symbol **items;
+	unsigned int *ht;
+	unsigned int ht_mask;
 	unsigned int nr;
 	unsigned int cap;
 	struct symbol *inline_buf[64];
@@ -5606,24 +5618,63 @@ struct probe_visit {
 static void probe_visit_init(struct probe_visit *v)
 {
 	v->items = v->inline_buf;
+	v->ht = NULL;
+	v->ht_mask = 0;
 	v->nr = 0;
 	v->cap = ARRAY_SIZE(v->inline_buf);
 }
 
 static void probe_visit_free(struct probe_visit *v)
 {
+	free(v->ht);
 	if (v->items != v->inline_buf)
 		free(v->items);
 }
 
-static bool probe_visit_add(struct probe_visit *v, struct symbol *sym)
+static void probe_visit_rehash(struct probe_visit *v, unsigned int new_size)
 {
+	unsigned int *ht = xcalloc(new_size, sizeof(*ht));
+	unsigned int mask = new_size - 1;
 	unsigned int i;
 
 	for (i = 0; i < v->nr; i++) {
-		if (v->items[i] == sym)
-			return false;
+		unsigned int slot = probe_ptr_hash(v->items[i]) & mask;
+
+		while (ht[slot])
+			slot = (slot + 1) & mask;
+		ht[slot] = i + 1;
 	}
+	free(v->ht);
+	v->ht = ht;
+	v->ht_mask = mask;
+}
+
+static bool probe_visit_contains(const struct probe_visit *v,
+				 const struct symbol *sym)
+{
+	unsigned int i;
+
+	if (v->ht) {
+		unsigned int slot = probe_ptr_hash(sym) & v->ht_mask;
+
+		while (v->ht[slot]) {
+			if (v->items[v->ht[slot] - 1] == sym)
+				return true;
+			slot = (slot + 1) & v->ht_mask;
+		}
+		return false;
+	}
+	for (i = 0; i < v->nr; i++) {
+		if (v->items[i] == sym)
+			return true;
+	}
+	return false;
+}
+
+static bool probe_visit_add(struct probe_visit *v, struct symbol *sym)
+{
+	if (probe_visit_contains(v, sym))
+		return false;
 	if (v->nr == v->cap) {
 		unsigned int new_cap = v->cap * 2;
 		struct symbol **buf = xcalloc(new_cap, sizeof(*buf));
@@ -5634,39 +5685,104 @@ static bool probe_visit_add(struct probe_visit *v, struct symbol *sym)
 		v->items = buf;
 		v->cap = new_cap;
 	}
-	v->items[v->nr++] = sym;
+	v->items[v->nr] = sym;
+	if (v->ht) {
+		unsigned int slot;
+
+		if ((v->nr + 1) * 2 > v->ht_mask + 1)
+			probe_visit_rehash(v, (v->ht_mask + 1) * 2);
+		slot = probe_ptr_hash(sym) & v->ht_mask;
+
+		while (v->ht[slot])
+			slot = (slot + 1) & v->ht_mask;
+		v->ht[slot] = v->nr + 1;
+	} else if (v->nr >= 64) {
+		v->nr++;
+		probe_visit_rehash(v, 256);
+		return true;
+	}
+	v->nr++;
 	return true;
 }
 
 struct probe_sym_map {
 	struct probe_sym_pair *items;
+	unsigned int *orig_ht;
+	unsigned int *copy_ht;
+	unsigned int ht_mask;
 	unsigned int nr;
 	unsigned int cap;
 	bool failed;
 	bool clone_outer_locals;
+	bool clone_named_restrict;
 	bool replay_only;
+	bool filter_members;
+	struct ident *member_idents[64];
+	unsigned int nr_member_idents;
 	struct probe_sym_pair inline_buf[16];
 	struct probe_visit label_type_visited;
+	struct probe_visit no_clone_top;
+	struct probe_visit no_clone_rec;
 };
 
 static void probe_sym_map_init(struct probe_sym_map *map,
 			       bool clone_outer_locals,
+			       bool clone_named_restrict,
 			       bool replay_only)
 {
 	map->items = map->inline_buf;
+	map->orig_ht = NULL;
+	map->copy_ht = NULL;
+	map->ht_mask = 0;
 	map->nr = 0;
 	map->cap = ARRAY_SIZE(map->inline_buf);
 	map->failed = false;
 	map->clone_outer_locals = clone_outer_locals;
+	map->clone_named_restrict = clone_named_restrict;
 	map->replay_only = replay_only;
+	map->filter_members = clone_outer_locals && clone_named_restrict;
+	map->nr_member_idents = 0;
 	probe_visit_init(&map->label_type_visited);
+	probe_visit_init(&map->no_clone_top);
+	probe_visit_init(&map->no_clone_rec);
 }
 
 static void probe_sym_map_free(struct probe_sym_map *map)
 {
+	probe_visit_free(&map->no_clone_rec);
+	probe_visit_free(&map->no_clone_top);
 	probe_visit_free(&map->label_type_visited);
+	free(map->orig_ht);
+	free(map->copy_ht);
 	if (map->items != map->inline_buf)
 		free(map->items);
+}
+
+static void probe_sym_map_rehash(struct probe_sym_map *map,
+				 unsigned int new_size)
+{
+	unsigned int *oht = xcalloc(new_size, sizeof(*oht));
+	unsigned int *cht = xcalloc(new_size, sizeof(*cht));
+	unsigned int mask = new_size - 1;
+	unsigned int i;
+
+	for (i = 0; i < map->nr; i++) {
+		unsigned int s = probe_ptr_hash(map->items[i].orig) & mask;
+
+		while (oht[s])
+			s = (s + 1) & mask;
+		oht[s] = i + 1;
+
+		s = probe_ptr_hash(map->items[i].copy) & mask;
+		while (cht[s])
+			s = (s + 1) & mask;
+		cht[s] = i + 1;
+	}
+	free(map->orig_ht);
+	free(map->copy_ht);
+	map->orig_ht = oht;
+	map->copy_ht = cht;
+	map->ht_mask = mask;
 }
 
 static struct symbol *probe_sym_map_find(const struct probe_sym_map *map,
@@ -5674,6 +5790,16 @@ static struct symbol *probe_sym_map_find(const struct probe_sym_map *map,
 {
 	unsigned int i;
 
+	if (map->orig_ht) {
+		unsigned int s = probe_ptr_hash(orig) & map->ht_mask;
+
+		while (map->orig_ht[s]) {
+			if (map->items[map->orig_ht[s] - 1].orig == orig)
+				return map->items[map->orig_ht[s] - 1].copy;
+			s = (s + 1) & map->ht_mask;
+		}
+		return NULL;
+	}
 	for (i = 0; i < map->nr; i++) {
 		if (map->items[i].orig == orig)
 			return map->items[i].copy;
@@ -5686,6 +5812,16 @@ static struct symbol *probe_sym_map_find_orig(const struct probe_sym_map *map,
 {
 	unsigned int i;
 
+	if (map->copy_ht) {
+		unsigned int s = probe_ptr_hash(copy) & map->ht_mask;
+
+		while (map->copy_ht[s]) {
+			if (map->items[map->copy_ht[s] - 1].copy == copy)
+				return map->items[map->copy_ht[s] - 1].orig;
+			s = (s + 1) & map->ht_mask;
+		}
+		return NULL;
+	}
 	for (i = 0; i < map->nr; i++) {
 		if (map->items[i].copy == copy)
 			return map->items[i].orig;
@@ -5708,6 +5844,28 @@ static void probe_sym_map_add(struct probe_sym_map *map,
 	}
 	map->items[map->nr].orig = orig;
 	map->items[map->nr].copy = copy;
+	if (map->orig_ht) {
+		unsigned int s;
+
+		if ((map->nr + 1) * 2 > map->ht_mask + 1) {
+			map->nr++;
+			probe_sym_map_rehash(map, (map->ht_mask + 1) * 2);
+			return;
+		}
+		s = probe_ptr_hash(orig) & map->ht_mask;
+		while (map->orig_ht[s])
+			s = (s + 1) & map->ht_mask;
+		map->orig_ht[s] = map->nr + 1;
+
+		s = probe_ptr_hash(copy) & map->ht_mask;
+		while (map->copy_ht[s])
+			s = (s + 1) & map->ht_mask;
+		map->copy_ht[s] = map->nr + 1;
+	} else if (map->nr >= 32) {
+		map->nr++;
+		probe_sym_map_rehash(map, 128);
+		return;
+	}
 	map->nr++;
 }
 
@@ -5718,10 +5876,245 @@ static struct statement *clone_probe_stmt_rec(struct probe_sym_map *map,
 					      struct statement *stmt,
 					      int depth);
 
-static bool type_needs_probe_clone_rec(struct symbol *sym,
+static struct symbol *probe_clone_type_ctx(struct probe_sym_map *map,
+					   struct symbol *orig, int depth,
+					   bool in_record);
+static struct symbol *probe_clone_sym_ctx(struct probe_sym_map *map,
+					  struct symbol *orig, int depth,
+					  bool in_record, bool allow_filter);
+
+static struct symbol *probe_clone_type(struct probe_sym_map *map,
+				       struct symbol *orig, int depth)
+{
+	return probe_clone_type_ctx(map, orig, depth, false);
+}
+
+static struct symbol *probe_clone_sym(struct probe_sym_map *map,
+				      struct symbol *orig, int depth)
+{
+	return probe_clone_sym_ctx(map, orig, depth, false, false);
+}
+
+static bool can_cache_probe_clean(const struct symbol *sym)
+{
+	switch (sym->type) {
+	case SYM_STRUCT:
+	case SYM_UNION:
+	case SYM_ENUM:
+		return sym->defined;
+	case SYM_NODE:
+	case SYM_PTR:
+	case SYM_ARRAY:
+	case SYM_BITFIELD:
+	case SYM_RESTRICT:
+	case SYM_FOULED:
+	case SYM_FN:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static void probe_add_member_ident(struct probe_sym_map *map,
+				   struct ident *ident)
+{
+	unsigned int i;
+
+	if (!map || !map->filter_members || !ident)
+		return;
+	for (i = 0; i < map->nr_member_idents; i++) {
+		if (map->member_idents[i] == ident)
+			return;
+	}
+	if (map->nr_member_idents >= ARRAY_SIZE(map->member_idents)) {
+		map->filter_members = false;
+		return;
+	}
+	map->member_idents[map->nr_member_idents++] = ident;
+}
+
+static bool probe_has_member_ident(const struct probe_sym_map *map,
+				   const struct ident *ident)
+{
+	unsigned int i;
+
+	if (!map || !map->filter_members || !ident)
+		return true;
+	for (i = 0; i < map->nr_member_idents; i++) {
+		if (map->member_idents[i] == ident)
+			return true;
+	}
+	return false;
+}
+
+static bool sym_type_has_ptr(const struct symbol *sym)
+{
+	bool saw_ptr = false;
+	int depth = 0;
+
+	while (sym && depth++ < 64) {
+		if (sym->type == SYM_PTR) {
+			saw_ptr = true;
+			sym = sym->ctype.base_type;
+			continue;
+		}
+		if (sym->type == SYM_ARRAY) {
+			if (!sym->examined || sym->needs_reexam ||
+			    sym->array_size_vla || !sym->array_size ||
+			    sym->array_size->type != EXPR_VALUE)
+				return false;
+			sym = sym->ctype.base_type;
+			continue;
+		}
+		if (sym->type == SYM_NODE) {
+			sym = sym->ctype.base_type;
+			continue;
+		}
+		if (!saw_ptr)
+			return false;
+		return (sym->type == SYM_STRUCT || sym->type == SYM_UNION ||
+			sym->type == SYM_FN || sym->type == SYM_ENUM) &&
+		       (!sym->scope || toplevel(sym->scope));
+	}
+	return false;
+}
+
+static bool ptr_target_has_unexamined_rec(const struct probe_sym_map *map,
+					  struct symbol *tgt,
+					  struct probe_visit *vis)
+{
+	struct symbol *m;
+
+again:
+	if (!tgt)
+		return false;
+	if (tgt->probe_clean_tag_gen == tag_def_gen && !sym_will_reexamine(tgt))
+		return false;
+	if (tgt == &autotype_ctype)
+		return true;
+	if (!probe_visit_add(vis, tgt))
+		return false;
+	switch (tgt->type) {
+	case SYM_TYPEOF:
+	case SYM_TYPEOF_UNQUAL:
+		return true;
+	case SYM_NODE:
+		if (tgt->needs_reexam && sym_will_reexamine(tgt))
+			return true;
+		if (tgt->decayed_array &&
+		    ptr_target_has_unexamined_rec(map, tgt->decayed_array, vis))
+			return true;
+		tgt = tgt->ctype.base_type;
+		goto again;
+	case SYM_ARRAY:
+		if (tgt->array_size_vla ||
+		    ((tgt->needs_reexam || tgt->array_size) &&
+		     sym_will_reexamine(tgt)))
+			return true;
+		/* fall through */
+	case SYM_PTR:
+	case SYM_BITFIELD:
+		if (tgt->needs_reexam && sym_will_reexamine(tgt))
+			return true;
+		tgt = tgt->ctype.base_type;
+		goto again;
+	case SYM_RESTRICT:
+	case SYM_FOULED:
+		if (sym_will_reexamine(tgt))
+			return true;
+		tgt = tgt->ctype.base_type;
+		goto again;
+	case SYM_FN:
+		if (tgt->needs_reexam && sym_will_reexamine(tgt))
+			return true;
+		if (ptr_target_has_unexamined_rec(map, tgt->ctype.base_type, vis))
+			return true;
+		FOR_EACH_PTR(tgt->arguments, m) {
+			if (ptr_target_has_unexamined_rec(map, m, vis))
+				return true;
+		} END_FOR_EACH_PTR(m);
+		return false;
+	case SYM_STRUCT:
+	case SYM_UNION:
+		if (sym_will_reexamine(tgt))
+			return true;
+		FOR_EACH_PTR(tgt->symbol_list, m) {
+			if (!tgt->transparent_union && m->ident &&
+			    !probe_has_member_ident(map, m->ident) &&
+			    sym_type_has_ptr(m))
+				continue;
+			if (ptr_target_has_unexamined_rec(map, m, vis))
+				return true;
+		} END_FOR_EACH_PTR(m);
+		return false;
+	case SYM_ENUM:
+		if (sym_will_reexamine(tgt))
+			return true;
+		tgt = tgt->ctype.base_type;
+		goto again;
+	default:
+		return false;
+	}
+}
+
+static bool ptr_target_has_unexamined(const struct probe_sym_map *map,
+				      struct symbol *tgt)
+{
+	struct probe_visit vis;
+	bool res;
+	unsigned int i;
+
+	if (!tgt)
+		return false;
+	if (tgt->probe_clean_tag_gen == tag_def_gen && !sym_will_reexamine(tgt))
+		return false;
+	probe_visit_init(&vis);
+	res = ptr_target_has_unexamined_rec(map, tgt, &vis);
+	if (!res && (!map || !map->filter_members)) {
+		for (i = 0; i < vis.nr; i++) {
+			if (can_cache_probe_clean(vis.items[i]))
+				vis.items[i]->probe_clean_tag_gen = tag_def_gen;
+		}
+	}
+	probe_visit_free(&vis);
+	return res;
+}
+
+static bool ptr_target_is_toplevel_record(const struct probe_sym_map *map,
+					  struct symbol *sym)
+{
+	while (sym && sym->type == SYM_NODE)
+		sym = sym->ctype.base_type;
+	if (!sym)
+		return true;
+	if (sym->type == SYM_STRUCT || sym->type == SYM_UNION)
+		return !ptr_target_has_unexamined(map, sym) &&
+		       (!sym->scope || toplevel(sym->scope));
+	return false;
+}
+
+static bool probe_stack_contains(struct symbol *const *stack,
+				 unsigned int stack_nr,
+				 const struct symbol *sym)
+{
+	unsigned int i;
+
+	for (i = 0; i < stack_nr; i++) {
+		if (stack[i] == sym)
+			return true;
+	}
+	return false;
+}
+
+static bool type_needs_probe_clone_rec(const struct probe_sym_map *map,
+				       struct symbol *sym,
 				       struct probe_visit *vis,
+				       struct symbol **stack,
+				       unsigned int stack_nr,
 				       int depth, bool in_record,
-				       bool clone_tags)
+				       bool clone_restrict,
+				       bool clone_tags,
+				       bool follow_ptr)
 {
 	struct symbol *m;
 
@@ -5730,85 +6123,192 @@ static bool type_needs_probe_clone_rec(struct symbol *sym,
 	switch (sym->type) {
 	case SYM_ARRAY:
 		if (in_record)
-			return (sym->array_size != NULL &&
-				sym->array_size->type != EXPR_VALUE) ||
-			       type_needs_probe_clone_rec(sym->ctype.base_type,
-							  vis, depth + 1, true,
-							  clone_tags);
-		return sym->array_size != NULL ||
-		       type_needs_probe_clone_rec(sym->ctype.base_type,
-						  vis, depth + 1, false,
-						  clone_tags);
+			return sym_will_reexamine(sym) || !sym->array_size ||
+			       sym->array_size->type != EXPR_VALUE ||
+			       type_needs_probe_clone_rec(map,
+							  sym->ctype.base_type,
+							  vis, stack, stack_nr,
+							  depth + 1, true,
+							  clone_restrict,
+							  clone_tags,
+							  follow_ptr);
+		return (sym->array_size != NULL &&
+			(sym_will_reexamine(sym) || sym->bit_size < 0)) ||
+		       type_needs_probe_clone_rec(map, sym->ctype.base_type,
+						  vis, stack, stack_nr,
+						  depth + 1, false,
+						  clone_restrict, clone_tags,
+						  follow_ptr);
 	case SYM_TYPEOF:
 	case SYM_TYPEOF_UNQUAL:
 		return true;
 	case SYM_RESTRICT:
 	case SYM_FOULED:
+		if (clone_restrict && sym_will_reexamine(sym))
+			return true;
 		if (sym->ident)
 			return false;
 		/* fall through */
 	case SYM_NODE:
-	case SYM_PTR:
+		return type_needs_probe_clone_rec(map, sym->ctype.base_type,
+						  vis, stack, stack_nr,
+						  depth + 1,
+						  in_record, clone_restrict,
+						  clone_tags, follow_ptr);
+	case SYM_PTR: {
+		if (clone_tags && clone_restrict &&
+		    ptr_target_has_unexamined(map, sym->ctype.base_type))
+			return true;
+		if (!follow_ptr ||
+		    (in_record &&
+		     ptr_target_is_toplevel_record(map, sym->ctype.base_type)))
+			return false;
+		return type_needs_probe_clone_rec(map, sym->ctype.base_type,
+						  vis, stack, stack_nr,
+						  depth + 1, false,
+						  clone_restrict, clone_tags,
+						  true);
+	}
 	case SYM_BITFIELD:
-		return type_needs_probe_clone_rec(sym->ctype.base_type,
-						  vis, depth + 1, in_record,
-						  clone_tags);
+		if (in_record)
+			return true;
+		return type_needs_probe_clone_rec(map, sym->ctype.base_type,
+						  vis, stack, stack_nr,
+						  depth + 1,
+						  in_record, clone_restrict,
+						  clone_tags, follow_ptr);
 	case SYM_FN:
+		if (in_record)
+			return true;
+		if (!follow_ptr)
+			return false;
+		if (probe_stack_contains(stack, stack_nr, sym))
+			return false;
 		if (!probe_visit_add(vis, sym))
 			return false;
-		if (type_needs_probe_clone_rec(sym->ctype.base_type,
-					       vis, depth + 1, in_record,
-					       clone_tags))
+		stack[stack_nr++] = sym;
+		if (type_needs_probe_clone_rec(map, sym->ctype.base_type,
+					       vis, stack, stack_nr, depth + 1,
+					       in_record, clone_restrict,
+					       clone_tags, true))
 			return true;
 		FOR_EACH_PTR(sym->arguments, m) {
-			if (type_needs_probe_clone_rec(m, vis, depth + 1,
-						       in_record, clone_tags))
+			if (type_needs_probe_clone_rec(map, m, vis, stack,
+						       stack_nr, depth + 1,
+						       in_record,
+						       clone_restrict,
+						       clone_tags, true))
 				return true;
 		} END_FOR_EACH_PTR(m);
 		return false;
 	case SYM_STRUCT:
 	case SYM_UNION:
-		if (!clone_tags || sym->examined || !probe_visit_add(vis, sym))
+		if (!clone_tags)
 			return false;
+		if (probe_stack_contains(stack, stack_nr, sym))
+			return in_record;
+		if ((in_record || stack_nr > 0) && !sym->defined)
+			return true;
+		if (!probe_visit_add(vis, sym))
+			return false;
+		if (sym_will_reexamine(sym)) {
+			if (clone_restrict)
+				return true;
+			stack[stack_nr++] = sym;
+			FOR_EACH_PTR(sym->symbol_list, m) {
+				if (!sym->transparent_union && m->ident &&
+				    !probe_has_member_ident(map, m->ident) &&
+				    sym_type_has_ptr(m))
+					continue;
+				if (type_needs_probe_clone_rec(map, m, vis,
+							       stack, stack_nr,
+							       depth + 1,
+							       in_record,
+							       clone_restrict,
+							       clone_tags,
+							       follow_ptr))
+					return true;
+			} END_FOR_EACH_PTR(m);
+			return false;
+		}
+		if (!clone_restrict)
+			return false;
+		stack[stack_nr++] = sym;
 		FOR_EACH_PTR(sym->symbol_list, m) {
-			if (type_needs_probe_clone_rec(m, vis, depth + 1, true,
-						       clone_tags))
+			if (!sym->transparent_union && m->ident &&
+			    !probe_has_member_ident(map, m->ident) &&
+			    sym_type_has_ptr(m))
+				continue;
+			if (type_needs_probe_clone_rec(map, m, vis, stack,
+						       stack_nr, depth + 1,
+						       false, clone_restrict,
+						       clone_tags, false))
 				return true;
 		} END_FOR_EACH_PTR(m);
 		return false;
+	case SYM_ENUM:
+		return clone_tags && clone_restrict && sym_will_reexamine(sym);
+	case SYM_BASETYPE:
+		return (in_record || stack_nr > 0) && sym == &autotype_ctype;
 	default:
 		return false;
 	}
 }
 
-static bool type_needs_probe_clone_ctx(struct symbol *sym, int depth,
-				       bool in_record, bool clone_tags)
+static bool type_needs_probe_clone_ctx(const struct probe_sym_map *map,
+				       struct symbol *sym, int depth,
+				       bool in_record, bool clone_restrict,
+				       bool clone_tags)
 {
 	struct probe_visit vis;
+	struct symbol *stack[65];
 	bool res;
 
 	probe_visit_init(&vis);
-	res = type_needs_probe_clone_rec(sym, &vis, depth, in_record,
-					 clone_tags);
+	res = type_needs_probe_clone_rec(map, sym, &vis, stack, 0, depth,
+					 in_record, clone_restrict,
+					 clone_tags, true);
 	probe_visit_free(&vis);
 	return res;
 }
 
 static bool type_needs_probe_clone(struct symbol *sym, int depth)
 {
-	return type_needs_probe_clone_ctx(sym, depth, false, true);
+	return type_needs_probe_clone_ctx(NULL, sym, depth, false, false, true);
 }
 
-static struct symbol *probe_clone_sym(struct probe_sym_map *map,
-				      struct symbol *orig, int depth);
+static bool map_type_needs_probe_clone(struct probe_sym_map *map,
+				       struct symbol *sym, bool in_record)
+{
+	struct probe_visit *nc = in_record ? &map->no_clone_rec :
+					     &map->no_clone_top;
 
-static struct symbol *probe_clone_type(struct probe_sym_map *map,
-				       struct symbol *orig, int depth)
+	if (!sym)
+		return false;
+	if (probe_visit_contains(nc, sym))
+		return false;
+	if (!type_needs_probe_clone_ctx(map, sym, 0, in_record,
+					map->clone_named_restrict,
+					!map->replay_only)) {
+		probe_visit_add(nc, sym);
+		return false;
+	}
+	return true;
+}
+
+static struct symbol *probe_clone_type_ctx(struct probe_sym_map *map,
+					   struct symbol *orig, int depth,
+					   bool in_record)
 {
 	struct symbol *copy, *m;
 
-	if (!orig || !type_needs_probe_clone_ctx(orig, 0, false,
-						 !map->replay_only))
+	if (!orig || !map_type_needs_probe_clone(map, orig, in_record))
+		return orig;
+	if (in_record && orig->type == SYM_PTR &&
+	    ptr_target_is_toplevel_record(map, orig->ctype.base_type))
+		return orig;
+	if (orig->type == SYM_ARRAY && !in_record && !map->clone_outer_locals &&
+	    !suppress_warnings && !suppress_errors && !orig->array_size_vla)
 		return orig;
 	if (map->failed)
 		return NULL;
@@ -5842,18 +6342,48 @@ static struct symbol *probe_clone_type(struct probe_sym_map *map,
 	} else if (orig->type == SYM_FN) {
 		copy->arguments = NULL;
 		FOR_EACH_PTR(orig->arguments, m) {
-			add_symbol(&copy->arguments,
-				   probe_clone_sym(map, m, depth + 1));
+			struct symbol *pm;
+
+			if (!m)
+				continue;
+			pm = probe_clone_sym_ctx(map, m, depth + 1, false, false);
+			if (!pm || map->failed) {
+				map->failed = true;
+				return NULL;
+			}
+			add_symbol(&copy->arguments, pm);
 		} END_FOR_EACH_PTR(m);
 	} else if (orig->type == SYM_STRUCT || orig->type == SYM_UNION) {
+		struct symbol *last = NULL;
+
 		copy->symbol_list = NULL;
 		FOR_EACH_PTR(orig->symbol_list, m) {
-			add_symbol(&copy->symbol_list,
-				   probe_clone_sym(map, m, depth + 1));
+			struct symbol *cm;
+
+			if (!m)
+				continue;
+			cm = probe_clone_sym_ctx(map, m, depth + 1, true,
+						 !orig->transparent_union);
+			if (!cm || map->failed) {
+				map->failed = true;
+				return NULL;
+			}
+			cm->next_subobject = NULL;
+			if (orig->type == SYM_STRUCT &&
+			    (cm->ident || !is_bitfield_type(cm))) {
+				if (last)
+					last->next_subobject = cm;
+				last = cm;
+			}
+			add_symbol(&copy->symbol_list, cm);
 		} END_FOR_EACH_PTR(m);
 	}
-	copy->ctype.base_type = probe_clone_type(map, orig->ctype.base_type,
-						 depth + 1);
+	copy->ctype.base_type = probe_clone_type_ctx(map, orig->ctype.base_type,
+						     depth + 1,
+						     orig->type == SYM_PTR ?
+						     false : in_record);
+	if (map->failed)
+		return NULL;
 	return copy;
 }
 
@@ -5875,7 +6405,7 @@ static struct symbol *probe_clone_outer_sym(struct probe_sym_map *map,
 	*copy = *orig;
 	clear_suppressed_type_warnings(copy);
 	copy->examined = 0;
-	if (!((orig->ctype.modifiers & MOD_CONSTEXPR) && orig->evaluated)) {
+	if (!orig->evaluated) {
 		copy->evaluated = 0;
 		copy->init_expanded = 0;
 	}
@@ -5885,15 +6415,38 @@ static struct symbol *probe_clone_outer_sym(struct probe_sym_map *map,
 	probe_sym_map_add(map, orig, copy);
 	copy->ctype.base_type = probe_clone_type(map, orig->ctype.base_type,
 						 depth + 1);
+	if (map->failed)
+		return NULL;
+	if (orig->ctype.base_type &&
+	    orig->ctype.base_type->type == SYM_ARRAY &&
+	    !orig->ctype.base_type->array_size &&
+	    copy->ctype.base_type == orig->ctype.base_type) {
+		struct symbol *arr = alloc_symbol(orig->ctype.base_type->pos,
+						  SYM_ARRAY);
+
+		*arr = *orig->ctype.base_type;
+		clear_suppressed_type_warnings(arr);
+		arr->examined = 0;
+		arr->evaluated = 0;
+		copy->ctype.base_type = arr;
+	}
 	if ((orig->ctype.modifiers & MOD_CONSTEXPR) ||
-	    orig->ctype.base_type == &autotype_ctype)
+	    orig->ctype.base_type == &autotype_ctype ||
+	    (orig->ctype.base_type &&
+	     orig->ctype.base_type->type == SYM_ARRAY &&
+	     !orig->ctype.base_type->array_size) ||
+	    (orig->initializer && orig->initializer->type == EXPR_VALUE &&
+	     orig->initializer->ctype))
 		copy->initializer = clone_probe_expr_rec(map, orig->initializer,
 							 depth + 1);
+	if (map->failed)
+		return NULL;
 	return copy;
 }
 
-static struct symbol *probe_clone_sym(struct probe_sym_map *map,
-				      struct symbol *orig, int depth)
+static struct symbol *probe_clone_sym_ctx(struct probe_sym_map *map,
+					  struct symbol *orig, int depth,
+					  bool in_record, bool allow_filter)
 {
 	struct symbol *copy;
 
@@ -5909,7 +6462,7 @@ static struct symbol *probe_clone_sym(struct probe_sym_map *map,
 	copy = alloc_symbol(orig->pos, orig->type);
 	*copy = *orig;
 	clear_suppressed_type_warnings(copy);
-	if (!((orig->ctype.modifiers & MOD_CONSTEXPR) && orig->evaluated)) {
+	if (!orig->evaluated) {
 		copy->evaluated = 0;
 		copy->init_expanded = 0;
 	}
@@ -5918,18 +6471,24 @@ static struct symbol *probe_clone_sym(struct probe_sym_map *map,
 	copy->folded_initializer = NULL;
 	copy->vla_freezes = NULL;
 	probe_sym_map_add(map, orig, copy);
-	if (type_needs_probe_clone_ctx(orig->ctype.base_type, 0, false,
-				       !map->replay_only)) {
+	if (!(allow_filter && orig->ident &&
+	      !probe_has_member_ident(map, orig->ident) &&
+	      sym_type_has_ptr(orig)) &&
+	    map_type_needs_probe_clone(map, orig->ctype.base_type, in_record)) {
 		copy->examined = 0;
-		copy->ctype.base_type = probe_clone_type(map,
-							 orig->ctype.base_type,
-							 depth + 1);
+		copy->ctype.base_type =
+			probe_clone_type_ctx(map, orig->ctype.base_type,
+					     depth + 1, in_record);
+		if (map->failed)
+			return NULL;
 	}
 	copy->array_size = clone_probe_expr_rec(map, orig->array_size,
 						depth + 1);
 	copy->initializer = clone_probe_expr_rec(map, orig->initializer,
 						 depth + 1);
 	copy->cleanup = clone_probe_expr_rec(map, orig->cleanup, depth + 1);
+	if (map->failed)
+		return NULL;
 	return copy;
 }
 
@@ -5980,9 +6539,16 @@ static void probe_collect_local_labels_type(struct probe_sym_map *map,
 		break;
 	case SYM_STRUCT:
 	case SYM_UNION:
-		if ((type->examined && !type->needs_reexam) ||
-		    (type->scope && toplevel(type->scope)))
+		if (type->examined && !type->needs_reexam) {
+			if (!ptr_target_has_unexamined(NULL, type))
+				break;
+			FOR_EACH_PTR(type->symbol_list, m) {
+				if (ptr_target_has_unexamined(NULL, m))
+					probe_collect_local_labels_type(map, m,
+									depth + 1);
+			} END_FOR_EACH_PTR(m);
 			break;
+		}
 		FOR_EACH_PTR(type->symbol_list, m) {
 			probe_collect_local_labels_type(map, m, depth + 1);
 		} END_FOR_EACH_PTR(m);
@@ -6010,6 +6576,7 @@ static void probe_collect_local_labels_expr(struct probe_sym_map *map,
 		probe_collect_local_labels_expr(map, expr->unop, depth + 1);
 		break;
 	case EXPR_DEREF:
+		probe_add_member_ident(map, expr->member);
 		probe_collect_local_labels_expr(map, expr->deref, depth + 1);
 		break;
 	case EXPR_SLICE:
@@ -6024,6 +6591,10 @@ static void probe_collect_local_labels_expr(struct probe_sym_map *map,
 		probe_collect_local_labels_expr(map, expr->right, depth + 1);
 		break;
 	case EXPR_CAST:
+		if (map->filter_members && expr->cast_type &&
+		    (expr->cast_type->ctype.modifiers & MOD_CONSTEXPR))
+			map->filter_members = false;
+		/* fall through */
 	case EXPR_FORCE_CAST:
 	case EXPR_IMPLIED_CAST:
 	case EXPR_SIZEOF:
@@ -6055,11 +6626,27 @@ static void probe_collect_local_labels_expr(struct probe_sym_map *map,
 	case EXPR_INITIALIZER: {
 		struct expression *e;
 		FOR_EACH_PTR(expr->expr_list, e) {
+			if (map->filter_members && e) {
+				if (e->type == EXPR_IDENTIFIER) {
+					if (!e->ident_expression ||
+					    e->ident_expression->type !=
+					    EXPR_INITIALIZER)
+						map->filter_members = false;
+				} else if (e->type == EXPR_INDEX) {
+					if (!e->idx_expression ||
+					    e->idx_expression->type !=
+					    EXPR_INITIALIZER)
+						map->filter_members = false;
+				} else {
+					map->filter_members = false;
+				}
+			}
 			probe_collect_local_labels_expr(map, e, depth + 1);
 		} END_FOR_EACH_PTR(e);
 		break;
 	}
 	case EXPR_IDENTIFIER:
+		probe_add_member_ident(map, expr->expr_ident);
 		probe_collect_local_labels_expr(map, expr->ident_expression, depth + 1);
 		break;
 	case EXPR_INDEX:
@@ -6069,6 +6656,8 @@ static void probe_collect_local_labels_expr(struct probe_sym_map *map,
 		probe_collect_local_labels_expr(map, expr->init_expr, depth + 1);
 		break;
 	case EXPR_OFFSETOF:
+		if (expr->op == '.')
+			probe_add_member_ident(map, expr->ident);
 		probe_collect_local_labels_type(map, expr->in, depth + 1);
 		probe_collect_local_labels_expr(map, expr->down, depth + 1);
 		if (expr->op == '[')
@@ -6093,10 +6682,24 @@ static void probe_collect_local_labels_expr(struct probe_sym_map *map,
 							depth + 1);
 		break;
 	case EXPR_SYMBOL:
+		if (map->filter_members && expr->symbol &&
+		    expr->symbol->ctype.base_type)
+			probe_collect_local_labels_type(map,
+				expr->symbol->ctype.base_type, depth + 1);
 		if (expr->symbol && !expr->symbol->ident && expr->symbol->initializer)
 			probe_collect_local_labels_expr(map, expr->symbol->initializer,
 							depth + 1);
+		if (map->filter_members && expr->symbol &&
+		    !expr->symbol->evaluated &&
+		    ((expr->symbol->ctype.modifiers & MOD_CONSTEXPR) ||
+		     (expr->symbol->initializer &&
+		      (expr->symbol->ctype.base_type == &autotype_ctype ||
+		       (expr->symbol->ctype.base_type &&
+			expr->symbol->ctype.base_type->type == SYM_ARRAY &&
+			!expr->symbol->ctype.base_type->array_size)))))
+			map->filter_members = false;
 		break;
+
 	default:
 		break;
 	}
@@ -6114,18 +6717,26 @@ static void probe_collect_local_labels_stmt(struct probe_sym_map *map,
 	switch (stmt->type) {
 	case STMT_COMPOUND: {
 		struct statement *s;
-		if (stmt->ret)
-			probe_clone_sym(map, stmt->ret, depth + 1);
 		probe_collect_local_labels_stmt(map, stmt->args, depth + 1);
 		FOR_EACH_PTR(stmt->stmts, s) {
 			probe_collect_local_labels_stmt(map, s, depth + 1);
 		} END_FOR_EACH_PTR(s);
+		if (stmt->ret)
+			probe_clone_sym(map, stmt->ret, depth + 1);
 		break;
 	}
 	case STMT_DECLARATION: {
 		struct symbol *s;
 		FOR_EACH_PTR(stmt->declaration, s) {
 			if (s) {
+				if (map->filter_members && !s->evaluated &&
+				    ((s->ctype.modifiers & MOD_CONSTEXPR) ||
+				     (s->initializer &&
+				      (s->ctype.base_type == &autotype_ctype ||
+				       (s->ctype.base_type &&
+					s->ctype.base_type->type == SYM_ARRAY &&
+					!s->ctype.base_type->array_size)))))
+					map->filter_members = false;
 				probe_collect_local_labels_type(map,
 								s->ctype.base_type,
 								depth + 1);
@@ -6251,6 +6862,11 @@ static struct expression *clone_probe_expr_rec(struct probe_sym_map *map,
 	*dup = *expr;
 
 	switch (expr->type) {
+	case EXPR_VALUE:
+		if (expr->ctype)
+			dup->ctype = probe_clone_type(map, expr->ctype,
+						      depth + 1);
+		break;
 	case EXPR_SYMBOL:
 		if (expr->symbol) {
 			struct symbol *mapped = probe_sym_map_find(map, expr->symbol);
@@ -6264,13 +6880,18 @@ static struct expression *clone_probe_expr_rec(struct probe_sym_map *map,
 			else if (!map->replay_only &&
 				 ((expr->symbol->ctype.modifiers &
 				   (MOD_TOPLEVEL | MOD_EXTERN | MOD_STATIC)) ||
+				  map->clone_outer_locals) &&
+				 (map_type_needs_probe_clone(map,
+						expr->symbol->ctype.base_type,
+						false) ||
 				  (map->clone_outer_locals &&
-				   !expr->symbol->evaluated)) &&
-				 (type_needs_probe_clone_ctx(expr->symbol->ctype.base_type,
-							     0, false,
-							     !map->replay_only) ||
-				  (map->clone_outer_locals &&
-				   expr->symbol->ctype.base_type == &autotype_ctype)))
+				   !expr->symbol->evaluated &&
+				   (expr->symbol->ctype.base_type == &autotype_ctype ||
+				    (!(expr->symbol->ctype.modifiers &
+				       (MOD_TOPLEVEL | MOD_EXTERN)) &&
+				     expr->symbol->ctype.base_type &&
+				     expr->symbol->ctype.base_type->type == SYM_ARRAY &&
+				     !expr->symbol->ctype.base_type->array_size)))))
 				dup->symbol = probe_clone_outer_sym(map, expr->symbol,
 								    depth + 1);
 		}
@@ -6592,6 +7213,7 @@ static struct statement *clone_probe_stmt_rec(struct probe_sym_map *map,
 
 static struct expression *__clone_probe_expr(struct expression *expr,
 					       bool clone_outer_locals,
+					       bool clone_named_restrict,
 					       bool replay_only,
 					       struct probe_sym_map *out_map)
 {
@@ -6601,7 +7223,8 @@ static struct expression *__clone_probe_expr(struct expression *expr,
 
 	if (!expr)
 		return NULL;
-	probe_sym_map_init(map, clone_outer_locals, replay_only);
+	probe_sym_map_init(map, clone_outer_locals, clone_named_restrict,
+			   replay_only);
 	probe_collect_local_labels_expr(map, expr, 0);
 	res = clone_probe_expr_rec(map, expr, 0);
 	if (map->failed)
@@ -6613,12 +7236,12 @@ static struct expression *__clone_probe_expr(struct expression *expr,
 
 struct expression *clone_probe_expr(struct expression *expr)
 {
-	return __clone_probe_expr(expr, false, false, NULL);
+	return __clone_probe_expr(expr, false, false, false, NULL);
 }
 
 struct expression *clone_probe_expr_replay(struct expression *expr)
 {
-	return __clone_probe_expr(expr, false, true, NULL);
+	return __clone_probe_expr(expr, false, false, true, NULL);
 }
 
 struct expression *clone_probe_expr_map(struct expression *expr,
@@ -6631,7 +7254,7 @@ struct expression *clone_probe_expr_map(struct expression *expr,
 	if (!expr)
 		return NULL;
 	map = xcalloc(1, sizeof(*map));
-	res = __clone_probe_expr(expr, false, false, map);
+	res = __clone_probe_expr(expr, false, false, false, map);
 	if (!res) {
 		probe_sym_map_free(map);
 		free(map);
@@ -6734,7 +7357,7 @@ void free_probe_map(struct probe_sym_map *map)
 
 struct expression *clone_probe_expr_readonly(struct expression *expr)
 {
-	return __clone_probe_expr(expr, true, false, NULL);
+	return __clone_probe_expr(expr, true, true, false, NULL);
 }
 
 void begin_readonly_probe(struct readonly_probe_state *state)
@@ -6787,6 +7410,20 @@ static struct expression *probe_expr_conservative(struct expression *expr,
 	return ok ? probe : NULL;
 }
 
+static struct symbol *probe_clone_symbol_map(struct probe_sym_map *map,
+					     struct symbol *sym)
+{
+	struct symbol *res;
+
+	if (!sym)
+		return NULL;
+	probe_collect_local_labels_type(map, sym->ctype.base_type, 0);
+	probe_collect_local_labels_expr(map, sym->initializer, 0);
+	probe_collect_local_labels_expr(map, sym->cleanup, 0);
+	res = probe_clone_sym(map, sym, 0);
+	return map->failed ? NULL : res;
+}
+
 struct symbol *clone_probe_symbol(struct symbol *sym)
 {
 	struct probe_sym_map map;
@@ -6794,13 +7431,8 @@ struct symbol *clone_probe_symbol(struct symbol *sym)
 
 	if (!sym)
 		return NULL;
-	probe_sym_map_init(&map, true, false);
-	probe_collect_local_labels_type(&map, sym->ctype.base_type, 0);
-	probe_collect_local_labels_expr(&map, sym->initializer, 0);
-	probe_collect_local_labels_expr(&map, sym->cleanup, 0);
-	res = probe_clone_sym(&map, sym, 0);
-	if (map.failed)
-		res = NULL;
+	probe_sym_map_init(&map, true, false, false);
+	res = probe_clone_symbol_map(&map, sym);
 	probe_sym_map_free(&map);
 	return res;
 }
@@ -7982,7 +8614,7 @@ static bool array_has_vla_size(const struct symbol *arr)
 	if (arr->array_size->type == EXPR_VALUE)
 		return !!(arr->array_size->taint & Taint_comma);
 
-	probe = clone_probe_expr(arr->array_size);
+	probe = clone_probe_expr_readonly(arr->array_size);
 	if (!probe)
 		return true;
 

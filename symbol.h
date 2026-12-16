@@ -218,6 +218,7 @@ struct symbol {
 			unsigned int typedef_alignment;
 			unsigned int container_align;
 			unsigned int examined_gen;
+			unsigned int probe_clean_tag_gen;
 			unsigned int frozen_tu_gen;
 			unsigned int replayed_gen;
 			unsigned int call_replayed_gen;
@@ -574,6 +575,7 @@ extern void bump_tag_def_gen(void);
 extern void unfreeze_tu_layouts(void);
 extern void freeze_aggregate_layout(struct symbol *sym, unsigned int tu_gen);
 extern bool sym_needs_reexam(struct symbol *sym);
+extern bool sym_will_reexamine(const struct symbol *sym);
 extern bool expr_has_reexam_type(struct expression *expr);
 
 static inline bool cast_may_be_union(struct symbol *sym)

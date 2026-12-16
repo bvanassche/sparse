@@ -597,6 +597,16 @@ static bool is_layout_frozen(const struct symbol *sym)
 	       sym->frozen_tu_gen == input_stream_tu_gen;
 }
 
+bool sym_will_reexamine(const struct symbol *sym)
+{
+	if (!sym)
+		return false;
+	if (!sym->examined)
+		return true;
+	return sym->needs_reexam && sym->examined_gen != tag_def_gen &&
+	       !is_layout_frozen(sym);
+}
+
 static bool mark_layout_frozen(struct symbol *sym, unsigned int tu_gen)
 {
 	if (sym->layout_frozen &&
