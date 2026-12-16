@@ -1065,18 +1065,6 @@ static struct symbol *unnull_type(struct symbol *type)
 	return type == &null_ctype ? &ptr_ctype : type;
 }
 
-static void propagate_typedef_alignment(struct symbol *sym,
-					unsigned int node_align)
-{
-	if (!node_align)
-		return;
-	if (!node_allows_reduced_align(sym) &&
-	    node_align > sym->ctype.alignment)
-		sym->ctype.alignment = node_align;
-	if (node_align > sym->typedef_alignment)
-		sym->typedef_alignment = node_align;
-}
-
 static struct symbol *examine_base_type(struct symbol *sym)
 {
 	struct symbol *base_type;
@@ -1122,24 +1110,15 @@ static struct symbol *examine_base_type(struct symbol *sym)
 				type = type->ctype.base_type;
 			type = type->ctype.base_type;
 		}
-		if (type->type == SYM_NODE &&
-		    type->ctype.base_type->type == SYM_ARRAY) {
-			struct symbol *array = type->ctype.base_type;
+		if (type->type == SYM_ARRAY ||
+		    (type->type == SYM_NODE && type->ctype.base_type &&
+		     type->ctype.base_type->type == SYM_ARRAY)) {
+			struct symbol *array = type->type == SYM_ARRAY ?
+				type : type->ctype.base_type;
 			struct symbol *ptr = alloc_symbol(sym->pos, SYM_PTR);
-			ptr->ctype.base_type = array->ctype.base_type;
-			combine_address_space(sym->pos, &ptr->ctype.as, type->ctype.as);
-			combine_address_space(sym->pos, &ptr->ctype.as, array->ctype.as);
-			ptr->ctype.modifiers |= (type->ctype.modifiers | array->ctype.modifiers) & MOD_PTRINHERIT;
-			ptr->bit_size = bits_in_pointer;
-			ptr->ctype.alignment = pointer_alignment;
-			type = ptr;
-		} else if (type->type == SYM_ARRAY) {
-			struct symbol *ptr = alloc_symbol(sym->pos, SYM_PTR);
-			ptr->ctype.base_type = type->ctype.base_type;
-			combine_address_space(sym->pos, &ptr->ctype.as, type->ctype.as);
-			ptr->ctype.modifiers |= type->ctype.modifiers & MOD_PTRINHERIT;
-			ptr->bit_size = bits_in_pointer;
-			ptr->ctype.alignment = pointer_alignment;
+
+			init_decayed_array_ptr(ptr, sym->pos, type, array);
+			sym->decayed_array = array;
 			type = ptr;
 		} else if (type->type == SYM_NODE &&
 			   type->ctype.base_type->type == SYM_FN) {
@@ -1161,8 +1140,13 @@ static struct symbol *examine_base_type(struct symbol *sym)
 			 * or function-to-pointer conversion (stripping top-level
 			 * qualifiers and atomic).
 			 */
-			while (type->type == SYM_NODE)
+			while (type->type == SYM_NODE) {
+				propagate_typedef_alignment(sym,
+							    type->typedef_alignment);
 				type = type->ctype.base_type;
+			}
+			if (sym->typedef_alignment)
+				sym->ctype.modifiers |= MOD_ALIGNED;
 		}
 		sym->ctype.base_type = type;
 	}
@@ -1180,9 +1164,8 @@ static struct symbol *examine_base_type(struct symbol *sym)
 	}
 	if (base_type->type == SYM_NODE) {
 		if (sym->type != SYM_PTR && sym->type != SYM_FN) {
-			unsigned int node_align = base_type->typeof_resolved ?
-				node_typedef_alignment(base_type) :
-				base_type->typedef_alignment;
+			unsigned int node_align =
+				node_resolved_typedef_alignment(base_type);
 			unsigned long mask = base_type->typeof_resolved ?
 				~(MOD_STORAGE | MOD_ACCESS | MOD_USERTYPE) :
 				(MOD_TYPEOF | (node_align ? MOD_ALIGNED : 0));
@@ -1190,18 +1173,23 @@ static struct symbol *examine_base_type(struct symbol *sym)
 			sym->ctype.modifiers |= base_type->ctype.modifiers & mask;
 			propagate_typedef_alignment(sym, node_align);
 			sym->rank = base_type->ctype.base_type->rank;
-		} else if (sym->type == SYM_PTR && base_type->ctype.base_type &&
-			   base_type->ctype.base_type->type != SYM_ARRAY &&
+		} else if (((sym->type == SYM_PTR &&
+			     base_type->ctype.base_type) ||
+			    (sym->type == SYM_FN &&
+			     base_type->ctype.base_type &&
+			     base_type->ctype.base_type->type != SYM_ARRAY)) &&
 			   base_type->ctype.base_type->type != SYM_FN) {
-			unsigned int node_align = base_type->typeof_resolved ?
-				node_typedef_alignment(base_type) :
-				base_type->typedef_alignment;
+			unsigned int node_align =
+				node_resolved_typedef_alignment(base_type);
 
 			if (node_align > sym->typedef_alignment)
 				sym->typedef_alignment = node_align;
 		}
 		base_type = base_type->ctype.base_type;
 		sym->ctype.base_type = base_type;
+	} else if (base_type->type == SYM_BITFIELD && sym->type == SYM_NODE) {
+		propagate_typedef_alignment(sym,
+					    base_type->typedef_alignment);
 	}
 	return base_type;
 }
@@ -2082,14 +2070,15 @@ static struct symbol * examine_node_type(struct symbol *sym)
 	    (base_type->type == SYM_ARRAY || base_type->type == SYM_FN)) {
 		struct symbol *ptr = alloc_symbol(sym->pos, SYM_PTR);
 		if (base_type->type == SYM_ARRAY) {
-			ptr->ctype = base_type->ctype;
-			ptr->ctype.alignment = 0;
+			init_decayed_array_ptr(ptr, sym->pos, sym, base_type);
 			sym->decayed_array = base_type;
 		} else {
 			ptr->ctype.base_type = base_type;
+			combine_address_space(sym->pos, &ptr->ctype.as,
+					      sym->ctype.as);
+			ptr->ctype.modifiers |=
+				sym->ctype.modifiers & MOD_PTRINHERIT;
 		}
-		combine_address_space(sym->pos, &ptr->ctype.as, sym->ctype.as);
-		ptr->ctype.modifiers |= sym->ctype.modifiers & MOD_PTRINHERIT;
 		sym->ctype.base_type = ptr;
 		sym->ctype.as = NULL;
 		sym->ctype.modifiers &= ~MOD_PTRINHERIT;
@@ -2442,13 +2431,14 @@ static struct symbol *examine_typeof_helper(struct symbol *sym, bool qual)
 			if (base->ctype.contexts)
 				concat_ptr_list((struct ptr_list *)base->ctype.contexts,
 						(struct ptr_list **)&sym->ctype.contexts);
-			if (node_align && !node_allows_reduced_align(sym) &&
-			    node_align > sym->ctype.alignment)
-				sym->ctype.alignment = node_align;
-			if (node_align > sym->typedef_alignment)
-				sym->typedef_alignment = node_align;
+			propagate_typedef_alignment(sym, node_align);
 		} else {
 			mod |= base->ctype.modifiers & MOD_TYPEOF;
+			if (base->typedef_alignment) {
+				mod |= base->ctype.modifiers & MOD_ALIGNED;
+				propagate_typedef_alignment(sym,
+							    base->typedef_alignment);
+			}
 		}
 		base = base->ctype.base_type;
 	}

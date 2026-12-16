@@ -171,16 +171,21 @@ static struct symbol *merge_composite_type(struct symbol *t1,
 		struct symbol *nr = merge_composite_type(r1, r2, false,
 							 depth + 1);
 
+		unsigned int td_align =
+			t1->typedef_alignment == t2->typedef_alignment ?
+			t1->typedef_alignment : 0;
+
 		if (t1->no_proto && !t1->kr_args && !t2->no_proto) {
 			if (preserve_fn_args &&
 			    !ptr_list_empty((struct ptr_list *)t2->arguments)) {
-				if (nr == r1)
+				if (nr == r1 && td_align == t1->typedef_alignment)
 					return t1;
 				res = alloc_symbol(t1->pos, SYM_FN);
 				*res = *t1;
 				res->aux = NULL;
 				res->expanding = 0;
 				res->ctype.base_type = nr;
+				res->typedef_alignment = td_align;
 				return res;
 			}
 			res = alloc_symbol(t1->pos, SYM_FN);
@@ -188,6 +193,7 @@ static struct symbol *merge_composite_type(struct symbol *t1,
 			res->aux = NULL;
 			res->expanding = 0;
 			res->ctype.base_type = nr;
+			res->typedef_alignment = td_align;
 			res->arguments = preserve_fn_args ? t1->arguments
 							  : t2->arguments;
 			res->no_proto = 0;
@@ -232,7 +238,8 @@ static struct symbol *merge_composite_type(struct symbol *t1,
 			FINISH_PTR_LIST(a1);
 			t2->expanding = saved_exp2;
 			t1->expanding = saved_exp1;
-			if (!args_changed && nr == r1) {
+			if (!args_changed && nr == r1 &&
+			    td_align == t1->typedef_alignment) {
 				free_ptr_list(&new_args);
 				return t1;
 			}
@@ -241,19 +248,21 @@ static struct symbol *merge_composite_type(struct symbol *t1,
 			res->aux = NULL;
 			res->expanding = 0;
 			res->ctype.base_type = nr;
+			res->typedef_alignment = td_align;
 			if (args_changed)
 				res->arguments = new_args;
 			else
 				free_ptr_list(&new_args);
 			return res;
 		}
-		if (nr == r1)
+		if (nr == r1 && td_align == t1->typedef_alignment)
 			return t1;
 		res = alloc_symbol(t1->pos, SYM_FN);
 		*res = *t1;
 		res->aux = NULL;
 		res->expanding = 0;
 		res->ctype.base_type = nr;
+		res->typedef_alignment = td_align;
 		return res;
 	}
 	default:
@@ -2836,14 +2845,16 @@ static void examine_fn_arguments(struct symbol *fn)
 			case SYM_FN:
 				ptr = alloc_symbol(s->pos, SYM_PTR);
 				if (arg->type == SYM_ARRAY) {
-					ptr->ctype = arg->ctype;
-					ptr->ctype.alignment = 0;
+					init_decayed_array_ptr(ptr, s->pos, s, arg);
 					s->decayed_array = arg;
 				} else {
 					ptr->ctype.base_type = arg;
+					combine_address_space(s->pos,
+							      &ptr->ctype.as,
+							      s->ctype.as);
+					ptr->ctype.modifiers |=
+						s->ctype.modifiers & MOD_PTRINHERIT;
 				}
-				combine_address_space(s->pos, &ptr->ctype.as, s->ctype.as);
-				ptr->ctype.modifiers |= s->ctype.modifiers & MOD_PTRINHERIT;
 
 				s->ctype.base_type = ptr;
 				s->ctype.as = NULL;
@@ -2899,16 +2910,25 @@ static struct symbol *create_pointer(struct expression *expr, struct symbol *sym
 			warning(expr->pos, "taking address of 'register' compound literal");
 		sym->ctype.modifiers &= ~MOD_REGISTER;
 	}
+	unsigned int td_align = 0;
+
+	if (degenerate &&
+	    (sym->type == SYM_ARRAY ||
+	     (sym->type == SYM_NODE && sym->ctype.base_type &&
+	      sym->ctype.base_type->type == SYM_ARRAY))) {
+		struct symbol *array = sym->type == SYM_ARRAY ?
+			sym : sym->ctype.base_type;
+
+		init_decayed_array_ptr(ptr, sym->pos, sym, array);
+		return node;
+	}
 	if (sym->type == SYM_NODE) {
+		td_align = sym->typedef_alignment;
 		combine_address_space(sym->pos, &ptr->ctype.as, sym->ctype.as);
 		ptr->ctype.modifiers |= sym->ctype.modifiers & MOD_PTRINHERIT;
 		sym = sym->ctype.base_type;
 	}
-	if (degenerate && sym->type == SYM_ARRAY) {
-		combine_address_space(sym->pos, &ptr->ctype.as, sym->ctype.as);
-		ptr->ctype.modifiers |= sym->ctype.modifiers & MOD_PTRINHERIT;
-		sym = sym->ctype.base_type;
-	}
+	inherit_target_typedef_alignment(ptr, sym, td_align);
 	ptr->ctype.base_type = sym;
 
 	return node;
@@ -3029,6 +3049,7 @@ static struct symbol *evaluate_dereference(struct expression *expr)
 {
 	struct expression *op = expr->unop;
 	struct symbol *ctype = op->ctype, *node, *target;
+	unsigned int td_align = 0;
 
 	/* Simplify: *&(expr) => (expr) */
 	if (op->type == EXPR_PREOP && op->op == '&') {
@@ -3054,6 +3075,8 @@ static struct symbol *evaluate_dereference(struct expression *expr)
 		return expr->ctype;
 	case SYM_PTR:
 		examine_symbol_type(target);
+		if (target->type == SYM_NODE)
+			td_align = node_resolved_typedef_alignment(target);
 		node = alloc_symbol(expr->pos, SYM_NODE);
 		node->ctype.modifiers = target->ctype.modifiers & MOD_SPECIFIER;
 		merge_type(node, ctype);
@@ -3077,6 +3100,12 @@ static struct symbol *evaluate_dereference(struct expression *expr)
 		merge_type(node, ctype);
 		break;
 	}
+
+	if (ctype->typedef_alignment > td_align)
+		td_align = ctype->typedef_alignment;
+	if (td_align && node->ctype.base_type &&
+	    node->ctype.base_type->type != SYM_FN)
+		set_node_typedef_alignment(node, td_align);
 
 	if (target && !is_void_type(target))
 		freeze_or_capture_expr_layout(expr, target);
@@ -6909,6 +6938,27 @@ static struct symbol *evaluate_call(struct expression *expr)
 				     show_ident(sym->ident));
 	}
 	expr->ctype = ctype->ctype.base_type;
+	if (ctype->typedef_alignment && expr->ctype &&
+	    expr->ctype->type != SYM_ARRAY && expr->ctype->type != SYM_FN) {
+		struct symbol *ret = examine_symbol_type(expr->ctype);
+
+		while (ret && ret->type == SYM_NODE)
+			ret = ret->ctype.base_type;
+		if (ret) {
+			struct symbol *node = alloc_symbol(expr->pos, SYM_NODE);
+
+			node->ctype.base_type = ret;
+			set_node_typedef_alignment(node,
+						   ctype->typedef_alignment);
+			node->ctype.modifiers |=
+				(ret->ctype.modifiers & MOD_SIGNEDNESS);
+			node->bit_size = ret->bit_size;
+			node->bitint_width = ret->bitint_width;
+			node->rank = ret->rank;
+			node->examined = 1;
+			expr->ctype = node;
+		}
+	}
 	if (sym->type == SYM_NODE) {
 		if (evaluate_symbol_call(expr))
 			return expr->ctype;

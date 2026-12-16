@@ -2244,6 +2244,22 @@ static void apply_typeof_target(struct symbol *sym, struct decl_state *ctx)
 		sym->typeof_target = ctx->typeof_target;
 }
 
+static inline void merge_ctx_typedef_alignment(struct decl_state *ctx,
+						const struct symbol *sym)
+{
+	unsigned int td_align = node_specifier_typedef_alignment(sym);
+
+	if (td_align > ctx->typedef_alignment)
+		ctx->typedef_alignment = td_align;
+}
+
+static inline void clear_ctx_transient_alignment(struct decl_state *ctx)
+{
+	ctx->typedef_alignment = 0;
+	if (!ctx->packed && !ctx->has_aligned && !ctx->has_alignas)
+		ctx->ctype.alignment = 0;
+}
+
 static struct token *typeof_specifier_helper(struct token *token, struct symbol *sym, struct decl_state *ctx, bool qual)
 {
 
@@ -2295,12 +2311,7 @@ static struct token *typeof_specifier_helper(struct token *token, struct symbol 
 			ctx->ctype.base_type = sym->ctype.base_type;
 			apply_ctype(token->pos, &ctx->ctype, &sym->ctype);
 		}
-		{
-			unsigned int td_align =
-				node_specifier_typedef_alignment(sym);
-			if (td_align > ctx->typedef_alignment)
-				ctx->typedef_alignment = td_align;
-		}
+		merge_ctx_typedef_alignment(ctx, sym);
 	} else {
 		struct symbol *typeof_sym = alloc_symbol(token->pos, qual? SYM_TYPEOF : SYM_TYPEOF_UNQUAL);
 		parse_uneval_depth++;
@@ -3003,12 +3014,7 @@ static struct token *declaration_specifiers(struct token *token, struct decl_sta
 			}
 			ctx->typedef_mods |= (s->ctype.modifiers & ~prev_mods) &
 					     (MOD_ALIGNED | MOD_WEAK | MOD_NONSTRING);
-			{
-				unsigned int td_align =
-					node_specifier_typedef_alignment(s);
-				if (td_align > ctx->typedef_alignment)
-					ctx->typedef_alignment = td_align;
-			}
+			merge_ctx_typedef_alignment(ctx, s);
 			if (s->context_dependent)
 				context_dependent_exprs++;
 			token = token->next;
@@ -3594,9 +3600,19 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 
 	if (match_op(token, '(')) {
 		enum kind kind = which_func(token, p, ctx->prefer_abstract);
+		unsigned int ret_td_align = 0;
 		struct symbol *fn, *walk;
+		if (ctype == &ctx->ctype) {
+			ret_td_align = ctx->typedef_alignment;
+			clear_ctx_transient_alignment(ctx);
+		} else if (ctype_owner) {
+			ret_td_align = ctype_owner->typedef_alignment;
+			ctype_owner->typedef_alignment = 0;
+		}
 		fn = alloc_declarator_symbol(token->pos, ctype, ctype_owner,
 					     SYM_FN, MOD_FUN_ATTR);
+		inherit_target_typedef_alignment(fn, fn->ctype.base_type,
+						 ret_td_align);
 		/*
 		 * Function attributes apply to the declared function. If the
 		 * nested declarator declares a function, e.g. 'f' in
@@ -3680,9 +3696,7 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 			if (elem_td_align > ctype->alignment)
 				ctype->alignment = elem_td_align;
 		}
-		ctx->typedef_alignment = 0;
-		if (!ctx->packed && !ctx->has_aligned && !ctx->has_alignas)
-			ctx->ctype.alignment = 0;
+		clear_ctx_transient_alignment(ctx);
 	}
 	return token;
 }
@@ -3690,22 +3704,19 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 static void apply_decl_alignment(struct symbol *decl, const struct decl_state *ctx,
 				 bool is_member)
 {
+	unsigned int align;
+
 	decl->packed = ctx->packed;
 	decl->has_aligned = ctx->has_aligned;
 	decl->has_alignas = ctx->has_alignas;
 	decl->is_member = is_member;
 	decl->explicit_alignment = ctx->explicit_alignment;
 	decl->typedef_alignment = ctx->typedef_alignment;
-	if (ctx->packed) {
-		decl->ctype.alignment = ctx->explicit_alignment ? : 1;
-	} else if (ctx->has_aligned && !is_member && !ctx->has_alignas) {
-		decl->ctype.alignment = ctx->explicit_alignment;
-	} else {
-		if (ctx->explicit_alignment > decl->ctype.alignment)
-			decl->ctype.alignment = ctx->explicit_alignment;
-		if (ctx->typedef_alignment > decl->ctype.alignment)
-			decl->ctype.alignment = ctx->typedef_alignment;
-	}
+	align = node_init_alignment(decl);
+	if (node_allows_reduced_align(decl))
+		decl->ctype.alignment = align;
+	else if (align > decl->ctype.alignment)
+		decl->ctype.alignment = align;
 }
 
 static struct token *pointer(struct token *token, struct decl_state *ctx,
@@ -3729,6 +3740,9 @@ static struct token *pointer(struct token *token, struct decl_state *ctx,
 		ptr->ctype.base_type = ctx->ctype.base_type;
 		ptr->ctype.as = ctx->ctype.as;
 		ptr->ctype.contexts = ctx->ctype.contexts;
+		if (ctx->ctype.base_type &&
+		    ctx->ctype.base_type->type != SYM_FN)
+			ptr->typedef_alignment = ctx->typedef_alignment;
 		can_fn = ptr_targets_fn(ptr, paren_base);
 		ctx->ctype.modifiers = 0;
 		ctx->ctype.base_type = ptr;

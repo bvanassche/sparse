@@ -215,6 +215,7 @@ struct symbol {
 			int init_cost;
 			unsigned int explicit_alignment;
 			unsigned int typedef_alignment;
+			unsigned int container_align;
 			unsigned int examined_gen;
 			unsigned int frozen_tu_gen;
 			unsigned int replayed_gen;
@@ -616,6 +617,88 @@ static inline unsigned int node_init_alignment(const struct symbol *sym)
 	if (sym->packed)
 		return sym->explicit_alignment ? : 1;
 	return node_typedef_alignment(sym);
+}
+
+static inline unsigned int
+node_resolved_typedef_alignment(const struct symbol *sym)
+{
+	return sym->typeof_resolved ?
+	       node_typedef_alignment(sym) : sym->typedef_alignment;
+}
+
+static inline void propagate_typedef_alignment(struct symbol *sym,
+					       unsigned int node_align)
+{
+	if (!node_align)
+		return;
+	if (!node_allows_reduced_align(sym) &&
+	    node_align > sym->ctype.alignment)
+		sym->ctype.alignment = node_align;
+	if (node_align > sym->typedef_alignment)
+		sym->typedef_alignment = node_align;
+}
+
+static inline void inherit_target_typedef_alignment(struct symbol *dst,
+						  const struct symbol *target,
+						  unsigned int td_align)
+{
+	if (td_align && target &&
+	    target->type != SYM_ARRAY && target->type != SYM_FN &&
+	    td_align > dst->typedef_alignment)
+		dst->typedef_alignment = td_align;
+}
+
+static inline void set_node_typedef_alignment(struct symbol *node,
+					      unsigned int td_align)
+{
+	node->typedef_alignment = td_align;
+	node->ctype.alignment = td_align;
+	node->ctype.modifiers |= MOD_ALIGNED;
+}
+
+static inline unsigned long sym_access_align(const struct symbol *ctype)
+{
+	unsigned long align = 0;
+	bool packed = false;
+	const struct symbol *s;
+
+	if (!ctype)
+		return 0;
+	for (s = ctype; s; s = s->ctype.base_type) {
+		if (s->packed)
+			packed = true;
+		if (!align && s->ctype.alignment > 0)
+			align = s->ctype.alignment;
+		if (s->type != SYM_NODE && s->type != SYM_RESTRICT &&
+		    s->type != SYM_FOULED && s->type != SYM_ENUM)
+			break;
+	}
+	if (packed && !ctype->explicit_alignment)
+		return 1;
+	return align;
+}
+
+static inline void set_decayed_array_ptr_align(struct symbol *ptr,
+					       const struct symbol *node,
+					       const struct symbol *array)
+{
+	unsigned long arr_align = sym_access_align(array);
+	unsigned long elem_align;
+
+	if (node && node->type == SYM_NODE) {
+		unsigned long nalign = sym_access_align(node);
+
+		if (node->container_align &&
+		    (!nalign || node->container_align < nalign))
+			nalign = node->container_align;
+		if (nalign && (!arr_align || nalign < arr_align))
+			arr_align = nalign;
+	}
+	if (!arr_align || !array || !array->ctype.base_type)
+		return;
+	elem_align = sym_access_align(array->ctype.base_type);
+	if (arr_align < elem_align)
+		ptr->container_align = (unsigned int)arr_align;
 }
 
 static inline struct symbol *get_base_type(const struct symbol *sym)
@@ -1048,6 +1131,26 @@ static inline void combine_address_space(struct position pos,
 			sparse_error(pos, "multiple address spaces given");
 		*tas = &bad_address_space;
 	}
+}
+
+/* Populate a SYM_PTR produced by array-to-pointer decay. */
+static inline void init_decayed_array_ptr(struct symbol *ptr,
+					  struct position pos,
+					  const struct symbol *node,
+					  struct symbol *array)
+{
+	ptr->ctype.base_type = array->ctype.base_type;
+	combine_address_space(pos, &ptr->ctype.as, array->ctype.as);
+	ptr->ctype.modifiers |= array->ctype.modifiers & MOD_PTRINHERIT;
+	if (node && node->type == SYM_NODE) {
+		combine_address_space(pos, &ptr->ctype.as, node->ctype.as);
+		ptr->ctype.modifiers |= node->ctype.modifiers & MOD_PTRINHERIT;
+	}
+	ptr->bit_size = bits_in_pointer;
+	ptr->ctype.alignment = pointer_alignment;
+	inherit_target_typedef_alignment(ptr, array->ctype.base_type,
+					 array->typedef_alignment);
+	set_decayed_array_ptr_align(ptr, node, array);
 }
 
 static inline bool is_aggregate_type(struct symbol *ctype)
