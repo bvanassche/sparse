@@ -1563,6 +1563,7 @@ static int simplify_compare_constant(struct instruction *insn, long long value)
 			break;
 		}
 		break;
+	case OP_UTPTR:
 	case OP_ZEXT: {
 		unsigned long long uval;
 
@@ -1626,6 +1627,7 @@ static int simplify_constant_mask(struct instruction *insn, unsigned long long m
 	case OP_LSR:
 	case OP_SHL:
 		return simplify_mask_shift(def, mask);
+	case OP_UTPTR:
 	case OP_ZEXT: {
 		int orig_w;
 
@@ -2345,6 +2347,7 @@ static int simplify_constant_unop(struct instruction *insn)
 		res = sign_extend(val, src_w);
 		break;
 	}
+	case OP_UTPTR:
 	case OP_ZEXT: {
 		int src_w;
 
@@ -3168,14 +3171,16 @@ int simplify_instruction(struct instruction *insn)
 	case OP_PTRCAST:
 		break;
 	case OP_UTPTR:
-		return replace_with_pseudo(insn, insn->src);
-	case OP_PTRTU:
-		if (is_subcontainer_bitint(insn->type)) {
+	case OP_PTRTU: {
+		struct symbol *itype = insn->opcode == OP_UTPTR ?
+				       insn->orig_type : insn->type;
+		if (is_subcontainer_bitint(itype)) {
 			if (constant(insn->src))
 				return simplify_constant_unop(insn);
 			break;
 		}
 		return replace_with_pseudo(insn, insn->src);
+	}
 	case OP_SLICE:
 		break;
 	case OP_SETVAL:

@@ -1608,7 +1608,7 @@ static pseudo_t cast_pseudo(struct entrypoint *ep, pseudo_t src, struct symbol *
 	case OP_NOP:
 		return src;
 	case OP_UTPTR:
-		if (from->bit_size == to->bit_size)
+		if (effective_int_width(from) == to->bit_size)
 			break;
 		if (src == value_pseudo(0))
 			break;
@@ -1618,10 +1618,12 @@ static pseudo_t cast_pseudo(struct entrypoint *ep, pseudo_t src, struct symbol *
 		from = size_t_ctype;
 		break;
 	case OP_PTRTU:
-		if (from->bit_size == to->bit_size)
+		if (from->bit_size == effective_int_width(to))
 			break;
 		if (Wpointer_to_int_cast)
 			warning(pos, "non size-preserving pointer to integer cast");
+		if (from->bit_size == to->bit_size)
+			break;
 		src = cast_pseudo(ep, src, from, size_t_ctype);
 		return cast_pseudo(ep, src, size_t_ctype, to);
 	case OP_BADOP:

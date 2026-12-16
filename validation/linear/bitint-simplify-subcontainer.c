@@ -72,7 +72,7 @@ unsigned _BitInt(5) sel_u5_bool(int cond)
 
 /*
  * check-name: bitint-simplify-subcontainer
- * check-command: test-linearize -m64 -std=c23 -Wno-decl $file
+ * check-command: test-linearize -m64 -std=c23 -Wno-decl -Wno-pointer-to-int-cast $file
  *
  * check-output-ignore
  * check-output-pattern(1): ptrtu\\.64 .*<- (64) %arg1

@@ -90,7 +90,7 @@ void cse_ptrtu(int *p,
 
 /*
  * check-name: bitint-cse-subcontainer
- * check-command: test-linearize -m64 -std=c23 -Wno-decl $file
+ * check-command: test-linearize -m64 -std=c23 -Wno-decl -Wno-pointer-to-int-cast $file
  *
  * check-output-ignore
  * check-output-pattern(4): seteq\\.8

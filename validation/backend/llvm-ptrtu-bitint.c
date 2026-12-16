@@ -21,7 +21,7 @@ int cbr_u60(int *p)
 
 /*
  * check-name: llvm-ptrtu-bitint
- * check-command: sparse-llvm-dis -m64 -std=gnu23 -Wno-decl $file
+ * check-command: sparse-llvm-dis -m64 -std=gnu23 -Wno-decl -Wno-pointer-to-int-cast $file
  *
  * check-output-ignore
  * check-output-contains: define i64 @ptr_to_u60(
