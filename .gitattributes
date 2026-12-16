@@ -1,2 +1,3 @@
+validation/preprocessor/c11-crlf-digit-sep.inc -whitespace
 validation/preprocessor/eof-cr.inc -whitespace
 validation/preprocessor/eof-backslash-cr.inc -whitespace

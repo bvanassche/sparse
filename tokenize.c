@@ -32,6 +32,7 @@
 #include <unistd.h>
 #include <limits.h>
 #include <stdint.h>
+#include <errno.h>
 #include <sys/stat.h>
 
 #include "lib.h"
@@ -50,14 +51,19 @@ unsigned int tabstop = 8;
 #define BUFSIZE (8192)
 
 typedef struct {
-	int fd, offset, size;
+	int fd, offset, size, cap;
 	int pos, line, nr;
 	int newline, whitespace;
-	int pushed_char;
+	bool alloc;
 	struct token **tokenlist;
 	struct token *token;
 	unsigned char *buffer;
 } stream_t;
+
+typedef struct {
+	stream_t *stream;
+	int delta;
+} lookahead_t;
 
 const char *stream_name(int stream)
 {
@@ -499,6 +505,53 @@ static struct token * alloc_token(stream_t *stream)
 	return token;
 }
 
+static bool stream_refill(stream_t *stream)
+{
+	ssize_t n;
+
+	if (stream->fd < 0)
+		return false;
+	if (stream->offset > 0) {
+		int rem = stream->size - stream->offset;
+
+		if (rem > 0)
+			memmove(stream->buffer, stream->buffer + stream->offset,
+				rem);
+		else
+			rem = 0;
+		stream->offset = 0;
+		stream->size = rem;
+	}
+	if (stream->size == stream->cap) {
+		int new_cap;
+		unsigned char *buf;
+
+		if (stream->cap > INT_MAX / 2)
+			die("out of memory");
+		new_cap = stream->cap ? stream->cap * 2 : BUFSIZE;
+		if (stream->alloc) {
+			buf = realloc(stream->buffer, new_cap);
+		} else {
+			buf = malloc(new_cap);
+			if (buf && stream->size > 0)
+				memcpy(buf, stream->buffer, stream->size);
+		}
+		if (!buf)
+			die("out of memory");
+		stream->buffer = buf;
+		stream->cap = new_cap;
+		stream->alloc = true;
+	}
+	do {
+		n = read(stream->fd, stream->buffer + stream->size,
+			 stream->cap - stream->size);
+	} while (n < 0 && errno == EINTR);
+	if (n <= 0)
+		return false;
+	stream->size += n;
+	return true;
+}
+
 /*
  *  Argh...  That was surprisingly messy - handling '\r' complicates the
  *  things a _lot_.
@@ -515,13 +568,14 @@ restart:
 
 repeat:
 	if (offset >= size) {
-		if (stream->fd < 0)
+		stream->offset = offset;
+		if (!stream_refill(stream)) {
+			offset = stream->offset;
+			size = stream->size;
 			goto got_eof;
-		size = read(stream->fd, stream->buffer, BUFSIZE);
-		if (size <= 0)
-			goto got_eof;
-		stream->size = size;
-		stream->offset = offset = 0;
+		}
+		offset = stream->offset;
+		size = stream->size;
 	}
 
 	c = stream->buffer[offset++];
@@ -594,6 +648,51 @@ got_eof:
 	return EOF;
 }
 
+static int look_next_raw(lookahead_t *look)
+{
+	stream_t *stream = look->stream;
+
+	while (stream->offset + look->delta >= stream->size) {
+		if (!stream_refill(stream))
+			return EOF;
+	}
+	return stream->buffer[stream->offset + look->delta++];
+}
+
+static int look_nextchar(lookahead_t *look)
+{
+	for (;;) {
+		int c = look_next_raw(look);
+
+		if (c == EOF)
+			return EOF;
+		if (c == '\r') {
+			int next = look_next_raw(look);
+
+			if (next != '\n' && next != EOF)
+				look->delta--;
+			return '\n';
+		}
+		if (c == '\\') {
+			int next = look_next_raw(look);
+
+			if (next == '\r') {
+				int lf = look_next_raw(look);
+
+				if (lf != '\n' && lf != EOF)
+					look->delta--;
+				continue;
+			}
+			if (next == '\n')
+				continue;
+			if (next != EOF)
+				look->delta--;
+			return '\\';
+		}
+		return c;
+	}
+}
+
 /*
  *  We want that as light as possible while covering all normal cases.
  *  Slow path (including the logics with line-splicing and EOF sanity
@@ -601,14 +700,8 @@ got_eof:
  */
 static inline int nextchar(stream_t *stream)
 {
-	int offset;
+	int offset = stream->offset;
 
-	if (stream->pushed_char != -2) {
-		int c = stream->pushed_char;
-		stream->pushed_char = -2;
-		return c;
-	}
-	offset = stream->offset;
 	if (offset < stream->size) {
 		int c = stream->buffer[offset++];
 		static const char special[256] = {
@@ -625,15 +718,9 @@ static inline int nextchar(stream_t *stream)
 
 static int peekchar(stream_t *stream)
 {
-	if (stream->pushed_char != -2)
-		return stream->pushed_char;
-	if (stream->offset < stream->size) {
-		int c = stream->buffer[stream->offset];
-		if (c != '\r' && c != '\\')
-			return c;
-	}
-	stream->pushed_char = nextchar_slow(stream);
-	return stream->pushed_char;
+	lookahead_t look = { stream, 0 };
+
+	return look_nextchar(&look);
 }
 
 struct token eof_token_entry;
@@ -711,53 +798,145 @@ static const char cclass[257] = {
 	['"' + 1] = Quote,
 };
 
-static int peek_look_char(stream_t *s)
+static bool pre_c23_line_has_unmatched_quote(lookahead_t look, int c)
 {
-	if (s->pushed_char != -2) {
-		int c = s->pushed_char;
+	bool in_char = false;
+	bool in_str = false;
 
-		s->pushed_char = -2;
-		return c;
-	}
-	while (s->offset < s->size) {
-		int c = s->buffer[s->offset++];
-
-		if (c == '\r')
+	while (c != EOF && c != '\n') {
+		if (in_char || in_str) {
+			if (c == '\\') {
+				c = look_nextchar(&look);
+				if (c == EOF || c == '\n')
+					break;
+				c = look_nextchar(&look);
+				continue;
+			}
+			if (in_char && c == '\'')
+				in_char = false;
+			else if (in_str && c == '"')
+				in_str = false;
+			c = look_nextchar(&look);
 			continue;
-		if (c == '\\' && s->offset < s->size) {
-			if (s->buffer[s->offset] == '\n') {
-				s->offset++;
-				continue;
-			}
-			if (s->buffer[s->offset] == '\r' &&
-			    s->offset + 1 < s->size &&
-			    s->buffer[s->offset + 1] == '\n') {
-				s->offset += 2;
-				continue;
-			}
 		}
-		return c;
+		if (c == '"') {
+			in_str = true;
+			c = look_nextchar(&look);
+			continue;
+		}
+		if (c == '\'') {
+			in_char = true;
+			c = look_nextchar(&look);
+			continue;
+		}
+		if (c == '/') {
+			int next = look_nextchar(&look);
+
+			if (next == '/')
+				break;
+			if (next == '*') {
+				int prev = 0;
+
+				c = look_nextchar(&look);
+				while (c != EOF && c != '\n') {
+					if (prev == '*' && c == '/') {
+						c = look_nextchar(&look);
+						break;
+					}
+					prev = c;
+					c = look_nextchar(&look);
+				}
+				continue;
+			}
+			c = next;
+			continue;
+		}
+		if (cclass[c + 1] & Digit) {
+			bool hex = false;
+			int prev = c;
+
+			c = look_nextchar(&look);
+			if (prev == '0' && (c == 'x' || c == 'X')) {
+				hex = true;
+				prev = c;
+				c = look_nextchar(&look);
+			}
+			while (c != EOF) {
+				if (cclass[c + 1] & (Dot | Digit | Letter)) {
+					prev = c;
+					if (c == 'p' || c == 'P')
+						hex = false;
+					if (cclass[c + 1] & Exp) {
+						lookahead_t save = look;
+						int sign = look_nextchar(&look);
+
+						if (sign == '+' || sign == '-')
+							prev = sign;
+						else
+							look = save;
+					}
+					c = look_nextchar(&look);
+					continue;
+				}
+				if (c == '\'' &&
+				    (cclass[prev + 1] & (hex ? Hex : Digit))) {
+					lookahead_t save = look;
+					int after = look_nextchar(&look);
+
+					if (after != EOF &&
+					    (cclass[after + 1] &
+					     (hex ? Hex : Digit))) {
+						prev = after;
+						c = look_nextchar(&look);
+						continue;
+					}
+					look = save;
+				}
+				break;
+			}
+			continue;
+		}
+		if (cclass[c + 1] & Letter) {
+			do {
+				c = look_nextchar(&look);
+			} while (c != EOF && (cclass[c + 1] & (Letter | Digit)));
+			continue;
+		}
+		c = look_nextchar(&look);
 	}
-	return EOF;
+	return in_char || in_str;
 }
 
-static bool pre_c23_digit_sep_ok(const stream_t *stream, int after, bool is_hex)
+static bool pre_c23_digit_sep_ok(stream_t *stream, bool is_hex)
 {
-	stream_t look = *stream;
-	int c;
+	lookahead_t look = { stream, 0 };
+	int c = look_nextchar(&look);
 
-	if (!(cclass[after + 1] & (is_hex ? Hex : Digit)))
-		return false;
-	(void)peek_look_char(&look);
 	for (;;) {
-		while ((c = peek_look_char(&look)) != EOF &&
-		       (cclass[c + 1] & (Digit | Letter)))
-			;
-		if (c != '\'')
-			return true;
-		c = peek_look_char(&look);
-		if (c == EOF || !(cclass[c + 1] & (Digit | Letter)))
+		int prev;
+
+		if (c == EOF || !(cclass[c + 1] & (is_hex ? Hex : Digit)))
 			return false;
+		do {
+			prev = c;
+			if (c == 'p' || c == 'P')
+				is_hex = false;
+			if (cclass[c + 1] & Exp) {
+				lookahead_t save = look;
+				int sign = look_nextchar(&look);
+
+				if (sign == '+' || sign == '-')
+					prev = sign;
+				else
+					look = save;
+			}
+			c = look_nextchar(&look);
+		} while (c != EOF && (cclass[c + 1] & (Dot | Digit | Letter)));
+		if (c != '\'')
+			return !pre_c23_line_has_unmatched_quote(look, c);
+		if (!(cclass[prev + 1] & (is_hex ? Hex : Digit)))
+			return false;
+		c = look_nextchar(&look);
 	}
 }
 
@@ -785,17 +964,25 @@ static int get_one_number(int c, int next, stream_t *stream)
 		long class =  cclass[next + 1];
 		if (!(class & (Dot | Digit | Letter))) {
 			if (next == '\'') {
-				int after = peekchar(stream);
 				bool is_hex = !seen_hex_exp &&
 					      p - buffer >= 2 &&
 					      buffer[0] == '0' &&
 					      (buffer[1] == 'x' ||
 					       buffer[1] == 'X');
-				bool allow = (standard >= STANDARD_C23) ?
-					     (cclass[after + 1] &
-					      (Digit | Letter)) != 0 :
-					     pre_c23_digit_sep_ok(stream, after,
-								  is_hex);
+				bool allow;
+
+				if (standard >= STANDARD_C23) {
+					int after = peekchar(stream);
+
+					allow = (cclass[after + 1] &
+						 (Digit | Letter)) != 0;
+				} else {
+					allow = p > buffer &&
+						(cclass[(unsigned char)p[-1] + 1] &
+						 (is_hex ? Hex : Digit)) &&
+						pre_c23_digit_sep_ok(stream,
+								     is_hex);
+				}
 
 				if (allow) {
 					if (p != buffer_end)
@@ -1241,8 +1428,9 @@ static struct token *setup_stream(stream_t *stream, int idx, int fd,
 	stream->fd = fd;
 	stream->offset = 0;
 	stream->size = buf_size;
+	stream->cap = fd >= 0 ? BUFSIZE : buf_size;
+	stream->alloc = false;
 	stream->buffer = buf;
-	stream->pushed_char = -2;
 
 	begin = alloc_token(stream);
 	token_type(begin) = TOKEN_STREAMBEGIN;
@@ -1295,6 +1483,8 @@ struct token * tokenize_stat(const struct position *pos, const char *name, int f
 
 	begin = setup_stream(&stream, idx, fd, buffer, 0);
 	end = tokenize_stream(&stream);
+	if (stream.alloc)
+		free(stream.buffer);
 	if (endtoken)
 		end->next = endtoken;
 	return begin;
