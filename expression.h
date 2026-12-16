@@ -444,5 +444,6 @@ struct token *compound_statement(struct token *, struct statement *);
 /* Cast folding of constant values.. */
 void cast_value(struct expression *expr, struct symbol *newtype, struct expression *old);
 void cast_value_silent(struct expression *expr, struct symbol *newtype, struct expression *old);
+void cast_value_const(struct expression *expr, struct symbol *newtype, struct expression *old);
 
 #endif

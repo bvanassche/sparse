@@ -1163,11 +1163,82 @@ static struct token *union_specifier(struct token *token, struct symbol *sym, st
 	return struct_union_enum_specifier(SYM_UNION, token, ctx, parse_union_declaration);
 }
 
-static void update_range(struct range *range, unsigned long long uval, struct symbol *vtype)
+struct enum_val {
+	unsigned long long lo;
+	unsigned long long hi;
+	bool neg;
+};
+
+struct enum_range {
+	struct enum_val min;
+	struct enum_val max;
+};
+
+static struct symbol *enum_unwrapped_type(struct symbol *ctype)
+{
+	while (ctype && (ctype->type == SYM_NODE || ctype->type == SYM_ENUM ||
+			 ctype->type == SYM_RESTRICT ||
+			 ctype->type == SYM_FOULED)) {
+		if (ctype->type == SYM_FOULED)
+			return &int_ctype;
+		ctype = ctype->ctype.base_type;
+	}
+	return ctype;
+}
+
+static void enum_expr_value(struct expression *expr, struct enum_val *v)
+{
+	struct symbol *ctype;
+
+	v->lo = get_expression_value(expr);
+	v->hi = 0;
+	v->neg = false;
+	if (!expr || expr->type != EXPR_VALUE || !expr->ctype)
+		return;
+	ctype = enum_unwrapped_type(expr->ctype);
+	if (!ctype || !is_int_type(ctype))
+		return;
+	if (effective_int_width(ctype) > 64) {
+		v->lo = expr->value;
+		v->hi = (expr->value_neg && !expr->value_hi) ?
+			~0ULL : expr->value_hi;
+		v->neg = is_signed_type(ctype) && expr->value_neg;
+		return;
+	}
+	v->lo = extend_value(expr->value, ctype);
+	if (is_signed_type(ctype) && (long long)v->lo < 0) {
+		v->neg = true;
+		v->hi = ~0ULL;
+	}
+}
+
+static bool enum_val_fits_64bit(struct enum_val v)
+{
+	if (!v.neg)
+		return v.hi == 0;
+	return v.hi == ~0ULL && (v.lo & (1ULL << 63)) != 0;
+}
+
+static bool enum_val_eq(struct enum_val a, struct enum_val b)
+{
+	return a.neg == b.neg && a.hi == b.hi && a.lo == b.lo;
+}
+
+static void enum_val_inc(struct enum_val *v)
+{
+	v->lo++;
+	if (v->lo == 0)
+		v->hi++;
+	if (v->neg && v->hi == 0 && v->lo == 0)
+		v->neg = false;
+}
+
+static void update_range(struct range *range, unsigned long long uval,
+			 bool is_neg)
 {
 	long long sval = uval;
 
-	if (is_signed_type(vtype) && (sval < 0)) {
+	if (is_neg) {
 		if (sval < range->neg)
 			range->neg = sval;
 	} else {
@@ -1176,45 +1247,79 @@ static void update_range(struct range *range, unsigned long long uval, struct sy
 	}
 }
 
-static struct range type_range(struct symbol *type)
+static struct enum_range enum_type_range(struct symbol *type)
 {
-	struct range range;
-	unsigned int size = type->bit_size;
-	unsigned long long max;
-	long long min;
+	struct enum_range range = { };
+	unsigned int size = effective_int_width(type);
 
-	if (is_signed_type(type)) {
-		min = sign_extend(sign_bit(size), size);
-		max = sign_mask(size);
-	} else {
-		min = 0;
-		max = bits_mask(size);
+	if (!size)
+		return range;
+	if (size <= 64) {
+		if (is_signed_type(type)) {
+			range.min = (struct enum_val){
+				sign_extend(sign_bit(size), size), ~0ULL, true
+			};
+			range.max = (struct enum_val){
+				sign_mask(size), 0ULL, false
+			};
+		} else {
+			range.max = (struct enum_val){
+				bits_mask(size), 0ULL, false
+			};
+		}
+		return range;
 	}
 
-	range.pos = max;
-	range.neg = min;
+	unsigned int rem = size > 128 ? 64 : size - 64;
+
+	if (is_signed_type(type)) {
+		range.min = (struct enum_val){
+			0ULL, sign_extend(sign_bit(rem), rem), true
+		};
+		range.max = (struct enum_val){
+			~0ULL, sign_mask(rem), false
+		};
+	} else {
+		range.max = (struct enum_val){
+			~0ULL, bits_mask(rem), false
+		};
+	}
 	return range;
 }
 
-static int val_in_range(struct range *range, long long sval, struct symbol *vtype)
+static bool enum_val_in_range(const struct enum_range *range, struct enum_val v)
 {
-	unsigned long long uval = sval;
+	if (v.neg) {
+		if (!range->min.neg)
+			return false;
+		return (long long)range->min.hi < (long long)v.hi ||
+		       (range->min.hi == v.hi && range->min.lo <= v.lo);
+	}
+	return v.hi < range->max.hi ||
+	       (v.hi == range->max.hi && v.lo <= range->max.lo);
+}
 
-	if (is_signed_type(vtype) && (sval < 0))
-		return range->neg <= sval;
+static void enum_overflow_error(struct position pos, struct symbol *parent,
+				struct ident *id)
+{
+	if (parent->fixed_type)
+		sparse_error(
+			pos,
+			"enumerator value outside the range of underlying type");
 	else
-		return uval <= range->pos;
+		sparse_error(pos, "enumerator value for '%s' overflows",
+			     show_ident(id));
 }
 
 static void cast_enum_list(struct symbol_list *list, struct symbol *base_type,
 			   struct range range)
 {
-	struct range irange = type_range(&int_ctype);
+	struct enum_range irange = enum_type_range(&int_ctype);
 	struct symbol *target = base_type;
 	struct symbol *sym;
 
-	if (is_int_type(base_type) && range.neg >= irange.neg &&
-	    range.pos <= irange.pos)
+	if (is_int_type(base_type) && range.neg >= (long long)irange.min.lo &&
+	    range.pos <= irange.max.lo)
 		target = &int_ctype;
 
 	FOR_EACH_PTR(list, sym) {
@@ -1227,22 +1332,24 @@ static void cast_enum_list(struct symbol_list *list, struct symbol *base_type,
 		ctype = expr->ctype;
 		if (standard < STANDARD_C23 && etype != &int_ctype &&
 		    is_int_type(ctype)) {
-			long long val = get_expression_value(expr);
+			struct enum_val val;
 
-			if (!(is_signed_type(ctype) && val < 0) &&
-			    (unsigned long long)val <= irange.pos)
+			enum_expr_value(expr, &val);
+			if (enum_val_fits_64bit(val) && !val.neg &&
+			    val.lo <= irange.max.lo)
 				etype = &int_ctype;
 		}
 		if (!is_int_type(ctype) && etype == &int_ctype)
 			continue;
-		cast_value(expr, etype, expr);
+		cast_value_const(expr, etype, expr);
 		expr->ctype = etype;
 	} END_FOR_EACH_PTR(sym);
 }
 
 static struct token *parse_enum_declaration(struct token *token, struct symbol *parent)
 {
-	unsigned long long lastval = 0;
+	struct enum_val lastval = { };
+	bool last_overflow = false;
 	struct symbol *ctype = NULL, *base_type = NULL;
 	struct range range = { };
 	int mix_bitwise = 0;
@@ -1257,6 +1364,7 @@ static struct token *parse_enum_declaration(struct token *token, struct symbol *
 		struct token *next = token->next;
 		struct decl_state ctx = { };
 		struct symbol *sym;
+		bool wide_overflow = false;
 		bool overflowed = false;
 
 		// FIXME: only 'deprecated' should be accepted
@@ -1266,7 +1374,9 @@ static struct token *parse_enum_declaration(struct token *token, struct symbol *
 			unsigned int saved = context_dependent_exprs;
 
 			next = constant_expression(next->next, &expr);
-			lastval = get_expression_value(expr);
+			enum_expr_value(expr, &lastval);
+			wide_overflow = !enum_val_fits_64bit(lastval);
+			last_overflow = !parent->fixed_type && wide_overflow;
 			context_dependent_exprs = saved;
 			ctype = &void_ctype;
 			if (expr && expr->ctype)
@@ -1276,62 +1386,94 @@ static struct token *parse_enum_declaration(struct token *token, struct symbol *
 					     "enumerator value for '%s' is not an integer constant",
 					     show_ident(token->ident));
 				ctype = &int_ctype;
+			} else if (!parent->fixed_type && wide_overflow) {
+				sparse_error(token->pos,
+					     "enumerator value for '%s' overflows",
+					     show_ident(token->ident));
+				overflowed = true;
 			}
 		} else if (!ctype) {
 			ctype = parent->fixed_type ? base_type : &int_ctype;
+			lastval = (struct enum_val){ };
+			last_overflow = false;
+		} else if (last_overflow) {
+			enum_overflow_error(token->pos, parent, token->ident);
+			overflowed = true;
 		} else if (is_int_type(ctype)) {
-			struct range crange = type_range(ctype);
-			if (is_signed_type(ctype) && (long long)lastval == crange.pos) {
-				if (ctype->bit_size < bits_in_int)
+			struct enum_range crange;
+			unsigned int width;
+
+			if (!parent->fixed_type &&
+			    effective_int_width(ctype) > 64)
+				ctype = lastval.neg ? &llong_ctype : &ullong_ctype;
+			crange = enum_type_range(ctype);
+			width = effective_int_width(ctype);
+			if (!lastval.neg && lastval.lo == ~0ULL &&
+			    lastval.hi == ~0ULL) {
+				enum_overflow_error(token->pos, parent,
+						    token->ident);
+				overflowed = true;
+				last_overflow = true;
+			} else if (is_signed_type(ctype) && !lastval.neg &&
+				   enum_val_eq(lastval, crange.max)) {
+				if (width < bits_in_int)
 					ctype = &int_ctype;
-				else if (ctype->bit_size < bits_in_long)
+				else if (width < bits_in_long)
 					ctype = &long_ctype;
-				else if (ctype->bit_size < bits_in_longlong)
+				else if (width < bits_in_longlong)
 					ctype = &llong_ctype;
-				else
+				else if (width <= bits_in_longlong)
 					ctype = &ullong_ctype;
-			} else if (!is_signed_type(ctype) && lastval == crange.pos) {
-				if (ctype->bit_size < bits_in_int - 1)
+				else if (width < 128)
+					ctype = &int128_ctype;
+				else
+					ctype = &uint128_ctype;
+			} else if (!is_signed_type(ctype) &&
+				   enum_val_eq(lastval, crange.max)) {
+				if (width < bits_in_int - 1)
 					ctype = &int_ctype;
-				else if (ctype->bit_size < bits_in_int)
+				else if (width < bits_in_int)
 					ctype = &uint_ctype;
-				else if (ctype->bit_size < bits_in_long)
+				else if (width < bits_in_long)
 					ctype = &ulong_ctype;
-				else if (ctype->bit_size < bits_in_longlong)
+				else if (width < bits_in_longlong)
 					ctype = &ullong_ctype;
 				else {
-					if (parent->fixed_type)
-						sparse_error(
-							token->pos,
-							"enumerator value outside the range of underlying type");
-					else
-						sparse_error(
-							token->pos,
-							"enumerator value for '%s' overflows",
-							show_ident(token->ident));
-					ctype = &ullong_ctype;
+					enum_overflow_error(token->pos, parent,
+							    token->ident);
 					overflowed = true;
+					last_overflow = true;
 				}
 			}
 			if (!overflowed)
-				lastval++;
+				enum_val_inc(&lastval);
 		} else {
 			error_die(token->pos, "can't increment the last enum member");
 		}
 
 		if (!expr) {
+			unsigned int width = effective_int_width(ctype);
+
 			expr = alloc_expression(token->pos, EXPR_VALUE);
-			expr->value = lastval & bits_mask(ctype->bit_size);
+			if (width > 64) {
+				expr->value = lastval.lo;
+				expr->value_hi = lastval.hi;
+				expr->value_neg = lastval.neg;
+			} else {
+				expr->value = lastval.lo & bits_mask(width);
+			}
 			expr->ctype = ctype;
 		}
 
 		if (parent->fixed_type) {
-			struct range urange = type_range(base_type);
-			if (!overflowed && !val_in_range(&urange, lastval, ctype))
+			struct enum_range urange = enum_type_range(base_type);
+
+			if (!overflowed && !enum_val_in_range(&urange, lastval))
 				sparse_error(
 					token->pos,
 					"enumerator value outside the range of underlying type");
-			cast_value(expr, base_type, expr);
+			if (expr)
+				cast_value_const(expr, base_type, expr);
 			ctype = base_type;
 		}
 
@@ -1385,8 +1527,9 @@ static struct token *parse_enum_declaration(struct token *token, struct symbol *
 			}
 			parent->ctype.base_type = base_type;
 		}
-		if (!parent->fixed_type && is_int_type(base_type)) {
-			update_range(&range, lastval, ctype);
+		if (!parent->fixed_type && is_int_type(base_type) &&
+		    !last_overflow) {
+			update_range(&range, lastval.lo, lastval.neg);
 		}
 		token = next;
 
