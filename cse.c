@@ -148,6 +148,38 @@ static int cmp_cmp_type(struct symbol *t1, struct symbol *t2)
 	return 0;
 }
 
+/*
+ * CSE key for shift-count metadata. Identical non-negative in-range/overflow
+ * 64-bit constants (such as 1L << 32 and 1UL << 32 in shift-undef-long.c) can
+ * share a bucket, while non-constant counts, negative counts, and >64-bit
+ * unsigned ~0ULL must stay distinct so VRP and tainted checks preserve exact
+ * signedness and width semantics.
+ */
+static unsigned int shift_cse_meta_key(const struct instruction *insn)
+{
+	unsigned long long uval;
+	long long sval;
+
+	if (!insn->src2 || insn->src2->type != PSEUDO_VAL)
+		return 0x10000U |
+		       ((unsigned int)insn->shift_count_bitint << 9) |
+		       ((unsigned int)insn->shift_count_signed << 8) |
+		       insn->shift_count_width;
+	uval = insn->src2->value;
+	if (shift_count_is_negative(insn, uval, &sval))
+		return 0x20000U |
+		       ((unsigned int)insn->shift_count_bitint << 9) |
+		       ((unsigned int)insn->shift_count_signed << 8) |
+		       insn->shift_count_width;
+	if (shift_count_is_positive_overflow(insn, uval) &&
+	    uval >= 0x80000000ULL &&
+	    (insn->shift_count_width > 64 || uval <= 0xffffffffULL ||
+	     (insn->shift_count_bitint && !insn->shift_count_signed &&
+	      (long long)uval < 0)))
+		return 0x40000U;
+	return 0;
+}
+
 void cse_collect(struct instruction *insn)
 {
 	unsigned long hash;
@@ -168,12 +200,14 @@ void cse_collect(struct instruction *insn)
 		/* Fall through */	
 
 	/* Binary arithmetic */
+	case OP_SHL:
+	case OP_LSR: case OP_ASR:
+		hash += shift_cse_meta_key(insn);
+		/* Fall through */
 	case OP_ADD: case OP_SUB:
 	case OP_MUL:
 	case OP_DIVU: case OP_DIVS:
 	case OP_MODU: case OP_MODS:
-	case OP_SHL:
-	case OP_LSR: case OP_ASR:
 	case OP_AND: case OP_OR:
 
 	/* Binary logical */
@@ -308,11 +342,18 @@ static int insn_compare(const void *_i1, const void *_i2)
 		/* Fall-through to binops */
 
 	/* Binary arithmetic */
+	case OP_SHL:
+	case OP_LSR: case OP_ASR: {
+		unsigned int k1 = shift_cse_meta_key(i1);
+		unsigned int k2 = shift_cse_meta_key(i2);
+
+		if (k1 != k2)
+			return k1 < k2 ? -1 : 1;
+		/* Fall through */
+	}
 	case OP_SUB:
 	case OP_DIVU: case OP_DIVS:
 	case OP_MODU: case OP_MODS:
-	case OP_SHL:
-	case OP_LSR: case OP_ASR:
 
 	/* Binary comparison */
 	case OP_SET_LE: case OP_SET_GE:

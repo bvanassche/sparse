@@ -574,6 +574,16 @@ static int replace_insn_pair(struct instruction *out, int op_out, struct instruc
 // create an instruction pair OUT(IN(a, b), c) with swapped opcodes
 static inline int swap_insn(struct instruction *out, struct instruction *in, pseudo_t a, pseudo_t b, pseudo_t c)
 {
+	unsigned int out_s = out->shift_count_signed;
+	unsigned int out_b = out->shift_count_bitint;
+	unsigned int out_w = out->shift_count_width;
+
+	out->shift_count_signed = in->shift_count_signed;
+	out->shift_count_bitint = in->shift_count_bitint;
+	out->shift_count_width = in->shift_count_width;
+	in->shift_count_signed = out_s;
+	in->shift_count_bitint = out_b;
+	in->shift_count_width = out_w;
 	return replace_insn_pair(out, in->opcode, in, out->opcode, a, b, c);
 }
 
@@ -2122,6 +2132,28 @@ static int simplify_compare(struct instruction *insn)
 	return 0;
 }
 
+static int factor_binop_shift(struct instruction *insn,
+			      struct instruction *def,
+			      struct instruction *defr)
+{
+	unsigned int s_signed, s_bitint, s_width;
+
+	if (!defr || defr->opcode != def->opcode || defr->src2 != def->src2 ||
+	    !same_shift_count_meta(def, defr) ||
+	    !can_move_to(def->src1, defr))
+		return 0;
+	// SHIFT(x, s) op SHIFT(y, s) --> SHIFT((x op y), s)
+	s_signed = def->shift_count_signed;
+	s_bitint = def->shift_count_bitint;
+	s_width = def->shift_count_width;
+	swap_insn(insn, defr, def->src1, defr->src1, def->src2);
+	insn->shift_count_signed = s_signed;
+	insn->shift_count_bitint = s_bitint;
+	insn->shift_count_width = s_width;
+	clear_shift_count_meta(defr);
+	return REPEAT_CSE;
+}
+
 static int simplify_and_one_side(struct instruction *insn, pseudo_t *p1, pseudo_t *p2)
 {
 	struct instruction *def, *defr = NULL;
@@ -2170,14 +2202,8 @@ static int simplify_and_one_side(struct instruction *insn, pseudo_t *p1, pseudo_
 		}
 		break;
 	case OP_SHL: case OP_LSR: case OP_ASR:
-		if (DEF_OPCODE(defr, *p2) == def->opcode && defr->src2 == def->src2) {
-			if (can_move_to(def->src1, defr)) {
-				// SHIFT(x, s) & SHIFT(y, s) --> SHIFT((x & y), s)
-				swap_insn(insn, defr, def->src1, defr->src1, def->src2);
-				return REPEAT_CSE;
-			}
-		}
-		break;
+		return factor_binop_shift(insn, def,
+			(DEF_OPCODE(defr, *p2) == def->opcode) ? defr : NULL);
 	}
 	return 0;
 }
@@ -2228,14 +2254,8 @@ static int simplify_ior_one_side(struct instruction *insn, pseudo_t *p1, pseudo_
 		}
 		break;
 	case OP_SHL: case OP_LSR: case OP_ASR:
-		if (DEF_OPCODE(defr, *p2) == def->opcode && defr->src2 == def->src2) {
-			if (can_move_to(def->src1, defr)) {
-				// SHIFT(x, s) | SHIFT(y, s) --> SHIFT((x | y), s)
-				swap_insn(insn, defr, def->src1, defr->src1, def->src2);
-				return REPEAT_CSE;
-			}
-		}
-		break;
+		return factor_binop_shift(insn, def,
+			(DEF_OPCODE(defr, *p2) == def->opcode) ? defr : NULL);
 	}
 	return 0;
 }
@@ -2286,14 +2306,8 @@ static int simplify_xor_one_side(struct instruction *insn, pseudo_t *p1, pseudo_
 		}
 		break;
 	case OP_SHL: case OP_LSR: case OP_ASR:
-		if (DEF_OPCODE(defr, *p2) == def->opcode && defr->src2 == def->src2) {
-			if (can_move_to(def->src1, defr)) {
-				// SHIFT(x, s) ^ SHIFT(y, s) --> SHIFT((x ^ y), s)
-				swap_insn(insn, defr, def->src1, defr->src1, def->src2);
-				return REPEAT_CSE;
-			}
-		}
-		break;
+		return factor_binop_shift(insn, def,
+			(DEF_OPCODE(defr, *p2) == def->opcode) ? defr : NULL);
 	}
 	return 0;
 }
