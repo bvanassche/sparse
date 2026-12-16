@@ -793,6 +793,8 @@ static struct token *generic_selection(struct token *token, struct expression **
 	token = expect(token, '(', "after '_Generic'");
 	parse_uneval_depth++;
 	token = assignment_expression(token, &expr->control);
+	if (!expr->control)
+		sparse_error(token->pos, "expected expression after '('");
 	if (!match_op(token, ',')) {
 		parse_uneval_depth--;
 		goto end;
