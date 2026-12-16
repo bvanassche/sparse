@@ -3640,9 +3640,15 @@ static int evaluate_fn_arguments(struct symbol_list *argtypes,
 
 		target = argtype;
 		if (!target) {
-			struct symbol *type;
+			struct symbol *type, *promoted;
 			int class = classify_type(ctype, &type);
 			if (is_int(class)) {
+				promoted = integer_promotion(type);
+				if ((class & TYPE_FOULED) ||
+				    (Wbitwise_variadic &&
+				     (class & TYPE_RESTRICT) &&
+				     !is_restricted_type(promoted)))
+					unrestrict(expr, class, &type);
 				*p = cast_to(expr, integer_promotion(type));
 			} else if (class & TYPE_FLOAT) {
 				if (type->rank < 0)
