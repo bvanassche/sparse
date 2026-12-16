@@ -1105,6 +1105,7 @@ static struct token *unary_expression(struct token *token, struct expression **t
 
 static void check_compound_literal_storage(struct symbol *sym, int is_force)
 {
+	struct symbol **basep = typename_base_slot(sym);
 	unsigned long mods;
 
 	if (toplevel(block_scope) && !prototype_scope)
@@ -1120,10 +1121,12 @@ static void check_compound_literal_storage(struct symbol *sym, int is_force)
 		sparse_error(sym->pos, "'typedef' is not allowed in compound literal");
 		return;
 	}
-	if ((mods & MOD_AUTO) || sym->ctype.base_type == &autotype_ctype) {
-		sparse_error(sym->pos, "'auto' is not allowed in compound literal");
-		if (sym->ctype.base_type == &autotype_ctype)
-			sym->ctype.base_type = &int_ctype;
+	if ((mods & MOD_AUTO) || *basep == &autotype_ctype) {
+		sparse_error(sym->pos, "'%s' is not allowed in compound literal",
+			     (mods & MOD_AUTO) || sym->c23_auto ? "auto" :
+			     "__auto_type");
+		if (*basep == &autotype_ctype)
+			*basep = &int_ctype;
 		return;
 	}
 	if ((mods & MOD_TOPLEVEL) && (mods & MOD_REGISTER)) {

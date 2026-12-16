@@ -424,6 +424,16 @@ static inline struct expression *alloc_const_expression(struct position pos, int
 struct token *typename(struct token *, struct symbol **, int *);
 void check_typename_storage(struct symbol *sym);
 
+static inline struct symbol **typename_base_slot(struct symbol *sym)
+{
+	struct symbol **p = &sym->ctype.base_type;
+
+	while (*p && ((*p)->type == SYM_NODE || (*p)->type == SYM_PTR ||
+		      (*p)->type == SYM_ARRAY || (*p)->type == SYM_FN))
+		p = &(*p)->ctype.base_type;
+	return p;
+}
+
 static inline int lookup_type(struct token *token)
 {
 	if (token->pos.type == TOKEN_IDENT) {

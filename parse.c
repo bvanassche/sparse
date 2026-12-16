@@ -3655,16 +3655,12 @@ static struct token *parameter_declaration(struct token *token, struct symbol *s
 
 void check_typename_storage(struct symbol *sym)
 {
-	struct symbol *base;
+	struct symbol **basep;
 	unsigned long class;
 	if (!sym)
 		return;
-	for (base = sym; base && (base->type == SYM_NODE ||
-				  base->type == SYM_PTR ||
-				  base->type == SYM_ARRAY);
-	     base = base->ctype.base_type)
-		;
-	if (base == &autotype_ctype) {
+	basep = typename_base_slot(sym);
+	if (*basep == &autotype_ctype) {
 		sparse_error(sym->pos, "'%s' in type name",
 			     sym->c23_auto ? "auto" : "__auto_type");
 		sym->ctype.base_type = &bad_ctype;
