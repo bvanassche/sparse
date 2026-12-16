@@ -1462,6 +1462,7 @@ void int128_to_ibm_dd(long long lo, unsigned long long hi, bool is_signed,
 }
 
 static bool split_b64_int_frac(unsigned long long d, bool *neg,
+			       unsigned long long *utop,
 			       unsigned long long *uhi, unsigned long long *ulo,
 			       unsigned long long *frac_b64)
 {
@@ -1474,6 +1475,7 @@ static bool split_b64_int_frac(unsigned long long d, bool *neg,
 	if (bexp == 0x7ff)
 		return false;
 	if (bexp == 0) {
+		*utop = 0;
 		*uhi = 0;
 		*ulo = 0;
 		*frac_b64 = is_zero_b64(d) ? 0 : d;
@@ -1481,13 +1483,24 @@ static bool split_b64_int_frac(unsigned long long d, bool *neg,
 	}
 	exp = bexp - 1023;
 	if (exp < 0) {
+		*utop = 0;
 		*uhi = 0;
 		*ulo = 0;
 		*frac_b64 = d;
 		return true;
 	}
-	if (exp >= 128)
+	if (exp > 128)
 		return false;
+	if (exp == 128) {
+		if (frac)
+			return false;
+		*utop = 1;
+		*uhi = 0;
+		*ulo = 0;
+		*frac_b64 = 0;
+		return true;
+	}
+	*utop = 0;
 	sig = (1ULL << 52) | frac;
 	if (exp >= 52) {
 		int sh = exp - 52;
@@ -1540,14 +1553,15 @@ static void add_s192(long long *stop, unsigned long long *shi,
 
 static void add_mag_s192(long long *stop, unsigned long long *shi,
 			 unsigned long long *slo, bool neg,
+			 unsigned long long utop,
 			 unsigned long long uhi, unsigned long long ulo)
 {
 	if (!neg) {
-		add_s192(stop, shi, slo, 0, uhi, ulo);
+		add_s192(stop, shi, slo, (long long)utop, uhi, ulo);
 	} else {
 		unsigned long long nlo = 0ULL - ulo;
 		unsigned long long nhi = 0ULL - uhi - (ulo != 0 ? 1ULL : 0ULL);
-		long long ntop = (uhi || ulo) ? -1LL : 0LL;
+		long long ntop = -(long long)utop - ((uhi || ulo) ? 1LL : 0LL);
 
 		add_s192(stop, shi, slo, ntop, nhi, nlo);
 	}
@@ -1562,19 +1576,19 @@ bool ibm_dd_to_int128(unsigned long long dhi, unsigned long long dlo,
 		      unsigned long long *rhi, unsigned long long *rlo)
 {
 	bool neg1, neg2, neg;
-	unsigned long long uhi1, ulo1, f1, uhi2, ulo2, f2;
+	unsigned long long utop1, uhi1, ulo1, f1, utop2, uhi2, ulo2, f2;
 	long long stop = 0;
 	unsigned long long shi = 0, slo = 0;
 	int carry = 0, rem_sign = 0;
 
 	if (size <= 0 || size > 128 || is_nan_b64(dhi) || is_inf_b64(dhi))
 		return false;
-	if (!split_b64_int_frac(dhi, &neg1, &uhi1, &ulo1, &f1))
+	if (!split_b64_int_frac(dhi, &neg1, &utop1, &uhi1, &ulo1, &f1))
 		return false;
-	if (!split_b64_int_frac(dlo, &neg2, &uhi2, &ulo2, &f2))
+	if (!split_b64_int_frac(dlo, &neg2, &utop2, &uhi2, &ulo2, &f2))
 		return false;
-	add_mag_s192(&stop, &shi, &slo, neg1, uhi1, ulo1);
-	add_mag_s192(&stop, &shi, &slo, neg2, uhi2, ulo2);
+	add_mag_s192(&stop, &shi, &slo, neg1, utop1, uhi1, ulo1);
+	add_mag_s192(&stop, &shi, &slo, neg2, utop2, uhi2, ulo2);
 
 	if (is_zero_b64(f1)) {
 		rem_sign = is_zero_b64(f2) ? 0 : ((f2 >> 63) ? -1 : 1);
