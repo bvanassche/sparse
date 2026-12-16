@@ -1242,8 +1242,15 @@ static struct symbol *restricted_binop_type(int op,
 				ctype = unfoul(ctype);
 			break;
 		case 3:
-			if (!(lclass & rclass & TYPE_FOULED))
+			if (!((lclass | rclass) & TYPE_FOULED))
 				break;
+			if (((lclass ^ rclass) & TYPE_FOULED) &&
+			    !((lclass & rclass) & TYPE_RESTRICT)) {
+				struct expression *fe =
+					(lclass & TYPE_FOULED) ? left : right;
+				if (fe->flags & CEF_ICE)
+					break;
+			}
 		case 0:
 			ctype = NULL;
 		default:
@@ -5936,8 +5943,11 @@ static struct symbol *cast_to_bool(struct expression *expr)
 		expr->right = zero->ctype == ctype ? zero : force_cast_to(zero, ctype);
 		return expr->ctype;
 	}
-	ctype = usual_conversions(expr->op, old, zero,
-			oclass, TYPE_NUM, otype, zero->ctype);
+	if (oclass & TYPE_FOULED)
+		ctype = &int_ctype;
+	else
+		ctype = usual_conversions(expr->op, old, zero,
+				oclass, TYPE_NUM, otype, zero->ctype);
 	expr->type = EXPR_COMPARE;
 	expr->left = cast_to(old, ctype);
 	expr->right = cast_to(zero, ctype);
