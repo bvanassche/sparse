@@ -562,7 +562,12 @@ static const char *strip_digit_separators(const char *str)
 static struct symbol *string_to_fvalue(const char *str, long double *val)
 {
 	char *end;
-	long double ld = string_to_ld(str, &end);
+	long double ld;
+
+	if (str[0] == '0' && (str[1] == 'x' || str[1] == 'X') &&
+	    !strpbrk(str + 2, "pP"))
+		return NULL;
+	ld = string_to_ld(str, &end);
 
 	if (end == str || (*end && end[1]))
 		return NULL;
