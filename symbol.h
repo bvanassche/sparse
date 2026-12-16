@@ -120,6 +120,7 @@ struct decl_state {
 	struct symbol_list *type_accessed_syms;
 	unsigned long f_modifiers;		// function attributes
 	unsigned long inner_f_modifiers;	// parenthesized inner function attributes
+	unsigned long deferred_f_fallback_mods;	// fallback for deferred typeof ptr attrs
 	unsigned long ident_modifiers;		// declarator-id C23 attributes
 	unsigned long storage_class;
 	unsigned long typedef_mods;
@@ -266,6 +267,8 @@ struct symbol {
 			unsigned int for_loop_decl : 1;
 			unsigned int deferred_typeof_check : 1;
 			unsigned int deferred_dup_done : 1;
+			unsigned int had_deferred_f : 1;
+			unsigned int deferred_f_was_fn : 1;
 			int		rank:3;	// arithmetic's rank
 			struct expression *array_size;
 			struct symbol_list *vla_freezes;
@@ -288,6 +291,7 @@ struct symbol {
 			struct symbol *typeof_target;
 			struct symbol_op *typeof_mode;
 			unsigned long deferred_f_modifiers;
+			unsigned long deferred_f_fallback_mods;
 			struct expression *cleanup;
 			struct range range;
 			struct entrypoint *ep;

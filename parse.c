@@ -808,6 +808,30 @@ static struct symbol * alloc_indirect_symbol(struct position pos, struct ctype *
 }
 
 /*
+ * Wrap ctype with a SYM_FN or SYM_ARRAY while keeping modifiers belonging
+ * to an enclosing SYM_PTR or explicit keep_mask on ctype rather than
+ * moving them onto the indirect symbol.
+ */
+static struct symbol *alloc_declarator_symbol(struct position pos,
+					      struct ctype *ctype,
+					      const struct symbol *ctype_owner,
+					      int type,
+					      unsigned long keep_mask)
+{
+	unsigned long keep = ctype->modifiers & keep_mask;
+	struct symbol *sym;
+
+	if (ctype_owner && ctype_owner->type == SYM_PTR)
+		keep |= ctype->modifiers & (MOD_NODEREF | MOD_SAFE);
+	sym = alloc_indirect_symbol(pos, ctype, type);
+	if (keep) {
+		sym->ctype.modifiers &= ~keep;
+		ctype->modifiers |= keep;
+	}
+	return sym;
+}
+
+/*
  * NOTE! NS_LABEL is not just a different namespace,
  * it also ends up using function scope instead of the
  * regular symbol scope.
@@ -2727,6 +2751,15 @@ static struct token *declaration_specifiers(struct token *token, struct decl_sta
 					s->deferred_f_modifiers;
 				ctx->ctype.base_type = wrap;
 			}
+			if (s->deferred_f_fallback_mods) {
+				struct symbol *sb = s->ctype.base_type;
+
+				while (sb && sb->type == SYM_NODE)
+					sb = sb->ctype.base_type;
+				if (sb && sb->type == SYM_FN)
+					ctx->deferred_f_fallback_mods |=
+						s->deferred_f_fallback_mods;
+			}
 			ctx->typedef_mods |= (s->ctype.modifiers & ~prev_mods) &
 					     (MOD_ALIGNED | MOD_WEAK | MOD_NONSTRING);
 			{
@@ -3158,9 +3191,62 @@ static enum kind which_func(struct token *token,
 	return Bad_Func;
 }
 
-static struct token *direct_declarator(struct token *token, struct decl_state *ctx)
+static void apply_tail_ptr_f_mods(struct symbol *ptr, unsigned long f_mods)
+{
+	if (!f_mods)
+		return;
+	if (is_deferred_typeof(ptr->ctype.base_type)) {
+		ptr->deferred_f_modifiers |= f_mods;
+		ptr->had_deferred_f = 1;
+	} else {
+		ptr->ctype.modifiers |= f_mods;
+	}
+}
+
+static struct token *skip_nested_parens(struct token *token)
+{
+	int depth = 0;
+
+	while (!eof_token(token)) {
+		if (match_op(token, '('))
+			depth++;
+		else if (match_op(token, ')')) {
+			if (--depth <= 0)
+				return token->next;
+		}
+		token = token->next;
+	}
+	return token;
+}
+
+static bool ptr_targets_fn(const struct symbol *ptr,
+			   const struct symbol *paren_base)
+{
+	struct symbol *b;
+
+	if (!ptr || ptr->type != SYM_PTR)
+		return false;
+	b = ptr->ctype.base_type;
+	if (!b)
+		return false;
+	if (b == paren_base)
+		return true;
+	if (b->type == SYM_NODE && !b->ident && b->ctype.base_type)
+		b = b->ctype.base_type;
+	return b->type == SYM_FN || is_deferred_typeof(b);
+}
+
+static struct token *declarator_rec(struct token *token, struct decl_state *ctx,
+				    struct symbol *paren_base);
+
+static struct token *direct_declarator(struct token *token, struct decl_state *ctx,
+				       struct symbol *paren_base,
+				       unsigned long ptr_f_mods,
+				       struct symbol *tail_ptr,
+				       bool tail_can_fn)
 {
 	struct ctype *ctype = &ctx->ctype;
+	struct symbol *ctype_owner = NULL;
 	struct token *next;
 	struct ident **p = ctx->ident;
 	unsigned int elem_td_align = ctx->typedef_alignment;
@@ -3200,11 +3286,23 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 			if (ctx->packed)
 				ctx->ctype.alignment = ctx->explicit_alignment ? : 1;
 		}
+		if (match_op(token, '('))
+			ctx->f_modifiers |= ptr_f_mods;
+		else if (tail_ptr && tail_can_fn)
+			apply_tail_ptr_f_mods(tail_ptr, ptr_f_mods);
+		else
+			ctx->f_modifiers |= ptr_f_mods;
 	} else if (match_op(token, '(') &&
 	    is_nested(token, &next, ctx->prefer_abstract)) {
 		struct symbol *base_type = ctype->base_type;
+		struct symbol *inner_paren_base =
+			match_op(skip_nested_parens(token), '(') ? base_type :
+			(base_type == paren_base ? paren_base : NULL);
+		struct ctype *first_fn_parent = NULL;
+		struct symbol *first_fn_parent_sym = NULL;
 		struct ctype *last_fn_parent = NULL;
 		struct symbol *last_added = NULL;
+		struct symbol *prev_owner = NULL;
 		unsigned long saved_f_mods = ctx->f_modifiers;
 		unsigned long saved_inner_f = ctx->inner_f_modifiers;
 		unsigned long local_inner_f = 0;
@@ -3217,18 +3315,24 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 			ctx->f_modifiers = saved_f_mods;
 		}
 		ctx->inner_f_modifiers = 0;
-		token = declarator(next, ctx);
+		token = declarator_rec(next, ctx, inner_paren_base);
 		local_inner_f |= ctx->inner_f_modifiers;
 		ctx->inner_f_modifiers = saved_inner_f;
 		token = expect(token, ')', "in nested declarator");
 		while (ctype->base_type != base_type) {
 			last_added = ctype->base_type;
+			ctype_owner = last_added;
 			if (last_added->type == SYM_FN) {
 				nested_fn = true;
+				if (!first_fn_parent) {
+					first_fn_parent = ctype;
+					first_fn_parent_sym = prev_owner;
+				}
 				last_fn_parent = ctype;
 			}
 			if (last_added->type == SYM_PTR)
 				saw_ptr = true;
+			prev_owner = last_added;
 			ctype = &last_added->ctype;
 		}
 		if (match_op(token, '('))
@@ -3239,13 +3343,49 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 			ctx->inner_f_modifiers |= local_inner_f;
 		if (!nested_fn && !saw_ptr)
 			ctx->f_modifiers |= local_inner_f;
+		if (ptr_f_mods) {
+			if (tail_can_fn && base_type &&
+			    base_type->type == SYM_PTR &&
+			    (nested_fn || !match_op(token, '('))) {
+				apply_tail_ptr_f_mods(base_type, ptr_f_mods);
+				if (is_deferred_typeof(base_type->ctype.base_type)) {
+					if (nested_fn && first_fn_parent) {
+						if (first_fn_parent_sym)
+							first_fn_parent_sym->deferred_f_fallback_mods |=
+								ptr_f_mods;
+						else
+							ctx->deferred_f_fallback_mods |=
+								ptr_f_mods;
+					} else {
+						ctx->deferred_f_fallback_mods |=
+							ptr_f_mods;
+					}
+				}
+			} else if (nested_fn && first_fn_parent) {
+				first_fn_parent->modifiers |= ptr_f_mods;
+			} else if (tail_can_fn && tail_ptr &&
+				 !match_op(token, '(')) {
+				apply_tail_ptr_f_mods(tail_ptr, ptr_f_mods);
+				if (is_deferred_typeof(tail_ptr->ctype.base_type))
+					ctx->deferred_f_fallback_mods |=
+						ptr_f_mods;
+			} else {
+				ctx->f_modifiers |= ptr_f_mods;
+			}
+		}
 		p = NULL;
+	} else {
+		if (tail_can_fn && tail_ptr && !match_op(token, '('))
+			apply_tail_ptr_f_mods(tail_ptr, ptr_f_mods);
+		else
+			ctx->f_modifiers |= ptr_f_mods;
 	}
 
 	if (match_op(token, '(')) {
 		enum kind kind = which_func(token, p, ctx->prefer_abstract);
 		struct symbol *fn, *walk;
-		fn = alloc_indirect_symbol(token->pos, ctype, SYM_FN);
+		fn = alloc_declarator_symbol(token->pos, ctype, ctype_owner,
+					     SYM_FN, MOD_FUN_ATTR);
 		/*
 		 * Function attributes apply to the declared function. If the
 		 * nested declarator declares a function, e.g. 'f' in
@@ -3254,8 +3394,14 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 		 * Attributes placed immediately inside '(' before '*' apply
 		 * to the outer function type instead.
 		 */
-		if (!nested_fn)
+		if (!nested_fn) {
 			ctype->modifiers |= ctx->f_modifiers;
+			if (ctx->deferred_f_fallback_mods && ctype_owner) {
+				ctype_owner->deferred_f_fallback_mods |=
+					ctx->deferred_f_fallback_mods;
+				ctx->deferred_f_fallback_mods = 0;
+			}
+		}
 		ctype->modifiers |= inner_f_mods;
 		for (walk = fn->ctype.base_type; walk && walk->type == SYM_PTR; walk = walk->ctype.base_type) {
 			if (walk->ctype.contexts) {
@@ -3289,11 +3435,13 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 	struct symbol *innermost_array = NULL;
 	while (match_op(token, '[') && !match_c23_attribute(token)) {
 		struct symbol *array;
-		array = alloc_indirect_symbol(token->pos, ctype, SYM_ARRAY);
+		array = alloc_declarator_symbol(token->pos, ctype, ctype_owner,
+						SYM_ARRAY, 0);
 		token = abstract_array_declarator(token->next, array);
 		token = expect(token, ']', "in abstract_array_declarator");
 		array->endpos = token->pos;
 		ctype = &array->ctype;
+		ctype_owner = array;
 		innermost_array = array;
 		saw_array = true;
 		if (match_c23_attribute(token)) {
@@ -3339,14 +3487,27 @@ static void apply_decl_alignment(struct symbol *decl, const struct decl_state *c
 	}
 }
 
-static struct token *pointer(struct token *token, struct decl_state *ctx)
+static struct token *pointer(struct token *token, struct decl_state *ctx,
+			     struct symbol *paren_base,
+			     unsigned long *ptr_f_mods,
+			     struct symbol **tail_ptr_out,
+			     bool *tail_can_fn_out)
 {
+	unsigned long outer_f_mods = ctx->f_modifiers;
+	unsigned long outer_deferred_fallback = ctx->deferred_f_fallback_mods;
+	unsigned long tail_f_mods = 0;
+	struct symbol *tail_ptr = NULL;
+	bool tail_can_fn = false;
+
 	while (match_op(token,'*')) {
 		struct symbol *ptr = alloc_symbol(token->pos, SYM_PTR);
+		bool can_fn;
+
 		ptr->ctype.modifiers = ctx->ctype.modifiers;
 		ptr->ctype.base_type = ctx->ctype.base_type;
 		ptr->ctype.as = ctx->ctype.as;
 		ptr->ctype.contexts = ctx->ctype.contexts;
+		can_fn = ptr_targets_fn(ptr, paren_base);
 		ctx->ctype.modifiers = 0;
 		ctx->ctype.base_type = ptr;
 		ctx->ctype.as = NULL;
@@ -3356,17 +3517,49 @@ static struct token *pointer(struct token *token, struct decl_state *ctx)
 		ctx->typedef_alignment = 0;
 		ctx->has_aligned = 0;
 		ctx->has_alignas = 0;
+		ctx->f_modifiers = 0;
 
 		token = handle_qualifiers(token->next, ctx);
 		ctx->ctype.base_type->endpos = token->pos;
+		if (match_op(token, '*')) {
+			if (can_fn) {
+				apply_tail_ptr_f_mods(ptr, ctx->f_modifiers);
+				if (is_deferred_typeof(ptr->ctype.base_type))
+					outer_deferred_fallback |=
+						ctx->f_modifiers;
+			} else {
+				outer_f_mods |= ctx->f_modifiers;
+			}
+		} else {
+			tail_f_mods = ctx->f_modifiers;
+			tail_can_fn = can_fn;
+		}
+		tail_ptr = ptr;
 	}
+	ctx->f_modifiers = outer_f_mods;
+	ctx->deferred_f_fallback_mods = outer_deferred_fallback;
+	*ptr_f_mods = tail_f_mods;
+	*tail_ptr_out = tail_ptr;
+	*tail_can_fn_out = tail_can_fn;
 	return token;
+}
+
+static struct token *declarator_rec(struct token *token, struct decl_state *ctx,
+				    struct symbol *paren_base)
+{
+	unsigned long ptr_f_mods = 0;
+	struct symbol *tail_ptr = NULL;
+	bool tail_can_fn = false;
+
+	token = pointer(token, ctx, paren_base, &ptr_f_mods, &tail_ptr,
+			&tail_can_fn);
+	return direct_declarator(token, ctx, paren_base, ptr_f_mods, tail_ptr,
+				 tail_can_fn);
 }
 
 static struct token *declarator(struct token *token, struct decl_state *ctx)
 {
-	token = pointer(token, ctx);
-	return direct_declarator(token, ctx);
+	return declarator_rec(token, ctx, NULL);
 }
 
 static struct token *handle_bitfield(struct token *token, struct decl_state *ctx)
@@ -3491,7 +3684,7 @@ static struct token *declaration_list(struct token *token, struct symbol_list **
 	struct decl_state ctx = {.prefer_abstract = 0};
 	struct ctype saved;
 	struct symbol_list *saved_type_accessed;
-	unsigned long mod, saved_f_modifiers;
+	unsigned long mod, saved_f_modifiers, saved_deferred_f_fallback_mods;
 	struct symbol_op *saved_mode;
 	unsigned int saved_explicit_alignment, saved_td_align;
 	unsigned char saved_packed, saved_has_aligned, saved_has_alignas;
@@ -3512,6 +3705,7 @@ static struct token *declaration_list(struct token *token, struct symbol_list **
 	saved_explicit_alignment = ctx.explicit_alignment;
 	saved_td_align = ctx.typedef_alignment;
 	saved_f_modifiers = ctx.f_modifiers;
+	saved_deferred_f_fallback_mods = ctx.deferred_f_fallback_mods;
 	saved_mode = ctx.mode;
 	for (;;) {
 		struct symbol *decl = alloc_symbol(token->pos, SYM_NODE);
@@ -3523,6 +3717,7 @@ static struct token *declaration_list(struct token *token, struct symbol_list **
 		ctx.explicit_alignment = saved_explicit_alignment;
 		ctx.typedef_alignment = saved_td_align;
 		ctx.f_modifiers = saved_f_modifiers;
+		ctx.deferred_f_fallback_mods = saved_deferred_f_fallback_mods;
 		ctx.mode = saved_mode;
 		ctx.type_accessed_syms = saved_type_accessed;
 		ctx.ident = &decl->ident;
@@ -3546,6 +3741,7 @@ static struct token *declaration_list(struct token *token, struct symbol_list **
 		if (ctx.cleanup)
 			sparse_error(decl->pos, "cleanup attribute may only be applied to local variables");
 		apply_decl_alignment(decl, &ctx, true);
+		decl->deferred_f_fallback_mods |= ctx.deferred_f_fallback_mods;
 		apply_fn_ptr_modifiers(decl, ctx.f_modifiers);
 		decl->endpos = token->pos;
 		if (!decl->context_dependent && !in_preamble(decl))
@@ -3623,6 +3819,7 @@ static struct token *parameter_declaration(struct token *token, struct symbol *s
 		free_ptr_list(&ctx.type_accessed_syms);
 	}
 	apply_decl_alignment(sym, &ctx, false);
+	sym->deferred_f_fallback_mods |= ctx.deferred_f_fallback_mods;
 	apply_fn_ptr_modifiers(sym, ctx.f_modifiers);
 	sym->endpos = token->pos;
 	sym->forced_arg = ctx.forced;
@@ -3710,6 +3907,7 @@ struct token *typename(struct token *token, struct symbol **p, int *forced)
 		sym->ctype.modifiers |= ctx.f_modifiers;
 	else
 		apply_fn_ptr_modifiers(sym, ctx.f_modifiers);
+	sym->deferred_f_fallback_mods |= ctx.deferred_f_fallback_mods;
 	if (forced)
 		*forced = ctx.forced;
 	return token;
@@ -4987,6 +5185,7 @@ match:
 		arg->explicit_alignment = type->explicit_alignment;
 		arg->typedef_alignment = type->typedef_alignment;
 		arg->deferred_f_modifiers |= type->deferred_f_modifiers;
+		arg->deferred_f_fallback_mods |= type->deferred_f_fallback_mods;
 		if (type->type_accessed_syms)
 			concat_symbol_list(type->type_accessed_syms,
 					   &arg->type_accessed_syms);
@@ -5306,6 +5505,28 @@ static struct token *finish_declarator(struct token *token, struct symbol *decl,
 	decl->cleanup = ctx->cleanup;
 	apply_decl_alignment(decl, ctx, false);
 	decl->c23_auto = ctx->autotype && ctx->has_auto;
+	if (ctx->deferred_f_fallback_mods) {
+		struct symbol *base = decl->ctype.base_type;
+
+		while (base && base->type == SYM_NODE)
+			base = base->ctype.base_type;
+		if (base && base->type == SYM_FN) {
+			decl->deferred_f_fallback_mods |=
+				ctx->deferred_f_fallback_mods;
+		} else if (base && base->type == SYM_PTR) {
+			struct symbol *target = base->ctype.base_type;
+
+			while (target && target->type == SYM_NODE)
+				target = target->ctype.base_type;
+			if (target && target->type == SYM_FN) {
+				base->deferred_f_fallback_mods |=
+					ctx->deferred_f_fallback_mods;
+				if (decl->namespace != NS_TYPEDEF)
+					decl->deferred_f_fallback_mods |=
+						ctx->deferred_f_fallback_mods;
+			}
+		}
+	}
 	apply_fn_ptr_modifiers(decl, ctx->f_modifiers);
 	decl->endpos = token->pos;
 	return token;
@@ -5321,7 +5542,7 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 	struct symbol_list *saved_type_accessed;
 	struct expression *saved_cleanup;
 	struct symbol *base_type;
-	unsigned long mod, saved_f_modifiers;
+	unsigned long mod, saved_f_modifiers, saved_deferred_f_fallback_mods;
 	struct symbol_op *saved_mode;
 	unsigned int saved_explicit_alignment, saved_td_align;
 	unsigned char saved_packed, saved_has_aligned, saved_has_alignas;
@@ -5370,6 +5591,7 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 	saved_explicit_alignment = ctx.explicit_alignment;
 	saved_td_align = ctx.typedef_alignment;
 	saved_f_modifiers = ctx.f_modifiers;
+	saved_deferred_f_fallback_mods = ctx.deferred_f_fallback_mods;
 	saved_mode = ctx.mode;
 	saved = ctx.ctype;
 	saved_type_accessed = ctx.type_accessed_syms;
@@ -5686,6 +5908,7 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 		ctx.explicit_alignment = saved_explicit_alignment;
 		ctx.typedef_alignment = saved_td_align;
 		ctx.f_modifiers = saved_f_modifiers;
+		ctx.deferred_f_fallback_mods = saved_deferred_f_fallback_mods;
 		ctx.mode = saved_mode;
 		ctx.ctype = saved;
 		ctx.type_accessed_syms = saved_type_accessed;

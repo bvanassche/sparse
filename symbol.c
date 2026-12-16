@@ -1807,6 +1807,64 @@ static void link_deferred_block_fn(struct symbol *sym)
 	}
 }
 
+static void resolve_deferred_f_fallback(struct symbol *sym)
+{
+	struct symbol *cur, *target;
+	int depth = 0;
+
+	if (!sym->deferred_f_fallback_mods)
+		return;
+	cur = sym->ctype.base_type;
+	while (cur && depth++ < 64) {
+		if (cur->type == SYM_PTR && cur->had_deferred_f) {
+			if (cur->deferred_f_modifiers && cur->ctype.base_type) {
+				target = examine_symbol_type(cur->ctype.base_type);
+
+				while (target && target->type == SYM_NODE)
+					target = target->ctype.base_type;
+				if (target && target->type == SYM_FN) {
+					cur->ctype.modifiers |=
+						cur->deferred_f_modifiers;
+					cur->deferred_f_was_fn = 1;
+				}
+				cur->deferred_f_modifiers = 0;
+			}
+			if (!cur->deferred_f_was_fn) {
+				struct symbol *base = sym->ctype.base_type;
+
+				while (base && base->type == SYM_NODE)
+					base = base->ctype.base_type;
+				if (sym->type == SYM_PTR) {
+					if (base && base->type == SYM_FN)
+						sym->ctype.modifiers |=
+							sym->deferred_f_fallback_mods;
+				} else if (base && base->type == SYM_FN) {
+					sym->ctype.modifiers |=
+						sym->deferred_f_fallback_mods;
+				} else if (base && base->type == SYM_PTR) {
+					target = base->ctype.base_type;
+					while (target && target->type == SYM_NODE)
+						target = target->ctype.base_type;
+					if (target && target->type == SYM_FN) {
+						sym->ctype.modifiers |=
+							sym->deferred_f_fallback_mods;
+						base->ctype.modifiers |=
+							sym->deferred_f_fallback_mods;
+					}
+				}
+			}
+			break;
+		}
+		if (cur->type == SYM_FN || cur->type == SYM_PTR ||
+		    cur->type == SYM_ARRAY || cur->type == SYM_NODE) {
+			cur = cur->ctype.base_type;
+			continue;
+		}
+		break;
+	}
+	sym->deferred_f_fallback_mods = 0;
+}
+
 static struct symbol * examine_node_type(struct symbol *sym)
 {
 	struct symbol *typeof_prev =
@@ -1832,6 +1890,8 @@ static struct symbol * examine_node_type(struct symbol *sym)
 
 	if (was_typeof && sym->namespace == NS_TYPEDEF)
 		sym->typeof_resolved = 1;
+
+	resolve_deferred_f_fallback(sym);
 
 	if (was_typeof && sym->deferred_f_modifiers) {
 		if (base_type->type == SYM_FN) {
@@ -2112,10 +2172,13 @@ static struct symbol *examine_pointer_type(struct symbol *sym)
 
 		while (target && target->type == SYM_NODE)
 			target = target->ctype.base_type;
-		if (target && target->type == SYM_FN)
+		if (target && target->type == SYM_FN) {
 			sym->ctype.modifiers |= sym->deferred_f_modifiers;
+			sym->deferred_f_was_fn = 1;
+		}
 		sym->deferred_f_modifiers = 0;
 	}
+	resolve_deferred_f_fallback(sym);
 	return sym;
 }
 
