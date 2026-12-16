@@ -77,31 +77,68 @@ static bool decl_in_same_function(const struct symbol *prev,
 
 static void examine_fn_arguments(struct symbol *fn);
 
-bool has_unprototyped_fn(struct symbol *sym, int depth)
+static bool has_unprototyped_fn_rec(struct symbol *sym, int depth,
+				    struct sym_visit_set *vis)
 {
 	struct symbol *arg;
 
-	if (!sym || depth > 32)
+again:
+	if (!sym || depth > 128)
 		return false;
 
 	switch (sym->type) {
 	case SYM_NODE:
 	case SYM_PTR:
 	case SYM_ARRAY:
-		return has_unprototyped_fn(sym->ctype.base_type, depth + 1);
+		sym = sym->ctype.base_type;
+		depth++;
+		goto again;
 	case SYM_TYPEOF:
 	case SYM_TYPEOF_UNQUAL:
 		return true;
 	case SYM_FN:
 		if (sym->no_proto && !sym->kr_args)
 			return true;
-		if (has_unprototyped_fn(sym->ctype.base_type, depth + 1))
+		if (!sym_visit_insert(vis, sym))
+			return false;
+		if (has_unprototyped_fn_rec(sym->ctype.base_type, depth + 1, vis))
 			return true;
 		FOR_EACH_PTR(sym->arguments, arg) {
-			if (has_unprototyped_fn(arg, depth + 1))
+			if (has_unprototyped_fn_rec(arg, depth + 1, vis))
 				return true;
 		} END_FOR_EACH_PTR(arg);
 		return false;
+	default:
+		return false;
+	}
+}
+
+bool has_unprototyped_fn(struct symbol *sym, int depth)
+{
+	struct sym_visit_set vis;
+	bool res;
+
+again:
+	if (!sym || depth > 128)
+		return false;
+
+	switch (sym->type) {
+	case SYM_NODE:
+	case SYM_PTR:
+	case SYM_ARRAY:
+		sym = sym->ctype.base_type;
+		depth++;
+		goto again;
+	case SYM_TYPEOF:
+	case SYM_TYPEOF_UNQUAL:
+		return true;
+	case SYM_FN:
+		if (sym->no_proto && !sym->kr_args)
+			return true;
+		sym_visit_init(&vis);
+		res = has_unprototyped_fn_rec(sym, depth, &vis);
+		sym_visit_free(&vis);
+		return res;
 	default:
 		return false;
 	}
@@ -9046,6 +9083,8 @@ struct symbol *evaluate_expression(struct expression *expr)
 	return ctype;
 }
 
+static void propagate_typedef_users(struct symbol *sym);
+
 static bool check_duplicate_pair(struct symbol *sym, struct symbol *next,
 				 int *initialized)
 {
@@ -9110,6 +9149,12 @@ static void __check_duplicates(struct symbol *sym, bool same_tu_only)
 			declared++;
 		if (!check_duplicate_pair(sym, next, &initialized))
 			return;
+	}
+	if (sym->namespace == NS_TYPEDEF &&
+	    sym->ctype.base_type) {
+		examine_symbol_type(sym);
+		inherit_composite_prototype(sym, sym->ctype.base_type);
+		propagate_typedef_users(sym);
 	}
 	/* Only definitions must have been declared before. */
 	if (!declared && !same_tu_only) {
@@ -9919,6 +9964,409 @@ static struct symbol *scope_enclosing_fn(struct scope *s)
 	return NULL;
 }
 
+struct prop_td_attrs {
+	struct symbol *ubase;
+	struct position pos;
+	unsigned long mods;
+	struct ident *as;
+	unsigned int align;
+	unsigned int td_align;
+	unsigned int exp_align;
+	bool has_aligned;
+	bool has_alignas;
+	bool packed;
+	bool td_locked;
+};
+
+static void collect_propagated_typedef_attrs(struct symbol *sym,
+					     struct prop_td_attrs *out)
+{
+	struct symbol *ubase = sym->ctype.base_type;
+	unsigned long mask = ~(MOD_STORAGE | MOD_ACCESS | MOD_USERTYPE |
+			       MOD_SIGNEDNESS);
+	int udepth = 0;
+
+	*out = (struct prop_td_attrs){
+		.pos = sym->pos,
+		.mods = sym->ctype.modifiers & mask,
+		.as = sym->ctype.as,
+		.align = sym->ctype.alignment,
+		.td_align = node_allows_reduced_align(sym) ?
+			    sym->explicit_alignment : sym->typedef_alignment,
+		.exp_align = sym->explicit_alignment,
+		.has_aligned = sym->has_aligned,
+		.has_alignas = sym->has_alignas,
+		.packed = sym->packed,
+		.td_locked = sym->typedef_align_locked ||
+			     node_allows_reduced_align(sym),
+	};
+	while (ubase && ubase->type == SYM_NODE && ubase->typeof_resolved &&
+	       ubase->ctype.base_type && udepth++ < 64) {
+		out->mods |= ubase->ctype.modifiers & mask;
+		if (!out->as && ubase->ctype.as)
+			out->as = ubase->ctype.as;
+		if (!out->td_locked) {
+			if (ubase->ctype.alignment > out->align)
+				out->align = ubase->ctype.alignment;
+			if (ubase->typedef_alignment > out->td_align)
+				out->td_align = ubase->typedef_alignment;
+			if (ubase->explicit_alignment > out->exp_align)
+				out->exp_align = ubase->explicit_alignment;
+		}
+		if (ubase->has_aligned)
+			out->has_aligned = true;
+		if (ubase->has_alignas)
+			out->has_alignas = true;
+		if (ubase->packed)
+			out->packed = true;
+		if (ubase->typedef_align_locked)
+			out->td_locked = true;
+		ubase = ubase->ctype.base_type;
+	}
+	if (!out->td_align && out->has_aligned && !out->has_alignas &&
+	    out->exp_align)
+		out->td_align = out->exp_align;
+	out->ubase = ubase;
+}
+
+static struct symbol *wrap_propagated_typedef_base(const struct prop_td_attrs *a,
+						   bool force_wrap)
+{
+	struct symbol *wrap;
+
+	if (!a->ubase || is_deferred_typeof(a->ubase))
+		return a->ubase;
+	if (!force_wrap && !a->mods && !a->as && !a->td_align && !a->exp_align &&
+	    !a->has_aligned && !a->has_alignas && !a->packed && !a->td_locked)
+		return a->ubase;
+	wrap = alloc_symbol(a->pos, SYM_NODE);
+	wrap->ctype.base_type = a->ubase;
+	wrap->ctype.modifiers = a->mods;
+	wrap->ctype.as = a->as;
+	wrap->ctype.alignment = a->align;
+	wrap->typedef_alignment = a->td_align;
+	wrap->explicit_alignment = a->exp_align;
+	wrap->has_aligned = a->has_aligned;
+	wrap->has_alignas = a->has_alignas;
+	wrap->packed = a->packed;
+	wrap->typedef_align_locked = a->td_locked;
+	wrap->typeof_resolved = 1;
+	return wrap;
+}
+
+static void apply_propagated_typedef_base(struct symbol *dst,
+					  const struct prop_td_attrs *a)
+{
+	bool preserve_typeof = (dst->type == SYM_NODE ||
+				dst->type == SYM_BITFIELD) &&
+			       is_deferred_typeof(dst->ctype.base_type);
+
+	if (dst->type == SYM_PTR && a->ubase && !is_deferred_typeof(a->ubase)) {
+		dst->ctype.base_type = a->ubase;
+		dst->ctype.modifiers |= a->mods & (MOD_PTRINHERIT | MOD_SAFE);
+		if (a->as)
+			combine_address_space(dst->pos, &dst->ctype.as, a->as);
+		if (!dst->typedef_align_locked &&
+		    a->td_align > dst->typedef_alignment)
+			dst->typedef_alignment = a->td_align;
+		if (a->td_locked)
+			dst->typedef_align_locked = 1;
+	} else {
+		dst->ctype.base_type =
+			wrap_propagated_typedef_base(a, preserve_typeof);
+	}
+	dst->examined = 0;
+	dst->examined_once = 0;
+}
+
+static void propagate_typedef_users_list(struct symbol_list **users,
+					 const struct prop_td_attrs *attrs,
+					 int depth,
+					 struct sym_visit_set *visited,
+					 bool *changed);
+
+static void propagate_typedef_users_rec(struct symbol *sym, int depth,
+					bool is_root,
+					struct sym_visit_set *visited,
+					bool *changed)
+{
+	struct prop_td_attrs attrs;
+	struct symbol *p;
+
+	if (!sym || depth > 64 || sym->namespace != NS_TYPEDEF ||
+	    sym->type != SYM_NODE)
+		return;
+	if (!sym_visit_insert(visited, sym))
+		return;
+	collect_propagated_typedef_attrs(sym, &attrs);
+	propagate_typedef_users_list(&sym->typedef_users, &attrs, depth,
+				     visited, changed);
+	if (!is_root)
+		return;
+	for (p = sym->same_symbol; p; p = p->same_symbol) {
+		if (p->namespace != NS_TYPEDEF || in_earlier_translation_unit(p))
+			continue;
+		if (p->type == SYM_NODE) {
+			apply_propagated_typedef_base(p, &attrs);
+			if (attrs.ubase && !is_deferred_typeof(attrs.ubase))
+				examine_symbol_type(p);
+			if (sym_visit_insert(visited, p))
+				propagate_typedef_users_list(&p->typedef_users,
+							     &attrs, depth,
+							     visited, changed);
+			if (deferring_duplicate_checks)
+				p->deferred_dup_done = 1;
+		}
+	}
+}
+
+static void propagate_typedef_users_list(struct symbol_list **listp,
+					 const struct prop_td_attrs *attrs,
+					 int depth,
+					 struct sym_visit_set *visited,
+					 bool *changed)
+{
+	struct symbol_list *users = *listp;
+	struct symbol *ubase = attrs->ubase;
+	bool base_is_deferred, base_has_unproto;
+	struct symbol *u;
+
+	if (!users)
+		return;
+	base_is_deferred = ubase && is_deferred_typeof(ubase);
+	base_has_unproto = ubase && has_unprototyped_fn(ubase, 0);
+	FOR_EACH_PTR(users, u) {
+		struct symbol *old_u_base = u->ctype.base_type;
+		struct prop_td_attrs u_attrs = *attrs;
+		bool updated_u = false;
+
+		if (u->type == SYM_TYPEOF_UNQUAL || u->typeof_unqual_resolved) {
+			u_attrs.mods &= ~MOD_QUALIFIER;
+			if (!u_attrs.ubase || u_attrs.ubase->type != SYM_ARRAY)
+				u_attrs.mods &= ~MOD_ATOMIC;
+			u_attrs.as = NULL;
+			if (u_attrs.ubase)
+				u_attrs.ubase = strip_array_qualifiers(u_attrs.ubase);
+		}
+		if (ubase && (!base_is_deferred ||
+			      is_deferred_typeof(u->ctype.base_type)) &&
+		    (is_deferred_typeof(u->ctype.base_type) ||
+		     !base_has_unproto ||
+		     has_unprototyped_fn(u->ctype.base_type, 0) ||
+		     (ubase->type == SYM_FN && !ubase->no_proto &&
+		      u->ctype.base_type && u->ctype.base_type->type == SYM_FN &&
+		      u->ctype.base_type->no_proto))) {
+			apply_propagated_typedef_base(u, &u_attrs);
+			updated_u = true;
+			*changed = true;
+		}
+		if (u->namespace == NS_TYPEDEF && u->type == SYM_NODE) {
+			propagate_typedef_users_rec(u, depth + 1, false,
+						    visited, changed);
+		} else if (u->typedef_users && depth < 64 &&
+			   sym_visit_insert(visited, u)) {
+			struct symbol *w;
+
+			FOR_EACH_PTR(u->typedef_users, w) {
+				if (updated_u && old_u_base) {
+					struct symbol *cur = w;
+					struct symbol *old_orig =
+						old_u_base->type == SYM_ARRAY &&
+						old_u_base->orig_array ?
+						old_u_base->orig_array : old_u_base;
+					int wdepth = 0;
+
+					while (cur && wdepth++ < 64) {
+						struct symbol *cb = cur->ctype.base_type;
+						struct symbol *cb_orig =
+							cb && cb->type == SYM_ARRAY &&
+							cb->orig_array ?
+							cb->orig_array : cb;
+
+						if (cb == old_u_base ||
+						    (cb && cb->type == SYM_ARRAY &&
+						     old_u_base->type == SYM_ARRAY &&
+						     cb_orig == old_orig)) {
+							apply_propagated_typedef_base(cur, &u_attrs);
+							break;
+						}
+						if (cur->type != SYM_NODE &&
+						    cur->type != SYM_PTR &&
+						    cur->type != SYM_ARRAY &&
+						    cur->type != SYM_FN &&
+						    cur->type != SYM_RESTRICT &&
+						    cur->type != SYM_BITFIELD)
+							break;
+						cur = cb;
+					}
+				}
+				w->examined = 0;
+				w->examined_once = 0;
+				*changed = true;
+				if (w->namespace == NS_TYPEDEF &&
+				    w->type == SYM_NODE)
+					propagate_typedef_users_rec(w, depth + 1,
+								    false,
+								    visited,
+								    changed);
+			} END_FOR_EACH_PTR(w);
+		}
+	} END_FOR_EACH_PTR(u);
+}
+
+static void propagate_typedef_users(struct symbol *sym)
+{
+	struct sym_visit_set visited;
+	bool changed = false;
+
+	sym_visit_init(&visited);
+	propagate_typedef_users_rec(sym, 0, true, &visited, &changed);
+	sym_visit_free(&visited);
+	if (changed)
+		bump_tag_def_gen();
+}
+
+static bool typedef_has_pending_redecl(const struct symbol *td,
+				       const struct symbol *for_sym)
+{
+	const struct symbol *s;
+
+	if (!td || !td->ident)
+		return false;
+	for (s = td->ident->symbols; s; s = s->next_id) {
+		if (s->namespace != NS_TYPEDEF ||
+		    in_earlier_translation_unit(s) || in_preamble(s) ||
+		    s->deferred_dup_done || !has_same_tu_prev(s))
+			continue;
+		if (!s->deferred_typeof_check && !s->typedef_user_chain)
+			continue;
+		if (for_sym && (s == for_sym || in_decl_chain(s, for_sym) ||
+				in_decl_chain(for_sym, s)))
+			continue;
+		if (in_decl_chain(s, td) || in_decl_chain(td, s))
+			return true;
+	}
+	return false;
+}
+
+static bool type_has_pending_typedef_redecl(struct symbol *sym,
+					      const struct symbol *for_sym,
+					      struct probe_visit *vis,
+					      int depth)
+{
+	struct symbol *td, *arg;
+	int td_depth = 0;
+
+	if (!sym || depth > 64 || !probe_visit_add(vis, sym))
+		return false;
+	td = sym->typedef_source;
+	while (td && td_depth++ < 64) {
+		if (td->namespace == NS_TYPEDEF &&
+		    !in_earlier_translation_unit(td) &&
+		    !in_preamble(td) &&
+		    typedef_has_pending_redecl(td, for_sym))
+			return true;
+		td = td->typedef_source;
+	}
+	switch (sym->type) {
+	case SYM_NODE:
+	case SYM_PTR:
+	case SYM_ARRAY:
+	case SYM_RESTRICT:
+	case SYM_FOULED:
+	case SYM_BITFIELD:
+		return type_has_pending_typedef_redecl(sym->ctype.base_type,
+						       for_sym, vis, depth + 1);
+	case SYM_TYPEOF:
+	case SYM_TYPEOF_UNQUAL:
+		if (!sym->initializer)
+			return type_has_pending_typedef_redecl(
+				sym->ctype.base_type, for_sym, vis, depth + 1);
+		return false;
+	case SYM_FN:
+		if (type_has_pending_typedef_redecl(sym->ctype.base_type,
+						  for_sym, vis, depth + 1))
+			return true;
+		FOR_EACH_PTR(sym->arguments, arg) {
+			if (type_has_pending_typedef_redecl(arg, for_sym, vis,
+							  depth + 1))
+				return true;
+		} END_FOR_EACH_PTR(arg);
+		return false;
+	default:
+		return false;
+	}
+}
+
+static bool deferred_typedef_is_compatible(struct symbol *sym)
+{
+	struct probe_sym_map map;
+	struct symbol *next, *probe_sym;
+	struct readonly_probe_state state;
+	unsigned int saved_supp_err;
+	bool pending = false;
+	bool ok = true;
+
+	if (!sym || sym->namespace != NS_TYPEDEF || sym->type != SYM_NODE ||
+	    in_preamble(sym) || sym->deferred_dup_done ||
+	    !has_same_tu_prev(sym) || type_is_context_dependent(sym))
+		return false;
+	for (next = sym->same_symbol; next; next = next->same_symbol) {
+		if (in_earlier_translation_unit(next) || in_preamble(next))
+			continue;
+		if (type_is_context_dependent(next))
+			return false;
+	}
+	for (next = sym; next; next = next->same_symbol) {
+		struct probe_visit vis;
+
+		if (in_earlier_translation_unit(next) || in_preamble(next))
+			continue;
+		probe_visit_init(&vis);
+		pending = type_has_pending_typedef_redecl(next, sym, &vis, 0);
+		probe_visit_free(&vis);
+		if (pending)
+			return false;
+	}
+	probe_sym_map_init(&map, true, true, false);
+	map.filter_members = false;
+	probe_sym = probe_clone_symbol_map(&map, sym);
+	if (!probe_sym) {
+		probe_sym_map_free(&map);
+		return false;
+	}
+
+	begin_readonly_probe(&state);
+	saved_supp_err = suppressed_errors;
+	examine_symbol_type(probe_sym);
+	if (suppressed_errors != saved_supp_err) {
+		ok = false;
+	} else {
+		for (next = sym->same_symbol; next; next = next->same_symbol) {
+			struct symbol *pnext;
+
+			if (in_earlier_translation_unit(next) ||
+			    in_preamble(next))
+				continue;
+			pnext = probe_clone_symbol_map(&map, next);
+			if (!pnext) {
+				ok = false;
+				break;
+			}
+			examine_symbol_type(pnext);
+			if (suppressed_errors != saved_supp_err ||
+			    type_difference(&probe_sym->ctype, &pnext->ctype, 0, 0)) {
+				ok = false;
+				break;
+			}
+		}
+	}
+	if (!end_readonly_probe(&state))
+		ok = false;
+	probe_sym_map_free(&map);
+	return ok;
+}
+
 static void check_one_deferred_duplicate(struct symbol *sym)
 {
 	struct symbol *saved_fn = current_fn;
@@ -9928,13 +10376,13 @@ static void check_one_deferred_duplicate(struct symbol *sym)
 	if (type_is_context_dependent(sym) &&
 	    !(sym->namespace == NS_TYPEDEF && !in_preamble(sym)))
 		return;
-	if (!current_fn && sym->scope)
-		current_fn = scope_enclosing_fn(sym->scope);
 	if (sym->deferred_typeof_check) {
 		if (in_preamble(sym)) {
 			current_fn = saved_fn;
 			return;
 		}
+		if (!current_fn && sym->scope)
+			current_fn = scope_enclosing_fn(sym->scope);
 		translation_unit_used_list = NULL;
 		clear_curr_phase_error();
 		if (!sym->examined)
@@ -9946,6 +10394,18 @@ static void check_one_deferred_duplicate(struct symbol *sym)
 			resolve_pending_block_externs(sym, NULL);
 			if (has_same_tu_prev(sym))
 				__check_duplicates(sym, true);
+			else
+				propagate_typedef_users(sym);
+			if (sym->namespace == NS_TYPEDEF) {
+				struct symbol *p;
+
+				sym->deferred_dup_done = 1;
+				for (p = sym->same_symbol; p; p = p->same_symbol) {
+					if (p->namespace == NS_TYPEDEF &&
+					    !in_earlier_translation_unit(p))
+						p->deferred_dup_done = 1;
+				}
+			}
 		}
 		clear_translation_unit_used_list();
 		current_fn = saved_fn;
@@ -9997,6 +10457,39 @@ static void check_one_deferred_duplicate(struct symbol *sym)
  * Called after the symbol list of a translation unit has been evaluated
  * such that the evaluation order of definitions does not change.
  */
+void run_deferred_typedef_checks(void)
+{
+	struct eval_pass_state state;
+	bool progressed;
+
+	if (!deferred_duplicate_checks)
+		return;
+	begin_eval_pass(&state);
+	deferring_duplicate_checks = true;
+	do {
+		struct symbol_list *list = deferred_duplicate_checks;
+		struct symbol_list *rest = NULL;
+		struct symbol *sym;
+
+		progressed = false;
+		deferred_duplicate_checks = NULL;
+		FOR_EACH_PTR(list, sym) {
+			if (deferred_typedef_is_compatible(sym)) {
+				check_one_deferred_duplicate(sym);
+				progressed = true;
+			} else {
+				add_symbol(&rest, sym);
+			}
+		} END_FOR_EACH_PTR(sym);
+		free_ptr_list(&list);
+		concat_symbol_list(deferred_duplicate_checks, &rest);
+		free_ptr_list(&deferred_duplicate_checks);
+		deferred_duplicate_checks = rest;
+	} while (progressed && deferred_duplicate_checks);
+	deferring_duplicate_checks = false;
+	end_eval_pass(&state);
+}
+
 void run_deferred_duplicate_checks(void)
 {
 	struct symbol_list *list;

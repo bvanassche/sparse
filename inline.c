@@ -124,6 +124,8 @@ static void clone_symbol_fields(struct symbol *dst, const struct symbol *src)
 	dst->call_replayed_gen = 0;
 	dst->type_accessed_syms = NULL;
 	dst->probe_clean_tag_gen = 0;
+	dst->typedef_users = NULL;
+	dst->typedef_source = NULL;
 	dst->replace = NULL;
 	dst->pseudo = NULL;
 	dst->cleanup_scope = NULL;

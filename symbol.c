@@ -1793,6 +1793,8 @@ static struct symbol *examine_base_type(struct symbol *sym)
 			sym->typeof_warn_src = base_type;
 		else if (base_type->typeof_warn_src)
 			sym->typeof_warn_src = base_type->typeof_warn_src;
+		if (!sym->typedef_source && base_type->typedef_source)
+			sym->typedef_source = base_type->typedef_source;
 		base_type = inner;
 		sym->ctype.base_type = base_type;
 	} else if (base_type->type == SYM_BITFIELD && sym->type == SYM_NODE) {
@@ -3182,6 +3184,8 @@ static struct symbol *examine_typeof_helper(struct symbol *sym, bool qual)
 	}
 	sym->type = SYM_NODE;
 	sym->typeof_resolved = 1;
+	if (!qual)
+		sym->typeof_unqual_resolved = 1;
 	sym->typeof_target = typeof_target;
 	sym->ctype.modifiers = mod;
 	sym->ctype.base_type = base;
@@ -3873,7 +3877,8 @@ static void set_visible_same(struct symbol *sym)
 {
 	struct symbol *next;
 
-	if (sym->namespace != NS_SYMBOL || !sym->same_symbol)
+	if ((sym->namespace != NS_SYMBOL && sym->namespace != NS_TYPEDEF) ||
+	    !sym->same_symbol)
 		return;
 	for (next = sym->next_id; next; next = next->next_id) {
 		if (next->namespace != NS_SYMBOL &&
@@ -3881,7 +3886,7 @@ static void set_visible_same(struct symbol *sym)
 			continue;
 		if (in_earlier_translation_unit(next))
 			continue;
-		if (next->namespace == NS_SYMBOL &&
+		if (next->namespace == sym->namespace &&
 		    (in_decl_chain(sym->same_symbol, next) ||
 		     (next->same_symbol &&
 		      in_decl_chain(sym->same_symbol,

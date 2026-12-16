@@ -139,6 +139,7 @@ struct decl_state {
 	unsigned char transparent_union;
 	unsigned char opaque_fixed_enum;
 	unsigned char has_enum_spec;
+	struct symbol *td_source;
 	long long bitint_width;
 	struct position bitint_pos;
 	struct position opaque_fixed_enum_pos;
@@ -284,6 +285,7 @@ struct symbol {
 			unsigned int explicit_extern : 1;
 			unsigned int extern_def : 1;
 			unsigned int typeof_resolved : 1;
+			unsigned int typeof_unqual_resolved : 1;
 			unsigned int typeof_resolving : 1;
 			unsigned int for_loop_decl : 1;
 			unsigned int deferred_typeof_check : 1;
@@ -292,6 +294,7 @@ struct symbol {
 			unsigned int deferred_f_was_fn : 1;
 			unsigned int typedef_align_locked : 1;
 			unsigned int raw_type_err_suppressed : 1;
+			unsigned int typedef_user_chain : 1;
 			int		rank:3;	// arithmetic's rank
 			struct expression *array_size;
 			struct expression *array_bitwise_expr;
@@ -308,6 +311,8 @@ struct symbol {
 			struct symbol_list *accessed_syms;
 			struct symbol_list *called_syms;
 			struct symbol_list *type_accessed_syms;
+			struct symbol_list *typedef_users;
+			struct symbol *typedef_source;
 			struct expression *initializer;
 			struct expression *raw_initializer;
 			struct expression *raw_type_expr;
@@ -626,6 +631,7 @@ extern void defer_check_duplicates(struct symbol *sym);
 extern void clear_deferred_duplicate_checks(void);
 extern void queue_promoted_inline_def(struct symbol *sym);
 extern void clear_promoted_inline_defs(void);
+extern void run_deferred_typedef_checks(void);
 extern void run_deferred_duplicate_checks(void);
 
 static inline int valid_type(const struct symbol *ctype)

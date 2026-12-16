@@ -859,6 +859,7 @@ static void apply_bitwise(struct position pos, struct decl_state *ctx)
 	type->type = SYM_RESTRICT;
 	type->scope = block_scope;
 	type->typeof_resolved = 0;
+	type->typeof_unqual_resolved = 0;
 	type->typeof_resolving = 0;
 	type->deferred_typeof_check = 0;
 	type->type_accessed_syms = NULL;
@@ -1054,6 +1055,67 @@ static void set_enum_fixed_type(struct symbol *sym, struct symbol *underlying)
 		sym->bit_size = underlying->bit_size;
 	sym->ctype.alignment = underlying->ctype.alignment;
 	sym->rank = underlying->rank;
+}
+
+static bool type_has_typeof(struct symbol *sym);
+
+static void add_unique_typedef_user(struct symbol *src, struct symbol *user)
+{
+	struct symbol *u;
+
+	if (!src || !user || src == user)
+		return;
+	FOR_EACH_PTR(src->typedef_users, u) {
+		if (u == user)
+			return;
+	} END_FOR_EACH_PTR(u);
+	add_symbol(&src->typedef_users, user);
+}
+
+static void attach_fn_typedef_deps(struct symbol *decl);
+
+static void attach_typedef_user(struct symbol *sym, struct symbol *td)
+{
+	struct symbol *owner = sym;
+	struct symbol *old_base;
+	bool seen_unqual = false;
+	int depth = 0;
+
+	if (!sym || !td || td->namespace != NS_TYPEDEF ||
+	    (!td->deferred_typeof_check && !td->typedef_user_chain &&
+	     !type_has_typeof(td) &&
+	     !has_unprototyped_fn(td->ctype.base_type, 0)) ||
+	    td->deferred_dup_done || in_preamble(td))
+		return;
+	old_base = td->ctype.base_type;
+	if (!old_base)
+		return;
+	while (sym && depth++ < 64) {
+		if (sym->type == SYM_TYPEOF_UNQUAL)
+			seen_unqual = true;
+		else if (sym->type == SYM_PTR || sym->type == SYM_FN)
+			seen_unqual = false;
+		if (sym->ctype.base_type == old_base) {
+			if (seen_unqual)
+				sym->typeof_unqual_resolved = 1;
+			if (owner->type == SYM_NODE) {
+				if (owner->namespace == NS_TYPEDEF)
+					owner->typedef_user_chain = 1;
+				owner->typedef_source = td;
+			}
+			add_unique_typedef_user(td, sym);
+			if (sym != owner && owner->type == SYM_NODE)
+				add_unique_typedef_user(sym, owner);
+			return;
+		}
+		if (sym->type != SYM_NODE && sym->type != SYM_PTR &&
+		    sym->type != SYM_ARRAY && sym->type != SYM_FN &&
+		    sym->type != SYM_RESTRICT && sym->type != SYM_BITFIELD &&
+		    ((sym->type != SYM_TYPEOF &&
+		      sym->type != SYM_TYPEOF_UNQUAL) || sym->initializer))
+			return;
+		sym = sym->ctype.base_type;
+	}
 }
 
 static void propagate_or_reject_tag_bitwise(struct position pos, enum type type,
@@ -2325,6 +2387,9 @@ static void inherit_array_typedef_alignment(struct position pos,
 		ctx->ctype.alignment = 0;
 }
 
+static struct token *parse_typename_td(struct token *token, struct symbol **p,
+				       int *forced, struct symbol **td_source);
+
 static bool type_has_array_size_rec(struct symbol *sym, bool in_record,
 				    int depth)
 {
@@ -2391,15 +2456,25 @@ static struct token *typeof_specifier_helper(struct token *token, struct symbol 
 		return token;
 	}
 	if (lookup_type(token->next)) {
-		struct symbol *sym;
+		struct symbol *sym, *td_source = NULL;
 		parse_uneval_depth++;
-		token = typename(token->next, &sym, NULL);
+		token = parse_typename_td(token->next, &sym, NULL, &td_source);
 		parse_uneval_depth--;
 		check_typename_storage(sym);
-		if (type_has_typeof(sym) || type_has_array_size(sym)) {
+		if (type_has_typeof(sym) ||
+		    type_has_array_size(sym) ||
+		    (td_source && td_source->namespace == NS_TYPEDEF &&
+		     (td_source->deferred_typeof_check ||
+		      td_source->typedef_user_chain ||
+		      type_has_typeof(td_source) ||
+		      has_unprototyped_fn(td_source->ctype.base_type, 0)) &&
+		     !td_source->deferred_dup_done &&
+		     !in_preamble(td_source))) {
 			struct symbol *typeof_sym = alloc_symbol(token->pos, qual ? SYM_TYPEOF : SYM_TYPEOF_UNQUAL);
 			typeof_sym->ctype.base_type = sym;
 			ctx->ctype.base_type = typeof_sym;
+			if (td_source)
+				ctx->td_source = td_source;
 			return expect(token, ')', "after typeof");
 		}
 		{
@@ -2433,6 +2508,10 @@ static struct token *typeof_specifier_helper(struct token *token, struct symbol 
 			}
 			ctx->ctype.base_type = sym->ctype.base_type;
 			apply_ctype(token->pos, &ctx->ctype, &sym->ctype);
+			if (qual && td_source &&
+			    !(ctx->ctype.modifiers & ~MOD_USERTYPE) &&
+			    sym->ctype.base_type == td_source->ctype.base_type)
+				ctx->td_source = td_source;
 		}
 		inherit_array_typedef_alignment(token->pos, ctx, sym);
 	} else {
@@ -3156,6 +3235,7 @@ static struct token *declaration_specifiers(struct token *token, struct decl_sta
 			}
 			if (s->context_dependent)
 				context_dependent_exprs++;
+			ctx->td_source = s;
 			token = token->next;
 			continue;
 		}
@@ -4090,6 +4170,7 @@ static struct token *declaration_list(struct token *token, struct symbol_list **
 	unsigned char saved_td_align_locked;
 	unsigned int ctx_exprs = context_dependent_exprs;
 	bool spec_ctx_dep;
+	struct symbol *saved_td_source;
 
 	token = declaration_specifiers(token, &ctx);
 	spec_ctx_dep = ctx_exprs != context_dependent_exprs;
@@ -4098,6 +4179,7 @@ static struct token *declaration_list(struct token *token, struct symbol_list **
 			     "'enum' underlying type may not be specified here");
 	mod = decl_modifiers(&ctx);
 	saved = ctx.ctype;
+	saved_td_source = ctx.td_source;
 	saved_type_accessed = ctx.type_accessed_syms;
 	saved_packed = ctx.packed;
 	saved_has_aligned = ctx.has_aligned;
@@ -4138,6 +4220,8 @@ static struct token *declaration_list(struct token *token, struct symbol_list **
 
 		decl->ctype = ctx.ctype;
 		decl->ctype.modifiers |= mod;
+		attach_typedef_user(decl, ctx.td_source);
+		attach_fn_typedef_deps(decl);
 		if (ctx.type_accessed_syms)
 			concat_symbol_list(ctx.type_accessed_syms,
 					   &decl->type_accessed_syms);
@@ -4172,6 +4256,7 @@ static struct token *declaration_list(struct token *token, struct symbol_list **
 			break;
 		token = token->next;
 		ctx.ctype = saved;
+		ctx.td_source = saved_td_source;
 	}
 	free_ptr_list(&saved_type_accessed);
 	return token;
@@ -4217,6 +4302,8 @@ static struct token *parameter_declaration(struct token *token, struct symbol *s
 	apply_bitwise(token->pos, &ctx);
 	sym->ctype = ctx.ctype;
 	sym->ctype.modifiers |= decl_modifiers(&ctx);
+	attach_typedef_user(sym, ctx.td_source);
+	attach_fn_typedef_deps(sym);
 	if (ctx.type_accessed_syms) {
 		concat_symbol_list(ctx.type_accessed_syms,
 				   &sym->type_accessed_syms);
@@ -4275,7 +4362,8 @@ void check_typename_storage(struct symbol *sym)
 			modifier_string(class), show_typename(sym));
 }
 
-struct token *typename(struct token *token, struct symbol **p, int *forced)
+static struct token *parse_typename_td(struct token *token, struct symbol **p,
+				       int *forced, struct symbol **td_source)
 {
 	struct decl_state ctx = { .prefer_abstract = 1 };
 	struct symbol *sym = alloc_symbol(token->pos, SYM_NODE);
@@ -4317,9 +4405,18 @@ struct token *typename(struct token *token, struct symbol **p, int *forced)
 	else
 		apply_fn_ptr_modifiers(sym, ctx.f_modifiers);
 	sym->deferred_f_fallback_mods |= ctx.deferred_f_fallback_mods;
+	attach_typedef_user(sym, ctx.td_source);
+	attach_fn_typedef_deps(sym);
+	if (td_source)
+		*td_source = ctx.td_source;
 	if (forced)
 		*forced = ctx.forced;
 	return token;
+}
+
+struct token *typename(struct token *token, struct symbol **p, int *forced)
+{
+	return parse_typename_td(token, p, forced, NULL);
 }
 
 static struct token *expression_statement(struct token *token, struct expression **tree)
@@ -5743,6 +5840,23 @@ static bool chain_has_deferred_typeof(struct symbol *decl)
 	return found;
 }
 
+static bool typedef_redecl_is_deferred(struct symbol *decl)
+{
+	struct symbol *p;
+
+	if (decl->typedef_user_chain || chain_has_deferred_typeof(decl))
+		return true;
+	for (p = decl->same_symbol; p && !in_earlier_translation_unit(p);
+	     p = p->same_symbol) {
+		if (p->namespace == NS_TYPEDEF &&
+		    (p->deferred_typeof_check ||
+		     p->typedef_user_chain ||
+		     chain_has_deferred_typeof(p)))
+			return true;
+	}
+	return false;
+}
+
 static void push_deferred_typeof_sym(struct symbol ***stack, size_t *nr,
 				     size_t *cap, struct symbol *sym)
 {
@@ -5851,6 +5965,64 @@ static void queue_deferred_typeof_checks(struct symbol *sym)
 	free(stack);
 	sym_visit_free(&visited);
 	current_defer_is_member = saved_is_member;
+}
+
+static bool attach_fn_typedef_deps_rec(struct symbol *owner, struct symbol *sym,
+				       struct sym_visit_set *visited,
+				       int depth)
+{
+	struct symbol *arg;
+	bool found = false;
+
+	if (!sym || depth > 256 || !sym_visit_insert(visited, sym))
+		return false;
+	switch (sym->type) {
+	case SYM_NODE:
+	case SYM_PTR:
+	case SYM_ARRAY:
+	case SYM_RESTRICT:
+	case SYM_FOULED:
+	case SYM_BITFIELD:
+		return attach_fn_typedef_deps_rec(owner, sym->ctype.base_type,
+						  visited, depth + 1);
+	case SYM_TYPEOF:
+	case SYM_TYPEOF_UNQUAL:
+		if (!sym->initializer)
+			return attach_fn_typedef_deps_rec(owner,
+							  sym->ctype.base_type,
+							  visited, depth + 1);
+		return false;
+	case SYM_FN:
+		if (attach_fn_typedef_deps_rec(owner, sym->ctype.base_type,
+					       visited, depth + 1))
+			found = true;
+		FOR_EACH_PTR(sym->arguments, arg) {
+			if (arg && (arg->typedef_source ||
+				    arg->typedef_user_chain)) {
+				add_unique_typedef_user(arg, owner);
+				found = true;
+			}
+			if (attach_fn_typedef_deps_rec(owner, arg, visited,
+						       depth + 1))
+				found = true;
+		} END_FOR_EACH_PTR(arg);
+		return found;
+	default:
+		return false;
+	}
+}
+
+static void attach_fn_typedef_deps(struct symbol *decl)
+{
+	struct sym_visit_set visited;
+
+	if (!decl || in_preamble(decl))
+		return;
+	sym_visit_init(&visited);
+	if (attach_fn_typedef_deps_rec(decl, decl, &visited, 0) &&
+	    (decl->namespace == NS_TYPEDEF || decl->is_param))
+		decl->typedef_user_chain = 1;
+	sym_visit_free(&visited);
 }
 
 static void check_declarator_type(struct symbol *decl, struct decl_state *ctx,
@@ -5998,7 +6170,7 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 		validate_decl_t validate_decl)
 {
 	struct ident *ident = NULL;
-	struct symbol *decl;
+	struct symbol *decl, *saved_td_source;
 	struct decl_state ctx = { .ident = &ident };
 	struct ctype saved;
 	struct symbol_list *saved_type_accessed;
@@ -6073,6 +6245,7 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 	saved_deferred_f_fallback_mods = ctx.deferred_f_fallback_mods;
 	saved_mode = ctx.mode;
 	saved = ctx.ctype;
+	saved_td_source = ctx.td_source;
 	saved_type_accessed = ctx.type_accessed_syms;
 	saved_cleanup = ctx.cleanup;
 	token = finish_declarator(token, decl, &ctx, mod, spec_ctx_dep, false);
@@ -6105,8 +6278,11 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 		if (prev && is_outer_scope(prev->scope))
 			delay_bind = true;
 	}
-	if (!delay_bind)
+	if (!delay_bind) {
 		bind_symbol(decl, ident, is_typedef ? NS_TYPEDEF: NS_SYMBOL);
+		attach_typedef_user(decl, ctx.td_source);
+		attach_fn_typedef_deps(decl);
+	}
 
 	check_declarator_type(decl, &ctx, ident, is_typedef);
 	if (!is_typedef && base_type && base_type->type == SYM_FN) {
@@ -6171,6 +6347,8 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 		}
 		if (delay_bind) {
 			bind_symbol(decl, ident, is_typedef ? NS_TYPEDEF : NS_SYMBOL);
+			attach_typedef_user(decl, ctx.td_source);
+			attach_fn_typedef_deps(decl);
 			delay_bind = false;
 		}
 		if (!is_typedef) {
@@ -6222,7 +6400,7 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 			 * no types are examined before these are complete.
 			 */
 			if (is_typedef) {
-				if (chain_has_deferred_typeof(decl)) {
+				if (typedef_redecl_is_deferred(decl)) {
 					if (!in_preamble(decl) ||
 					    (!decl->context_dependent &&
 					     toplevel(block_scope))) {
@@ -6396,6 +6574,7 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 		ctx.deferred_f_fallback_mods = saved_deferred_f_fallback_mods;
 		ctx.mode = saved_mode;
 		ctx.ctype = saved;
+		ctx.td_source = saved_td_source;
 		ctx.type_accessed_syms = saved_type_accessed;
 		ctx.cleanup = saved_cleanup;
 		ctx.ident_modifiers = 0;
@@ -6419,6 +6598,8 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 			apply_constexpr_const(decl);
 
 		bind_symbol(decl, ident, is_typedef ? NS_TYPEDEF: NS_SYMBOL);
+		attach_typedef_user(decl, ctx.td_source);
+		attach_fn_typedef_deps(decl);
 
 		check_declarator_type(decl, &ctx, ident, is_typedef);
 		check_nondef_declarator(decl, &ctx, token, is_typedef);

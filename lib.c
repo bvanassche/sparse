@@ -671,6 +671,7 @@ struct symbol_list * sparse(char *filename)
 	if (has_error & ERROR_CURR_PHASE)
 		has_error = ERROR_PREV_PHASE;
 	/* Evaluate the complete symbol list */
+	run_deferred_typedef_checks();
 	evaluate_symbol_list(res);
 	evaluate_replayed_symbols();
 	evaluate_promoted_inline_defs();
