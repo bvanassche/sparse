@@ -790,11 +790,15 @@ static inline int classify_type(struct symbol *type, struct symbol **base)
 
 static inline int is_string_type(struct symbol *type)
 {
+	struct symbol *base;
+
 	if (type->type == SYM_NODE)
 		type = type->ctype.base_type;
 	if (type->type != SYM_ARRAY)
 		return 0;
 	type = type->ctype.base_type;
+	if (classify_type(type, &base) & TYPE_RESTRICT)
+		return 0;
 	return is_byte_type(type) || is_wchar_type(type);
 }
 
