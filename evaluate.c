@@ -373,6 +373,15 @@ static void freeze_or_capture_symbol(struct symbol *ctype);
 static void refreeze_uneval_expr(struct expression *expr, int depth);
 static void freeze_vm_type_vlas(struct symbol *type, int depth);
 
+static unsigned char constexpr_value_flags(struct symbol *type)
+{
+	if (type && is_float_type(type))
+		return CEF_SET_FLOAT;
+	if (is_int_or_restricted_type(type))
+		return CEF_SET_ICE;
+	return CEF_ADDR;
+}
+
 static struct symbol *evaluate_symbol_expression(struct expression *expr)
 {
 	struct expression *addr;
@@ -438,14 +447,8 @@ static struct symbol *evaluate_symbol_expression(struct expression *expr)
 	expr->op = '*';
 	expr->unop = addr;
 	expr->flags = CEF_NONE;
-	if (sym->ctype.modifiers & MOD_CONSTEXPR) {
-		if (is_float_type(base_type))
-			expr->flags = CEF_SET_FLOAT;
-		else if (is_int_type(base_type))
-			expr->flags = CEF_SET_ICE;
-		else
-			expr->flags = CEF_ADDR;
-	}
+	if (sym->ctype.modifiers & MOD_CONSTEXPR)
+		expr->flags = constexpr_value_flags(base_type);
 
 	/* The type of a symbol is the symbol itself! */
 	expr->ctype = sym;
@@ -1007,6 +1010,19 @@ static bool cast_constant_value(struct expression *v, struct wide_int *val)
 	case EXPR_PREOP:
 		if (v->op == '(')
 			return cast_constant_value(v->unop, val);
+		if (v->op == '*' && (v->flags & CEF_ICE)) {
+			struct expression tmp = *v;
+
+			expand_constexpr_initializer(&tmp);
+			if (tmp.type != EXPR_VALUE)
+				return false;
+			val->lo = tmp.value;
+			val->hi = tmp.value_hi;
+			if (tmp.value_neg && !tmp.value_hi && v->ctype &&
+			    !is_unsigned_restricted_or_int(v->ctype))
+				val->hi = ~0ULL;
+			break;
+		}
 		if (v->op != '~' || !cast_constant_value(v->unop, val))
 			return false;
 		val->lo = ~val->lo;
@@ -3365,14 +3381,8 @@ static struct symbol *evaluate_member_dereference(struct expression *expr)
 	expr->type = EXPR_PREOP;
 	expr->op = '*';
 	expr->unop = add;
-	if (mod & MOD_CONSTEXPR) {
-		if (is_float_type(ctype))
-			expr->flags = CEF_SET_FLOAT;
-		else if (is_int_type(ctype))
-			expr->flags = CEF_SET_ICE;
-		else
-			expr->flags = CEF_ADDR;
-	}
+	if (mod & MOD_CONSTEXPR)
+		expr->flags = constexpr_value_flags(ctype);
 
 	expr->ctype = member;
 	return member;
@@ -6091,15 +6101,8 @@ static struct symbol *evaluate_compound_literal(struct expression *expr, struct 
 	expr->op = '*';
 	expr->deref = addr;
 	expr->ctype = sym;
-	if (sym->ctype.modifiers & MOD_CONSTEXPR) {
-		struct symbol *base_type = get_base_type(sym);
-		if (is_float_type(base_type))
-			expr->flags = CEF_SET_FLOAT;
-		else if (is_int_type(base_type))
-			expr->flags = CEF_SET_ICE;
-		else
-			expr->flags = CEF_ADDR;
-	}
+	if (sym->ctype.modifiers & MOD_CONSTEXPR)
+		expr->flags = constexpr_value_flags(get_base_type(sym));
 	return sym;
 }
 

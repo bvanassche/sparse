@@ -2455,7 +2455,7 @@ static int expand_dereference(struct expression *expr)
 				expr->fvalue_dd = 0;
 				expr->taint = 0;
 				if (sym->ctype.modifiers & MOD_CONSTEXPR)
-					expr->flags = is_int_type(ctype) ? CEF_SET_ICE : CEF_ADDR;
+					expr->flags = is_int_or_restricted_type(ctype) ? CEF_SET_ICE : CEF_ADDR;
 				return 0;
 			} else if (value->type == EXPR_FVALUE) {
 				if (!is_float_type(ctype))

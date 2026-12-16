@@ -933,6 +933,12 @@ static inline struct symbol *lookup_keyword(struct ident *ident, enum namespace 
 #define is_fouled_type(type) (get_sym_type(type) == SYM_FOULED)
 #define is_bitfield_type(type)   (get_sym_type(type) == SYM_BITFIELD)
 
+static inline bool is_int_or_restricted_type(struct symbol *type)
+{
+	return type && (is_int_type(type) || is_restricted_type(type) ||
+			is_fouled_type(type));
+}
+
 void create_fouled(struct symbol *type);
 struct symbol *befoul(struct symbol *type);
 
