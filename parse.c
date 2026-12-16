@@ -2308,6 +2308,7 @@ static void inherit_array_typedef_alignment(struct position pos,
 
 		*arr = *base;
 		arr->aux = NULL;
+		arr->orig_array = base->orig_array ? base->orig_array : base;
 		arr->examined = 0;
 		arr->needs_reexam = 0;
 		arr->ctype.alignment = 0;
@@ -2324,6 +2325,64 @@ static void inherit_array_typedef_alignment(struct position pos,
 		ctx->ctype.alignment = 0;
 }
 
+static bool type_has_array_size_rec(struct symbol *sym, bool in_record,
+				    int depth)
+{
+	while (sym && depth++ < 32) {
+		if (sym->type == SYM_ARRAY) {
+			if (sym->array_size || in_record)
+				return true;
+			sym = sym->ctype.base_type;
+			continue;
+		}
+		if (sym->type == SYM_BITFIELD && in_record)
+			return true;
+		if (sym->type == SYM_STRUCT || sym->type == SYM_UNION) {
+			struct symbol *m;
+
+			if (!in_record && sym->examined)
+				return false;
+			if (in_record && sym->defined)
+				return true;
+			FOR_EACH_PTR(sym->symbol_list, m) {
+				if (type_has_array_size_rec(m, true, depth + 1))
+					return true;
+			} END_FOR_EACH_PTR(m);
+			return false;
+		}
+		if (sym->type == SYM_FN) {
+			struct symbol *arg;
+
+			if (type_has_array_size_rec(sym->ctype.base_type,
+						    false, depth + 1))
+				return true;
+			FOR_EACH_PTR(sym->arguments, arg) {
+				if (type_has_array_size_rec(arg, false,
+							    depth + 1))
+					return true;
+			} END_FOR_EACH_PTR(arg);
+			return false;
+		}
+		if ((sym->type == SYM_TYPEOF || sym->type == SYM_TYPEOF_UNQUAL) &&
+		    !sym->initializer) {
+			sym = sym->ctype.base_type;
+			continue;
+		}
+		if (sym->type != SYM_NODE && sym->type != SYM_PTR &&
+		    sym->type != SYM_RESTRICT)
+			break;
+		if (in_record && sym->type == SYM_PTR)
+			return false;
+		sym = sym->ctype.base_type;
+	}
+	return false;
+}
+
+static bool type_has_array_size(struct symbol *sym)
+{
+	return type_has_array_size_rec(sym, false, 0);
+}
+
 static struct token *typeof_specifier_helper(struct token *token, struct symbol *sym, struct decl_state *ctx, bool qual)
 {
 
@@ -2337,7 +2396,7 @@ static struct token *typeof_specifier_helper(struct token *token, struct symbol 
 		token = typename(token->next, &sym, NULL);
 		parse_uneval_depth--;
 		check_typename_storage(sym);
-		if (type_has_typeof(sym)) {
+		if (type_has_typeof(sym) || type_has_array_size(sym)) {
 			struct symbol *typeof_sym = alloc_symbol(token->pos, qual ? SYM_TYPEOF : SYM_TYPEOF_UNQUAL);
 			typeof_sym->ctype.base_type = sym;
 			ctx->ctype.base_type = typeof_sym;
@@ -2449,8 +2508,11 @@ static void apply_constexpr_const(struct symbol *sym)
 		*copy = *base;
 		copy->aux = NULL;
 		copy->ctype.modifiers |= MOD_CONST;
-		if (copy->type == SYM_ARRAY)
+		if (copy->type == SYM_ARRAY) {
 			copy->vla_freezes = dup_symbol_list(base->vla_freezes);
+			copy->orig_array = base->orig_array ?
+					   base->orig_array : base;
+		}
 		ctype->base_type = copy;
 		ctype = &copy->ctype;
 	}

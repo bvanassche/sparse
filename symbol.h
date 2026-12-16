@@ -241,9 +241,11 @@ struct symbol {
 			unsigned int examined_once : 1;
 			unsigned int flex_array_warned : 1;
 			unsigned int vla_warned : 1;
+			unsigned int array_bitwise_warned : 1;
 			unsigned int suppressed_type_warn : 1;
 			unsigned int nested_flex_warn_pending : 1;
 			unsigned int vla_warn_pending : 1;
+			unsigned int array_bitwise_warn_pending : 1;
 			unsigned int array_flex_warn_pending : 1;
 			unsigned int bitfield_warn_pending : 1;
 			unsigned int typeof_bitfield_warn_pending : 1;
@@ -292,6 +294,8 @@ struct symbol {
 			unsigned int raw_type_err_suppressed : 1;
 			int		rank:3;	// arithmetic's rank
 			struct expression *array_size;
+			struct expression *array_bitwise_expr;
+			struct symbol *orig_array;
 			struct symbol_list *vla_freezes;
 			struct symbol *decayed_array;
 			struct ctype ctype;
@@ -481,6 +485,7 @@ static inline void clear_suppressed_type_warnings(struct symbol *sym)
 	sym->suppressed_type_warn = 0;
 	sym->nested_flex_warn_pending = 0;
 	sym->vla_warn_pending = 0;
+	sym->array_bitwise_warn_pending = 0;
 	sym->array_flex_warn_pending = 0;
 	sym->bitfield_warn_pending = 0;
 	sym->typeof_bitfield_warn_pending = 0;
@@ -577,6 +582,11 @@ extern void freeze_aggregate_layout(struct symbol *sym, unsigned int tu_gen);
 extern bool sym_needs_reexam(struct symbol *sym);
 extern bool sym_will_reexamine(const struct symbol *sym);
 extern bool expr_has_reexam_type(struct expression *expr);
+extern struct symbol_list **sizeof_vla_defer_list;
+extern void finish_sizeof_vla_bitwise(struct symbol_list **list,
+				      struct symbol *handled_vla,
+				      bool handled_unsuppressed,
+				      struct symbol_list **outer_list);
 
 static inline bool cast_may_be_union(struct symbol *sym)
 {

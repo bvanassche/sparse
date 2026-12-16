@@ -1061,6 +1061,113 @@ static void warn_or_defer_vla(struct symbol *sym, struct position pos)
 	sym->vla_warn_pending = 0;
 }
 
+static struct symbol *array_bound_bitwise_type(const struct expression *bound)
+{
+	struct symbol *b;
+
+	if (!bound || !valid_type(bound->ctype))
+		return NULL;
+	b = bound->ctype;
+	while (b && (b->type == SYM_NODE || b->type == SYM_ENUM))
+		b = b->ctype.base_type;
+	if (!b || (b->type != SYM_RESTRICT && b->type != SYM_FOULED))
+		return NULL;
+	if (b->type == SYM_FOULED)
+		b = b->ctype.base_type;
+	return b;
+}
+
+static void emit_array_bitwise_warning(struct symbol *sym,
+				       const struct expression *bound)
+{
+	struct symbol *b = array_bound_bitwise_type(bound);
+
+	if (!b || sym->array_bitwise_warned)
+		return;
+	if (Wbitwise)
+		warning(bound->pos, "%s degrades to integer", show_typename(b));
+	sym->array_bitwise_warned = 1;
+	sym->array_bitwise_warn_pending = 0;
+	sym->array_bitwise_expr = NULL;
+}
+
+struct symbol_list **sizeof_vla_defer_list;
+
+static void check_array_bound_bitwise(struct symbol *sym,
+				      const struct expression *bound)
+{
+	if (!array_bound_bitwise_type(bound) || sym->array_bitwise_warned)
+		return;
+	if (type_warnings_suppressed() || type_warn_blocked()) {
+		if (suppress_type_warn_defer) {
+			sym->array_bitwise_warned = 1;
+			return;
+		}
+		sym->suppressed_type_warn = 1;
+		sym->array_bitwise_warn_pending = 1;
+		sym->array_bitwise_expr = (struct expression *)bound;
+		mark_type_warn_stack();
+		return;
+	}
+	if (sizeof_type_info_depth &&
+	    (sizeof_vla_defer_list || bound->type != EXPR_VALUE)) {
+		sym->array_bitwise_warn_pending = 1;
+		sym->array_bitwise_expr = (struct expression *)bound;
+		if (sizeof_vla_defer_list) {
+			add_unique_symbol(sizeof_vla_defer_list, sym);
+		} else {
+			sym->suppressed_type_warn = 1;
+			mark_type_warn_stack();
+		}
+		return;
+	}
+	emit_array_bitwise_warning(sym, bound);
+}
+
+static const struct symbol *array_origin(const struct symbol *s)
+{
+	return (s && s->orig_array) ? s->orig_array : s;
+}
+
+void finish_sizeof_vla_bitwise(struct symbol_list **list,
+			       struct symbol *handled_vla,
+			       bool handled_unsuppressed,
+			       struct symbol_list **outer_list)
+{
+	struct symbol *s;
+
+	if (handled_vla && handled_unsuppressed) {
+		handled_vla->array_bitwise_warn_pending = 0;
+		handled_vla->array_bitwise_expr = NULL;
+		handled_vla->array_bitwise_warned = 1;
+	}
+	if (!list || !*list)
+		return;
+	FOR_EACH_PTR(*list, s) {
+		if (handled_unsuppressed &&
+		    (s == handled_vla ||
+		     (handled_vla &&
+		      array_origin(s) == array_origin(handled_vla)))) {
+			s->array_bitwise_warn_pending = 0;
+			s->array_bitwise_expr = NULL;
+			s->array_bitwise_warned = 1;
+		} else if (s->array_bitwise_warn_pending &&
+			   !type_warnings_suppressed() &&
+			   !type_warn_blocked()) {
+			emit_array_bitwise_warning(s, s->array_bitwise_expr ?:
+						      s->array_size);
+		} else if (s->array_bitwise_warn_pending &&
+			   (type_warnings_suppressed() ||
+			    type_warn_blocked())) {
+			s->suppressed_type_warn = 1;
+			mark_type_warn_stack();
+			if (outer_list)
+				add_unique_symbol(outer_list, s);
+		}
+	} END_FOR_EACH_PTR(s);
+	free_ptr_list(list);
+}
+
 static void clear_array_reexam_state(struct symbol *sym)
 {
 	if (!sym || sym->type != SYM_ARRAY)
@@ -1072,6 +1179,7 @@ static void clear_array_reexam_state(struct symbol *sym)
 	}
 	sym->array_size_vla = 0;
 	sym->vla_warn_pending = 0;
+	sym->array_bitwise_warn_pending = 0;
 	sym->array_flex_warn_pending = 0;
 	sym->nested_flex_warn_pending = 0;
 }
@@ -1101,6 +1209,12 @@ static void clear_replayed_typeof_warnings_rec(struct symbol *s,
 		s->nested_flex_warn_pending = 0;
 		s->flex_array_warned = 1;
 	}
+	if (s->array_bitwise_warn_pending &&
+	    !(sizeof_type_info_depth && sizeof_vla_defer_list)) {
+		s->array_bitwise_warn_pending = 0;
+		s->array_bitwise_expr = NULL;
+		s->array_bitwise_warned = 1;
+	}
 	if (s->bitfield_warn_pending)
 		s->bitfield_warn_pending = 0;
 	if (s->typeof_bitfield_warn_pending)
@@ -1124,7 +1238,8 @@ static void clear_replayed_typeof_warnings_rec(struct symbol *s,
 	if (s->ctype.base_type && (s->type != SYM_PTR || s->ptr_cl_pointee))
 		clear_replayed_typeof_warnings_rec(s->ctype.base_type, vis,
 						   depth + 1);
-	if (!s->raw_type_expr && !s->typeof_warn_src)
+	if (!s->raw_type_expr && !s->typeof_warn_src &&
+	    !s->array_bitwise_warn_pending)
 		s->suppressed_type_warn = 0;
 }
 
@@ -1296,9 +1411,24 @@ static void replay_suppressed_type_warnings_rec(struct symbol *sym,
 			    !replay_suppressed && !type_warn_blocked())
 				clear_replayed_typeof_warnings(
 					sym->ctype.base_type);
+			if (!type_warn_blocked() && sym->array_bitwise_warn_pending) {
+				if (sizeof_type_info_depth && sizeof_vla_defer_list)
+					add_unique_symbol(sizeof_vla_defer_list, sym);
+				else
+					emit_array_bitwise_warning(sym, raw);
+			}
 		} else {
 			keep = true;
 		}
+	}
+	if (sym->array_bitwise_warn_pending) {
+		if (sizeof_type_info_depth && sizeof_vla_defer_list)
+			add_unique_symbol(sizeof_vla_defer_list, sym);
+		else if (!type_warn_blocked())
+			emit_array_bitwise_warning(sym, sym->array_bitwise_expr ?:
+							sym->array_size);
+		else
+			keep = true;
 	}
 	if (sym->typeof_warn_src) {
 		struct symbol *src = sym->typeof_warn_src;
@@ -1386,8 +1516,10 @@ static void replay_suppressed_type_warnings(struct symbol *sym)
 			   !is_layout_frozen(sym);
 	replay_suppressed_type_warnings_rec(sym, root_will_reexam);
 }
+
 static struct symbol * examine_struct_union_type(struct symbol *sym, int advance)
 {
+	unsigned int saved_sizeof = sizeof_type_info_depth;
 	struct sym_visit_frame frame = {
 		.sym = sym, .prev = struct_layout_stack
 	};
@@ -1406,6 +1538,7 @@ static struct symbol * examine_struct_union_type(struct symbol *sym, int advance
 		sym->bit_size = -1;
 		return sym;
 	}
+	sizeof_type_info_depth = 0;
 
 	fn = advance ? lay_out_struct : lay_out_union;
 	struct_layout_stack = &frame;
@@ -1474,6 +1607,7 @@ static struct symbol * examine_struct_union_type(struct symbol *sym, int advance
 	sym->bit_size = bit_size;
 	if (!info.has_error && unexamined_member)
 		sym->needs_reexam = 1;
+	sizeof_type_info_depth = saved_sizeof;
 	return sym;
 }
 
@@ -1608,6 +1742,8 @@ static struct symbol *examine_base_type(struct symbol *sym)
 
 			*arr = *inner;
 			arr->aux = NULL;
+			arr->orig_array = inner->orig_array ?
+					  inner->orig_array : inner;
 			arr->examined = 0;
 			arr->needs_reexam = 0;
 			arr->ctype.alignment = 0;
@@ -1736,6 +1872,7 @@ static struct symbol * examine_array_type(struct symbol *sym)
 			struct expression *probe;
 			int saved_error = has_error;
 			unsigned int saved_suppressed = suppressed_errors;
+			unsigned int saved_sizeof = sizeof_type_info_depth;
 			unsigned long long count;
 
 			array_probe_depth++;
@@ -1751,7 +1888,9 @@ static struct symbol * examine_array_type(struct symbol *sym)
 					suppress_warnings++;
 				has_error &= ~ERROR_CURR_PHASE;
 				unevaluated_expr_depth++;
+				sizeof_type_info_depth = 0;
 				count = get_expression_value_conservative(probe);
+				sizeof_type_info_depth = saved_sizeof;
 				unevaluated_expr_depth--;
 				array_probe_depth--;
 				if ((has_error & ERROR_CURR_PHASE) ||
@@ -1769,6 +1908,7 @@ static struct symbol * examine_array_type(struct symbol *sym)
 								    probe->ctype &&
 								    is_signed_type(probe->ctype),
 								    &valid_size);
+				check_array_bound_bitwise(sym, probe);
 				if (valid_type(probe->ctype) &&
 				    !is_int_type(probe->ctype) &&
 				    !is_restricted_type(probe->ctype) &&
@@ -1809,6 +1949,7 @@ static struct symbol * examine_array_type(struct symbol *sym)
 			bool reexam_expr = expr_has_reexam_type(array_size);
 			int saved_error = has_error;
 			unsigned int saved_suppressed = suppressed_errors;
+			unsigned int saved_sizeof = sizeof_type_info_depth;
 			unsigned long long count;
 
 			if (reexam_expr && array_size->type != EXPR_VALUE) {
@@ -1825,7 +1966,9 @@ static struct symbol * examine_array_type(struct symbol *sym)
 				unevaluated_expr_depth++;
 				vla_freeze_capture_list = &vla_freezes;
 				vla_freeze_capture_depth = unevaluated_expr_depth;
+				sizeof_type_info_depth = 0;
 				count = get_expression_value_silent(eval_expr);
+				sizeof_type_info_depth = saved_sizeof;
 				vla_freeze_capture_list = saved_list;
 				vla_freeze_capture_depth = saved_depth;
 				unevaluated_expr_depth--;
@@ -1843,6 +1986,7 @@ static struct symbol * examine_array_type(struct symbol *sym)
 							    eval_expr->ctype &&
 							    is_signed_type(eval_expr->ctype),
 							    &valid_size);
+			check_array_bound_bitwise(sym, eval_expr);
 			if (valid_type(eval_expr->ctype) &&
 			    !is_int_type(eval_expr->ctype) &&
 			    !is_restricted_type(eval_expr->ctype) &&
@@ -2112,6 +2256,8 @@ static int implicit_array_size(struct symbol *node, unsigned long long count,
 		size->ctype = size_t_ctype;
 	*arr_new = *arr_ori;
 	arr_new->aux = NULL;
+	arr_new->orig_array = arr_ori->orig_array ?
+			      arr_ori->orig_array : arr_ori;
 	arr_new->bit_size = bit_size;
 	arr_new->array_size = size;
 	node->array_size = size;
@@ -2820,8 +2966,10 @@ struct symbol *strip_array_qualifiers(struct symbol *type)
 	copy->ctype.base_type = elem;
 	copy->ctype.modifiers &= ~MOD_QUALIFIER;
 	copy->ctype.as = NULL;
-	if (copy->type == SYM_ARRAY)
+	if (copy->type == SYM_ARRAY) {
 		copy->vla_freezes = dup_symbol_list(type->vla_freezes);
+		copy->orig_array = type->orig_array ? type->orig_array : type;
+	}
 	return copy;
 }
 
@@ -2842,8 +2990,11 @@ static struct symbol *strip_kr_fn_type(struct symbol *sym, int depth)
 		*res = *sym;
 		res->aux = NULL;
 		res->ctype.base_type = nb;
-		if (res->type == SYM_ARRAY)
+		if (res->type == SYM_ARRAY) {
 			res->vla_freezes = dup_symbol_list(sym->vla_freezes);
+			res->orig_array = sym->orig_array ?
+					  sym->orig_array : sym;
+		}
 		return res;
 	case SYM_FN:
 		if (sym->kr_args) {

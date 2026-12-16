@@ -110,6 +110,7 @@ extern unsigned int suppressed_errors;
 extern unsigned int emitted_errors;
 extern unsigned int emitted_warnings;
 extern unsigned int suppress_type_warn_defer;
+extern unsigned int sizeof_type_info_depth;
 
 static inline bool eval_warnings_suppressed(void)
 {

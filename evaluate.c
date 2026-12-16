@@ -193,6 +193,7 @@ static struct symbol *merge_composite_type(struct symbol *t1,
 		res = alloc_symbol(t1->pos, SYM_ARRAY);
 		*res = *t1;
 		res->aux = NULL;
+		res->orig_array = t1->orig_array ? t1->orig_array : t1;
 		res->expanding = 0;
 		res->ctype.base_type = nb;
 		res->typedef_alignment = td_align;
@@ -4193,14 +4194,22 @@ static struct symbol *evaluate_type_information(struct expression *expr)
 
 static struct symbol *evaluate_sizeof(struct expression *expr)
 {
+	struct symbol_list **saved_vla_defer = sizeof_vla_defer_list;
+	struct symbol_list *vla_defers = NULL;
 	struct symbol *type;
 	int size;
 
 	if (expr->sizing)
 		return NULL;
 	expr->sizing = 1;
+	sizeof_type_info_depth++;
+	sizeof_vla_defer_list = &vla_defers;
 	type = evaluate_type_information(expr);
+	sizeof_vla_defer_list = saved_vla_defer;
+	sizeof_type_info_depth--;
 	if (!type) {
+		finish_sizeof_vla_bitwise(&vla_defers, NULL, false,
+					  saved_vla_defer);
 		expr->sizing = 0;
 		return NULL;
 	}
@@ -4278,6 +4287,16 @@ static struct symbol *evaluate_sizeof(struct expression *expr)
 		size_res = evaluate_cast_expr(size, type->array_size_probed,
 					      type->array_size_probed_error);
 		type->vla_sizing = 0;
+		{
+			bool direct_unsup = size_res && size->cast_expression &&
+					    valid_type(size->cast_expression->ctype) &&
+					    !suppress_warnings &&
+					    !(has_error && !Wsparse_error);
+
+			finish_sizeof_vla_bitwise(&vla_defers, type,
+						  direct_unsup,
+						  saved_vla_defer);
+		}
 		if (!size_res || !size->cast_expression ||
 		    !valid_type(size->cast_expression->ctype))
 			goto error;
@@ -4292,6 +4311,7 @@ static struct symbol *evaluate_sizeof(struct expression *expr)
 	}
 
 error:
+	finish_sizeof_vla_bitwise(&vla_defers, NULL, false, saved_vla_defer);
 	expr->sizing = 0;
 	if ((size < 0) || (size & (bits_in_char - 1)))
 		expression_error(expr, "cannot size expression");
@@ -6334,6 +6354,7 @@ static struct symbol *probe_clone_type_ctx(struct probe_sym_map *map,
 	copy->vla_freezes = NULL;
 	probe_sym_map_add(map, orig, copy);
 	if (orig->type == SYM_ARRAY) {
+		copy->orig_array = orig->orig_array ? orig->orig_array : orig;
 		copy->array_size = clone_probe_expr_rec(map, orig->array_size,
 							depth + 1);
 	} else if (orig->type == SYM_TYPEOF || orig->type == SYM_TYPEOF_UNQUAL) {
@@ -6425,6 +6446,9 @@ static struct symbol *probe_clone_outer_sym(struct probe_sym_map *map,
 						  SYM_ARRAY);
 
 		*arr = *orig->ctype.base_type;
+		arr->orig_array = orig->ctype.base_type->orig_array ?
+				  orig->ctype.base_type->orig_array :
+				  orig->ctype.base_type;
 		clear_suppressed_type_warnings(arr);
 		arr->examined = 0;
 		arr->evaluated = 0;
@@ -7455,6 +7479,26 @@ void freeze_symbol_list(struct symbol_list **list)
 	free_ptr_list(list);
 }
 
+static bool sym_has_array_size(const struct symbol *sym)
+{
+	int depth = 0;
+
+	while (sym && depth++ < 64) {
+		if (sym->type == SYM_ARRAY && sym->array_size)
+			return true;
+		if ((sym->type == SYM_TYPEOF || sym->type == SYM_TYPEOF_UNQUAL) &&
+		    !sym->initializer) {
+			sym = sym->ctype.base_type;
+			continue;
+		}
+		if (sym->type != SYM_NODE && sym->type != SYM_PTR &&
+		    sym->type != SYM_ARRAY && sym->type != SYM_RESTRICT)
+			break;
+		sym = sym->ctype.base_type;
+	}
+	return false;
+}
+
 static void freeze_vm_type_vlas(struct symbol *type, int depth)
 {
 	if (!type || depth > 64)
@@ -7479,6 +7523,15 @@ static void freeze_vm_type_vlas(struct symbol *type, int depth)
 		/* fall through */
 	case SYM_PTR:
 		freeze_vm_type_vlas(type->ctype.base_type, depth + 1);
+		break;
+	case SYM_TYPEOF:
+	case SYM_TYPEOF_UNQUAL:
+		if (!type->initializer && !examining_fn_args &&
+		    type->ctype.base_type &&
+		    sym_has_array_size(type->ctype.base_type)) {
+			examine_symbol_type(type);
+			freeze_vm_type_vlas(type->ctype.base_type, depth + 1);
+		}
 		break;
 	case SYM_ARRAY:
 		/*

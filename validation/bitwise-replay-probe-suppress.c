@@ -37,10 +37,10 @@ static unsigned long live_bitwise_after(int x)
  * check-exit-value: 1
  *
  * check-error-start
+bitwise-replay-probe-suppress.c:10:21: error: nested flexible array
 bitwise-replay-probe-suppress.c:20:49: error: no member 'missing' in struct Bad
 bitwise-replay-probe-suppress.c:20:49: error: bad constant expression type
 bitwise-replay-probe-suppress.c:20:29: error: cannot size expression
-bitwise-replay-probe-suppress.c:10:21: error: nested flexible array
 bitwise-replay-probe-suppress.c:31:61: error: cast to restricted be32
  * check-error-end
  */

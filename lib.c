@@ -157,6 +157,7 @@ unsigned int emitted_errors;
 unsigned int emitted_warnings;
 unsigned int suppress_replay_errors;
 unsigned int suppress_type_warn_defer;
+unsigned int sizeof_type_info_depth;
 
 void info(struct position pos, const char * fmt, ...)
 {

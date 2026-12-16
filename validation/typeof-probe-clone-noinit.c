@@ -30,9 +30,9 @@ static int test_typeof_type_probe(void)
  * check-command: sparse -std=gnu23 -Wbitwise -Wflexible-array-array -Wno-decl $file
  *
  * check-error-start
-typeof-probe-clone-noinit.c:10:26: warning: array of flexible structures
 typeof-probe-clone-noinit.c:15:75: warning: incorrect type in initializer (different base types)
 typeof-probe-clone-noinit.c:15:75:    expected restricted be32 [usertype] a
 typeof-probe-clone-noinit.c:15:75:    got int
+typeof-probe-clone-noinit.c:10:26: warning: array of flexible structures
  * check-error-end
  */

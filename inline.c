@@ -1022,6 +1022,7 @@ static struct symbol *copy_type(struct symbol *type)
 		arr = alloc_symbol(type->pos, SYM_ARRAY);
 		*arr = *type;
 		arr->aux = NULL;
+		arr->orig_array = type->orig_array ? type->orig_array : type;
 		arr->accessed_syms = NULL;
 		arr->called_syms = NULL;
 		arr->call_replayed_gen = 0;
