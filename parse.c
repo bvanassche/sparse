@@ -7224,14 +7224,18 @@ static bool typedef_redecl_is_deferred(struct symbol *decl)
 {
 	struct symbol *p;
 
-	if (decl->typedef_user_chain || chain_has_deferred_typeof(decl))
+	if (decl->typedef_user_chain || chain_has_deferred_typeof(decl) ||
+	    (in_preamble(decl) &&
+	     type_uses_tu_undef_enum(decl->ctype.base_type, 0)))
 		return true;
 	for (p = decl->same_symbol; p && !in_earlier_translation_unit(p);
 	     p = p->same_symbol) {
 		if (p->namespace == NS_TYPEDEF &&
 		    (p->deferred_typeof_check ||
 		     p->typedef_user_chain ||
-		     chain_has_deferred_typeof(p)))
+		     chain_has_deferred_typeof(p) ||
+		     (in_preamble(p) &&
+		      type_uses_tu_undef_enum(p->ctype.base_type, 0))))
 			return true;
 	}
 	return false;

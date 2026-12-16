@@ -10838,6 +10838,69 @@ static void check_one_deferred_duplicate(struct symbol *sym)
 		current_fn = saved_fn;
 		return;
 	}
+	if (sym->namespace == NS_TYPEDEF && in_preamble(sym) &&
+	    !input_stream_tu_gen && first_file_stream != INT_MAX &&
+	    !sym->examined) {
+		struct symbol *cur, *head = NULL, *tail = NULL;
+		bool chain_uses_tu = false;
+
+		for (cur = sym; cur; cur = cur->same_symbol) {
+			if (cur->ctype.base_type &&
+			    (preamble_type_has_typeof(cur->ctype.base_type, 0) ||
+			     type_uses_tu_undef_enum(cur->ctype.base_type, 0))) {
+				chain_uses_tu = true;
+				break;
+			}
+		}
+		if (chain_uses_tu) {
+			struct symbol_list *origs = NULL, *clones = NULL;
+
+			for (cur = sym; cur; cur = cur->same_symbol) {
+				struct symbol *cp =
+					alloc_symbol(cur->pos, cur->type);
+
+				*cp = *cur;
+				cp->same_symbol = NULL;
+				cp->visible_same = NULL;
+				if (!cp->examined && cp->ctype.base_type)
+					cp->ctype.base_type =
+						clone_preamble_typeof_type(
+							cp->ctype.base_type);
+				add_symbol(&origs, cur);
+				add_symbol(&clones, cp);
+				if (!head)
+					head = cp;
+				else
+					tail->same_symbol = cp;
+				tail = cp;
+			}
+			for (cur = sym, tail = head; cur && tail;
+			     cur = cur->same_symbol, tail = tail->same_symbol) {
+				if (cur->visible_same) {
+					struct symbol *o, *c;
+
+					PREPARE_PTR_LIST(clones, c);
+					FOR_EACH_PTR(origs, o) {
+						if (o == cur->visible_same) {
+							tail->visible_same = c;
+							break;
+						}
+						NEXT_PTR_LIST(c);
+					} END_FOR_EACH_PTR(o);
+					FINISH_PTR_LIST(c);
+				}
+			}
+			free_ptr_list(&origs);
+			free_ptr_list(&clones);
+			if (head) {
+				evaluate_symbol(head);
+				__check_duplicates(head, true);
+			}
+			clear_translation_unit_used_list();
+			current_fn = saved_fn;
+			return;
+		}
+	}
 	evaluate_symbol(sym);
 	/*
 	 * Symbols with external linkage are shared between the
