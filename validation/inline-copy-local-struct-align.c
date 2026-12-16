@@ -80,7 +80,7 @@ static inline int f_nested_anon_packed(void)
 static inline int f_bitfield_td_align(void)
 {
 	struct s { char tag; aligned16_int b : 3; };
-	return (int)(sizeof(struct s) == 16 && __alignof__(struct s) == 16);
+	return (int)(sizeof(struct s) == 32 && __alignof__(struct s) == 16);
 }
 
 static inline int f_alignas_member(void)

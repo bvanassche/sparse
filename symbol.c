@@ -454,19 +454,49 @@ static void lay_out_struct(struct symbol *sym, struct struct_union_info *info)
 	/*
 	 * Bitfields have some very special rules..
 	 */
-	if (is_bitfield_type (sym)) {
-		if (sym->explicit_alignment)
-			bit_size = (bit_size + align_bit_mask) & ~align_bit_mask;
-		unsigned long bit_offset = bit_size & align_bit_mask;
-		int room = bitfield_base_size(sym) - bit_offset;
-		// Zero-width fields just fill up the unit.
-		int width = base_size ? : (bit_offset ? room : 0);
+	if (is_bitfield_type(sym)) {
+		unsigned long long bit_offset = 0;
 
-		if (width > room && !packed) {
-			bit_size = (bit_size + align_bit_mask) & ~align_bit_mask;
-			bit_offset = 0;
+		if (!base_size) {
+			unsigned long unit_align = sym->ctype.alignment;
+
+			if (sym->packed) {
+				unit_align = sym->typedef_alignment ? :
+					sym->ctype.base_type->ctype.alignment;
+				if (sym->explicit_alignment > unit_align)
+					unit_align = sym->explicit_alignment;
+			}
+			unsigned long long unit_mask =
+				(unsigned long long)bytes_to_bits(unit_align) - 1;
+
+			bit_size = (bit_size + unit_mask) & ~unit_mask;
+		} else {
+			unsigned int bf_align = sym->explicit_alignment;
+			const struct symbol *bf = sym->type == SYM_NODE ?
+				sym->ctype.base_type : sym;
+			const struct symbol *bf_base = bf &&
+				bf->type == SYM_BITFIELD && bf->ctype.base_type ?
+				bf->ctype.base_type : sym->ctype.base_type;
+
+			if (!packed &&
+			    sym->typedef_alignment > bf_base->ctype.alignment &&
+			    sym->typedef_alignment > bf_align)
+				bf_align = sym->typedef_alignment;
+			if (bf_align) {
+				unsigned long long align_mask =
+					(unsigned long long)bytes_to_bits(bf_align) - 1;
+
+				bit_size = (bit_size + align_mask) & ~align_mask;
+			}
+			bit_offset = bit_size & align_bit_mask;
+			int room = bitfield_base_size(sym) - bit_offset;
+
+			if (base_size > room && !packed) {
+				bit_size = (bit_size + align_bit_mask) & ~align_bit_mask;
+				bit_offset = 0;
+			}
 		}
-		if (bit_size > (unsigned long long)INT_MAX - width) {
+		if (bit_size > (unsigned long long)INT_MAX - base_size) {
 			info->has_error = true;
 			sym->offset = 0;
 			info->bit_size = bit_size;
@@ -475,7 +505,7 @@ static void lay_out_struct(struct symbol *sym, struct struct_union_info *info)
 		sym->offset = bits_to_bytes(bit_size - bit_offset);
 		sym->bit_offset = bit_offset;
 		sym->ctype.base_type->bit_offset = bit_offset;
-		info->bit_size = bit_size + width;
+		info->bit_size = bit_size + base_size;
 		// warning (sym->pos, "bitfield: offset=%d:%d  size=:%d", sym->offset, sym->bit_offset, width);
 
 		if (packed && sym->type == SYM_NODE)
