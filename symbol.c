@@ -1470,7 +1470,9 @@ static int count_array_initializer(struct symbol *t, struct expression *expr)
 			count++;
 			switch (entry->type) {
 			case EXPR_INDEX:
-				if (entry->idx_to >= nr)
+				if (!entry->idx_neg && !entry->idx_huge &&
+				    entry->idx_from <= entry->idx_to &&
+				    entry->idx_to >= nr)
 					nr = entry->idx_to+1;
 				break;
 			case EXPR_PREOP: {

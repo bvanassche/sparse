@@ -271,6 +271,8 @@ struct expression {
 		struct /* index_expr */ {
 			unsigned int idx_from, idx_to;
 			struct expression *idx_expression;
+			bool idx_neg;
+			bool idx_huge;
 		};
 		// EXPR_POS
 		struct /* initpos_expr */ {

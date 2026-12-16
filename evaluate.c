@@ -3787,7 +3787,9 @@ static void excess(struct expression *e, const char *s)
  * implicit designator for the first element
  */
 static struct expression *first_subobject(struct symbol *ctype, int class,
-					  struct expression **v)
+					  struct expression **v,
+					  bool *bounds_err,
+					  unsigned long long base_offset)
 {
 	struct expression *e = *v, *new;
 
@@ -3795,11 +3797,27 @@ static struct expression *first_subobject(struct symbol *ctype, int class,
 		ctype = ctype->ctype.base_type;
 
 	if (class & TYPE_PTR) { /* array */
+		struct symbol *elem = ctype->ctype.base_type;
+
 		if (!ctype->bit_size)
 			return NULL;
+		if (elem && elem->bit_size >= 0) {
+			unsigned long long elem_bytes =
+				bits_to_bytes(elem->bit_size);
+
+			if (base_offset > (unsigned long long)INT_MAX ||
+			    (elem_bytes &&
+			     1ULL > ((unsigned long long)INT_MAX - base_offset) /
+				    elem_bytes)) {
+				expression_error(e, "index out of bounds in initializer");
+				if (bounds_err)
+					*bounds_err = true;
+				return NULL;
+			}
+		}
 		new = alloc_expression(e->pos, EXPR_INDEX);
 		new->idx_expression = e;
-		new->ctype = ctype->ctype.base_type;
+		new->ctype = elem;
 	} else  {
 		struct symbol *field, *p;
 		PREPARE_PTR_LIST(ctype->symbol_list, p);
@@ -3823,7 +3841,8 @@ static struct expression *first_subobject(struct symbol *ctype, int class,
  * in case of error.  Assign types.
  */
 static struct expression *check_designators(struct expression *e,
-					    struct symbol *ctype)
+					    struct symbol *ctype,
+					    unsigned long long base_offset)
 {
 	struct expression *last = NULL;
 	const char *err;
@@ -3837,12 +3856,25 @@ static struct expression *check_designators(struct expression *e,
 				break;
 			}
 			type = ctype->ctype.base_type;
-			if (ctype->bit_size >= 0 && type->bit_size >= 0) {
-				unsigned offset = array_element_offset(type->bit_size, e->idx_to);
-				if (offset >= ctype->bit_size) {
+			if (e->idx_neg || e->idx_huge || e->idx_from > e->idx_to) {
+				err = "index out of bounds in";
+				break;
+			}
+			if (type->bit_size >= 0) {
+				unsigned long long elem_bits = array_element_offset(type->bit_size, 1);
+				unsigned long long elem_bytes = bits_to_bytes(type->bit_size);
+				unsigned long long offset = elem_bits * e->idx_to;
+
+				if (base_offset > (unsigned long long)INT_MAX ||
+				    (elem_bytes &&
+				     (e->idx_to + 1ULL) >
+				     ((unsigned long long)INT_MAX - base_offset) / elem_bytes) ||
+				    (ctype->bit_size >= 0 &&
+				     offset >= (unsigned long long)ctype->bit_size)) {
 					err = "index out of bounds in";
 					break;
 				}
+				base_offset += elem_bytes * e->idx_to;
 			}
 			e->ctype = ctype = type;
 			ctype = type;
@@ -3865,6 +3897,7 @@ static struct expression *check_designators(struct expression *e,
 			}
 			e->offset = offset;
 			e->field = e->ctype = ctype;
+			base_offset += (unsigned long long)offset;
 			last = e;
 			if (!e->ident_expression) {
 				err = "invalid";
@@ -3889,9 +3922,10 @@ static struct expression *check_designators(struct expression *e,
  * The innermost designator is returned in *v.  Designators in old
  * are assumed to be already sanity-checked.
  */
-static struct expression *next_designators(struct expression *old,
+static struct expression *next_designators_rec(struct expression *old,
 			     struct symbol *ctype,
-			     struct expression *e, struct expression **v)
+			     struct expression *e, struct expression **v,
+			     bool *bounds_err, unsigned long long base_offset)
 {
 	struct expression *new = NULL;
 
@@ -3899,16 +3933,45 @@ static struct expression *next_designators(struct expression *old,
 		return NULL;
 	if (old->type == EXPR_INDEX) {
 		struct expression *copy;
+		unsigned long long elem_bytes;
 		unsigned n;
 
-		copy = next_designators(old->idx_expression,
-					old->ctype, e, v);
+		elem_bytes = old->ctype->bit_size >= 0 ?
+			(unsigned long long)bits_to_bytes(old->ctype->bit_size) : 0;
+		copy = next_designators_rec(old->idx_expression,
+					    old->ctype, e, v, bounds_err,
+					    base_offset + elem_bytes * old->idx_to);
 		if (!copy) {
-			n = old->idx_to + 1;
-			if (array_element_offset(old->ctype->bit_size, n) == ctype->bit_size) {
+			unsigned long long next_idx;
+
+			if (*bounds_err) {
 				convert_index(old);
 				return NULL;
 			}
+			next_idx = (unsigned long long)old->idx_to + 1ULL;
+			if (ctype->bit_size >= 0 && old->ctype->bit_size >= 0) {
+				unsigned long long elem_bits =
+					array_element_offset(old->ctype->bit_size, 1);
+
+				if (elem_bits ?
+				    (next_idx <= (unsigned long long)ctype->bit_size / elem_bits &&
+				     elem_bits * next_idx == (unsigned long long)ctype->bit_size) :
+				    ctype->bit_size == 0) {
+					convert_index(old);
+					return NULL;
+				}
+			}
+			if (next_idx > INT_MAX ||
+			    base_offset > (unsigned long long)INT_MAX ||
+			    (elem_bytes &&
+			     next_idx + 1ULL >
+			     ((unsigned long long)INT_MAX - base_offset) / elem_bytes)) {
+				expression_error(e, "index out of bounds in initializer");
+				*bounds_err = true;
+				convert_index(old);
+				return NULL;
+			}
+			n = (unsigned)next_idx;
 			copy = e;
 			*v = new = alloc_expression(e->pos, EXPR_INDEX);
 		} else {
@@ -3925,9 +3988,14 @@ static struct expression *next_designators(struct expression *old,
 		struct symbol *field;
 		int offset = 0;
 
-		copy = next_designators(old->ident_expression,
-					old->ctype, e, v);
+		copy = next_designators_rec(old->ident_expression,
+					    old->ctype, e, v, bounds_err,
+					    base_offset + (unsigned long long)old->offset);
 		if (!copy) {
+			if (*bounds_err) {
+				convert_ident(old, ctype);
+				return NULL;
+			}
 			field = old->field->next_subobject;
 			if (!field) {
 				convert_ident(old, ctype);
@@ -3961,14 +4029,51 @@ static struct expression *next_designators(struct expression *old,
 	return new;
 }
 
+static struct expression *next_designators(struct expression *old,
+			     struct symbol *ctype,
+			     struct expression *e, struct expression **v,
+			     bool *bounds_err, unsigned long long base_offset)
+{
+	*bounds_err = false;
+	return next_designators_rec(old, ctype, e, v, bounds_err, base_offset);
+}
+
+static unsigned long long designator_chain_offset(struct expression *start,
+						  struct expression *stop)
+{
+	unsigned long long off = 0;
+	struct expression *cur = start;
+
+	while (cur) {
+		if (cur->type == EXPR_IDENTIFIER) {
+			off += (unsigned long long)cur->offset;
+			if (cur == stop)
+				break;
+			cur = cur->ident_expression;
+		} else if (cur->type == EXPR_INDEX) {
+			if (cur->ctype && cur->ctype->bit_size > 0)
+				off += (unsigned long long)bits_to_bytes(cur->ctype->bit_size) *
+				       (unsigned long long)cur->idx_to;
+			if (cur == stop)
+				break;
+			cur = cur->idx_expression;
+		} else {
+			break;
+		}
+	}
+	return off;
+}
+
 static int handle_initializer(struct expression **ep, int nested,
-		int class, struct symbol *ctype, unsigned long mods);
+		int class, struct symbol *ctype, unsigned long mods,
+		unsigned long long base_offset);
 
 /*
  * deal with traversing subobjects [6.7.8(17,18,20)]
  */
 static void handle_list_initializer(struct expression *expr,
-		int class, struct symbol *ctype, unsigned long mods)
+		int class, struct symbol *ctype, unsigned long mods,
+		unsigned long long base_offset)
 {
 	struct symbol *struct_sym = ctype->type == SYM_NODE ? ctype->ctype.base_type : ctype;
 	struct expression *e, *last = NULL, *top = NULL, *next;
@@ -3985,15 +4090,24 @@ static void handle_list_initializer(struct expression *expr,
 
 		free_ptr_list(&descended);
 		if (e->type != EXPR_INDEX && e->type != EXPR_IDENTIFIER) {
+			bool bounds_err = false;
+
 			if (!top) {
 				top = e;
-				last = first_subobject(ctype, class, &top);
+				last = first_subobject(ctype, class, &top,
+						       &bounds_err,
+						       base_offset);
+				if (!last && bounds_err)
+					top = NULL;
 			} else {
-				last = next_designators(last, ctype, e, &top);
+				last = next_designators(last, ctype, e, &top,
+							&bounds_err,
+							base_offset);
 			}
 			if (!last) {
-				excess(e, class & TYPE_PTR ? "array" :
-							"struct or union");
+				if (!bounds_err)
+					excess(e, class & TYPE_PTR ? "array" :
+								"struct or union");
 				DELETE_CURRENT_PTR(e);
 				continue;
 			}
@@ -4011,7 +4125,7 @@ static void handle_list_initializer(struct expression *expr,
 			}
 			REPLACE_CURRENT_PTR(e, last);
 		} else {
-			next = check_designators(e, ctype);
+			next = check_designators(e, ctype, base_offset);
 			if (!next) {
 				DELETE_CURRENT_PTR(e);
 				continue;
@@ -4031,7 +4145,9 @@ found:
 			v = &top->ident_expression;
 
 		mods |= ctype->ctype.modifiers & (MOD_STORAGE | MOD_TLS | MOD_CONSTEXPR);
-		if (handle_initializer(v, 1, lclass, top->ctype, mods))
+		if (handle_initializer(v, 1, lclass, top->ctype, mods,
+				       base_offset +
+				       designator_chain_offset(last, top)))
 			continue;
 
 		if (!(lclass & TYPE_COMPOUND)) {
@@ -4053,15 +4169,22 @@ found:
 		}
 		add_symbol(&descended, type);
 
-		next = first_subobject(type, lclass, v);
-		if (next) {
-			warning(e->pos, "missing braces around initializer");
-			top = next;
-			goto found;
-		}
+		{
+			bool bounds_err = false;
 
-		DELETE_CURRENT_PTR(e);
-		excess(e, lclass & TYPE_PTR ? "array" : "struct or union");
+			next = first_subobject(type, lclass, v, &bounds_err,
+					       base_offset +
+					       designator_chain_offset(last, top));
+			if (next) {
+				warning(e->pos, "missing braces around initializer");
+				top = next;
+				goto found;
+			}
+
+			DELETE_CURRENT_PTR(e);
+			if (!bounds_err)
+				excess(e, lclass & TYPE_PTR ? "array" : "struct or union");
+		}
 
 	} END_FOR_EACH_PTR(e);
 	free_ptr_list(&descended);
@@ -4342,7 +4465,8 @@ static void check_constexpr_scalar_init(struct expression *orig,
 }
 
 static int handle_initializer(struct expression **ep, int nested,
-		int class, struct symbol *ctype, unsigned long mods)
+		int class, struct symbol *ctype, unsigned long mods,
+		unsigned long long base_offset)
 {
 	struct expression *e = *ep, *p;
 	struct symbol *type;
@@ -4401,7 +4525,7 @@ static int handle_initializer(struct expression **ep, int nested,
 				goto String;
 			}
 		}
-		handle_list_initializer(e, class, ctype, mods);
+		handle_list_initializer(e, class, ctype, mods, base_offset);
 		return 1;
 	}
 
@@ -5753,7 +5877,7 @@ static void evaluate_initializer(struct symbol *ctype, struct expression **ep)
 		expression_error(*ep, "initializer for incomplete type");
 		return;
 	}
-	if (!handle_initializer(ep, 0, class, ctype, 0))
+	if (!handle_initializer(ep, 0, class, ctype, 0, 0))
 		expression_error(*ep, "invalid initializer");
 	else if ((class & TYPE_COMPOUND) && *ep &&
 		 (*ep)->type == EXPR_INITIALIZER) {

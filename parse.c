@@ -4349,7 +4349,7 @@ static struct expression *identifier_expression(struct token *token)
 
 static struct expression *index_expression(struct expression *from, struct expression *to)
 {
-	int idx_from, idx_to;
+	long long idx_from, idx_to;
 	struct expression *expr = alloc_expression(from->pos, EXPR_INDEX);
 
 	idx_from = const_expression_value(from);
@@ -4359,6 +4359,10 @@ static struct expression *index_expression(struct expression *from, struct expre
 		if (idx_to < idx_from || idx_from < 0)
 			warning(from->pos, "nonsense array initializer index range");
 	}
+	if (idx_from < 0 || idx_to < 0)
+		expr->idx_neg = 1;
+	if (idx_from > INT_MAX || idx_to > INT_MAX)
+		expr->idx_huge = 1;
 	expr->idx_from = idx_from;
 	expr->idx_to = idx_to;
 	return expr;
