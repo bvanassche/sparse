@@ -137,6 +137,7 @@ struct decl_state {
 	unsigned char designated_init;
 	unsigned char transparent_union;
 	unsigned char opaque_fixed_enum;
+	unsigned char has_enum_spec;
 	long long bitint_width;
 	struct position bitint_pos;
 	struct position opaque_fixed_enum_pos;
@@ -251,6 +252,7 @@ struct symbol {
 			unsigned int packed : 1;
 			unsigned int transparent_union : 1;
 			unsigned int fixed_type : 1;
+			unsigned int enum_bitwise : 1;
 			unsigned int explicit_typedef : 1;
 			unsigned int has_alignas : 1;
 			unsigned int kr_args : 1;
@@ -856,9 +858,11 @@ static inline int is_bool_type(struct symbol *type)
 
 static inline int is_bool_underlying_type(const struct symbol *type)
 {
-	while (type && (type->type == SYM_NODE || type->type == SYM_ENUM ||
-			type->type == SYM_BITFIELD ||
-			type->type == SYM_RESTRICT))
+	int depth = 0;
+
+	while (type && depth++ < 64 &&
+	       (type->type == SYM_NODE || type->type == SYM_ENUM ||
+		type->type == SYM_BITFIELD || type->type == SYM_RESTRICT))
 		type = type->ctype.base_type;
 	return type == &bool_ctype;
 }

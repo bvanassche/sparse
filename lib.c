@@ -540,6 +540,7 @@ struct symbol_list * sparse_keep_tokens(char *filename)
 	if (!++input_stream_tu_gen)
 		input_stream_tu_gen = 1;
 	unfreeze_tu_layouts();
+	reset_tu_preamble_enums();
 	reset_tu_stream_hashes();
 
 	new_file_scope();

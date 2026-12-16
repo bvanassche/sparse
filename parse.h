@@ -146,6 +146,7 @@ extern void uninline(struct symbol *sym);
 extern struct symbol *tu_static_cl_partner(struct symbol *sym);
 extern struct expression *copy_cleanup_expression(struct expression *expr);
 extern void init_parser(int);
+extern void reset_tu_preamble_enums(void);
 extern void init_parser_finalize(void);
 
 struct token *expect(struct token *, int, const char *);

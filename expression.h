@@ -182,6 +182,7 @@ struct expression {
 	int op;
 	struct position pos;
 	struct symbol *ctype;
+	struct symbol *enum_sym;
 	union {
 		// EXPR_VALUE
 		struct {
@@ -362,6 +363,7 @@ static inline void expr_set_value(struct expression *expr, unsigned long long va
 	expr->value_neg = 0;
 	expr->fvalue_b128 = 0;
 	expr->fvalue_dd = 0;
+	expr->enum_sym = NULL;
 	expr->taint = 0;
 }
 

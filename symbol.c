@@ -2241,7 +2241,7 @@ static struct symbol *examine_enum_type(struct symbol *sym)
 
 	sym->ctype.modifiers |= (base_type->ctype.modifiers & MOD_SIGNEDNESS);
 	if (sym->fixed_type || sym->packed || sym->has_mode) {
-		if (base_type == &bool_ctype)
+		if (is_bool_underlying_type(base_type))
 			sym->bit_size = bits_to_bytes(bits_in_bool) * bits_in_char;
 		else
 			sym->bit_size = base_type->bit_size;
@@ -2603,6 +2603,17 @@ static struct symbol *__examine_symbol_type(struct symbol *sym)
 		if (base) {
 			struct symbol *ubase = base;
 			int udepth = 0;
+			bool incomplete_enum_base =
+				base->type == SYM_ENUM &&
+				(!base->ctype.base_type ||
+				 base->ctype.base_type == &incomplete_ctype ||
+				 (!base->defined && !base->fixed_type));
+			if (sym->type == SYM_RESTRICT && incomplete_enum_base) {
+				sym->bit_size = -1;
+				sym->examined = 0;
+				sym->needs_reexam = 1;
+				return sym;
+			}
 			if (sym->type == SYM_RESTRICT &&
 			    base != &bad_ctype && !is_int_type(base)) {
 				sparse_error(sym->pos, "invalid modifier");

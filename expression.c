@@ -922,6 +922,7 @@ struct token *primary_expression(struct token *token, struct expression **tree)
 		} else if (sym->enum_member) {
 			expr = alloc_expression(token->pos, EXPR_VALUE);
 			*expr = *sym->initializer;
+			expr->enum_sym = sym;
 			/* we want the right position reported, thus the copy */
 			expr->pos = token->pos;
 			expr->flags = CEF_SET_ENUM;

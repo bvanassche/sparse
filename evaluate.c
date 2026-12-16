@@ -7413,6 +7413,13 @@ struct symbol *evaluate_expression(struct expression *expr)
 	if (!expr)
 		return NULL;
 	if (expr->ctype) {
+		if (expr->type == EXPR_VALUE && expr->enum_sym &&
+		    expr->enum_sym->initializer &&
+		    expr->enum_sym->initializer->ctype &&
+		    is_restricted_type(expr->enum_sym->initializer->ctype) &&
+		    !is_restricted_type(expr->ctype) &&
+		    !is_fouled_type(expr->ctype))
+			expr->ctype = expr->enum_sym->initializer->ctype;
 		if (expr->needs_reeval)
 			reevaluate_pending_calls(expr);
 		return expr->ctype;
