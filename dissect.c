@@ -504,12 +504,12 @@ static void examine_sym_node(struct symbol *node, struct symbol *parent)
 			break;
 
 		case SYM_STRUCT: case SYM_UNION: //case SYM_ENUM:
+			base->kind = 's';
 			if (!base->symbol_list)
 				goto out;
 			if (base->inspected)
 				goto out;
 			base->inspected = 1;
-			base->kind = 's';
 
 			/*
 			 * The type chain of this node has been resolved; the
