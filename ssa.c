@@ -62,6 +62,10 @@ static inline bool is_promotable(struct symbol *type)
 				return 0;
 			if (!is_integral_type(member))
 				return 0;
+			if (is_bool_underlying_type(member))
+				return 0;
+			if (is_subcontainer_bitint(member))
+				return 0;
 		} END_FOR_EACH_PTR(member);
 		return 1;
 	default:
@@ -85,11 +89,7 @@ static bool same_memop(struct instruction *a, struct instruction *b)
 {
 	if (a->size != b->size || a->offset != b->offset)
 		return false;
-	if (is_integral_type(a->type) && is_float_type(b->type))
-		return false;
-	if (is_float_type(a->type) && is_integral_type(b->type))
-		return false;
-	return true;
+	return compatible_memop_insn(a, b);
 }
 
 static void rewrite_local_var(struct basic_block *bb, pseudo_t addr, int nbr_stores, int nbr_uses)
@@ -127,6 +127,30 @@ static void rewrite_local_var(struct basic_block *bb, pseudo_t addr, int nbr_sto
 // we would like to know:
 // is there one or more stores?
 // are all loads & stores local/done in a single block?
+static bool store_overwritten_in_bb(struct instruction *store)
+{
+	struct instruction *next;
+	bool seen = false;
+
+	FOR_EACH_PTR(store->bb->insns, next) {
+		if (!next->bb)
+			continue;
+		if (!seen) {
+			if (next == store)
+				seen = true;
+			continue;
+		}
+		if (next->opcode == OP_LOAD && next->src == store->src)
+			return false;
+		if (next->opcode == OP_STORE && next->src == store->src &&
+		    next->offset == store->offset &&
+		    next->size == store->size &&
+		    next->target && next->target->type != PSEUDO_VAL)
+			return true;
+	} END_FOR_EACH_PTR(next);
+	return false;
+}
+
 static void ssa_convert_one_var(struct entrypoint *ep, struct symbol *var)
 {
 	unsigned long generation = ++bb_generation;
@@ -140,6 +164,9 @@ static void ssa_convert_one_var(struct entrypoint *ep, struct symbol *var)
 	int nbr_stores = 0;
 	int nbr_uses   = 0;
 	bool same_size = true;
+	bool has_val_store = false;
+	bool has_float_load = false;
+	struct symbol *ref_type = NULL;
 	pseudo_t addr;
 
 	/* Never used as a symbol? */
@@ -167,12 +194,25 @@ static void ssa_convert_one_var(struct entrypoint *ep, struct symbol *var)
 		switch (insn->opcode) {
 		case OP_STORE:
 			nbr_stores++;
+			if (insn->target && insn->target->type == PSEUDO_VAL &&
+			    !store_overwritten_in_bb(insn))
+				has_val_store = true;
 			if (bb->generation != generation) {
 				bb->generation = generation;
 				add_bb(&alpha, bb);
 			}
 			/* fall through */
 		case OP_LOAD:
+			if (insn->opcode == OP_LOAD && insn->type &&
+			    is_float_type(unwrap_single_struct_field(insn->type)))
+				has_float_load = true;
+			if (insn->type) {
+				if (!ref_type)
+					ref_type = insn->type;
+				else if (!compatible_memop_types(ref_type,
+								 insn->type))
+					same_size = false;
+			}
 			if (insn->size != var->bit_size || insn->offset != 0)
 				same_size = false;
 			if (local) {
@@ -199,6 +239,9 @@ static void ssa_convert_one_var(struct entrypoint *ep, struct symbol *var)
 		rewrite_local_var(samebb, addr, nbr_stores, nbr_uses);
 		return;
 	}
+
+	if (has_val_store && has_float_load)
+		same_size = false;
 
 	if (!same_size)
 		goto external_visibility;
@@ -238,6 +281,9 @@ static bool matching_load(struct instruction *def, struct instruction *insn)
 	case OP_STORE:
 	case OP_LOAD:
 		if (insn->offset != def->offset)
+			return false;
+		if (def->type && insn->type &&
+		    !compatible_memop_insn(def, insn))
 			return false;
 	case OP_PHI:
 		break;

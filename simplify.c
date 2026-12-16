@@ -1164,6 +1164,7 @@ static int simplify_seteq_setne(struct instruction *insn, long long value)
 		/* Fall through */
 	case OP_ZEXT:
 		if (!def->orig_type || is_subcontainer_bitint(def->type) ||
+		    is_subcontainer_bitint(def->orig_type) ||
 		    def->size <= def->orig_type->bit_size)
 			break;
 		// Convert:
@@ -2896,7 +2897,9 @@ static int simplify_branch(struct instruction *insn)
 		}
 		if ((def->opcode == OP_SEXT || def->opcode == OP_ZEXT) &&
 		    !is_subcontainer_bitint(def->type) &&
-		    (!def->orig_type || def->size > def->orig_type->bit_size))
+		    (!def->orig_type ||
+		     (!is_subcontainer_bitint(def->orig_type) &&
+		      def->size > def->orig_type->bit_size)))
 			return replace_pseudo(insn, &insn->cond, def->src);
 	}
 	return 0;

@@ -7,6 +7,7 @@
 #include "opcode.h"
 #include "parse.h"
 #include "symbol.h"
+#include "ieee754.h"
 #include "ptrmap.h"
 
 struct instruction;
@@ -217,6 +218,85 @@ static inline unsigned int insn_effective_width(const struct instruction *insn)
 		return insn->size;
 	}
 	return type_effective_width(insn->type, insn->size);
+}
+
+static inline struct symbol *unwrap_single_struct_field(struct symbol *type)
+{
+	int depth = 0;
+
+	while (type && depth++ < 16) {
+		if (type->type == SYM_NODE) {
+			type = type->ctype.base_type;
+			continue;
+		}
+		if (type->type == SYM_STRUCT || type->type == SYM_UNION) {
+			struct symbol *m, *only = NULL;
+			int n = 0;
+
+			FOR_EACH_PTR(type->symbol_list, m) {
+				if (m->bit_size == 0)
+					continue;
+				if (++n > 1)
+					break;
+				only = m;
+			} END_FOR_EACH_PTR(m);
+			if (n == 1 && only && !is_bitfield_type(only) &&
+			    !only->offset && type->bit_size > 0 &&
+			    only->bit_size > 0 &&
+			    bytes_to_bits(bits_to_bytes(only->bit_size)) ==
+			    (unsigned int)type->bit_size) {
+				type = only;
+				continue;
+			}
+		}
+		if (type->type == SYM_ARRAY && type->ctype.base_type &&
+		    type->bit_size > 0 && type->ctype.base_type->bit_size > 0) {
+			unsigned int ebytes =
+				bits_to_bytes(type->ctype.base_type->bit_size);
+
+			if ((unsigned int)type->bit_size ==
+			    bytes_to_bits(ebytes)) {
+				type = type->ctype.base_type;
+				continue;
+			}
+		}
+		break;
+	}
+	return type;
+}
+
+static inline bool compatible_memop_types(struct symbol *a, struct symbol *b)
+{
+	if (!a || !b)
+		return a == b;
+	a = unwrap_single_struct_field(a);
+	b = unwrap_single_struct_field(b);
+	if (is_float_type(a) != is_float_type(b))
+		return false;
+	if (is_float_type(a) && is_float_type(b) && !same_float_format(a, b))
+		return false;
+	if (is_bool_type(a) != is_bool_type(b))
+		return false;
+	if (is_subcontainer_bitint(a) || is_subcontainer_bitint(b)) {
+		if (!is_integral_type(a) || !is_integral_type(b))
+			return false;
+		if (effective_int_width(a) != effective_int_width(b) ||
+		    is_signed_type(a) != is_signed_type(b))
+			return false;
+	}
+	return true;
+}
+
+static inline bool compatible_memop_insn(struct instruction *def,
+					 struct instruction *load)
+{
+	if (!compatible_memop_types(def->type, load->type))
+		return false;
+	if (def->opcode == OP_STORE && def->target &&
+	    def->target->type == PSEUDO_VAL && load->type &&
+	    is_float_type(unwrap_single_struct_field(load->type)))
+		return false;
+	return true;
 }
 
 struct basic_block_list;

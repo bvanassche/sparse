@@ -53,6 +53,11 @@ end:
 	repeat_phase |= REPEAT_CSE;
 }
 
+static bool compatible_loads(struct instruction *a, struct instruction *b)
+{
+	return compatible_memop_insn(b, a);
+}
+
 static int find_dominating_parents(struct instruction *insn,
 	struct basic_block *bb, struct pseudo_list **dominators,
 	int local)
@@ -78,6 +83,8 @@ static int find_dominating_parents(struct instruction *insn,
 			}
 			if (!dominance)
 				continue;
+			if (!compatible_loads(insn, one))
+				return 0;
 			goto found_dominator;
 		} END_FOR_EACH_PTR_REVERSE(one);
 no_dominance:
@@ -118,15 +125,6 @@ static int local_pseudo(pseudo_t pseudo)
 	return pseudo->type == PSEUDO_SYM
 		&& !(pseudo->sym->ctype.modifiers & (MOD_STATIC | MOD_NONLOCAL))
 		&& !address_taken(pseudo);
-}
-
-static bool compatible_loads(struct instruction *a, struct instruction *b)
-{
-	if (is_integral_type(a->type) && is_float_type(b->type))
-		return false;
-	if (is_float_type(a->type) && is_integral_type(b->type))
-		return false;
-	return true;
 }
 
 static void simplify_loads(struct basic_block *bb)

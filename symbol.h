@@ -804,6 +804,15 @@ static inline int is_bool_type(struct symbol *type)
 	return type == &bool_ctype;
 }
 
+static inline int is_bool_underlying_type(struct symbol *type)
+{
+	while (type && (type->type == SYM_NODE || type->type == SYM_ENUM ||
+			type->type == SYM_BITFIELD ||
+			type->type == SYM_RESTRICT))
+		type = type->ctype.base_type;
+	return type == &bool_ctype;
+}
+
 static inline int is_nullptr_type(const struct symbol *type)
 {
 	if (type && type->type == SYM_NODE)
