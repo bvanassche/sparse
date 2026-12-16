@@ -8077,7 +8077,7 @@ static void evaluate_case_statement(struct statement *stmt)
 
 static void check_case_type(struct expression *switch_expr,
 			    struct expression *case_expr,
-			    struct expression **enumcase)
+			    struct expression **enumcase, int op)
 {
 	struct symbol *switch_type, *case_type;
 	int sclass, cclass;
@@ -8112,7 +8112,7 @@ static void check_case_type(struct expression *switch_expr,
 	if (!((sclass | cclass) & TYPE_RESTRICT))
 		return;
 
-	if (!restricted_binop_type(SPECIAL_EQUAL, case_expr, switch_expr,
+	if (!restricted_binop_type(op, case_expr, switch_expr,
 				   cclass, sclass, case_type, switch_type)) {
 		unrestrict(case_expr, cclass, &case_type);
 		unrestrict(switch_expr, sclass, &switch_type);
@@ -8142,8 +8142,10 @@ static void evaluate_switch_statement(struct statement *stmt)
 
 	FOR_EACH_PTR(stmt->switch_case->symbol_list, sym) {
 		struct statement *case_stmt = sym->stmt;
-		check_case_type(sel, case_stmt->case_expression, enumcase_holder);
-		check_case_type(sel, case_stmt->case_to, enumcase_holder);
+		int op = case_stmt->case_to ? SPECIAL_LTE : SPECIAL_EQUAL;
+
+		check_case_type(sel, case_stmt->case_expression, enumcase_holder, op);
+		check_case_type(sel, case_stmt->case_to, enumcase_holder, SPECIAL_GTE);
 	} END_FOR_EACH_PTR(sym);
 }
 
