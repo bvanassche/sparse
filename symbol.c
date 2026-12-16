@@ -1065,6 +1065,18 @@ static struct symbol *unnull_type(struct symbol *type)
 	return type == &null_ctype ? &ptr_ctype : type;
 }
 
+static void propagate_typedef_alignment(struct symbol *sym,
+					unsigned int node_align)
+{
+	if (!node_align)
+		return;
+	if (!node_allows_reduced_align(sym) &&
+	    node_align > sym->ctype.alignment)
+		sym->ctype.alignment = node_align;
+	if (node_align > sym->typedef_alignment)
+		sym->typedef_alignment = node_align;
+}
+
 static struct symbol *examine_base_type(struct symbol *sym)
 {
 	struct symbol *base_type;
@@ -1159,17 +1171,25 @@ static struct symbol *examine_base_type(struct symbol *sym)
 	}
 	if (base_type->type == SYM_NODE) {
 		if (sym->type != SYM_PTR && sym->type != SYM_FN) {
-			unsigned int node_align =
-				node_typedef_alignment(base_type);
-			sym->ctype.modifiers |=
-				base_type->ctype.modifiers &
-				~(MOD_STORAGE | MOD_ACCESS | MOD_USERTYPE);
-			if (node_align && !node_allows_reduced_align(sym) &&
-			    node_align > sym->ctype.alignment)
-				sym->ctype.alignment = node_align;
+			unsigned int node_align = base_type->typeof_resolved ?
+				node_typedef_alignment(base_type) :
+				base_type->typedef_alignment;
+			unsigned long mask = base_type->typeof_resolved ?
+				~(MOD_STORAGE | MOD_ACCESS | MOD_USERTYPE) :
+				(MOD_TYPEOF | (node_align ? MOD_ALIGNED : 0));
+
+			sym->ctype.modifiers |= base_type->ctype.modifiers & mask;
+			propagate_typedef_alignment(sym, node_align);
+			sym->rank = base_type->ctype.base_type->rank;
+		} else if (sym->type == SYM_PTR && base_type->ctype.base_type &&
+			   base_type->ctype.base_type->type != SYM_ARRAY &&
+			   base_type->ctype.base_type->type != SYM_FN) {
+			unsigned int node_align = base_type->typeof_resolved ?
+				node_typedef_alignment(base_type) :
+				base_type->typedef_alignment;
+
 			if (node_align > sym->typedef_alignment)
 				sym->typedef_alignment = node_align;
-			sym->rank = base_type->ctype.base_type->rank;
 		}
 		base_type = base_type->ctype.base_type;
 		sym->ctype.base_type = base_type;
