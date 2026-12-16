@@ -472,6 +472,7 @@ struct symbol_list *sparse_initialize(int argc, char **argv, struct string_list 
 		// Initialize type system
 		target_init();
 		init_ctype();
+		handle_switch_macros(true);
 
 		predefined_macros();
 		create_builtin_stream();
@@ -484,6 +485,8 @@ struct symbol_list *sparse_initialize(int argc, char **argv, struct string_list 
 		 * they need to survive all the others
 		 */
 		protect_token_alloc();
+	} else {
+		handle_switch_macros(false);
 	}
 	/*
 	 * Evaluate the complete symbol list

@@ -1,6 +1,8 @@
 #ifndef OPTIONS_H
 #define OPTIONS_H
 
+#include <stdbool.h>
+
 enum {
 	CMODEL_UNKNOWN,
 	CMODEL_KERNEL,
@@ -146,5 +148,6 @@ extern int Wvla;
 
 extern char **handle_switch(char *arg, char **next);
 extern void handle_switch_finalize(void);
+extern void handle_switch_macros(bool emit);
 
 #endif

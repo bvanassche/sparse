@@ -360,6 +360,48 @@ static char **handle_switch_a(char *arg, char **next)
 	return next;
 }
 
+struct cli_macro_op {
+	const char *name;
+	const char *value;
+	unsigned int seq;
+};
+
+static struct cli_macro_op *cli_macros;
+static size_t cli_macro_nr;
+static size_t cli_macro_cap;
+static unsigned int opt_seq;
+static unsigned int x86_32_seq;
+static unsigned int x86_64_seq;
+static unsigned int x86_x32_seq;
+enum x86_active_bitness {
+	X86_MODE_NONE = 0,
+	X86_MODE_32,
+	X86_MODE_64,
+	X86_MODE_X32,
+};
+static enum x86_active_bitness x86_active_mode;
+static enum machine x86_base_mach = MACH_UNKNOWN;
+static bool arch_explicit_non_x86;
+
+static void add_cli_macro_op(const char *name, const char *value)
+{
+	if (cli_macro_nr == cli_macro_cap) {
+		size_t new_cap = cli_macro_cap ? cli_macro_cap * 2 : 16;
+		struct cli_macro_op *ops;
+
+		ops = realloc(cli_macros, new_cap * sizeof(*ops));
+		if (!ops)
+			die("out of memory");
+		cli_macros = ops;
+		cli_macro_cap = new_cap;
+	}
+	cli_macros[cli_macro_nr++] = (struct cli_macro_op) {
+		.name = name,
+		.value = value,
+		.seq = ++opt_seq,
+	};
+}
+
 static char **handle_switch_D(char *arg, char **next)
 {
 	const char *name = arg + 1;
@@ -383,7 +425,7 @@ static char **handle_switch_D(char *arg, char **next)
 			break;
 		}
 	}
-	add_pre_buffer("#define %s %s\n", name, value);
+	add_cli_macro_op(name, value);
 	return next;
 }
 
@@ -676,42 +718,21 @@ static int handle_mbitness(const char *arg, const char *opt, const struct flag *
 {
 	if (opt[0] != '\0' || (options & OPT_INVERSE))
 		return 0;
-	*flag->flag = flag->val;
-	if (arch_target->mach == MACH_I386 || arch_target->mach == MACH_X86_64) {
+	arch_m64 = flag->val;
+	if (!arch_explicit_non_x86) {
 		switch (flag->val) {
 		case ARCH_LP32:
-			add_pre_buffer("#undef __x86_64__\n"
-				       "#undef __x86_64\n"
-				       "#undef __amd64__\n"
-				       "#undef __amd64\n"
-				       "#ifndef __i386__\n"
-				       "#define __i386__ 1\n"
-				       "#endif\n"
-				       "#ifndef __i386\n"
-				       "#define __i386 1\n"
-				       "#endif\n"
-				       "#if !defined(__STRICT_ANSI__) && !defined(i386)\n"
-				       "#define i386 1\n"
-				       "#endif\n");
+			x86_32_seq = ++opt_seq;
+			x86_active_mode = X86_MODE_32;
+			break;
+		case ARCH_X32:
+			x86_x32_seq = ++opt_seq;
+			x86_active_mode = X86_MODE_X32;
 			break;
 		case ARCH_LP64:
-		case ARCH_X32:
 		case ARCH_LLP64:
-			add_pre_buffer("#undef __i386__\n"
-				       "#undef __i386\n"
-				       "#undef i386\n"
-				       "#ifndef __x86_64__\n"
-				       "#define __x86_64__ 1\n"
-				       "#endif\n"
-				       "#ifndef __x86_64\n"
-				       "#define __x86_64 1\n"
-				       "#endif\n"
-				       "#ifndef __amd64__\n"
-				       "#define __amd64__ 1\n"
-				       "#endif\n"
-				       "#ifndef __amd64\n"
-				       "#define __amd64 1\n"
-				       "#endif\n");
+			x86_64_seq = ++opt_seq;
+			x86_active_mode = X86_MODE_64;
 			break;
 		}
 	}
@@ -719,12 +740,12 @@ static int handle_mbitness(const char *arg, const char *opt, const struct flag *
 }
 
 static const struct flag mflags[] = {
-	{ "64", &arch_m64, handle_mbitness, OPT_VAL, ARCH_LP64 },
-	{ "32", &arch_m64, handle_mbitness, OPT_VAL, ARCH_LP32 },
-	{ "31", &arch_m64, handle_mbitness, OPT_VAL, ARCH_LP32 },
-	{ "16", &arch_m64, handle_mbitness, OPT_VAL, ARCH_LP32 },
-	{ "x32",&arch_m64, handle_mbitness, OPT_VAL, ARCH_X32 },
-	{ "size-llp64", &arch_m64, handle_mbitness, OPT_VAL, ARCH_LLP64 },
+	{ "64", NULL, handle_mbitness, 0, ARCH_LP64 },
+	{ "32", NULL, handle_mbitness, 0, ARCH_LP32 },
+	{ "31", NULL, handle_mbitness, 0, ARCH_LP32 },
+	{ "16", NULL, handle_mbitness, 0, ARCH_LP32 },
+	{ "x32", NULL, handle_mbitness, 0, ARCH_X32 },
+	{ "size-llp64", NULL, handle_mbitness, 0, ARCH_LLP64 },
 	{ "size-long", &arch_msize_long },
 	{ "arch=", NULL, handle_march },
 	{ "big-endian", &arch_big_endian, NULL },
@@ -867,7 +888,7 @@ static char **handle_switch_U(char *arg, char **next)
 		if (!name)
 			die("argument to `-U' is missing");
 	}
-	add_pre_buffer("#undef %s\n", name);
+	add_cli_macro_op(name, NULL);
 	return next;
 }
 
@@ -1002,6 +1023,21 @@ static char **handle_switch_x(char *arg, char **next)
 }
 
 
+static void commit_x86_x32_seq(void)
+{
+	if (!x86_x32_seq)
+		return;
+	if (x86_base_mach == MACH_X86_64) {
+		if (x86_x32_seq > x86_64_seq)
+			x86_64_seq = x86_x32_seq;
+		x86_x32_seq = 0;
+	} else if (x86_base_mach == MACH_I386) {
+		if (x86_x32_seq > x86_32_seq)
+			x86_32_seq = x86_x32_seq;
+		x86_x32_seq = 0;
+	}
+}
+
 static char **handle_arch(char *arg, char **next)
 {
 	enum machine mach;
@@ -1010,8 +1046,29 @@ static char **handle_arch(char *arg, char **next)
 		die("missing argument for --arch option");
 
 	mach = target_parse(arg);
-	if (mach != MACH_UNKNOWN || !strcmp(arg, "generic"))
+	if (mach != MACH_UNKNOWN || !strcmp(arg, "generic")) {
+		commit_x86_x32_seq();
 		target_config(mach);
+		if (mach == MACH_I386) {
+			arch_explicit_non_x86 = false;
+			if (x86_active_mode == X86_MODE_64 ||
+			    (x86_active_mode == X86_MODE_X32 &&
+			     x86_base_mach == MACH_X86_64))
+				x86_32_seq = ++opt_seq;
+			x86_active_mode = X86_MODE_NONE;
+			x86_base_mach = MACH_I386;
+		} else if (mach == MACH_X86_64) {
+			arch_explicit_non_x86 = false;
+			if (x86_active_mode == X86_MODE_32 ||
+			    (x86_active_mode == X86_MODE_X32 &&
+			     x86_base_mach == MACH_I386))
+				x86_64_seq = ++opt_seq;
+			x86_active_mode = X86_MODE_NONE;
+			x86_base_mach = MACH_X86_64;
+		} else {
+			arch_explicit_non_x86 = true;
+		}
+	}
 
 	return next;
 }
@@ -1111,6 +1168,115 @@ char **handle_switch(char *arg, char **next)
 	 * they're probably gcc switches
 	 */
 	return next;
+}
+
+static bool macro_name_matches(const char *name, const char *target)
+{
+	size_t len = strlen(target);
+
+	return !strncmp(name, target, len) &&
+	       (name[len] == '\0' || name[len] == '(' ||
+		isspace((unsigned char)name[len]));
+}
+
+static const char *match_x86_bitness_macro(const char *name,
+					   unsigned int *enable_seq,
+					   unsigned int *disable_seq)
+{
+	static const char *const m32[] = { "__i386__", "__i386", "i386" };
+	static const char *const m64[] = {
+		"__x86_64__", "__x86_64", "__amd64__", "__amd64",
+	};
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(m32); i++) {
+		if (!strcmp(m32[i], "i386") && !(standard & STANDARD_GNU))
+			continue;
+		if (macro_name_matches(name, m32[i])) {
+			*enable_seq = x86_32_seq;
+			*disable_seq = x86_64_seq;
+			return m32[i];
+		}
+	}
+	for (i = 0; i < ARRAY_SIZE(m64); i++) {
+		if (macro_name_matches(name, m64[i])) {
+			*enable_seq = x86_64_seq;
+			*disable_seq = x86_32_seq;
+			return m64[i];
+		}
+	}
+	return NULL;
+}
+
+static bool cli_macro_superseded(size_t idx)
+{
+	const struct cli_macro_op *op = &cli_macros[idx];
+	unsigned int enable_seq, disable_seq;
+	const char *canon;
+	size_t i;
+
+	canon = match_x86_bitness_macro(op->name, &enable_seq, &disable_seq);
+	if (!canon)
+		return false;
+	if (!op->value)
+		return op->seq < enable_seq;
+	if (op->seq < disable_seq)
+		return true;
+	for (i = idx + 1; i < cli_macro_nr; i++) {
+		if (cli_macros[i].seq >= enable_seq)
+			break;
+		if (macro_name_matches(cli_macros[i].name, canon) &&
+		    !cli_macros[i].value)
+			return true;
+	}
+	return false;
+}
+
+void handle_switch_macros(bool emit)
+{
+	if (emit) {
+		bool is_x86 = (arch_target->mach == MACH_I386 ||
+			       arch_target->mach == MACH_X86_64);
+		size_t i;
+
+		if (is_x86 && x86_x32_seq) {
+			bool has_x32 = x86_base_mach == MACH_X86_64 ||
+				       (x86_base_mach == MACH_UNKNOWN &&
+					(arch_target->target_x32bit ||
+					 arch_target->bitness == ARCH_X32));
+
+			if (has_x32) {
+				if (x86_x32_seq > x86_64_seq)
+					x86_64_seq = x86_x32_seq;
+			} else if (x86_x32_seq > x86_32_seq) {
+				x86_32_seq = x86_x32_seq;
+			}
+		}
+
+		for (i = 0; i < cli_macro_nr; i++) {
+			const struct cli_macro_op *op = &cli_macros[i];
+
+			if (is_x86 && cli_macro_superseded(i))
+				continue;
+			if (op->value)
+				add_pre_buffer("#define %s %s\n",
+					       op->name, op->value);
+			else
+				add_pre_buffer("#undef %s\n", op->name);
+		}
+	}
+
+	free(cli_macros);
+	cli_macros = NULL;
+	cli_macro_nr = 0;
+	cli_macro_cap = 0;
+	opt_seq = 0;
+	x86_32_seq = 0;
+	x86_64_seq = 0;
+	x86_x32_seq = 0;
+	x86_active_mode = X86_MODE_NONE;
+	x86_base_mach = MACH_UNKNOWN;
+	arch_explicit_non_x86 = false;
 }
 
 void handle_switch_finalize(void)
