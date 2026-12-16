@@ -1235,8 +1235,7 @@ static int restricted_unop(int op, struct symbol **type)
 			*type = fouled;
 		}
 		return 0;
-	} if (op == '+')
-		return 0;
+	}
 	return 1;
 }
 
