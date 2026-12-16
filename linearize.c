@@ -1473,7 +1473,7 @@ static int get_cast_opcode(struct symbol *dst, struct symbol *src)
 	case MTYPE_FLOAT:
 		switch (stype) {
 		case MTYPE_FLOAT:
-			if (dst->bit_size == src->bit_size)
+			if (same_float_format(dst, src))
 				return OP_NOP;
 			return OP_FCVTF;
 		case MTYPE_UINT:

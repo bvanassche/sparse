@@ -2950,6 +2950,49 @@ static void output_op_cast(struct function *fn, struct instruction *insn, LLVMOp
 	insn->target->priv = target;
 }
 
+static LLVMValueRef build_ppc_fp128_cast(struct function *fn, LLVMValueRef src,
+					 LLVMTypeRef dtype, const char *name)
+{
+	LLVMTypeRef stype = LLVMTypeOf(src);
+	LLVMTypeRef f64 = LLVMDoubleTypeInContext(context);
+	LLVMValueRef zero = LLVMConstReal(f64, 0.0);
+	LLVMValueRef hi = LLVMBuildFPTrunc(fn->builder, src, f64, "");
+	LLVMValueRef hi_ext = LLVMBuildFPExt(fn->builder, hi, stype, "");
+	LLVMValueRef rem = LLVMBuildFSub(fn->builder, src, hi_ext, "");
+	LLVMValueRef lo = LLVMBuildFPTrunc(fn->builder, rem, f64, "");
+	LLVMValueRef d_hi = LLVMBuildFPExt(fn->builder, hi, dtype, "");
+	LLVMValueRef d_lo = LLVMBuildFPExt(fn->builder, lo, dtype, "");
+	LLVMValueRef sum = LLVMBuildFAdd(fn->builder, d_hi, d_lo, "");
+	LLVMValueRef has_lo = LLVMBuildFCmp(fn->builder, LLVMRealONE,
+					    lo, zero, "");
+	LLVMValueRef use_sum = has_lo;
+
+	if (LLVMGetTypeKind(stype) == LLVMFP128TypeKind) {
+		LLVMValueRef finite_check = LLVMBuildFSub(fn->builder,
+							  hi, hi, "");
+		LLVMValueRef is_finite = LLVMBuildFCmp(fn->builder, LLVMRealOEQ,
+						       finite_check, zero, "");
+		use_sum = LLVMBuildAnd(fn->builder, has_lo, is_finite, "");
+	}
+	return LLVMBuildSelect(fn->builder, use_sum, sum, d_hi, name);
+}
+
+static LLVMValueRef build_fp_cast(struct function *fn, LLVMValueRef src,
+				  LLVMTypeRef dtype, const char *name)
+{
+	LLVMTypeRef stype = LLVMTypeOf(src);
+	LLVMTypeKind skind, dkind;
+
+	if (stype == dtype)
+		return src;
+	skind = LLVMGetTypeKind(stype);
+	dkind = LLVMGetTypeKind(dtype);
+	if ((skind == LLVMPPC_FP128TypeKind && dkind == LLVMFP128TypeKind) ||
+	    (skind == LLVMFP128TypeKind && dkind == LLVMPPC_FP128TypeKind))
+		return build_ppc_fp128_cast(fn, src, dtype, name);
+	return LLVMBuildFPCast(fn->builder, src, dtype, name);
+}
+
 static void output_op_fpcast(struct function *fn, struct instruction *insn)
 {
 	LLVMTypeRef dtype = symbol_type(insn->type);
@@ -2964,7 +3007,7 @@ static void output_op_fpcast(struct function *fn, struct instruction *insn)
 	src = unwrap_single_agg_value(fn, src);
 	switch (insn->opcode) {
 	case OP_FCVTF:
-		target = LLVMBuildFPCast(fn->builder, src, dtype, name);
+		target = build_fp_cast(fn, src, dtype, name);
 		break;
 	case OP_SCVTF:
 		target = LLVMBuildSIToFP(fn->builder, src, dtype, name);
