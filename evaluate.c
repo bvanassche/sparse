@@ -1990,6 +1990,12 @@ static inline int is_null_pointer_constant(struct expression *e)
 		return NULL_PTR;
 	if (!(e->flags & CEF_ICE))
 		return NON_NULL;
+	if (e->ctype) {
+		struct symbol *ctype;
+
+		if (classify_type(e->ctype, &ctype) & TYPE_RESTRICT)
+			return NON_NULL;
+	}
 	return is_zero_constant(e) ? NULL_ZERO : NON_NULL;
 }
 
