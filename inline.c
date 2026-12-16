@@ -57,6 +57,7 @@ static void collect_expr_local_symbols(struct expression *expr,
 static bool copy_allow_unreplaced;
 static struct scope *current_copy_fn_scope;
 static struct symbol_list *current_copied_types;
+static bool copy_saw_reeval;
 static unsigned int static_cl_tu_gen;
 static struct symbol_list *static_cl_orig;
 static struct symbol_list *static_cl_clone;
@@ -881,9 +882,11 @@ static struct symbol *copy_type(struct symbol *type)
 		return n;
 	}
 	case SYM_ARRAY: {
+		bool saved_reeval = copy_saw_reeval;
 		struct symbol *elem = copy_type(type->ctype.base_type);
 		struct expression *size = copy_expression(type->array_size);
 		struct symbol *arr;
+		copy_saw_reeval = saved_reeval;
 		if (elem == type->ctype.base_type && size == type->array_size &&
 		    !type->array_size && !type->vla_freezes)
 			return type;
@@ -1084,9 +1087,11 @@ static struct symbol *copy_type(struct symbol *type)
 	}
 	case SYM_TYPEOF:
 	case SYM_TYPEOF_UNQUAL: {
+		bool saved_reeval = copy_saw_reeval;
 		struct expression *init = copy_expression(type->initializer);
 		struct symbol *base = copy_type(type->ctype.base_type);
 		struct symbol *t;
+		copy_saw_reeval = saved_reeval;
 		if (init == type->initializer && base == type->ctype.base_type)
 			return type;
 		t = alloc_symbol(type->pos, type->type);
@@ -1241,8 +1246,12 @@ copy_init_union_steps(const struct init_union_step *steps)
 
 static struct expression * copy_expression(struct expression *expr)
 {
+	bool saved_reeval;
+
 	if (!expr)
 		return NULL;
+	saved_reeval = copy_saw_reeval;
+	copy_saw_reeval = false;
 
 	switch (expr->type) {
 	/*
@@ -1286,6 +1295,9 @@ static struct expression * copy_expression(struct expression *expr)
 		}
 		if (!sym)
 			break;
+		if (!copy_allow_unreplaced && !sym->ident && sym->initializer &&
+		    sym->initializer->needs_reeval)
+			copy_saw_reeval = true;
 		expr = dup_expression(expr);
 		expr->symbol = sym;
 		break;
@@ -1363,7 +1375,7 @@ static struct expression * copy_expression(struct expression *expr)
 			struct symbol *cast_type = copy_type(expr->cast_type);
 			expr = dup_expression(expr);
 			expr->cast_type = cast_type;
-			return expr;
+			break;
 		}
 		if (expr->cast_expression->type == EXPR_INITIALIZER ||
 		    cast_may_be_union(expr->cast_type)) {
@@ -1462,6 +1474,7 @@ static struct expression * copy_expression(struct expression *expr)
 
 			expr->ctype = NULL;
 			expr->bos_uneval = 0;
+			copy_saw_reeval = true;
 
 			FOR_EACH_PTR(raw_list, raw) {
 				collect_expr_local_symbols(raw, &raw_syms);
@@ -1569,6 +1582,9 @@ static struct expression * copy_expression(struct expression *expr)
 	default:
 		warning(expr->pos, "trying to copy expression type %d", expr->type);
 	}
+	if (copy_saw_reeval)
+		expr->needs_reeval = 1;
+	copy_saw_reeval |= saved_reeval;
 	return expr;
 }
 
@@ -2056,14 +2072,18 @@ struct expression *copy_cleanup_expression(struct expression *expr)
 	struct symbol_list *syms = NULL;
 	struct expression *dup;
 
+	bool saved_reeval = copy_saw_reeval;
+
 	if (!expr || expr->type != EXPR_STATEMENT)
 		return expr;
 
+	copy_saw_reeval = false;
 	current_copied_types = NULL;
 	copy_allow_unreplaced = true;
 	collect_expr_local_symbols(expr, &syms);
 	dup = copy_expression(expr);
 	copy_allow_unreplaced = false;
+	copy_saw_reeval = saved_reeval;
 	unset_replace_list(syms);
 	free_ptr_list(&syms);
 	unset_replace_list(current_copied_types);
@@ -2224,7 +2244,9 @@ int inline_function(struct expression *expr, struct symbol *sym)
 	{
 		struct scope *saved_fn_scope = current_copy_fn_scope;
 		struct symbol_list *saved_copied_types = current_copied_types;
+		bool saved_reeval = copy_saw_reeval;
 
+		copy_saw_reeval = false;
 		current_copy_fn_scope = fn->inline_stmt->ret ?
 					fn->inline_stmt->ret->scope : NULL;
 		current_copied_types = NULL;
@@ -2247,6 +2269,7 @@ int inline_function(struct expression *expr, struct symbol *sym)
 		free_ptr_list(&current_copied_types);
 		current_copied_types = saved_copied_types;
 		current_copy_fn_scope = saved_fn_scope;
+		copy_saw_reeval = saved_reeval;
 	}
 
 	if (arg_decl) {
@@ -2273,6 +2296,7 @@ void uninline(struct symbol *sym)
 	struct symbol_list *arg_list = fn->arguments;
 	struct scope *saved_fn_scope = current_copy_fn_scope;
 	struct symbol_list *saved_copied_types = current_copied_types;
+	bool saved_reeval = copy_saw_reeval;
 	struct symbol *p;
 
 	sym->symbol_list = create_symbol_list(sym->inline_symbol_list);
@@ -2280,6 +2304,7 @@ void uninline(struct symbol *sym)
 		p->pseudo = NULL;
 		p->replace = p;
 	} END_FOR_EACH_PTR(p);
+	copy_saw_reeval = false;
 	current_copy_fn_scope = fn->inline_stmt->ret ?
 				fn->inline_stmt->ret->scope : NULL;
 	current_copied_types = NULL;
@@ -2290,6 +2315,7 @@ void uninline(struct symbol *sym)
 	free_ptr_list(&current_copied_types);
 	current_copied_types = saved_copied_types;
 	current_copy_fn_scope = saved_fn_scope;
+	copy_saw_reeval = saved_reeval;
 	unset_replace_list(sym->symbol_list);
 	unset_replace_list(arg_list);
 }

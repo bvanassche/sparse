@@ -379,6 +379,7 @@ static struct symbol *unqualify_type(struct symbol *ctype)
 static void freeze_or_capture_symbol(struct symbol *ctype);
 static void refreeze_uneval_expr(struct expression *expr, int depth);
 static void freeze_vm_type_vlas(struct symbol *type, int depth);
+static void reevaluate_child(struct expression *e);
 
 static unsigned char constexpr_value_flags(struct symbol *type)
 {
@@ -434,6 +435,9 @@ static struct symbol *evaluate_symbol_expression(struct expression *expr)
 		   sym->initializer && sym->initializer->type == EXPR_INITIALIZER) {
 		freeze_or_capture_symbol(sym);
 	}
+	if (!sym->ident && sym->evaluated && sym->initializer &&
+	    sym->initializer->needs_reeval)
+		reevaluate_child(sym->initializer);
 
 	base_type = get_base_type(sym);
 	if (!base_type) {
@@ -7130,16 +7134,140 @@ static struct symbol *__evaluate_expression(struct expression *expr)
 	return NULL;
 }
 
+static void reevaluate_pending_calls(struct expression *expr)
+{
+	if (!expr)
+		return;
+	expr->needs_reeval = 0;
+
+	switch (expr->type) {
+	case EXPR_SYMBOL:
+		if (expr->symbol && !expr->symbol->ident &&
+		    expr->symbol->initializer)
+			reevaluate_child(expr->symbol->initializer);
+		break;
+	case EXPR_PREOP:
+	case EXPR_POSTOP:
+		reevaluate_child(expr->unop);
+		break;
+	case EXPR_SLICE:
+		reevaluate_child(expr->base);
+		break;
+	case EXPR_BINOP:
+	case EXPR_COMMA:
+	case EXPR_COMPARE:
+	case EXPR_LOGICAL:
+	case EXPR_ASSIGNMENT:
+		reevaluate_child(expr->left);
+		reevaluate_child(expr->right);
+		break;
+	case EXPR_DEREF:
+		reevaluate_child(expr->deref);
+		break;
+	case EXPR_CAST:
+	case EXPR_FORCE_CAST:
+	case EXPR_IMPLIED_CAST:
+		reevaluate_child(expr->cast_expression);
+		break;
+	case EXPR_SIZEOF:
+	case EXPR_PTRSIZEOF:
+	case EXPR_ALIGNOF:
+		unevaluated_expr_depth++;
+		reevaluate_child(expr->cast_expression);
+		unevaluated_expr_depth--;
+		break;
+	case EXPR_CONDITIONAL:
+	case EXPR_SELECT:
+		reevaluate_child(expr->conditional);
+		reevaluate_child(expr->cond_true);
+		reevaluate_child(expr->cond_false);
+		break;
+	case EXPR_STATEMENT:
+		evaluate_statement(expr->statement);
+		break;
+	case EXPR_CALL: {
+		bool uneval = is_uneval_builtin_call(expr);
+		struct expression *arg;
+
+		reevaluate_child(expr->fn);
+		if (uneval)
+			unevaluated_expr_depth++;
+		FOR_EACH_PTR(expr->args, arg) {
+			reevaluate_child(arg);
+		} END_FOR_EACH_PTR(arg);
+		if (uneval)
+			unevaluated_expr_depth--;
+		break;
+	}
+	case EXPR_INITIALIZER: {
+		struct expression *entry;
+
+		FOR_EACH_PTR(expr->expr_list, entry) {
+			reevaluate_child(entry);
+		} END_FOR_EACH_PTR(entry);
+		break;
+	}
+	case EXPR_INDEX:
+		reevaluate_child(expr->idx_expression);
+		break;
+	case EXPR_IDENTIFIER:
+		reevaluate_child(expr->ident_expression);
+		break;
+	case EXPR_POS:
+		reevaluate_child(expr->init_expr);
+		break;
+	case EXPR_OFFSETOF:
+		unevaluated_expr_depth++;
+		reevaluate_child(expr->down);
+		if (expr->op != '.')
+			reevaluate_child(expr->index);
+		unevaluated_expr_depth--;
+		break;
+	case EXPR_GENERIC: {
+		struct type_expression *map;
+
+		reevaluate_child(expr->control);
+		reevaluate_child(expr->def);
+		for (map = expr->map; map; map = map->next)
+			reevaluate_child(map->expr);
+		break;
+	}
+	case EXPR_HAS_ATTRIBUTE:
+		unevaluated_expr_depth++;
+		reevaluate_child(expr->has_attr_expr);
+		unevaluated_expr_depth--;
+		break;
+	default:
+		break;
+	}
+}
+
+static void reevaluate_child(struct expression *e)
+{
+	if (!e)
+		return;
+	if (!e->ctype && e->type != EXPR_INITIALIZER &&
+	    e->type != EXPR_POS && e->type != EXPR_IDENTIFIER &&
+	    e->type != EXPR_INDEX)
+		evaluate_expression(e);
+	else if (e->needs_reeval)
+		reevaluate_pending_calls(e);
+}
+
 struct symbol *evaluate_expression(struct expression *expr)
 {
 	struct symbol *ctype;
 
 	if (!expr)
 		return NULL;
-	if (expr->ctype)
+	if (expr->ctype) {
+		if (expr->needs_reeval)
+			reevaluate_pending_calls(expr);
 		return expr->ctype;
+	}
 	if (expr->evaluating)
 		return NULL;
+	expr->needs_reeval = 0;
 	expr->evaluating = 1;
 	ctype = __evaluate_expression(expr);
 	expr->evaluating = 0;
@@ -7592,6 +7720,8 @@ struct symbol *evaluate_symbol(struct symbol *sym)
 	if (!sym)
 		return sym;
 	if (sym->evaluated) {
+		if (sym->initializer && sym->initializer->needs_reeval)
+			reevaluate_child(sym->initializer);
 		if (sym->uneval_decl && sym->initializer) {
 			if (sym->initializer->type == EXPR_INITIALIZER)
 				freeze_or_capture_symbol(sym);

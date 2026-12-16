@@ -177,6 +177,7 @@ struct expression {
 	unsigned init_override_checked:1;
 	unsigned vla_evaluated:1;
 	unsigned evaluating:1;
+	unsigned needs_reeval:1;
 	int op;
 	struct position pos;
 	struct symbol *ctype;
