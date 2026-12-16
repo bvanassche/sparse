@@ -19,8 +19,23 @@ int has_nonexistent = 0;
 #endif
 
 #define HEADER <stdio.h>
+#define QHEADER "options.h"
+#define EMPTY
 #if __has_include(HEADER)
 int has_macro_header = 1;
+#endif
+#if __has_include(QHEADER EMPTY) && __has_include(<stdio.h> EMPTY) && __has_include("options.h" EMPTY)
+int has_trailing_empty = 1;
+#endif
+#if __has_include(EMPTY "nonexistent_header_12345.h" EMPTY)
+int has_missing_empty = 1;
+#else
+int has_missing_empty = 0;
+#endif
+#if __has_include(<a)b> EMPTY) || __has_include(<a(b> EMPTY)
+int has_paren_angle = 1;
+#else
+int has_paren_angle = 0;
 #endif
 
 #define HAS_INC __has_include
@@ -45,6 +60,9 @@ int has_stdio = 1;
 int has_options = 1;
 int has_nonexistent = 0;
 int has_macro_header = 1;
+int has_trailing_empty = 1;
+int has_missing_empty = 0;
+int has_paren_angle = 0;
 int has_aliased_op = 1;
 int has_long = 0;
  * check-output-end

@@ -1260,6 +1260,60 @@ static struct token *skip_balanced_parens(struct token *lparen)
 	return t;
 }
 
+static void untaint_tokens(struct token *t)
+{
+	while (!eof_token(t)) {
+		if (token_type(t) == TOKEN_UNTAINT)
+			t->ident->tainted = 0;
+		t = t->next;
+	}
+}
+
+static void untaint_token_range(struct token *start, struct token *end)
+{
+	struct token *t = start;
+
+	if (!start || !end)
+		return;
+	while (t && !eof_token(t)) {
+		if (token_type(t) == TOKEN_UNTAINT)
+			t->ident->tainted = 0;
+		if (t == end)
+			break;
+		t = t->next;
+	}
+}
+
+static struct token *scan_paren_arg(struct token *lparen,
+				    struct token **pstart,
+				    struct token **pend,
+				    bool *closed)
+{
+	struct token *t = lparen->next;
+	struct token *end = NULL;
+	int depth = 1;
+
+	*pstart = t;
+	while (!eof_token(t)) {
+		if (match_op(t, '(')) {
+			depth++;
+		} else if (match_op(t, ')') && !--depth) {
+			if (!end)
+				*pstart = NULL;
+			*pend = end;
+			*closed = true;
+			return t->next;
+		}
+		end = t;
+		t = t->next;
+	}
+	if (!end)
+		*pstart = NULL;
+	*pend = end;
+	*closed = false;
+	return t;
+}
+
 static bool collect_angle_filename(struct token **next_p, char *buf,
 				   size_t size, struct position pos)
 {
@@ -1314,15 +1368,24 @@ static bool extract_string_filename(struct token **next_p, char *buf,
 	return true;
 }
 
+static inline struct position directive_tok_pos(const struct token *t,
+						struct position fallback)
+{
+	return (!t || eof_token(t)) ? fallback : t->pos;
+}
+
 static bool parse_has_include(struct token **list, int how)
 {
 	struct token *token = *list;
 	struct token *lparen = scan_next(&token->next);
 	struct token *next;
+	struct token **lit_tail = NULL;
 	struct stream *stream = input_streams + token->pos.stream;
 	char filename[PATH_MAX];
 	int expect = 0;
 	int val = 0;
+	bool fast_ok = false;
+	bool had_literal = false;
 
 	if (!match_op(lparen, '(')) {
 		sparse_error(token->pos, "expected '(' after %s",
@@ -1331,16 +1394,36 @@ static bool parse_has_include(struct token **list, int how)
 	}
 	next = scan_next(&lparen->next);
 	if (match_op(next, '<')) {
+		struct token *lit_start = next;
+
 		expect = '>';
+		had_literal = true;
 		next = next->next;
 		if (!collect_angle_filename(&next, filename, sizeof(filename),
 					    token->pos))
 			goto err;
+		{
+			struct token *prev = lit_start;
+
+			while (prev && prev->next != next && !eof_token(prev))
+				prev = prev->next;
+			if (prev && prev->next == next)
+				lit_tail = &prev->next;
+		}
+		next = scan_next(&next);
+		fast_ok = match_op(next, ')') != 0;
 	} else if (token_type(next) == TOKEN_STRING) {
+		struct token *lit_tok = next;
+
+		had_literal = true;
 		if (!extract_string_filename(&next, filename, sizeof(filename)))
 			goto err;
-	} else {
-		struct token **p = &lparen->next;
+		lit_tail = &lit_tok->next;
+		next = scan_next(&next);
+		fast_ok = match_op(next, ')') != 0;
+	}
+	if (!fast_ok && had_literal && lit_tail) {
+		struct token **p = lit_tail;
 		struct token *rparen = scan_next(p);
 		int depth = 1;
 
@@ -1353,17 +1436,75 @@ static bool parse_has_include(struct token **list, int how)
 			rparen = scan_next(p);
 		}
 		if (!match_op(rparen, ')')) {
-			sparse_error(rparen->pos, "expected ')'");
+			sparse_error(directive_tok_pos(rparen, token->pos),
+				     "expected ')'");
 			token->next = rparen;
 			return false;
 		}
 		*p = &eof_token_entry;
-		expand_list(&lparen->next);
+		expand_list(lit_tail);
+		p = lit_tail;
+		while (!eof_token(*p))
+			p = &(*p)->next;
+		*p = rparen;
+		next = scan_next(lit_tail);
+		if (!match_op(next, ')')) {
+			sparse_error(directive_tok_pos(next, token->pos),
+				     "expected ')'");
+			token->next = rparen->next;
+			return false;
+		}
+		fast_ok = true;
+	}
+	if (!fast_ok) {
+		struct token **p = &lparen->next;
+		struct token *rparen = scan_next(p);
+		int depth = 1;
+
+		expect = 0;
+		while (!eof_token(rparen)) {
+			if (match_op(rparen, '('))
+				depth++;
+			else if (match_op(rparen, ')') && !--depth)
+				break;
+			p = &rparen->next;
+			rparen = scan_next(p);
+		}
+		if (!match_op(rparen, ')')) {
+			sparse_error(directive_tok_pos(rparen, token->pos),
+				     "expected ')'");
+			token->next = rparen;
+			return false;
+		}
+		*p = &eof_token_entry;
+		if (!had_literal) {
+			while (token_type(next = scan_next(&lparen->next)) ==
+				       TOKEN_IDENT &&
+			       !expand_one_symbol(&lparen->next))
+				;
+		}
+		next = scan_next(&lparen->next);
+		if (match_op(next, '<')) {
+			struct token **ap = &next->next;
+			struct token *t;
+
+			while (!eof_token(t = scan_next(ap)) &&
+			       !match_op(t, '>')) {
+				if (had_literal ||
+				    token_type(t) != TOKEN_IDENT ||
+				    expand_one_symbol(ap))
+					ap = &t->next;
+			}
+			if (match_op(t, '>'))
+				expand_list(&t->next);
+		} else if (token_type(next) == TOKEN_STRING) {
+			expand_list(&next->next);
+		}
 		p = &lparen->next;
 		while (!eof_token(*p))
 			p = &(*p)->next;
 		*p = rparen;
-		next = lparen->next;
+		next = scan_next(&lparen->next);
 		if (match_op(next, '<')) {
 			expect = '>';
 			next = next->next;
@@ -1376,14 +1517,15 @@ static bool parse_has_include(struct token **list, int how)
 						     sizeof(filename)))
 				goto err;
 		} else {
-			sparse_error(next->pos,
+			sparse_error(directive_tok_pos(next, token->pos),
 				     "expected \"FILENAME\" or <FILENAME>");
 			goto err;
 		}
 	}
 	next = scan_next(&next);
 	if (!match_op(next, ')')) {
-		sparse_error(next->pos, "expected ')'");
+		sparse_error(directive_tok_pos(next, token->pos),
+			     "expected ')'");
 		goto err;
 	}
 	next = next->next;
@@ -1454,6 +1596,10 @@ static bool eval_embed_limit_expr(struct position pos, struct token *pstart,
 {
 	struct token *copy = dup_token_range(pstart, pend);
 	struct expression *expr = NULL;
+	struct position saved_eof_pos;
+	unsigned int saved_error;
+	int saved_show_info;
+	bool had_error;
 	long long sval;
 
 	if (eof_token(copy)) {
@@ -1480,13 +1626,30 @@ static bool eval_embed_limit_expr(struct position pos, struct token *pstart,
 		}
 	}
 	in_cond_expr--;
+	saved_error = has_error & ERROR_CURR_PHASE;
+	saved_show_info = show_info;
+	has_error &= ~ERROR_CURR_PHASE;
+	if (saved_error)
+		suppress_warnings++;
+	saved_eof_pos = eof_token_entry.pos;
+	eof_token_entry.pos = pend ? pend->pos : pos;
 	copy = constant_expression(copy, &expr);
+	eof_token_entry.pos = saved_eof_pos;
 	if (!expr || !eof_token(copy)) {
+		if (saved_error)
+			suppress_warnings--;
+		show_info = saved_show_info;
+		has_error |= saved_error;
 		sparse_error(pos, "invalid #embed limit");
 		return false;
 	}
 	sval = get_expression_value(expr);
-	if (!expr->ctype || expr->type != EXPR_VALUE)
+	had_error = (has_error & ERROR_CURR_PHASE) != 0;
+	if (saved_error)
+		suppress_warnings--;
+	show_info = saved_show_info;
+	has_error |= saved_error;
+	if (had_error || !expr->ctype || expr->type != EXPR_VALUE)
 		return false;
 	if (sval < 0 && !(expr->ctype->ctype.modifiers & MOD_UNSIGNED)) {
 		sparse_error(expr->pos, "negative #embed limit");
@@ -1593,21 +1756,322 @@ static int check_has_embed(struct stream *stream, const char *filename,
 	return 0;
 }
 
+struct embed_clause {
+	struct token *tokens;
+	struct token *taints;
+};
+
+struct embed_params {
+	int has_limit;
+	unsigned long long limit_val;
+	struct embed_clause prefix;
+	struct embed_clause suffix;
+	struct embed_clause if_empty;
+	struct position pos;
+	int supported;
+	bool strict;
+};
+
+static void prepend_untaint_token(struct token **list, struct ident *ident,
+				  struct position *pos)
+{
+	struct token *t = alloc_token(pos);
+
+	token_type(t) = TOKEN_UNTAINT;
+	t->ident = ident;
+	t->next = *list;
+	*list = t;
+}
+
+static void capture_embed_clause(struct embed_clause *cl,
+				 struct token *pstart, struct token *pend,
+				 struct token *after, struct position *pos)
+{
+	struct token *head = NULL, **tail = &head;
+	struct token *p;
+
+	if (!pstart || !pend)
+		return;
+	for (p = pstart;; p = p->next) {
+		struct token *t = dup_token(p, pos);
+
+		if (token_type(p) == TOKEN_UNTAINT && p->ident->tainted)
+			prepend_untaint_token(&cl->taints, p->ident, pos);
+		*tail = t;
+		tail = &t->next;
+		if (p == pend)
+			break;
+	}
+	for (p = after; p && !eof_token(p); p = p->next) {
+		if (token_type(p) == TOKEN_UNTAINT && p->ident->tainted) {
+			struct token *u = alloc_token(pos);
+
+			token_type(u) = TOKEN_UNTAINT;
+			u->ident = p->ident;
+			*tail = u;
+			tail = &u->next;
+			prepend_untaint_token(&cl->taints, p->ident, pos);
+		}
+	}
+	*tail = &eof_token_entry;
+	cl->tokens = head;
+}
+
+static void free_embed_clause(struct embed_clause *cl)
+{
+	struct token *t;
+
+	for (t = cl->taints; t;) {
+		struct token *next = t->next;
+
+		__free_token(t);
+		t = next;
+	}
+	cl->taints = NULL;
+	cl->tokens = NULL;
+}
+
+static void expand_embed_clause(struct embed_clause *cl, struct token ***tailp)
+{
+	struct token *t;
+
+	if (!cl->tokens || eof_token(cl->tokens))
+		return;
+	for (t = cl->taints; t; t = t->next)
+		t->ident->tainted = 1;
+	expand_list(&cl->tokens);
+	for (t = cl->taints; t; t = t->next)
+		t->ident->tainted = 0;
+	for (t = cl->tokens; !eof_token(t); t = t->next) {
+		if (token_type(t) == TOKEN_IDENT)
+			t->pos.noexpand = 1;
+		**tailp = t;
+		*tailp = &t->next;
+	}
+	free_embed_clause(cl);
+}
+
+static struct token *skip_embed_tail(struct token *t)
+{
+	struct token **p = &t;
+	int depth = 1;
+
+	while (!stream_end_token(t = scan_next(p))) {
+		if (match_op(t, '(')) {
+			depth++;
+		} else if (match_op(t, ')') && !--depth) {
+			return scan_next(&t->next);
+		}
+		p = &t->next;
+	}
+	return t;
+}
+
+static struct token *next_expanded_token(struct token **p)
+{
+	struct token *t;
+
+	while (!eof_token(t = scan_next(p))) {
+		if (token_type(t) != TOKEN_IDENT || expand_one_symbol(p))
+			return t;
+	}
+	return t;
+}
+
+/*
+ * Parse and macro-expand #embed / __has_embed parameter lists without
+ * expanding inside balanced (...) arguments (e.g. if_empty(__COUNTER__)).
+ */
+static bool parse_embed_params(struct token **param_head_p,
+			       struct embed_params *ep, bool stop_rparen,
+			       struct position err_pos)
+{
+	struct token *param_head = *param_head_p;
+	struct token *next;
+	unsigned int seen_params = 0;
+
+	while (!eof_token(next = next_expanded_token(&param_head))) {
+		struct token *after;
+		struct ident *id;
+		struct position id_pos;
+		enum embed_param_kind kind;
+
+		if (stop_rparen && match_op(next, ')')) {
+			*param_head_p = next->next;
+			return true;
+		}
+		if (token_type(next) != TOKEN_IDENT) {
+			if (ep->strict) {
+				sparse_error(next->pos,
+					     "unexpected token in #embed");
+				param_head = next->next;
+				goto err;
+			}
+			ep->supported = 0;
+			param_head = next->next;
+			continue;
+		}
+		id = next->ident;
+		id_pos = next->pos;
+		after = next_expanded_token(&next->next);
+		if (match_op(after, ':') && match_op(after->next, ':') &&
+		    !after->next->pos.whitespace) {
+			struct token *colon2 = after->next;
+			struct token *attr =
+				next_expanded_token(&colon2->next);
+
+			if (token_type(attr) != TOKEN_IDENT) {
+				bool at_end = eof_token(attr) ||
+					      (stop_rparen &&
+					       match_op(attr, ')'));
+
+				sparse_error(at_end ? colon2->pos : attr->pos,
+					     "identifier expected");
+				param_head = attr;
+				goto err;
+			}
+			if (ep->strict) {
+				sparse_error(id_pos,
+					     "unknown embed parameter '%s::%s'",
+					     show_ident(id),
+					     show_ident(attr->ident));
+				param_head = attr->next;
+				goto err;
+			}
+			ep->supported = 0;
+			after = next_expanded_token(&attr->next);
+			if (match_op(after, '(')) {
+				struct token *pstart, *pend;
+				bool closed;
+
+				after = scan_paren_arg(after, &pstart, &pend,
+						       &closed);
+				untaint_token_range(pstart, pend);
+				if (!closed) {
+					sparse_error(id_pos, "expected ')'");
+					param_head = after;
+					goto err;
+				}
+			}
+			param_head = after;
+			continue;
+		}
+
+		kind = classify_embed_param(id);
+		if (kind != EMBED_PARAM_NONE) {
+			struct token *pstart, *pend;
+			bool closed;
+
+			if (seen_params & kind) {
+				sparse_error(id_pos,
+					     "duplicate embed parameter '%s'",
+					     show_ident(id));
+				param_head = after;
+				goto err;
+			}
+			seen_params |= kind;
+
+			if (!match_op(after, '(')) {
+				sparse_error(id_pos, "expected '(' after '%s'",
+					     show_ident(id));
+				param_head = after;
+				goto err;
+			}
+			after = scan_paren_arg(after, &pstart, &pend, &closed);
+			if (!closed) {
+				untaint_token_range(pstart, pend);
+				sparse_error(id_pos, "expected ')'");
+				param_head = after;
+				goto err;
+			}
+			if (kind == EMBED_PARAM_LIMIT) {
+				bool ok = eval_embed_limit_expr(id_pos, pstart,
+								pend,
+								&ep->limit_val);
+				untaint_token_range(pstart, pend);
+				if (!ok) {
+					param_head = after;
+					goto err;
+				}
+				ep->has_limit = 1;
+			} else if (kind == EMBED_PARAM_PREFIX) {
+				if (ep->strict)
+					capture_embed_clause(&ep->prefix,
+							     pstart, pend,
+							     after, &ep->pos);
+				untaint_token_range(pstart, pend);
+			} else if (kind == EMBED_PARAM_SUFFIX) {
+				if (ep->strict)
+					capture_embed_clause(&ep->suffix,
+							     pstart, pend,
+							     after, &ep->pos);
+				untaint_token_range(pstart, pend);
+			} else if (kind == EMBED_PARAM_IF_EMPTY) {
+				if (ep->strict)
+					capture_embed_clause(&ep->if_empty,
+							     pstart, pend,
+							     after, &ep->pos);
+				untaint_token_range(pstart, pend);
+			}
+			param_head = after;
+			continue;
+		}
+
+		if (ep->strict) {
+			sparse_error(id_pos, "unknown embed parameter '%s'",
+				     show_ident(id));
+			param_head = after;
+			goto err;
+		}
+		ep->supported = 0;
+		if (match_op(after, '(')) {
+			struct token *pstart, *pend;
+			bool closed;
+
+			after = scan_paren_arg(after, &pstart, &pend, &closed);
+			untaint_token_range(pstart, pend);
+			if (!closed) {
+				sparse_error(id_pos, "expected ')'");
+				param_head = after;
+				goto err;
+			}
+		}
+		param_head = after;
+	}
+	if (stop_rparen) {
+		sparse_error(directive_tok_pos(next, err_pos), "expected ')'");
+		*param_head_p = next;
+		return false;
+	}
+	*param_head_p = param_head;
+	return true;
+
+err:
+	free_embed_clause(&ep->prefix);
+	free_embed_clause(&ep->suffix);
+	free_embed_clause(&ep->if_empty);
+	if (stop_rparen)
+		*param_head_p = skip_embed_tail(param_head);
+	else
+		untaint_tokens(param_head);
+	return false;
+}
+
 static bool parse_has_embed(struct token **list)
 {
 	struct token *token = *list;
 	struct token *lparen = scan_next(&token->next);
 	struct token *next;
-	struct token *params, **param_p, *rparen, *after_rparen;
+	struct token *rparen, *after_rparen;
 	struct stream *stream = input_streams + token->pos.stream;
 	char filename[PATH_MAX];
 	int expect = 0;
 	int val = 0;
 	unsigned long long filesize = 0;
-	int has_limit = 0;
-	unsigned long long limit_val = ~0ULL;
-	unsigned int seen_params = 0;
-	int supported = 1;
+	struct embed_params ep = {
+		.limit_val = ~0ULL,
+		.supported = 1,
+	};
 
 	if (!match_op(lparen, '(')) {
 		sparse_error(token->pos, "expected '(' after %s",
@@ -1638,17 +2102,33 @@ static bool parse_has_embed(struct token **list)
 			rparen = scan_next(p);
 		}
 		if (!match_op(rparen, ')')) {
-			sparse_error(rparen->pos, "expected ')'");
+			sparse_error(directive_tok_pos(rparen, token->pos),
+				     "expected ')'");
 			token->next = rparen;
 			return false;
 		}
 		*p = &eof_token_entry;
-		expand_list(&lparen->next);
+		while (token_type(next = scan_next(&lparen->next)) ==
+			       TOKEN_IDENT &&
+		       !expand_one_symbol(&lparen->next))
+			;
+		next = scan_next(&lparen->next);
+		if (match_op(next, '<')) {
+			struct token **ap = &next->next;
+			struct token *t;
+
+			while (!eof_token(t = scan_next(ap)) &&
+			       !match_op(t, '>')) {
+				if (token_type(t) != TOKEN_IDENT ||
+				    expand_one_symbol(ap))
+					ap = &t->next;
+			}
+		}
 		p = &lparen->next;
 		while (!eof_token(*p))
 			p = &(*p)->next;
 		*p = rparen;
-		next = lparen->next;
+		next = scan_next(&lparen->next);
 		if (match_op(next, '<')) {
 			expect = '>';
 			next = next->next;
@@ -1661,163 +2141,24 @@ static bool parse_has_embed(struct token **list)
 						     sizeof(filename)))
 				goto err;
 		} else {
-			sparse_error(next->pos,
+			sparse_error(directive_tok_pos(next, token->pos),
 				     "expected \"FILENAME\" or <FILENAME>");
 			goto err;
 		}
 	}
 
-	/* Isolate optional parameters before matching ')' */
-	params = next;
-	{
-		struct token **p = &params;
-		int depth = 1;
-
-		rparen = scan_next(p);
-		while (!eof_token(rparen)) {
-			if (match_op(rparen, '('))
-				depth++;
-			else if (match_op(rparen, ')') && !--depth)
-				break;
-			p = &rparen->next;
-			rparen = scan_next(p);
-		}
-		if (!match_op(rparen, ')')) {
-			sparse_error(rparen->pos, "expected ')'");
-			token->next = rparen;
-			return false;
-		}
-		after_rparen = rparen->next;
-		*p = &eof_token_entry;
+	if (!parse_embed_params(&next, &ep, true, token->pos)) {
+		token->next = next;
+		return false;
 	}
+	after_rparen = next;
 
-	param_p = &params;
-	while (!eof_token(next = scan_next(param_p))) {
-		if (token_type(next) == TOKEN_IDENT) {
-			struct ident *id;
-			struct position id_pos;
-			enum embed_param_kind kind;
-
-			if (!expand_one_symbol(param_p))
-				continue;
-			next = *param_p;
-			if (token_type(next) != TOKEN_IDENT) {
-				supported = 0;
-				param_p = &next->next;
-				continue;
-			}
-			id = next->ident;
-			id_pos = next->pos;
-			if (match_op(next->next, ':') &&
-			    match_op(next->next->next, ':')) {
-				struct token *attr = next->next->next->next;
-
-				if (token_type(attr) != TOKEN_IDENT) {
-					sparse_error(attr->pos,
-						     "identifier expected");
-					token->next = after_rparen;
-					return false;
-				}
-				supported = 0;
-				next = attr->next;
-				if (match_op(next, '(')) {
-					int depth = 1;
-
-					next = next->next;
-					while (!eof_token(next) && depth > 0) {
-						if (match_op(next, '('))
-							depth++;
-						else if (match_op(next, ')'))
-							depth--;
-						next = next->next;
-					}
-				}
-				param_p = &next;
-				continue;
-			}
-
-			kind = classify_embed_param(id);
-			if (kind != EMBED_PARAM_NONE) {
-				struct token *pstart, *pend = NULL;
-				int depth = 1;
-
-				if (seen_params & kind) {
-					sparse_error(
-						id_pos,
-						"duplicate embed parameter '%s'",
-						show_ident(id));
-					token->next = after_rparen;
-					return false;
-				}
-				seen_params |= kind;
-
-				next = scan_next(&next->next);
-				if (!match_op(next, '(')) {
-					sparse_error(
-						id_pos,
-						"expected '(' after '%s'",
-						show_ident(id));
-					token->next = after_rparen;
-					return false;
-				}
-				pstart = next->next;
-				next = next->next;
-				while (!eof_token(next) && depth > 0) {
-					if (match_op(next, '('))
-						depth++;
-					else if (match_op(next, ')') &&
-						 !--depth)
-						break;
-					pend = next;
-					next = next->next;
-				}
-				if (!match_op(next, ')')) {
-					sparse_error(id_pos, "expected ')'");
-					token->next = after_rparen;
-					return false;
-				}
-				next = next->next;
-				if (kind == EMBED_PARAM_LIMIT) {
-					if (!eval_embed_limit_expr(
-						    id_pos, pstart, pend,
-						    &limit_val)) {
-						token->next = after_rparen;
-						return false;
-					}
-					has_limit = 1;
-				}
-				param_p = &next;
-				continue;
-			}
-
-			/* Unknown non-prefixed parameter */
-			supported = 0;
-			next = scan_next(&next->next);
-			if (match_op(next, '(')) {
-				int depth = 1;
-
-				next = next->next;
-				while (!eof_token(next) && depth > 0) {
-					if (match_op(next, '('))
-						depth++;
-					else if (match_op(next, ')'))
-						depth--;
-					next = next->next;
-				}
-			}
-			param_p = &next;
-			continue;
-		}
-		supported = 0;
-		param_p = &next->next;
-	}
-
-	if (!supported) {
+	if (!ep.supported) {
 		val = 0;
-	} else if (!check_has_embed(stream, filename, expect, has_limit,
-				    limit_val, &filesize)) {
+	} else if (!check_has_embed(stream, filename, expect, ep.has_limit,
+				    ep.limit_val, &filesize)) {
 		val = 0;
-	} else if (filesize == 0 || (has_limit && limit_val == 0)) {
+	} else if (filesize == 0 || (ep.has_limit && ep.limit_val == 0)) {
 		val = 2;
 	} else {
 		val = 1;
@@ -1871,13 +2212,11 @@ static int handle_embed(struct stream *stream, struct token **line,
 	char filename[PATH_MAX];
 	int expect = 0;
 	struct token *next = token->next;
-	struct token **param_p;
-	struct token *prefix_start = NULL, *prefix_end = NULL;
-	struct token *suffix_start = NULL, *suffix_end = NULL;
-	struct token *if_empty_start = NULL, *if_empty_end = NULL;
-	int has_limit = 0;
-	unsigned long long limit_val = ~0ULL;
-	unsigned int seen_params = 0;
+	struct embed_params ep = {
+		.limit_val = ~0ULL,
+		.pos = token->pos,
+		.strict = true,
+	};
 	int fd;
 	struct stat st;
 	unsigned char *buf = NULL;
@@ -1926,118 +2265,31 @@ static int handle_embed(struct stream *stream, struct token **line,
 						     sizeof(filename)))
 				return 1;
 		} else {
-			sparse_error(next->pos,
+			sparse_error(directive_tok_pos(next, token->pos),
 				     "expected \"FILENAME\" or <FILENAME>");
 			return 1;
 		}
 	}
 
-	param_p = &next;
-	while (!eof_token(next = scan_next(param_p))) {
-		if (token_type(next) == TOKEN_IDENT) {
-			struct ident *id;
-			struct position id_pos;
-			enum embed_param_kind kind;
-			struct token *pstart, *pend = NULL;
-			int depth = 1;
-
-			if (!expand_one_symbol(param_p))
-				continue;
-			next = *param_p;
-			if (token_type(next) != TOKEN_IDENT) {
-				sparse_error(next->pos,
-					     "unexpected token in #embed");
-				return 1;
-			}
-			id = next->ident;
-			id_pos = next->pos;
-			if (match_op(next->next, ':') &&
-			    match_op(next->next->next, ':')) {
-				struct token *attr = next->next->next->next;
-
-				if (token_type(attr) == TOKEN_IDENT)
-					sparse_error(
-						id_pos,
-						"unknown embed parameter '%s::%s'",
-						show_ident(id),
-						show_ident(attr->ident));
-				else
-					sparse_error(attr->pos,
-						     "identifier expected");
-				return 1;
-			}
-
-			kind = classify_embed_param(id);
-			if (kind == EMBED_PARAM_NONE) {
-				sparse_error(id_pos,
-					     "unknown embed parameter '%s'",
-					     show_ident(id));
-				return 1;
-			}
-			if (seen_params & kind) {
-				sparse_error(id_pos,
-					     "duplicate embed parameter '%s'",
-					     show_ident(id));
-				return 1;
-			}
-			seen_params |= kind;
-
-			next = scan_next(&next->next);
-			if (!match_op(next, '(')) {
-				sparse_error(id_pos, "expected '(' after '%s'",
-					     show_ident(id));
-				return 1;
-			}
-			pstart = next->next;
-			next = next->next;
-			while (!eof_token(next) && depth > 0) {
-				if (match_op(next, '('))
-					depth++;
-				else if (match_op(next, ')') && !--depth)
-					break;
-				pend = next;
-				next = next->next;
-			}
-			if (!match_op(next, ')')) {
-				sparse_error(id_pos, "expected ')'");
-				return 1;
-			}
-			next = next->next;
-			if (kind == EMBED_PARAM_LIMIT) {
-				if (!eval_embed_limit_expr(id_pos, pstart, pend,
-							   &limit_val))
-					return 1;
-				has_limit = 1;
-			} else if (kind == EMBED_PARAM_PREFIX) {
-				prefix_start = pstart;
-				prefix_end = pend;
-			} else if (kind == EMBED_PARAM_SUFFIX) {
-				suffix_start = pstart;
-				suffix_end = pend;
-			} else if (kind == EMBED_PARAM_IF_EMPTY) {
-				if_empty_start = pstart;
-				if_empty_end = pend;
-			}
-			param_p = &next;
-			continue;
-		}
-		sparse_error(next->pos, "unexpected token in #embed");
+	if (!parse_embed_params(&next, &ep, false, token->pos))
 		return 1;
-	}
 
 	fd = open_embed_file(stream, filename, expect, &st);
 	if (fd < 0) {
+		free_embed_clause(&ep.prefix);
+		free_embed_clause(&ep.suffix);
+		free_embed_clause(&ep.if_empty);
 		sparse_error(token->pos, "unable to open '%s'", filename);
 		return 1;
 	}
 
-	if (S_ISREG(st.st_mode) || has_limit) {
+	if (S_ISREG(st.st_mode) || ep.has_limit) {
 		unsigned long long to_read =
 			S_ISREG(st.st_mode) ? (unsigned long long)st.st_size :
-					      limit_val;
+					      ep.limit_val;
 
-		if (has_limit && limit_val < to_read)
-			to_read = limit_val;
+		if (ep.has_limit && ep.limit_val < to_read)
+			to_read = ep.limit_val;
 		if (to_read > MAX_EMBED_SIZE) {
 			sparse_error(
 				token->pos,
@@ -2140,69 +2392,49 @@ static int handle_embed(struct stream *stream, struct token **line,
 	}
 	close(fd);
 
-	if (bytes_read == 0) {
-		if (if_empty_start && if_empty_end) {
-			struct token *p = if_empty_start;
-			while (p) {
-				struct token *t = dup_token(p, &token->pos);
-				*tail = t;
-				tail = &t->next;
-				if (p == if_empty_end)
-					break;
-				p = p->next;
-			}
-			*tail = *line;
-			*line = head;
-		}
-		free(buf);
+	{
+		struct position embed_pos = token->pos;
+
 		free_preprocessor_line(token);
-		return 0;
-	}
 
-	if (prefix_start && prefix_end) {
-		struct token *p = prefix_start;
-		while (p) {
-			struct token *t = dup_token(p, &token->pos);
-			*tail = t;
-			tail = &t->next;
-			if (p == prefix_end)
-				break;
-			p = p->next;
+		if (bytes_read == 0) {
+			expand_embed_clause(&ep.if_empty, &tail);
+			free_embed_clause(&ep.prefix);
+			free_embed_clause(&ep.suffix);
+			if (head) {
+				*tail = *line;
+				*line = head;
+			}
+			free(buf);
+			return 0;
 		}
-	}
 
-	if (!num_strs_inited) {
-		for (unsigned int i = 0; i < 256; i++)
-			snprintf(num_strs[i], sizeof(num_strs[i]), "%u",
-				 i & 0xff);
-		num_strs_inited = 1;
-	}
+		free_embed_clause(&ep.if_empty);
+		expand_embed_clause(&ep.prefix, &tail);
 
-	for (ssize_t i = 0; i < bytes_read; i++) {
-		if (i > 0) {
-			struct token *comma = alloc_token(&token->pos);
-			token_type(comma) = TOKEN_SPECIAL;
-			comma->special = ',';
-			*tail = comma;
-			tail = &comma->next;
+		if (!num_strs_inited) {
+			for (unsigned int i = 0; i < 256; i++)
+				snprintf(num_strs[i], sizeof(num_strs[i]), "%u",
+					 i & 0xff);
+			num_strs_inited = 1;
 		}
-		struct token *num = alloc_token(&token->pos);
-		token_type(num) = TOKEN_NUMBER;
-		num->number = num_strs[buf[i]];
-		*tail = num;
-		tail = &num->next;
-	}
 
-	if (suffix_start && suffix_end) {
-		struct token *p = suffix_start;
-		while (p) {
-			struct token *t = dup_token(p, &token->pos);
-			*tail = t;
-			tail = &t->next;
-			if (p == suffix_end)
-				break;
-			p = p->next;
+		for (ssize_t i = 0; i < bytes_read; i++) {
+			if (i > 0) {
+				struct token *comma = alloc_token(&embed_pos);
+				token_type(comma) = TOKEN_SPECIAL;
+				comma->special = ',';
+				*tail = comma;
+				tail = &comma->next;
+			}
+			struct token *num = alloc_token(&embed_pos);
+			token_type(num) = TOKEN_NUMBER;
+			num->number = num_strs[buf[i]];
+			*tail = num;
+			tail = &num->next;
 		}
+
+		expand_embed_clause(&ep.suffix, &tail);
 	}
 
 	if (head) {
@@ -2210,7 +2442,6 @@ static int handle_embed(struct stream *stream, struct token **line,
 		*line = head;
 	}
 	free(buf);
-	free_preprocessor_line(token);
 	return 0;
 }
 
@@ -2219,6 +2450,8 @@ static int free_preprocessor_line(struct token *token)
 	while (token_type(token) != TOKEN_EOF) {
 		struct token *free = token;
 		token = token->next;
+		if (token_type(free) == TOKEN_UNTAINT)
+			free->ident->tainted = 0;
 		__free_token(free);
 	};
 	return 1;
