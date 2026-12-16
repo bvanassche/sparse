@@ -1820,6 +1820,19 @@ static struct symbol *evaluate_ptr_sub(struct expression *expr)
 
 #define is_safe_type(type) ((type)->ctype.modifiers & MOD_SAFE)
 
+static void warn_fouled_degrade(struct position pos, struct symbol *ctype)
+{
+	struct symbol *ft = ctype;
+
+	if (!Wbitwise)
+		return;
+	while (ft && (ft->type == SYM_NODE || ft->type == SYM_ENUM))
+		ft = ft->ctype.base_type;
+	if (ft && ft->type == SYM_FOULED && ft->ctype.base_type)
+		warning(pos, "%s degrades to integer",
+			show_typename(ft->ctype.base_type));
+}
+
 static struct symbol *evaluate_conditional(struct expression *expr, int iterator)
 {
 	struct symbol *ctype;
@@ -1848,6 +1861,8 @@ static struct symbol *evaluate_conditional(struct expression *expr, int iterator
 	}
 
 	ctype = degenerate(expr);
+	if (is_fouled_type(ctype))
+		warn_fouled_degrade(expr->pos, ctype);
 	return ctype;
 }
 
@@ -3177,8 +3192,7 @@ static struct symbol *evaluate_preop(struct expression *expr)
 				expr->right->fvalue_b128 = 1;
 			expr->right->fvalue = 0;
 		} else if (is_fouled_type(ctype)) {
-			warning(expr->pos, "%s degrades to integer",
-				show_typename(ctype->ctype.base_type));
+			warn_fouled_degrade(expr->pos, ctype);
 		}
 		/* the result is int [6.5.3.3(5)]*/
 		ctype = &int_ctype;
