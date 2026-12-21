@@ -18,7 +18,7 @@
 #include "simplify.h"
 #include "flow.h"
 
-static void rewrite_load_instruction(struct instruction *insn, struct pseudo_list *dominators)
+static bool rewrite_load_instruction(struct instruction *insn, struct pseudo_list *dominators)
 {
 	pseudo_t new = NULL;
 	pseudo_t phi;
@@ -43,15 +43,15 @@ static void rewrite_load_instruction(struct instruction *insn, struct pseudo_lis
 	FOR_EACH_PTR(dominators, phi) {
 		kill_instruction(phi->def);
 	} END_FOR_EACH_PTR(phi);
-	goto end;
+	repeat_phase |= REPEAT_CSE;
+	return false;
 
 complex_phi:
 	kill_use(&insn->src);
 	insn->opcode = OP_PHI;
 	insn->phi_list = dominators;
-
-end:
 	repeat_phase |= REPEAT_CSE;
+	return true;
 }
 
 static bool compatible_loads(struct instruction *a, struct instruction *b)
@@ -437,7 +437,7 @@ static bool find_pred_dominator(struct instruction *insn,
 	return find_pred_dominator_rec(insn, pred, local, gen, info);
 }
 
-static void simplify_load_parents(struct instruction *insn,
+static bool simplify_load_parents(struct instruction *insn,
 				  struct basic_block *bb, int local)
 {
 	struct memop_pred_info *preds;
@@ -447,6 +447,7 @@ static void simplify_load_parents(struct instruction *insn,
 	bool all_same = true;
 	bool any_found = false;
 	bool any_entry = false;
+	bool created_phi = false;
 	int npreds, i;
 
 	npreds = bb_list_size(bb->parents);
@@ -455,12 +456,12 @@ static void simplify_load_parents(struct instruction *insn,
 			assert(insn->src->type != PSEUDO_ARG);
 			replace_with_pseudo(insn, value_pseudo(0));
 		}
-		return;
+		return false;
 	}
 
 	preds = calloc(npreds, sizeof(*preds));
 	if (!preds)
-		return;
+		return false;
 
 	i = 0;
 	FOR_EACH_PTR(bb->parents, parent) {
@@ -517,14 +518,43 @@ static void simplify_load_parents(struct instruction *insn,
 		phi->ident = phi->ident ? : val->ident;
 		use_pseudo(insn, phi, add_pseudo(&dominators, phi));
 	}
-	rewrite_load_instruction(insn, dominators);
+	created_phi = rewrite_load_instruction(insn, dominators);
 out:
 	free(preds);
+	return created_phi;
+}
+
+static void hoist_phi_nodes(struct basic_block *bb)
+{
+	struct instruction *insn;
+	struct instruction_list *hoisted = NULL;
+	bool seen_non_phi = false;
+
+	FOR_EACH_PTR(bb->insns, insn) {
+		if (!insn->bb)
+			continue;
+		if (insn->opcode != OP_PHI) {
+			seen_non_phi = true;
+			continue;
+		}
+		if (seen_non_phi) {
+			DELETE_CURRENT_PTR(insn);
+			add_instruction(&hoisted, insn);
+		}
+	} END_FOR_EACH_PTR(insn);
+	if (!hoisted)
+		return;
+	PACK_PTR_LIST(&bb->insns);
+	FOR_EACH_PTR(hoisted, insn) {
+		add_phi_node(bb, insn);
+	} END_FOR_EACH_PTR(insn);
+	free_ptr_list(&hoisted);
 }
 
 static void simplify_loads(struct basic_block *bb)
 {
 	struct instruction *insn;
+	bool created_phi = false;
 
 	FOR_EACH_PTR_REVERSE(bb->insns, insn) {
 		if (!insn->bb)
@@ -574,11 +604,15 @@ static void simplify_loads(struct basic_block *bb)
 			} END_FOR_EACH_PTR_REVERSE(dom);
 
 			/* OK, go find the parents */
-			simplify_load_parents(insn, bb, local);
+			if (simplify_load_parents(insn, bb, local))
+				created_phi = true;
 		}
 next_load:
 		/* Do the next one */;
 	} END_FOR_EACH_PTR_REVERSE(insn);
+
+	if (created_phi)
+		hoist_phi_nodes(bb);
 }
 
 static bool try_to_kill_store(struct instruction *insn,
