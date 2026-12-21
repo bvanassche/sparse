@@ -1556,7 +1556,8 @@ static int get_cast_opcode(struct symbol *dst, struct symbol *src)
 				int dst_w = effective_int_width(dst);
 				int src_w = effective_int_width(src);
 
-				if ((is_bitint_type(dst) || is_bitint_type(src)) &&
+				if ((is_bitint_type(dst) || is_bitint_type(src) ||
+				     is_bool_underlying_type(src)) &&
 				    dst_w > 0 && src_w > 0) {
 					if (dst_w < src_w)
 						return OP_TRUNC;

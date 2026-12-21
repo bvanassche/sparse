@@ -2365,12 +2365,23 @@ static void output_op_compare(struct function *fn, struct instruction *insn)
 	char target_name[64];
 
 	lhs = cmp_adjust_operand(fn, itype, ltype, insn->src1);
+	if (itype && is_llvm_int_type(itype) &&
+	    LLVMGetTypeKind(LLVMTypeOf(lhs)) == LLVMIntegerTypeKind &&
+	    LLVMGetIntTypeWidth(LLVMTypeOf(lhs)) <
+	    LLVMGetIntTypeWidth(symbol_type(itype)))
+		lhs = value_to_ivalue(fn, itype, lhs, ltype);
 	if (insn->src2->type == PSEUDO_VAL)
 		rhs = constant_value(extend_const_value(insn->src2->value,
 							itype),
 				     LLVMTypeOf(lhs));
-	else
+	else {
 		rhs = cmp_adjust_operand(fn, itype, rtype, insn->src2);
+		if (itype && is_llvm_int_type(itype) &&
+		    LLVMGetTypeKind(LLVMTypeOf(rhs)) == LLVMIntegerTypeKind &&
+		    LLVMGetIntTypeWidth(LLVMTypeOf(rhs)) <
+		    LLVMGetIntTypeWidth(symbol_type(itype)))
+			rhs = value_to_ivalue(fn, itype, rhs, rtype);
+	}
 	if (!rhs)
 		rhs = LLVMGetUndef(LLVMTypeOf(lhs));
 
@@ -2430,13 +2441,25 @@ static void output_op_compare(struct function *fn, struct instruction *insn)
 		}
 		if (LLVMGetTypeKind(LLVMTypeOf(lhs)) == LLVMIntegerTypeKind &&
 		    LLVMTypeOf(lhs) != LLVMTypeOf(rhs)) {
-			if (itype && is_llvm_int_type(itype)) {
+			unsigned int lw = LLVMGetIntTypeWidth(LLVMTypeOf(lhs));
+			unsigned int rw = LLVMGetIntTypeWidth(LLVMTypeOf(rhs));
+			unsigned int iw = (itype && is_llvm_int_type(itype)) ?
+					  LLVMGetIntTypeWidth(symbol_type(itype)) : 0;
+
+			if (iw && iw >= lw && iw >= rw) {
 				lhs = value_to_ivalue(fn, itype, lhs, ltype);
 				rhs = value_to_ivalue(fn, itype, rhs, rtype);
+			} else if (lw < rw) {
+				lhs = LLVMBuildIntCast2(fn->builder, lhs,
+							LLVMTypeOf(rhs),
+							ltype ? is_signed_type(ltype) :
+								(itype && is_signed_type(itype)),
+							"");
 			} else {
 				rhs = LLVMBuildIntCast2(fn->builder, rhs,
 							LLVMTypeOf(lhs),
-							itype && is_signed_type(itype),
+							rtype ? is_signed_type(rtype) :
+								(itype && is_signed_type(itype)),
 							"");
 			}
 		}

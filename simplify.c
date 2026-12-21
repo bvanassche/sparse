@@ -447,6 +447,7 @@ static inline bool is_signed_constant(long long val, unsigned osize, unsigned ns
 static inline pseudo_t is_same_op(pseudo_t src, int op, unsigned osize)
 {
 	struct instruction *def;
+	unsigned int ew;
 
 	if (!src || src->type != PSEUDO_REG)
 		return NULL;
@@ -454,9 +455,10 @@ static inline pseudo_t is_same_op(pseudo_t src, int op, unsigned osize)
 	if (def->opcode != op)
 		return NULL;
 	if (!def->orig_type || is_subcontainer_bitint(def->orig_type) ||
-	    is_subcontainer_bitint(def->type) || def->size <= osize)
+	    is_subcontainer_bitint(def->type))
 		return NULL;
-	if (def->orig_type->bit_size != osize)
+	ew = effective_int_width(def->orig_type);
+	if (def->size <= ew || ew != osize)
 		return NULL;
 	return def->src;
 }
@@ -2115,10 +2117,11 @@ static int simplify_compare(struct instruction *insn)
 	switch (DEF_OPCODE(def, src1)) {
 	case OP_SEXT: case OP_ZEXT:
 		if (!def->orig_type || is_subcontainer_bitint(def->type) ||
-		    is_subcontainer_bitint(def->orig_type) ||
-		    def->size <= def->orig_type->bit_size)
+		    is_subcontainer_bitint(def->orig_type))
 			break;
-		osize = def->orig_type->bit_size;
+		osize = effective_int_width(def->orig_type);
+		if (def->size <= osize)
+			break;
 		if ((src = is_same_op(src2, def->opcode, osize))) {
 			const struct opcode_table *op = &opcode_table[insn->opcode];
 			if ((def->opcode == OP_ZEXT) && (op->flags & OPF_SIGNED))
