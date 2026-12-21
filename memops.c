@@ -437,6 +437,41 @@ static bool find_pred_dominator(struct instruction *insn,
 	return find_pred_dominator_rec(insn, pred, local, gen, info);
 }
 
+static bool reaches_entry_without(struct basic_block *bb,
+				  struct basic_block *avoid,
+				  unsigned long gen)
+{
+	struct basic_block *parent;
+
+	if (!bb->parents || bb_list_size(bb->parents) == 0)
+		return true;
+	FOR_EACH_PTR(bb->parents, parent) {
+		if (parent == avoid || parent->generation == gen)
+			continue;
+		parent->generation = gen;
+		if (reaches_entry_without(parent, avoid, gen))
+			return true;
+	} END_FOR_EACH_PTR(parent);
+	return false;
+}
+
+static bool pseudo_dominates_bb(pseudo_t val, struct basic_block *bb)
+{
+	struct basic_block *def_bb;
+	unsigned long gen;
+
+	if (!val || (val->type != PSEUDO_REG && val->type != PSEUDO_PHI))
+		return true;
+	if (!val->def || !val->def->bb)
+		return false;
+	def_bb = val->def->bb;
+	if (def_bb == bb)
+		return false;
+	gen = ++bb_generation;
+	bb->generation = gen;
+	return !reaches_entry_without(bb, def_bb, gen);
+}
+
 static bool simplify_load_parents(struct instruction *insn,
 				  struct basic_block *bb, int local)
 {
@@ -492,6 +527,8 @@ static bool simplify_load_parents(struct instruction *insn,
 		goto out;
 
 	if (all_same) {
+		if (!pseudo_dominates_bb(common_val, bb))
+			goto out;
 		replace_with_pseudo(insn, common_val);
 		repeat_phase |= REPEAT_CSE;
 		goto out;
