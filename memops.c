@@ -101,7 +101,7 @@ static bool zero_store_compatible(struct instruction *store, struct symbol *type
 		return false;
 	if (is_float_type(unwrap_single_struct_field(type)))
 		return false;
-	if (store->type &&
+	if (store && store->type &&
 	    is_float_type(unwrap_single_struct_field(store->type)))
 		return false;
 	if (is_aggregate_type(type) && sz > 128)
@@ -519,7 +519,7 @@ static bool simplify_load_parents(struct instruction *insn,
 
 	npreds = bb_list_size(bb->parents);
 	if (!npreds) {
-		if (local) {
+		if (local && zero_store_compatible(NULL, insn->type, insn->size)) {
 			assert(insn->src->type != PSEUDO_ARG);
 			replace_with_pseudo(insn, value_pseudo(0));
 		}
@@ -548,7 +548,8 @@ static bool simplify_load_parents(struct instruction *insn,
 	} END_FOR_EACH_PTR(parent);
 
 	if (!any_found) {
-		if (local && any_entry) {
+		if (local && any_entry &&
+		    zero_store_compatible(NULL, insn->type, insn->size)) {
 			assert(insn->src->type != PSEUDO_ARG);
 			replace_with_pseudo(insn, value_pseudo(0));
 		}
