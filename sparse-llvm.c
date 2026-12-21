@@ -4298,6 +4298,60 @@ static LLVMValueRef wide_int_cast_const(struct symbol *sym, LLVMTypeRef dtype,
 	return LLVMConstIntOfArbitraryPrecision(dtype, 2, words);
 }
 
+static bool resolve_const_ptr_addr(struct expression *expr,
+				   struct expression **sym_out,
+				   long long *off_out, int depth)
+{
+	if (!expr || depth > 64)
+		return false;
+	while (expr) {
+		if (expr->type == EXPR_CAST ||
+		    expr->type == EXPR_IMPLIED_CAST ||
+		    expr->type == EXPR_FORCE_CAST) {
+			struct symbol *ct = expr->cast_type ?: expr->ctype;
+
+			if (!ct || !is_ptr_type(ct))
+				return false;
+			expr = expr->cast_expression;
+			continue;
+		}
+		if (expr->type == EXPR_PREOP && expr->op == '(') {
+			expr = expr->unop;
+			continue;
+		}
+		break;
+	}
+	if (!expr)
+		return false;
+	if (expr->type == EXPR_SYMBOL) {
+		*sym_out = expr;
+		*off_out = 0;
+		return true;
+	}
+	if (expr->type == EXPR_BINOP && (expr->op == '+' || expr->op == '-')) {
+		long long sub_off = 0;
+
+		if (expr->right && expr->right->type == EXPR_VALUE &&
+		    resolve_const_ptr_addr(expr->left, sym_out, &sub_off,
+					   depth + 1)) {
+			unsigned long long u = (unsigned long long)sub_off;
+			unsigned long long r = expr->right->value;
+
+			*off_out = (long long)(expr->op == '+' ? u + r : u - r);
+			return true;
+		}
+		if (expr->op == '+' &&
+		    expr->left && expr->left->type == EXPR_VALUE &&
+		    resolve_const_ptr_addr(expr->right, sym_out, &sub_off,
+					   depth + 1)) {
+			*off_out = (long long)((unsigned long long)sub_off +
+					       expr->left->value);
+			return true;
+		}
+	}
+	return false;
+}
+
 static LLVMValueRef fold_const_initializer(LLVMModuleRef module,
 					   struct symbol *sym,
 					   struct expression *initializer)
@@ -4311,6 +4365,42 @@ static LLVMValueRef fold_const_initializer(LLVMModuleRef module,
 	     (kind == LLVMIntegerTypeKind || kind == LLVMPointerTypeKind)) ||
 	    (folded.type == EXPR_FVALUE && is_llvm_fp_type(dtype)))
 		return expr_to_const_val(module, sym, &folded);
+	if (kind == LLVMPointerTypeKind) {
+		struct expression *sym_expr = NULL;
+		long long off = 0;
+
+		if (resolve_const_ptr_addr(&folded, &sym_expr, &off, 0)) {
+			LLVMValueRef base = expr_to_const_val(module, sym,
+							      sym_expr);
+
+			if (!base || !off)
+				return base;
+			{
+				LLVMTypeRef i8 = LLVMInt8TypeInContext(context);
+				unsigned int as = LLVMGetPointerAddressSpace(
+							LLVMTypeOf(base));
+				LLVMTypeRef bytep = LLVMPointerType(i8, as);
+				LLVMTypeRef idx_ty = LLVMIntTypeInContext(
+							context, bits_in_pointer);
+				LLVMValueRef idx = LLVMConstInt(idx_ty,
+						(unsigned long long)off, 1);
+				LLVMValueRef gep;
+
+				if (LLVMTypeOf(base) != bytep)
+					base = LLVMConstBitCast(base, bytep);
+#if LLVM_VERSION_MAJOR > 23
+				gep = LLVMConstPtrAdd(base, idx, 0);
+#elif LLVM_VERSION_MAJOR > 14
+				gep = LLVMConstGEP2(i8, base, &idx, 1);
+#else
+				gep = LLVMConstGEP(base, &idx, 1);
+#endif
+				if (LLVMTypeOf(gep) != dtype)
+					gep = LLVMConstBitCast(gep, dtype);
+				return gep;
+			}
+		}
+	}
 	warning(initializer->pos, "can't initialize type: %s",
 		show_typename(sym));
 	return NULL;
