@@ -3165,6 +3165,7 @@ static struct symbol *create_pointer(struct expression *expr, struct symbol *sym
 		sym->ctype.modifiers &= ~MOD_REGISTER;
 	}
 	unsigned int td_align = 0;
+	unsigned long src_align = 0;
 	bool td_locked = false;
 
 	if (degenerate &&
@@ -3178,13 +3179,26 @@ static struct symbol *create_pointer(struct expression *expr, struct symbol *sym
 		return node;
 	}
 	if (sym->type == SYM_NODE) {
+		unsigned long na = sym_access_align(sym);
+
+		src_align = sym->container_align;
+		if (na && (!src_align || na < src_align))
+			src_align = na;
 		td_align = sym->typedef_alignment;
 		td_locked = sym->typedef_align_locked;
 		combine_address_space(sym->pos, &ptr->ctype.as, sym->ctype.as);
 		ptr->ctype.modifiers |= sym->ctype.modifiers & MOD_PTRINHERIT;
 		sym = sym->ctype.base_type;
+	} else {
+		src_align = sym->container_align;
 	}
 	inherit_target_typedef_alignment(ptr, sym, td_align, td_locked);
+	if (src_align) {
+		unsigned long base_a = sym_access_align(sym);
+
+		if (!base_a || src_align < base_a)
+			ptr->container_align = (unsigned int)src_align;
+	}
 	ptr->ctype.base_type = sym;
 
 	return node;
