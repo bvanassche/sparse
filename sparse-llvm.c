@@ -1299,16 +1299,16 @@ static bool is_bitint_normalized(LLVMValueRef val, int width, bool is_signed)
 	return false;
 }
 
-static LLVMValueRef normalize_bitint_builder(LLVMBuilderRef builder,
-					     struct symbol *type,
-					     LLVMValueRef val)
+static LLVMValueRef normalize_bitint_builder_sign(LLVMBuilderRef builder,
+						  struct symbol *type,
+						  LLVMValueRef val,
+						  bool is_signed)
 {
 	struct symbol *base = strip_int_type_nodes(type);
 	LLVMTypeRef vtype = LLVMTypeOf(val);
 	LLVMTypeRef narrow;
 	LLVMValueRef t;
 	unsigned int bits;
-	bool is_signed;
 	int width;
 
 	if (!base || !is_bitint_type(base))
@@ -1319,7 +1319,6 @@ static LLVMValueRef normalize_bitint_builder(LLVMBuilderRef builder,
 	width = effective_int_width(base);
 	if (width <= 0 || (unsigned int)width >= bits)
 		return val;
-	is_signed = is_signed_type(base);
 	if (is_bitint_normalized(val, width, is_signed))
 		return val;
 	narrow = LLVMIntTypeInContext(context, width);
@@ -1329,11 +1328,32 @@ static LLVMValueRef normalize_bitint_builder(LLVMBuilderRef builder,
 	return LLVMBuildZExt(builder, t, vtype, "");
 }
 
+static LLVMValueRef normalize_bitint_builder(LLVMBuilderRef builder,
+					     struct symbol *type,
+					     LLVMValueRef val)
+{
+	struct symbol *base = strip_int_type_nodes(type);
+
+	if (!base || !is_bitint_type(base))
+		return val;
+	return normalize_bitint_builder_sign(builder, base, val,
+					     is_signed_type(base));
+}
+
 static LLVMValueRef normalize_bitint_value(struct function *fn,
 					   struct symbol *type,
 					   LLVMValueRef val)
 {
 	return normalize_bitint_builder(fn->builder, type, val);
+}
+
+static LLVMValueRef normalize_bitint_value_sign(struct function *fn,
+						struct symbol *type,
+						LLVMValueRef val,
+						bool is_signed)
+{
+	return normalize_bitint_builder_sign(fn->builder, type, val,
+					     is_signed);
 }
 
 
@@ -1993,11 +2013,35 @@ static void output_op_compare(struct function *fn, struct instruction *insn)
 
 	case LLVMIntegerTypeKind: {
 		LLVMIntPredicate op = translate_op(insn->opcode);
+		bool cmp_signed_known = false;
+		bool cmp_signed = false;
+
+		switch (op) {
+		case LLVMIntSLT:
+		case LLVMIntSLE:
+		case LLVMIntSGT:
+		case LLVMIntSGE:
+			cmp_signed_known = true;
+			cmp_signed = true;
+			break;
+		case LLVMIntULT:
+		case LLVMIntULE:
+		case LLVMIntUGT:
+		case LLVMIntUGE:
+			cmp_signed_known = true;
+			cmp_signed = false;
+			break;
+		default:
+			break;
+		}
 
 		if (LLVMGetTypeKind(LLVMTypeOf(lhs)) == LLVMIntegerTypeKind) {
 			if (ltype)
 				lhs = normalize_bitint_value(fn, ltype, lhs);
-			lhs = normalize_bitint_value(fn, itype, lhs);
+			lhs = cmp_signed_known ?
+			      normalize_bitint_value_sign(fn, itype, lhs,
+							  cmp_signed) :
+			      normalize_bitint_value(fn, itype, lhs);
 		}
 		if (LLVMGetTypeKind(LLVMTypeOf(rhs)) == LLVMPointerTypeKind) {
 			LLVMTypeRef ltype_llvm = LLVMTypeOf(lhs);
@@ -2006,7 +2050,10 @@ static void output_op_compare(struct function *fn, struct instruction *insn)
 			   LLVMGetTypeKind(LLVMTypeOf(lhs)) == LLVMIntegerTypeKind) {
 			if (rtype)
 				rhs = normalize_bitint_value(fn, rtype, rhs);
-			rhs = normalize_bitint_value(fn, itype, rhs);
+			rhs = cmp_signed_known ?
+			      normalize_bitint_value_sign(fn, itype, rhs,
+							  cmp_signed) :
+			      normalize_bitint_value(fn, itype, rhs);
 		}
 		if (LLVMGetTypeKind(LLVMTypeOf(lhs)) == LLVMIntegerTypeKind &&
 		    LLVMTypeOf(lhs) != LLVMTypeOf(rhs)) {
