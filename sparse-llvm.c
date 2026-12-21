@@ -186,6 +186,105 @@ static void flush_deferred_agg_bodies(void)
 /* Structs whose LLVM type was created without a body. */
 static struct symbol_list *opaque_structs;
 
+struct incomplete_enum_entry {
+	struct symbol *sym;
+	LLVMValueRef val;
+	bool detached;
+	struct incomplete_enum_entry *next;
+};
+static struct incomplete_enum_entry *incomplete_enum_globals;
+static struct incomplete_enum_entry *incomplete_enum_fns;
+
+static void record_incomplete_enum_entry(struct incomplete_enum_entry **list,
+					 struct symbol *sym, LLVMValueRef val)
+{
+	struct incomplete_enum_entry *e;
+
+	if (!sym || !val)
+		return;
+	for (e = *list; e; e = e->next) {
+		if (e->sym == sym && e->val == val)
+			return;
+	}
+	e = xcalloc(1, sizeof(*e));
+	e->sym = sym;
+	e->val = val;
+	e->next = *list;
+	*list = e;
+}
+
+static void record_incomplete_enum_global(struct symbol *sym, LLVMValueRef val)
+{
+	record_incomplete_enum_entry(&incomplete_enum_globals, sym, val);
+}
+
+static void record_incomplete_enum_fn(struct symbol *sym, LLVMValueRef val)
+{
+	record_incomplete_enum_entry(&incomplete_enum_fns, sym, val);
+}
+
+static bool is_incomplete_enum_fn(LLVMValueRef fn)
+{
+	struct incomplete_enum_entry *e;
+
+	for (e = incomplete_enum_fns; e; e = e->next) {
+		if (e->val == fn)
+			return true;
+	}
+	return false;
+}
+
+static bool type_has_incomplete_enum(struct symbol *sym);
+
+static void replace_incomplete_enum_global(struct symbol *new_sym,
+					   LLVMValueRef old_gv,
+					   LLVMValueRef new_gv)
+{
+	struct incomplete_enum_entry *e;
+
+	for (e = incomplete_enum_globals; e; e = e->next) {
+		if (e->val == old_gv) {
+			if (e->sym->aux == old_gv)
+				e->sym->aux = new_gv;
+			if (!new_gv ||
+			    (new_sym && !type_has_incomplete_enum(new_sym))) {
+				e->val = NULL;
+			} else {
+				e->val = new_gv;
+				if (new_sym && new_sym->bit_size > 0)
+					e->sym = new_sym;
+			}
+		}
+	}
+}
+
+static void replace_incomplete_enum_fn(LLVMValueRef old_fn,
+				       LLVMValueRef new_fn)
+{
+	struct incomplete_enum_entry *e;
+
+	for (e = incomplete_enum_fns; e; e = e->next) {
+		if (e->val == old_fn) {
+			if (e->sym->aux == old_fn)
+				e->sym->aux = new_fn;
+			e->val = NULL;
+		}
+	}
+}
+
+static void free_incomplete_enum_entries(struct incomplete_enum_entry **list)
+{
+	struct incomplete_enum_entry *e = *list;
+
+	while (e) {
+		struct incomplete_enum_entry *next = e->next;
+
+		free(e);
+		e = next;
+	}
+	*list = NULL;
+}
+
 static bool struct_has_bitfield_rec(struct symbol *base,
 				    const struct sym_visit_frame *active);
 
@@ -375,6 +474,8 @@ static void sym_aggregate_set_body(struct symbol *sym, LLVMTypeRef ret)
 		sym_struct_set_body(sym, ret);
 }
 
+static bool type_has_incomplete_enum(struct symbol *sym);
+
 static LLVMTypeRef sym_aggregate_type(struct symbol *sym)
 {
 	const char *prefix = sym->type == SYM_UNION ? "union" : "struct";
@@ -387,7 +488,7 @@ static LLVMTypeRef sym_aggregate_type(struct symbol *sym)
 	/* set ->aux to avoid recursion */
 	sym->aux = ret;
 
-	if (!sym->defined) {
+	if (!sym->defined || type_has_incomplete_enum(sym)) {
 		add_symbol(&opaque_structs, sym);
 		return ret;
 	}
@@ -489,11 +590,12 @@ static LLVMTypeRef cached_symbol_type(struct symbol *sym)
 {
 	if ((sym->type == SYM_STRUCT || sym->type == SYM_UNION) &&
 	    sym->defined && LLVMIsOpaqueStruct(sym->aux) &&
+	    !type_has_incomplete_enum(sym) &&
 	    !sym_visit_active(struct_fill_stack, sym)) {
 		if (struct_fill_stack && indirect_type_depth) {
 			add_symbol(&deferred_agg_bodies, sym);
 		} else {
-			if (!sym->examined)
+			if (!sym->examined || sym->needs_reexam)
 				examine_symbol_type(sym);
 			sym_aggregate_set_body(sym, sym->aux);
 			flush_deferred_agg_bodies();
@@ -523,7 +625,7 @@ static void complete_opaque_struct(LLVMTypeRef type)
 		}
 	} END_FOR_EACH_PTR(sym);
 	if (def) {
-		if (!def->examined)
+		if (!def->examined || def->needs_reexam)
 			examine_symbol_type(def);
 		sym_aggregate_set_body(def, type);
 	} else {
@@ -564,6 +666,71 @@ static void complete_by_value_structs(LLVMModuleRef module)
 		if (LLVMGetInitializer(global))
 			complete_opaque_struct(LLVMGlobalGetValueType(global));
 	}
+	{
+		struct symbol *sym;
+
+		FOR_EACH_PTR(opaque_structs, sym) {
+			if (sym->defined && sym->aux &&
+			    LLVMGetTypeKind(sym->aux) == LLVMStructTypeKind &&
+			    LLVMIsOpaqueStruct(sym->aux)) {
+				if (!sym->examined || sym->needs_reexam)
+					examine_symbol_type(sym);
+				sym_aggregate_set_body(sym, sym->aux);
+			}
+		} END_FOR_EACH_PTR(sym);
+	}
+}
+
+static bool type_has_incomplete_enum_vis(struct symbol *sym, int depth,
+					 struct sym_visit_set *vis)
+{
+	struct symbol *arg;
+
+	if (!sym || depth > 32)
+		return false;
+	while (sym && (sym->type == SYM_NODE || sym->type == SYM_RESTRICT ||
+		       sym->type == SYM_ARRAY)) {
+		sym = sym->ctype.base_type;
+		if (++depth > 32)
+			return false;
+	}
+	if (!sym)
+		return false;
+	if (sym->type == SYM_ENUM)
+		return !sym->ctype.base_type ||
+		       sym->ctype.base_type == &incomplete_ctype;
+	if (sym->type == SYM_STRUCT || sym->type == SYM_UNION) {
+		if (!sym->defined || !sym_visit_insert(vis, sym))
+			return false;
+		FOR_EACH_PTR(sym->symbol_list, arg) {
+			if (type_has_incomplete_enum_vis(arg, depth + 1, vis))
+				return true;
+		} END_FOR_EACH_PTR(arg);
+		return false;
+	}
+	if (sym->type == SYM_FN) {
+		if (!sym_visit_insert(vis, sym))
+			return false;
+		if (type_has_incomplete_enum_vis(sym->ctype.base_type,
+						 depth + 1, vis))
+			return true;
+		FOR_EACH_PTR(sym->arguments, arg) {
+			if (type_has_incomplete_enum_vis(arg, depth + 1, vis))
+				return true;
+		} END_FOR_EACH_PTR(arg);
+	}
+	return false;
+}
+
+static bool type_has_incomplete_enum(struct symbol *sym)
+{
+	struct sym_visit_set vis;
+	bool res;
+
+	sym_visit_init(&vis);
+	res = type_has_incomplete_enum_vis(sym, 0, &vis);
+	sym_visit_free(&vis);
+	return res;
 }
 
 static LLVMTypeRef try_cached_symbol_type(struct symbol *sym)
@@ -661,7 +828,11 @@ static LLVMTypeRef symbol_type(struct symbol *sym)
 		assert(0);
 	}
 
-	/* cache the result */
+	/* cache the result unless it depends on an incomplete enum */
+	if ((sym->type == SYM_FN || sym->type == SYM_RESTRICT ||
+	     sym->type == SYM_ARRAY) &&
+	    type_has_incomplete_enum(sym))
+		return ret;
 	sym->aux = ret;
 	return ret;
 }
@@ -953,6 +1124,7 @@ static void update_prior_functions(struct symbol *sym, LLVMValueRef old_fn,
 
 	sym->aux = new_fn;
 	replace_decl_chain_aux(sym, old_fn, new_fn, is_static, set_fn_aux);
+	replace_incomplete_enum_fn(old_fn, new_fn);
 	if (is_static) {
 		/*
 		 * @old_fn is not in the list if it was created for a
@@ -1015,6 +1187,26 @@ static void forget_earlier_tu_static_fn(struct symbol *sym)
 		clear_prior_static_fn_aux(sym, old);
 }
 
+static LLVMValueRef replace_decl_fn(LLVMModuleRef module, struct symbol *sym,
+				    LLVMValueRef old_fn, LLVMTypeRef type)
+{
+	const char *ename = LLVMGetValueName(old_fn);
+	char *fname = strdup(ename && ename[0] ? ename : show_ident(sym->ident));
+	LLVMLinkage linkage = LLVMGetLinkage(old_fn);
+	LLVMValueRef new_fn, repl;
+
+	LLVMSetValueName(old_fn, "");
+	new_fn = LLVMAddFunction(module, fname, type);
+	free(fname);
+	LLVMSetLinkage(new_fn, linkage);
+	repl = LLVMTypeOf(new_fn) == LLVMTypeOf(old_fn) ?
+	       new_fn : LLVMConstBitCast(new_fn, LLVMTypeOf(old_fn));
+	LLVMReplaceAllUsesWith(old_fn, repl);
+	LLVMDeleteFunction(old_fn);
+	update_prior_functions(sym, old_fn, new_fn);
+	return new_fn;
+}
+
 static LLVMValueRef get_fn_value(LLVMModuleRef module, struct symbol *sym,
 				 LLVMTypeRef type)
 {
@@ -1054,6 +1246,13 @@ static LLVMValueRef get_fn_value(LLVMModuleRef module, struct symbol *sym,
 			add_ptr_list(&static_fn_vals, fn);
 			add_ptr_list(&tu_static_fn_vals, fn);
 		}
+		if (type_has_incomplete_enum(sym))
+			record_incomplete_enum_fn(sym, fn);
+	} else if (LLVMCountBasicBlocks(fn) == 0 &&
+		   LLVMGlobalGetValueType(fn) != type &&
+		   !type_has_incomplete_enum(sym) &&
+		   is_incomplete_enum_fn(fn)) {
+		fn = replace_decl_fn(module, sym, fn, type);
 	}
 	sym->aux = fn;
 	if (is_static) {
@@ -1266,6 +1465,8 @@ static LLVMValueRef get_sym_value(LLVMModuleRef module, struct symbol *sym)
 			}
 		}
 		set_global_aux(sym, result);
+		if (type_has_incomplete_enum(sym))
+			record_incomplete_enum_global(sym, result);
 		if (is_static && (sym->ctype.modifiers & (MOD_TOPLEVEL | MOD_EXTERN)))
 			propagate_static_global_aux(sym, result);
 	}
@@ -3266,6 +3467,7 @@ static void update_prior_globals(struct symbol *sym, LLVMValueRef old_gv,
 
 	set_global_aux(sym, new_gv);
 	replace_decl_chain_aux(sym, old_gv, new_gv, is_static, set_global_aux);
+	replace_incomplete_enum_global(sym, old_gv, new_gv);
 }
 
 static void apply_global_attrs(LLVMValueRef data, struct symbol *sym)
@@ -4284,6 +4486,8 @@ static LLVMValueRef output_data(LLVMModuleRef module, struct symbol *sym)
 			if (max_align > LLVMGetAlignment(data))
 				LLVMSetAlignment(data, max_align);
 			sym->aux = data;
+			if (type_has_incomplete_enum(sym))
+				record_incomplete_enum_global(sym, data);
 			return data;
 		}
 	}
@@ -4376,6 +4580,7 @@ static LLVMValueRef output_data(LLVMModuleRef module, struct symbol *sym)
 			if (!LLVMGetFirstUse(data) &&
 			    (sym->ctype.modifiers & MOD_STATIC)) {
 				LLVMDeleteGlobal(data);
+				replace_incomplete_enum_global(NULL, data, NULL);
 				sym->aux = NULL;
 				return NULL;
 			}
@@ -4441,6 +4646,8 @@ static LLVMValueRef output_data(LLVMModuleRef module, struct symbol *sym)
 
 	if (initial_value)
 		LLVMSetInitializer(data, initial_value);
+	if (data && type_has_incomplete_enum(sym))
+		record_incomplete_enum_global(sym, data);
 	return data;
 }
 
@@ -4809,6 +5016,131 @@ static void set_target(LLVMModuleRef module)
 	LLVMSetDataLayout(module, layout);
 }
 
+static void reexamine_completed_enum_sym_rec(struct symbol *sym, int depth)
+{
+	struct symbol *cur = sym;
+
+	while (cur && depth++ < 32) {
+		if (cur->type == SYM_NODE || cur->type == SYM_ARRAY ||
+		    cur->type == SYM_RESTRICT || cur->type == SYM_FN) {
+			cur->examined = 0;
+			cur->bit_size = -1;
+			if ((cur->type == SYM_NODE || cur->type == SYM_ARRAY) &&
+			    !cur->has_aligned && !cur->has_alignas &&
+			    !cur->packed && !cur->typedef_alignment)
+				cur->ctype.alignment = 0;
+			if (cur->type == SYM_FN) {
+				struct symbol *arg;
+
+				FOR_EACH_PTR(cur->arguments, arg) {
+					reexamine_completed_enum_sym_rec(arg,
+									 depth);
+				} END_FOR_EACH_PTR(arg);
+			}
+			cur = cur->ctype.base_type;
+			continue;
+		}
+		break;
+	}
+	if (sym)
+		examine_symbol_type(sym);
+}
+
+static void complete_incomplete_enum_decls(LLVMModuleRef module,
+					   bool static_only)
+{
+	struct incomplete_enum_entry *e;
+
+	for (e = incomplete_enum_globals; e; e = e->next) {
+		struct symbol *sym = e->sym;
+		LLVMValueRef old = e->val, init;
+		LLVMTypeRef dtype, old_type;
+		unsigned int prev_align, new_align;
+
+		if (!sym || !old)
+			continue;
+		if (static_only && !(sym->ctype.modifiers & MOD_STATIC))
+			continue;
+		if (type_has_incomplete_enum(sym)) {
+			if (static_only)
+				e->detached = true;
+			continue;
+		}
+		reexamine_completed_enum_sym_rec(sym, 0);
+		dtype = symbol_type(sym);
+		if (!dtype)
+			continue;
+		prev_align = LLVMGetAlignment(old);
+		new_align = max_decl_alignment(sym);
+		if (prev_align > new_align)
+			new_align = prev_align;
+		old_type = LLVMGlobalGetValueType(old);
+		if (old_type == dtype) {
+			if (new_align > prev_align)
+				LLVMSetAlignment(old, new_align);
+			e->val = NULL;
+			continue;
+		}
+		init = LLVMGetInitializer(old);
+		if (!init || LLVMIsNull(init)) {
+			const char *ename = LLVMGetValueName(old);
+			char *gname = strdup(ename && ename[0] ? ename :
+					     (sym->ident ?
+					      show_ident(sym->ident) : ""));
+			LLVMLinkage linkage = LLVMGetLinkage(old);
+			bool was_const = LLVMIsGlobalConstant(old);
+			bool was_tls = LLVMIsThreadLocal(old);
+			LLVMValueRef data, repl;
+
+			LLVMSetValueName(old, "");
+			data = LLVMAddGlobal(module, dtype, gname);
+			free(gname);
+			LLVMSetLinkage(data, linkage);
+			if (was_const)
+				LLVMSetGlobalConstant(data, 1);
+			if (was_tls)
+				LLVMSetThreadLocal(data, 1);
+			if (new_align)
+				LLVMSetAlignment(data, new_align);
+			if (init)
+				LLVMSetInitializer(data, LLVMConstNull(dtype));
+			repl = LLVMTypeOf(old) == LLVMTypeOf(data) ?
+			       data :
+			       LLVMConstBitCast(data, LLVMTypeOf(old));
+			LLVMReplaceAllUsesWith(old, repl);
+			LLVMDeleteGlobal(old);
+			if (!e->detached) {
+				update_prior_globals(sym, old, data);
+				propagate_static_global_aux(sym, data);
+			}
+		}
+		e->val = NULL;
+	}
+
+	if (static_only)
+		return;
+
+	for (e = incomplete_enum_fns; e; e = e->next) {
+		struct symbol *sym = e->sym;
+		LLVMValueRef old = e->val;
+		LLVMTypeRef ftype;
+
+		if (!sym || !old || type_has_incomplete_enum(sym))
+			continue;
+		if (LLVMCountBasicBlocks(old) > 0) {
+			e->val = NULL;
+			continue;
+		}
+		reexamine_completed_enum_sym_rec(sym, 0);
+		ftype = symbol_type(sym);
+		if (!ftype || LLVMGlobalGetValueType(old) == ftype) {
+			e->val = NULL;
+			continue;
+		}
+		replace_decl_fn(module, sym, old, ftype);
+	}
+}
+
 int main(int argc, char **argv)
 {
 	struct string_list *filelist = NULL;
@@ -4833,8 +5165,10 @@ int main(int argc, char **argv)
 		goto err;
 
 	FOR_EACH_PTR(filelist, file) {
-		if (tu_idx > 0)
+		if (tu_idx > 0) {
+			complete_incomplete_enum_decls(module, true);
 			reset_preamble_static_globals();
+		}
 		tu_idx++;
 		symlist = sparse(file);
 		if (die_if_error)
@@ -4846,6 +5180,7 @@ int main(int argc, char **argv)
 	} END_FOR_EACH_PTR(file);
 
 	complete_by_value_structs(module);
+	complete_incomplete_enum_decls(module, false);
 	if (die_if_error)
 		goto err;
 	if (LLVMVerifyModule(module, LLVMPrintMessageAction, NULL))
@@ -4863,6 +5198,8 @@ out:
 	free_ptr_list(&static_fn_vals);
 	free_ptr_list(&deferred_agg_bodies);
 	free_ptr_list(&opaque_structs);
+	free_incomplete_enum_entries(&incomplete_enum_globals);
+	free_incomplete_enum_entries(&incomplete_enum_fns);
 	llvm_module = NULL;
 	if (module)
 		LLVMDisposeModule(module);
