@@ -325,67 +325,202 @@ next_store:
 	}
 }
 
-static int find_dominating_parents(struct instruction *insn,
-	struct basic_block *bb, struct pseudo_list **dominators,
-	int local)
+struct memop_pred_info {
+	struct basic_block *pred;
+	pseudo_t val;
+	struct symbol *ptype;
+	bool found;
+	bool saw_self;
+	bool saw_entry;
+};
+
+static bool scan_bb_for_dominator(struct instruction *insn,
+				  struct basic_block *bb, int local,
+				  pseudo_t *val, struct symbol **ptype,
+				  bool *found, bool *hit_self, bool *stop)
+{
+	struct instruction *one;
+
+	FOR_EACH_PTR_REVERSE(bb->insns, one) {
+		int dominance;
+
+		if (!one->bb)
+			continue;
+		if (one == insn) {
+			*hit_self = true;
+			*stop = true;
+			return true;
+		}
+		dominance = dominates(insn, one, local);
+		if (dominance < 0) {
+			if (one->opcode == OP_LOAD)
+				continue;
+			if (one->opcode == OP_STORE && one->src == insn->src) {
+				pseudo_t sub = resolve_stored_subload(
+					one, insn->offset, insn->size,
+					insn->type);
+				if (sub) {
+					if (*found && *val != sub)
+						return false;
+					*val = sub;
+					*ptype = insn->type;
+					*found = true;
+					*stop = true;
+					return true;
+				}
+			}
+			return false;
+		}
+		if (!dominance)
+			continue;
+		if (!compatible_loads(insn, one))
+			return false;
+		if (*found && *val != one->target)
+			return false;
+		*val = one->target;
+		*ptype = one->type;
+		*found = true;
+		*stop = true;
+		return true;
+	} END_FOR_EACH_PTR_REVERSE(one);
+
+	*stop = false;
+	return true;
+}
+
+static bool find_pred_dominator_rec(struct instruction *insn,
+				    struct basic_block *bb, int local,
+				    unsigned long gen,
+				    struct memop_pred_info *info)
 {
 	struct basic_block *parent;
 
+	if (!bb->parents || bb_list_size(bb->parents) == 0) {
+		info->saw_entry = true;
+		return true;
+	}
+
 	FOR_EACH_PTR(bb->parents, parent) {
-		struct instruction *phisrc;
-		struct instruction *one;
-		struct symbol *ptype;
-		pseudo_t val;
-		pseudo_t phi;
+		bool stop = false;
 
-		FOR_EACH_PTR_REVERSE(parent->insns, one) {
-			int dominance;
-			if (!one->bb)
-				continue;
-			if (one == insn)
-				goto no_dominance;
-			dominance = dominates(insn, one, local);
-			if (dominance < 0) {
-				if (one->opcode == OP_LOAD)
-					continue;
-				if (one->opcode == OP_STORE && one->src == insn->src) {
-					val = resolve_stored_subload(
-						one, insn->offset, insn->size,
-						insn->type);
-					if (val) {
-						ptype = insn->type;
-						goto found_dominator;
-					}
-				}
-				return 0;
-			}
-			if (!dominance)
-				continue;
-			if (!compatible_loads(insn, one))
-				return 0;
-			val = one->target;
-			ptype = one->type;
-			goto found_dominator;
-		} END_FOR_EACH_PTR_REVERSE(one);
-no_dominance:
-		if (parent->generation == bb->generation)
+		if (parent->generation == gen)
 			continue;
-		parent->generation = bb->generation;
-
-		if (!find_dominating_parents(insn, parent, dominators, local))
-			return 0;
-		continue;
-
-found_dominator:
-		phisrc = alloc_phisrc(val, ptype);
-		phisrc->phi_node = insn;
-		insert_last_instruction(parent, phisrc);
-		phi = phisrc->target;
-		phi->ident = phi->ident ? : val->ident;
-		use_pseudo(insn, phi, add_pseudo(dominators, phi));
+		parent->generation = gen;
+		if (!scan_bb_for_dominator(insn, parent, local,
+					   &info->val, &info->ptype,
+					   &info->found, &info->saw_self,
+					   &stop))
+			return false;
+		if (stop)
+			continue;
+		if (!find_pred_dominator_rec(insn, parent, local, gen, info))
+			return false;
 	} END_FOR_EACH_PTR(parent);
-	return 1;
-}		
+	return true;
+}
+
+static bool find_pred_dominator(struct instruction *insn,
+				struct basic_block *pred, int local,
+				struct memop_pred_info *info)
+{
+	unsigned long gen = ++bb_generation;
+	bool stop = false;
+
+	info->pred = pred;
+	if (!scan_bb_for_dominator(insn, pred, local, &info->val,
+				   &info->ptype, &info->found, &info->saw_self,
+				   &stop))
+		return false;
+	if (stop)
+		return true;
+	pred->generation = gen;
+	return find_pred_dominator_rec(insn, pred, local, gen, info);
+}
+
+static void simplify_load_parents(struct instruction *insn,
+				  struct basic_block *bb, int local)
+{
+	struct memop_pred_info *preds;
+	struct basic_block *parent;
+	struct pseudo_list *dominators = NULL;
+	pseudo_t common_val = NULL;
+	bool all_same = true;
+	bool any_found = false;
+	bool any_entry = false;
+	int npreds, i;
+
+	npreds = bb_list_size(bb->parents);
+	if (!npreds) {
+		if (local) {
+			assert(insn->src->type != PSEUDO_ARG);
+			replace_with_pseudo(insn, value_pseudo(0));
+		}
+		return;
+	}
+
+	preds = calloc(npreds, sizeof(*preds));
+	if (!preds)
+		return;
+
+	i = 0;
+	FOR_EACH_PTR(bb->parents, parent) {
+		if (!find_pred_dominator(insn, parent, local, &preds[i]))
+			goto out;
+		if (preds[i].found) {
+			if (!any_found) {
+				common_val = preds[i].val;
+				any_found = true;
+			} else if (preds[i].val != common_val) {
+				all_same = false;
+			}
+		}
+		if (preds[i].saw_entry)
+			any_entry = true;
+		i++;
+	} END_FOR_EACH_PTR(parent);
+
+	if (!any_found) {
+		if (local && any_entry) {
+			assert(insn->src->type != PSEUDO_ARG);
+			replace_with_pseudo(insn, value_pseudo(0));
+		}
+		goto out;
+	}
+
+	if (!local && any_entry)
+		goto out;
+
+	if (all_same) {
+		replace_with_pseudo(insn, common_val);
+		repeat_phase |= REPEAT_CSE;
+		goto out;
+	}
+
+	for (i = 0; i < npreds; i++) {
+		if (preds[i].saw_entry)
+			goto out;
+		if (preds[i].found && preds[i].saw_self)
+			goto out;
+		if (!preds[i].found && !preds[i].saw_self)
+			goto out;
+	}
+
+	for (i = 0; i < npreds; i++) {
+		pseudo_t val = preds[i].found ? preds[i].val : insn->target;
+		struct symbol *ptype = preds[i].found ?
+				       preds[i].ptype : insn->type;
+		struct instruction *phisrc = alloc_phisrc(val, ptype);
+		pseudo_t phi = phisrc->target;
+
+		phisrc->phi_node = insn;
+		insert_last_instruction(preds[i].pred, phisrc);
+		phi->ident = phi->ident ? : val->ident;
+		use_pseudo(insn, phi, add_pseudo(&dominators, phi));
+	}
+	rewrite_load_instruction(insn, dominators);
+out:
+	free(preds);
+}
 
 static void simplify_loads(struct basic_block *bb)
 {
@@ -398,7 +533,6 @@ static void simplify_loads(struct basic_block *bb)
 			struct instruction *dom;
 			pseudo_t pseudo = insn->src;
 			int local = local_pseudo(pseudo);
-			struct pseudo_list *dominators;
 
 			if (insn->is_volatile)
 				continue;
@@ -440,26 +574,7 @@ static void simplify_loads(struct basic_block *bb)
 			} END_FOR_EACH_PTR_REVERSE(dom);
 
 			/* OK, go find the parents */
-			bb->generation = ++bb_generation;
-			dominators = NULL;
-			if (find_dominating_parents(insn, bb, &dominators, local)) {
-				/* This happens with initial assignments to structures etc.. */
-				if (!dominators) {
-					if (local) {
-						assert(pseudo->type != PSEUDO_ARG);
-						replace_with_pseudo(insn, value_pseudo(0));
-					}
-					goto next_load;
-				}
-				rewrite_load_instruction(insn, dominators);
-			} else {	// cleanup pending phi-sources
-				int repeat = repeat_phase;
-				pseudo_t phi;
-				FOR_EACH_PTR(dominators, phi) {
-					kill_instruction(phi->def);
-				} END_FOR_EACH_PTR(phi);
-				repeat_phase = repeat;
-			}
+			simplify_load_parents(insn, bb, local);
 		}
 next_load:
 		/* Do the next one */;
