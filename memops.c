@@ -472,6 +472,38 @@ static bool pseudo_dominates_bb(pseudo_t val, struct basic_block *bb)
 	return !reaches_entry_without(bb, def_bb, gen);
 }
 
+static bool bb_reaches_target(struct basic_block *bb,
+			      struct basic_block *target,
+			      unsigned long gen)
+{
+	struct basic_block *parent;
+
+	FOR_EACH_PTR(bb->parents, parent) {
+		if (parent == target)
+			return true;
+		if (parent->generation == gen)
+			continue;
+		parent->generation = gen;
+		if (bb_reaches_target(parent, target, gen))
+			return true;
+	} END_FOR_EACH_PTR(parent);
+	return false;
+}
+
+static bool pseudo_redefined_in_loop(pseudo_t val)
+{
+	struct basic_block *def_bb;
+	unsigned long gen;
+
+	if (!val || (val->type != PSEUDO_REG && val->type != PSEUDO_PHI))
+		return false;
+	if (!val->def || !val->def->bb)
+		return false;
+	def_bb = val->def->bb;
+	gen = ++bb_generation;
+	return bb_reaches_target(def_bb, def_bb, gen);
+}
+
 static bool simplify_load_parents(struct instruction *insn,
 				  struct basic_block *bb, int local)
 {
@@ -528,6 +560,8 @@ static bool simplify_load_parents(struct instruction *insn,
 
 	if (all_same) {
 		if (!pseudo_dominates_bb(common_val, bb))
+			goto out;
+		if (any_entry && pseudo_redefined_in_loop(common_val))
 			goto out;
 		replace_with_pseudo(insn, common_val);
 		repeat_phase |= REPEAT_CSE;
