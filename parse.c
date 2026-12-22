@@ -1016,6 +1016,25 @@ static bool expr_value_lt(const struct expression *a,
 	return aval < bval;
 }
 
+static long long const_nonneg_expression_value_eval(struct expression *expr,
+						    struct expression **out)
+{
+	struct expression *eval = preamble_eval_expr(expr);
+	long long val = const_expression_value(eval);
+
+	if (out)
+		*out = eval;
+	if (val < 0 && eval && eval->type == EXPR_VALUE && eval->ctype &&
+	    !is_signed_type(eval->ctype))
+		return LLONG_MAX;
+	return val;
+}
+
+static long long const_nonneg_expression_value(struct expression *expr)
+{
+	return const_nonneg_expression_value_eval(expr, NULL);
+}
+
 static struct token *parse_parens_const_value(struct token *token,
 					      const char *where,
 					      long long *val,
@@ -1027,9 +1046,9 @@ static struct token *parse_parens_const_value(struct token *token,
 
 	token = parens_expression(token, &expr, where);
 	if (expr) {
-		struct expression *eval = preamble_eval_expr(expr);
+		struct expression *eval = NULL;
 
-		*val = const_expression_value(eval);
+		*val = const_nonneg_expression_value_eval(expr, &eval);
 		if (is_pow2)
 			*is_pow2 = expr_is_power_of_two(eval);
 	} else if (is_pow2) {
@@ -3360,7 +3379,7 @@ static struct token *bitint_specifier(struct token *token, struct symbol *sym,
 			ctx->bitint_width = -1;
 		} else {
 			ctx->bitint_width =
-				const_expression_value(preamble_eval_expr(expr));
+				const_nonneg_expression_value(expr);
 		}
 		context_dependent_exprs = saved;
 	}
@@ -4816,7 +4835,7 @@ static struct token *handle_bitfield(struct token *token, struct decl_state *ctx
 		sparse_error(token->pos, "alignment specified for bitfield '%s'",
 			show_ident(*ctx->ident));
 	token = conditional_expression(token->next, &expr);
-	width = const_expression_value(preamble_eval_expr(expr));
+	width = const_nonneg_expression_value(expr);
 	context_dependent_exprs = saved;
 	bitfield->bit_size = width;
 
@@ -6038,12 +6057,10 @@ static struct expression *index_expression(struct expression *from, struct expre
 	long long idx_from, idx_to;
 	struct expression *expr = alloc_expression(from->pos, EXPR_INDEX);
 
-	efrom = preamble_eval_expr(from);
-	idx_from = const_expression_value(efrom);
+	idx_from = const_nonneg_expression_value_eval(from, &efrom);
 	idx_to = idx_from;
 	if (to) {
-		eto = preamble_eval_expr(to);
-		idx_to = const_expression_value(eto);
+		idx_to = const_nonneg_expression_value_eval(to, &eto);
 		if (expr_value_lt(eto, efrom, idx_to, idx_from) || idx_from < 0)
 			warning(from->pos, "nonsense array initializer index range");
 	}
