@@ -2588,6 +2588,41 @@ static bool type_has_array_size(struct symbol *sym)
 	return type_has_array_size_rec(sym, false, 0);
 }
 
+static bool type_has_undef_fixed_enum_rec(struct symbol *sym, int depth)
+{
+	while (sym && depth++ < 32) {
+		if (sym->type == SYM_ENUM)
+			return !sym->defined && sym->fixed_type;
+		if (sym->type == SYM_STRUCT || sym->type == SYM_UNION) {
+			struct symbol *m;
+
+			if (!sym->defined)
+				return false;
+			FOR_EACH_PTR(sym->symbol_list, m) {
+				if (type_has_undef_fixed_enum_rec(m, depth + 1))
+					return true;
+			} END_FOR_EACH_PTR(m);
+			return false;
+		}
+		if ((sym->type == SYM_TYPEOF || sym->type == SYM_TYPEOF_UNQUAL) &&
+		    !sym->initializer) {
+			sym = sym->ctype.base_type;
+			continue;
+		}
+		if (sym->type != SYM_NODE && sym->type != SYM_ARRAY &&
+		    sym->type != SYM_RESTRICT && sym->type != SYM_FOULED &&
+		    sym->type != SYM_BITFIELD)
+			break;
+		sym = sym->ctype.base_type;
+	}
+	return false;
+}
+
+static bool type_has_undef_fixed_enum(struct symbol *sym)
+{
+	return type_has_undef_fixed_enum_rec(sym, 0);
+}
+
 static struct token *typeof_specifier_helper(struct token *token, struct symbol *sym, struct decl_state *ctx, bool qual)
 {
 
@@ -2603,6 +2638,7 @@ static struct token *typeof_specifier_helper(struct token *token, struct symbol 
 		check_typename_storage(sym);
 		if (type_has_typeof(sym) ||
 		    type_has_array_size(sym) ||
+		    type_has_undef_fixed_enum(sym) ||
 		    (td_source && td_source->namespace == NS_TYPEDEF &&
 		     (td_source->deferred_typeof_check ||
 		      td_source->typedef_user_chain ||
