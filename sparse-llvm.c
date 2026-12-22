@@ -3548,8 +3548,8 @@ static void agg_node_reset(struct agg_node *node)
 			agg_node_free(node->elems[i]);
 		free(node->elems);
 		node->elems = NULL;
-		node->nr = 0;
 	}
+	node->nr = 0;
 	free(node->str_buf);
 	node->str_buf = NULL;
 	node->leaf = NULL;
