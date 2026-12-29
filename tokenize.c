@@ -573,7 +573,17 @@ check_lf:
 	goto norm;
 
 got_eof:
-	if (had_backslash) {
+	if (had_cr) {
+		stream->line++;
+		stream->pos = 0;
+		if (had_backslash) {
+			spliced = 1;
+		} else {
+			stream->newline = 1;
+			c = '\n';
+			goto out;
+		}
+	} else if (had_backslash) {
 		c = '\\';
 		goto out;
 	}
