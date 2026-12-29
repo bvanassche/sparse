@@ -1566,7 +1566,7 @@ static LLVMValueRef val_to_value(unsigned long long val, struct symbol *ctype)
 		LLVMTypeRef itype = LLVMIntTypeInContext(context,
 						bytes_to_bits(bytes));
 
-		return LLVMConstInt(itype, val, 0);
+		return LLVMConstInt(itype, val, 1);
 	}
 	sparse_error(ctype->pos, "no value possible for %s", show_typename(ctype));
 	return LLVMGetUndef(dtype);
@@ -2366,10 +2366,9 @@ static void output_op_compare(struct function *fn, struct instruction *insn)
 
 	lhs = cmp_adjust_operand(fn, itype, ltype, insn->src1);
 	if (insn->src2->type == PSEUDO_VAL)
-		rhs = constant_value_sign(extend_const_value(insn->src2->value,
-							     itype),
-					  LLVMTypeOf(lhs),
-					  itype ? is_signed_type(itype) : true);
+		rhs = constant_value(extend_const_value(insn->src2->value,
+							itype),
+				     LLVMTypeOf(lhs));
 	else
 		rhs = cmp_adjust_operand(fn, itype, rtype, insn->src2);
 	if (!rhs)
