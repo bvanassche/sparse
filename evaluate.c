@@ -2412,7 +2412,7 @@ static int evaluate_assign_op(struct expression *expr)
 	int op = expr->op;
 
 	if (tclass & sclass & TYPE_NUM) {
-		if (tclass & TYPE_FLOAT && !compatible_float_op(op)) {
+		if (((tclass | sclass) & TYPE_FLOAT) && !compatible_float_op(op)) {
 			expression_error(expr, "invalid assignment");
 			return 0;
 		}
