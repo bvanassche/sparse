@@ -178,6 +178,7 @@ struct expression {
 	unsigned vla_evaluated:1;
 	unsigned evaluating:1;
 	unsigned needs_reeval:1;
+	unsigned taint:4;
 	int op;
 	struct position pos;
 	struct symbol *ctype;
@@ -186,7 +187,6 @@ struct expression {
 		struct {
 			unsigned long long value;
 			unsigned long long value_hi;
-			unsigned taint;
 		};
 
 		// EXPR_FVALUE
@@ -371,6 +371,7 @@ static inline void expr_set_fvalue(struct expression *expr, long double fval)
 	expr->fvalue_b128_lo = 0;
 	expr->fvalue_b128 = 0;
 	expr->fvalue_dd = 0;
+	expr->taint = 0;
 }
 
 static inline void expr_set_fvalue_b128(struct expression *expr,
@@ -384,6 +385,7 @@ static inline void expr_set_fvalue_b128(struct expression *expr,
 	expr->fvalue_b128_lo = lo;
 	expr->fvalue_b128 = 1;
 	expr->fvalue_dd = 0;
+	expr->taint = 0;
 }
 
 static inline void expr_set_fvalue_dd(struct expression *expr,
@@ -397,6 +399,7 @@ static inline void expr_set_fvalue_dd(struct expression *expr,
 	expr->fvalue_b128_lo = lo;
 	expr->fvalue_b128 = 0;
 	expr->fvalue_dd = 1;
+	expr->taint = 0;
 }
 
 static inline bool fvalue_is_zero(const struct expression *expr)

@@ -379,11 +379,15 @@ Int:
 	return;
 
 Float:
+	{
+	unsigned taint = old->taint;
+
 	if (!is_float_type(newtype)) {
 		long double fval = old->fvalue;
 
 		if (is_bool_type(newtype)) {
 			expr_set_value(expr, !fvalue_is_zero(old));
+			expr->taint = taint;
 			expr->ctype = newtype;
 			return;
 		}
@@ -427,7 +431,7 @@ Float:
 			if (!store_int128(&tmp, newtype, uval))
 				return;
 			expr->type = EXPR_VALUE;
-			expr->taint = old->taint;
+			expr->taint = taint;
 			expr->ctype = newtype;
 			expr->value = tmp.value;
 			expr->value_hi = tmp.value_hi;
@@ -482,6 +486,7 @@ Float:
 			}
 		}
 		expr_set_value(expr, 0);
+		expr->taint = taint;
 		expr->ctype = newtype;
 		goto Int;
 	}
@@ -519,6 +524,7 @@ Float:
 				expr_set_fvalue(expr,
 						decode_binary128_ld(fhi, flo));
 		}
+		expr->taint = taint;
 		expr->ctype = newtype;
 		return;
 	}
@@ -543,6 +549,7 @@ Float:
 				expr_set_fvalue(expr,
 						decode_binary128_ld(fhi, flo));
 		}
+		expr->taint = taint;
 		expr->ctype = newtype;
 		return;
 	}
@@ -566,6 +573,7 @@ Float:
 				expr_set_fvalue(expr,
 						decode_binary128_ld(fhi, flo));
 		}
+		expr->taint = taint;
 		expr->ctype = newtype;
 		return;
 	}
@@ -580,6 +588,7 @@ Float:
 			round_binary128(&fhi, &flo, newtype);
 			expr_set_fvalue_b128(expr, fhi, flo,
 					     decode_binary128_ld(fhi, flo));
+			expr->taint = taint;
 			expr->ctype = newtype;
 			return;
 		}
@@ -591,6 +600,7 @@ Float:
 			binary128_to_ibm_dd(fhi, flo, &dhi, &dlo);
 			expr_set_fvalue_dd(expr, dhi, dlo,
 					   decode_ibm_dd_ld(dhi, dlo));
+			expr->taint = taint;
 			expr->ctype = newtype;
 			return;
 		}
@@ -601,7 +611,9 @@ Float:
 		else if (newtype->bit_size == 64)
 			fval = (double)fval;
 		expr_set_fvalue(expr, fval);
+		expr->taint = taint;
 		expr->ctype = newtype;
+	}
 	}
 }
 
@@ -1005,11 +1017,19 @@ static int simplify_float_binop(struct expression *expr)
 		return 0;
 
 	if (is_binary128_float_type(expr->ctype) || left->fvalue_b128 ||
-	    right->fvalue_b128)
-		return simplify_binary128_binop(expr);
+	    right->fvalue_b128) {
+		if (!simplify_binary128_binop(expr))
+			return 0;
+		expr->taint = left->taint | right->taint;
+		return 1;
+	}
 	if (is_ibm_double_double_type(expr->ctype) || left->fvalue_dd ||
-	    right->fvalue_dd)
-		return simplify_ibm_dd_binop(expr);
+	    right->fvalue_dd) {
+		if (!simplify_ibm_dd_binop(expr))
+			return 0;
+		expr->taint = left->taint | right->taint;
+		return 1;
+	}
 
 	l = left->fvalue;
 	r = right->fvalue;
@@ -1044,6 +1064,7 @@ static int simplify_float_binop(struct expression *expr)
 	}
 Done:
 	expr_set_fvalue(expr, res);
+	expr->taint = left->taint | right->taint;
 	return 1;
 Div:
 	if (!conservative)
@@ -1122,6 +1143,7 @@ static int simplify_float_cmp(struct expression *expr, struct symbol *ctype)
 		}
 	}
 	expr_set_value(expr, val);
+	expr->taint = left->taint | right->taint;
 	return 1;
 }
 
@@ -1168,7 +1190,7 @@ static int expand_logical(struct expression *expr)
 		left_true = !fvalue_is_zero(left);
 	}
 	if (left_const) {
-		unsigned int taint = left->type == EXPR_VALUE ? left->taint : 0;
+		unsigned int taint = left->taint;
 
 		if (expr->op == SPECIAL_LOGICAL_AND) {
 			if (!left_true) {
@@ -1194,9 +1216,7 @@ static int expand_logical(struct expression *expr)
 		bool right_true = (right->type == EXPR_VALUE)
 			? (right->value != 0 || right->value_hi != 0)
 			: !fvalue_is_zero(right);
-		unsigned int taint =
-			(left->type == EXPR_VALUE ? left->taint : 0) |
-			(right->type == EXPR_VALUE ? right->taint : 0);
+		unsigned int taint = left->taint | right->taint;
 
 		/*
 		 * We know the left value doesn't matter, since
@@ -1231,10 +1251,10 @@ static int expand_comma(struct expression *expr)
 	if (expr->left->type == EXPR_VALUE || expr->left->type == EXPR_FVALUE) {
 		unsigned flags = expr->flags;
 		unsigned taint;
-		taint = expr->left->type == EXPR_VALUE ? expr->left->taint : 0;
+		taint = expr->left->taint;
 		*expr = *expr->right;
 		expr->flags = flags;
-		if (expr->type == EXPR_VALUE)
+		if (expr->type == EXPR_VALUE || expr->type == EXPR_FVALUE)
 			expr->taint |= Taint_comma | taint;
 	}
 	return cost;
@@ -2644,6 +2664,7 @@ static int simplify_float_preop(struct expression *expr)
 	case '-': v = -v; break;
 	case '!':
 		expr_set_value(expr, fvalue_is_zero(op));
+		expr->taint = op->taint;
 		propagate_non_ice(expr, op);
 		return 1;
 	default: return 0;
@@ -2665,6 +2686,7 @@ static int simplify_float_preop(struct expression *expr)
 	} else {
 		expr_set_fvalue(expr, v);
 	}
+	expr->taint = op->taint;
 	return 1;
 }
 
