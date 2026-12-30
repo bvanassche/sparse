@@ -1517,163 +1517,401 @@ struct token *parse_expression(struct token *token, struct expression **tree)
 	return comma_expression(token,tree);
 }
 
-static bool __type_is_context_dependent(struct symbol *sym,
-					struct sym_visit_set *visited);
-
-static bool __expr_is_context_dependent(struct expression *expr,
-					struct sym_visit_set *visited)
+static enum ast_walk_action ast_walk_decl_sym(struct ast_walker *w,
+					      struct symbol *sym, int depth)
 {
-	struct expression *e;
+	enum ast_walk_action act;
+
+	if (!sym)
+		return AST_WALK_CONTINUE;
+	if (w->sym) {
+		act = w->sym(w, sym, depth);
+		if (act != AST_WALK_CONTINUE)
+			return act;
+	} else if (w->type) {
+		if (ast_walk_type(w, sym, depth) == AST_WALK_STOP)
+			return AST_WALK_STOP;
+	}
+	if (ast_walk_expr(w, sym->initializer, depth) == AST_WALK_STOP)
+		return AST_WALK_STOP;
+	if ((w->flags & AST_WALK_SYM_RAW_INIT) &&
+	    ast_walk_expr(w, sym->raw_initializer, depth) == AST_WALK_STOP)
+		return AST_WALK_STOP;
+	if ((w->flags & AST_WALK_SYM_CLEANUP) &&
+	    ast_walk_expr(w, sym->cleanup, depth) == AST_WALK_STOP)
+		return AST_WALK_STOP;
+	return AST_WALK_CONTINUE;
+}
+
+static enum ast_walk_action ast_walk_sym_only(struct ast_walker *w,
+					      struct symbol *sym, int depth)
+{
+	if (!sym)
+		return AST_WALK_CONTINUE;
+	if (w->sym)
+		return w->sym(w, sym, depth) == AST_WALK_STOP ?
+			AST_WALK_STOP : AST_WALK_CONTINUE;
+	if (w->type)
+		return ast_walk_type(w, sym, depth) == AST_WALK_STOP ?
+			AST_WALK_STOP : AST_WALK_CONTINUE;
+	return AST_WALK_CONTINUE;
+}
+
+enum ast_walk_action ast_walk_type(struct ast_walker *w,
+				   struct symbol *type, int depth)
+{
+	struct symbol *m;
+	enum ast_walk_action act;
+
+	if (!type)
+		return AST_WALK_CONTINUE;
+	if (w->max_depth && depth > w->max_depth) {
+		w->hit_max_depth = true;
+		return AST_WALK_STOP;
+	}
+	if (w->type) {
+		act = w->type(w, type, depth);
+		if (act != AST_WALK_CONTINUE)
+			return act;
+	}
+
+	switch (type->type) {
+	case SYM_NODE:
+		if ((w->flags & AST_WALK_TYPEDEF_SOURCE) &&
+		    type->typedef_source && in_preamble(type->typedef_source)) {
+			struct symbol *prev;
+
+			for (prev = type->typedef_source; prev;
+			     prev = prev->visible_same) {
+				struct symbol *pbase =
+					prev->preamble_raw_fn ?
+					prev->preamble_raw_fn :
+					prev->ctype.base_type;
+
+				if (ast_walk_type(w, pbase, depth + 1) == AST_WALK_STOP)
+					return AST_WALK_STOP;
+			}
+		}
+		if (ast_walk_type(w, type->ctype.base_type, depth + 1) == AST_WALK_STOP)
+			return AST_WALK_STOP;
+		if ((w->flags & AST_WALK_DECAYED_ARRAY) &&
+		    ast_walk_type(w, type->decayed_array, depth + 1) == AST_WALK_STOP)
+			return AST_WALK_STOP;
+		break;
+	case SYM_PTR:
+	case SYM_BITFIELD:
+	case SYM_RESTRICT:
+	case SYM_FOULED:
+	case SYM_ENUM:
+		return ast_walk_type(w, type->ctype.base_type, depth + 1);
+	case SYM_ARRAY:
+		if (ast_walk_type(w, type->ctype.base_type, depth + 1) == AST_WALK_STOP)
+			return AST_WALK_STOP;
+		if ((w->flags & AST_WALK_TYPE_EXPRS) &&
+		    ast_walk_expr(w, type->array_size, depth + 1) == AST_WALK_STOP)
+			return AST_WALK_STOP;
+		break;
+	case SYM_TYPEOF:
+	case SYM_TYPEOF_UNQUAL:
+		if (ast_walk_type(w, type->ctype.base_type, depth + 1) == AST_WALK_STOP)
+			return AST_WALK_STOP;
+		if ((w->flags & AST_WALK_TYPE_EXPRS) &&
+		    ast_walk_expr(w, type->initializer, depth + 1) == AST_WALK_STOP)
+			return AST_WALK_STOP;
+		break;
+	case SYM_FN:
+		if (ast_walk_type(w, type->ctype.base_type, depth + 1) == AST_WALK_STOP)
+			return AST_WALK_STOP;
+		FOR_EACH_PTR(type->arguments, m) {
+			if (ast_walk_type(w, m, depth + 1) == AST_WALK_STOP)
+				return AST_WALK_STOP;
+		} END_FOR_EACH_PTR(m);
+		break;
+	case SYM_STRUCT:
+	case SYM_UNION:
+		FOR_EACH_PTR(type->symbol_list, m) {
+			if (ast_walk_type(w, m, depth + 1) == AST_WALK_STOP)
+				return AST_WALK_STOP;
+		} END_FOR_EACH_PTR(m);
+		break;
+	default:
+		break;
+	}
+	return AST_WALK_CONTINUE;
+}
+
+enum ast_walk_action ast_walk_expr(struct ast_walker *w,
+				   struct expression *expr, int depth)
+{
+	struct expression *sub;
+	enum ast_walk_action act;
 
 	if (!expr)
-		return false;
-	if (__type_is_context_dependent(expr->ctype, visited))
-		return true;
+		return AST_WALK_CONTINUE;
+	if (w->max_depth && depth > w->max_depth) {
+		w->hit_max_depth = true;
+		return AST_WALK_STOP;
+	}
+	if (!(w->flags & AST_WALK_SKIP_CTYPE) &&
+	    ast_walk_sym_only(w, expr->ctype, depth + 1) == AST_WALK_STOP)
+		return AST_WALK_STOP;
+	if (w->expr) {
+		act = w->expr(w, expr, depth);
+		if (act != AST_WALK_CONTINUE)
+			return act;
+	}
 
 	switch (expr->type) {
-	case EXPR_SYMBOL:
-		if (!expr->symbol)
-			return true;
-		/* fallthrough */
 	case EXPR_TYPE:
-		return __type_is_context_dependent(expr->symbol, visited);
+		return ast_walk_sym_only(w, expr->symbol, depth + 1);
+	case EXPR_STATEMENT:
+		return ast_walk_stmt(w, expr->statement, depth + 1);
 	case EXPR_PREOP:
 	case EXPR_POSTOP:
-		return __expr_is_context_dependent(expr->unop, visited);
+		return ast_walk_expr(w, expr->unop, depth + 1);
+	case EXPR_DEREF:
+		return ast_walk_expr(w, expr->deref, depth + 1);
+	case EXPR_SLICE:
+		return ast_walk_expr(w, expr->base, depth + 1);
 	case EXPR_BINOP:
 	case EXPR_COMMA:
 	case EXPR_COMPARE:
 	case EXPR_LOGICAL:
 	case EXPR_ASSIGNMENT:
-		return __expr_is_context_dependent(expr->left, visited) ||
-		       __expr_is_context_dependent(expr->right, visited);
-	case EXPR_DEREF:
-		return __expr_is_context_dependent(expr->deref, visited);
-	case EXPR_SLICE:
-		return __expr_is_context_dependent(expr->base, visited);
+		if (ast_walk_expr(w, expr->left, depth + 1) == AST_WALK_STOP ||
+		    ast_walk_expr(w, expr->right, depth + 1) == AST_WALK_STOP)
+			return AST_WALK_STOP;
+		break;
 	case EXPR_CAST:
 	case EXPR_FORCE_CAST:
 	case EXPR_IMPLIED_CAST:
 	case EXPR_SIZEOF:
 	case EXPR_ALIGNOF:
 	case EXPR_PTRSIZEOF:
-		return __type_is_context_dependent(expr->cast_type, visited) ||
-		       __expr_is_context_dependent(expr->cast_expression,
-						   visited);
+		if (ast_walk_sym_only(w, expr->cast_type, depth + 1) == AST_WALK_STOP ||
+		    ast_walk_expr(w, expr->cast_expression, depth + 1) == AST_WALK_STOP)
+			return AST_WALK_STOP;
+		break;
 	case EXPR_CONDITIONAL:
 	case EXPR_SELECT:
-		return __expr_is_context_dependent(expr->conditional,
-						   visited) ||
-		       __expr_is_context_dependent(expr->cond_true, visited) ||
-		       __expr_is_context_dependent(expr->cond_false, visited);
+		if (ast_walk_expr(w, expr->conditional, depth + 1) == AST_WALK_STOP ||
+		    ast_walk_expr(w, expr->cond_true, depth + 1) == AST_WALK_STOP ||
+		    ast_walk_expr(w, expr->cond_false, depth + 1) == AST_WALK_STOP)
+			return AST_WALK_STOP;
+		break;
 	case EXPR_CALL:
-		if (__expr_is_context_dependent(expr->fn, visited))
-			return true;
-		FOR_EACH_PTR(expr->args, e) {
-			if (__expr_is_context_dependent(e, visited))
-				return true;
-		} END_FOR_EACH_PTR(e);
-		return false;
+		if (ast_walk_expr(w, expr->fn, depth + 1) == AST_WALK_STOP)
+			return AST_WALK_STOP;
+		FOR_EACH_PTR(expr->args, sub) {
+			if (ast_walk_expr(w, sub, depth + 1) == AST_WALK_STOP)
+				return AST_WALK_STOP;
+		} END_FOR_EACH_PTR(sub);
+		if (w->flags & AST_WALK_RAW_ARGS) {
+			FOR_EACH_PTR(expr->raw_args, sub) {
+				if (ast_walk_expr(w, sub, depth + 1) == AST_WALK_STOP)
+					return AST_WALK_STOP;
+			} END_FOR_EACH_PTR(sub);
+		}
+		break;
 	case EXPR_INITIALIZER:
-		FOR_EACH_PTR(expr->expr_list, e) {
-			if (__expr_is_context_dependent(e, visited))
-				return true;
-		} END_FOR_EACH_PTR(e);
-		return false;
+		FOR_EACH_PTR(expr->expr_list, sub) {
+			if (ast_walk_expr(w, sub, depth + 1) == AST_WALK_STOP)
+				return AST_WALK_STOP;
+		} END_FOR_EACH_PTR(sub);
+		break;
 	case EXPR_IDENTIFIER:
-		return __type_is_context_dependent(expr->field, visited) ||
-		       __expr_is_context_dependent(expr->ident_expression,
-						   visited);
+		return ast_walk_expr(w, expr->ident_expression, depth + 1);
 	case EXPR_INDEX:
-		return __expr_is_context_dependent(expr->idx_expression,
-						   visited);
+		return ast_walk_expr(w, expr->idx_expression, depth + 1);
 	case EXPR_POS:
-		return __expr_is_context_dependent(expr->init_expr, visited);
+		return ast_walk_expr(w, expr->init_expr, depth + 1);
 	case EXPR_OFFSETOF:
-		return __type_is_context_dependent(expr->in, visited) ||
-		       __expr_is_context_dependent(expr->down, visited) ||
-		       (expr->op == '[' &&
-			__expr_is_context_dependent(expr->index, visited));
+		if (ast_walk_sym_only(w, expr->in, depth + 1) == AST_WALK_STOP ||
+		    ast_walk_expr(w, expr->down, depth + 1) == AST_WALK_STOP)
+			return AST_WALK_STOP;
+		if (expr->op == '[' &&
+		    ast_walk_expr(w, expr->index, depth + 1) == AST_WALK_STOP)
+			return AST_WALK_STOP;
+		break;
 	case EXPR_GENERIC: {
 		struct type_expression *map;
 
-		if (__expr_is_context_dependent(expr->control, visited) ||
-		    __expr_is_context_dependent(expr->def, visited))
-			return true;
+		if (ast_walk_expr(w, expr->control, depth + 1) == AST_WALK_STOP ||
+		    ast_walk_expr(w, expr->def, depth + 1) == AST_WALK_STOP)
+			return AST_WALK_STOP;
 		for (map = expr->map; map; map = map->next) {
-			if (__type_is_context_dependent(map->type, visited) ||
-			    __expr_is_context_dependent(map->expr, visited))
-				return true;
+			if (ast_walk_sym_only(w, map->type, depth + 1) == AST_WALK_STOP ||
+			    ast_walk_expr(w, map->expr, depth + 1) == AST_WALK_STOP)
+				return AST_WALK_STOP;
 		}
-		return false;
+		break;
 	}
 	case EXPR_HAS_ATTRIBUTE:
-		return __type_is_context_dependent(expr->has_attr_sym,
-						   visited) ||
-		       __expr_is_context_dependent(expr->has_attr_expr,
-						   visited);
-	case EXPR_STATEMENT:
-		return true;
+		if (ast_walk_sym_only(w, expr->has_attr_sym, depth + 1) == AST_WALK_STOP ||
+		    ast_walk_expr(w, expr->has_attr_expr, depth + 1) == AST_WALK_STOP)
+			return AST_WALK_STOP;
+		break;
 	default:
-		return false;
+		break;
+	}
+	return AST_WALK_CONTINUE;
+}
+
+enum ast_walk_action ast_walk_stmt(struct ast_walker *w,
+				   struct statement *stmt, int depth)
+{
+	struct statement *s;
+	struct symbol *sym;
+	struct asm_operand *op;
+	enum ast_walk_action act;
+
+	if (!stmt)
+		return AST_WALK_CONTINUE;
+	if (w->max_depth && depth > w->max_depth) {
+		w->hit_max_depth = true;
+		return AST_WALK_STOP;
+	}
+	if (w->stmt) {
+		act = w->stmt(w, stmt, depth);
+		if (act != AST_WALK_CONTINUE)
+			return act;
+	}
+
+	switch (stmt->type) {
+	case STMT_COMPOUND:
+		if (ast_walk_stmt(w, stmt->args, depth + 1) == AST_WALK_STOP)
+			return AST_WALK_STOP;
+		FOR_EACH_PTR(stmt->stmts, s) {
+			if (ast_walk_stmt(w, s, depth + 1) == AST_WALK_STOP)
+				return AST_WALK_STOP;
+		} END_FOR_EACH_PTR(s);
+		break;
+	case STMT_DECLARATION:
+		FOR_EACH_PTR(stmt->declaration, sym) {
+			if (ast_walk_decl_sym(w, sym, depth + 1) == AST_WALK_STOP)
+				return AST_WALK_STOP;
+		} END_FOR_EACH_PTR(sym);
+		if (w->sym && (w->flags & AST_WALK_DEFERRED)) {
+			FOR_EACH_PTR(stmt->deferred_checks, sym) {
+				if (ast_walk_sym_only(w, sym, depth + 1) == AST_WALK_STOP)
+					return AST_WALK_STOP;
+			} END_FOR_EACH_PTR(sym);
+			FOR_EACH_PTR(stmt->deferred_member_checks, sym) {
+				if (ast_walk_sym_only(w, sym, depth + 1) == AST_WALK_STOP)
+					return AST_WALK_STOP;
+			} END_FOR_EACH_PTR(sym);
+		}
+		break;
+	case STMT_ITERATOR:
+		FOR_EACH_PTR(stmt->iterator_syms, sym) {
+			if (ast_walk_decl_sym(w, sym, depth + 1) == AST_WALK_STOP)
+				return AST_WALK_STOP;
+		} END_FOR_EACH_PTR(sym);
+		if (ast_walk_stmt(w, stmt->iterator_pre_statement, depth + 1) == AST_WALK_STOP ||
+		    ast_walk_expr(w, stmt->iterator_pre_condition, depth + 1) == AST_WALK_STOP ||
+		    ast_walk_stmt(w, stmt->iterator_statement, depth + 1) == AST_WALK_STOP ||
+		    ast_walk_stmt(w, stmt->iterator_post_statement, depth + 1) == AST_WALK_STOP ||
+		    ast_walk_expr(w, stmt->iterator_post_condition, depth + 1) == AST_WALK_STOP)
+			return AST_WALK_STOP;
+		break;
+	case STMT_IF:
+		if (ast_walk_expr(w, stmt->if_conditional, depth + 1) == AST_WALK_STOP ||
+		    ast_walk_stmt(w, stmt->if_true, depth + 1) == AST_WALK_STOP ||
+		    ast_walk_stmt(w, stmt->if_false, depth + 1) == AST_WALK_STOP)
+			return AST_WALK_STOP;
+		break;
+	case STMT_SWITCH:
+		if (ast_walk_expr(w, stmt->switch_expression, depth + 1) == AST_WALK_STOP ||
+		    ast_walk_stmt(w, stmt->switch_statement, depth + 1) == AST_WALK_STOP)
+			return AST_WALK_STOP;
+		break;
+	case STMT_CASE:
+		if (ast_walk_expr(w, stmt->case_expression, depth + 1) == AST_WALK_STOP ||
+		    ast_walk_expr(w, stmt->case_to, depth + 1) == AST_WALK_STOP ||
+		    ast_walk_stmt(w, stmt->case_statement, depth + 1) == AST_WALK_STOP)
+			return AST_WALK_STOP;
+		break;
+	case STMT_LABEL:
+		return ast_walk_stmt(w, stmt->label_statement, depth + 1);
+	case STMT_EXPRESSION:
+		return ast_walk_expr(w, stmt->expression, depth + 1);
+	case STMT_CONTEXT:
+		if (ast_walk_expr(w, stmt->expression, depth + 1) == AST_WALK_STOP ||
+		    ast_walk_expr(w, stmt->context, depth + 1) == AST_WALK_STOP)
+			return AST_WALK_STOP;
+		break;
+	case STMT_RANGE:
+		if (ast_walk_expr(w, stmt->range_expression, depth + 1) == AST_WALK_STOP ||
+		    ast_walk_expr(w, stmt->range_low, depth + 1) == AST_WALK_STOP ||
+		    ast_walk_expr(w, stmt->range_high, depth + 1) == AST_WALK_STOP)
+			return AST_WALK_STOP;
+		break;
+	case STMT_RETURN:
+		return ast_walk_expr(w, stmt->ret_value, depth + 1);
+	case STMT_GOTO:
+		return ast_walk_expr(w, stmt->goto_expression, depth + 1);
+	case STMT_ASM:
+		FOR_EACH_PTR(stmt->asm_inputs, op) {
+			if (ast_walk_expr(w, op->expr, depth + 1) == AST_WALK_STOP)
+				return AST_WALK_STOP;
+		} END_FOR_EACH_PTR(op);
+		FOR_EACH_PTR(stmt->asm_outputs, op) {
+			if (ast_walk_expr(w, op->expr, depth + 1) == AST_WALK_STOP)
+				return AST_WALK_STOP;
+		} END_FOR_EACH_PTR(op);
+		break;
+	default:
+		break;
+	}
+	return AST_WALK_CONTINUE;
+}
+
+static enum ast_walk_action ctx_dep_type_cb(struct ast_walker *w,
+					    struct symbol *sym, int depth)
+{
+	if (sym->context_dependent)
+		return AST_WALK_STOP;
+	if (!sym_visit_insert(w->data, sym))
+		return AST_WALK_SKIP;
+	if (sym->type == SYM_NODE &&
+	    (sym->ctype.base_type == &autotype_ctype ||
+	     (sym->ctype.modifiers & MOD_CONSTEXPR)) &&
+	    ast_walk_expr(w, sym->initializer, depth + 1) == AST_WALK_STOP)
+		return AST_WALK_STOP;
+	return AST_WALK_CONTINUE;
+}
+
+static enum ast_walk_action ctx_dep_expr_cb(struct ast_walker *w,
+					    struct expression *expr, int depth)
+{
+	switch (expr->type) {
+	case EXPR_SYMBOL:
+		if (!expr->symbol ||
+		    ast_walk_type(w, expr->symbol, depth + 1) == AST_WALK_STOP)
+			return AST_WALK_STOP;
+		return AST_WALK_SKIP;
+	case EXPR_IDENTIFIER:
+		if (ast_walk_type(w, expr->field, depth + 1) == AST_WALK_STOP)
+			return AST_WALK_STOP;
+		return AST_WALK_CONTINUE;
+	case EXPR_STATEMENT:
+		return AST_WALK_STOP;
+	default:
+		return AST_WALK_CONTINUE;
 	}
 }
 
 static bool __type_is_context_dependent(struct symbol *sym,
 					struct sym_visit_set *visited)
 {
-	struct symbol *s;
+	struct ast_walker w = {
+		.expr = ctx_dep_expr_cb,
+		.type = ctx_dep_type_cb,
+		.flags = AST_WALK_TYPE_EXPRS,
+		.data = visited,
+	};
 
-	if (!sym)
-		return false;
-	if (sym->context_dependent)
-		return true;
-	if (!sym_visit_insert(visited, sym))
-		return false;
-
-	switch (sym->type) {
-	case SYM_NODE:
-		if ((sym->ctype.base_type == &autotype_ctype ||
-		     (sym->ctype.modifiers & MOD_CONSTEXPR)) &&
-		    __expr_is_context_dependent(sym->initializer, visited))
-			return true;
-		return __type_is_context_dependent(sym->ctype.base_type,
-						   visited);
-	case SYM_ARRAY:
-		if (__expr_is_context_dependent(sym->array_size, visited))
-			return true;
-		return __type_is_context_dependent(sym->ctype.base_type,
-						   visited);
-	case SYM_PTR:
-	case SYM_RESTRICT:
-	case SYM_FOULED:
-	case SYM_BITFIELD:
-	case SYM_ENUM:
-		return __type_is_context_dependent(sym->ctype.base_type,
-						   visited);
-	case SYM_TYPEOF:
-	case SYM_TYPEOF_UNQUAL:
-		return __type_is_context_dependent(sym->ctype.base_type,
-						   visited) ||
-		       __expr_is_context_dependent(sym->initializer, visited);
-	case SYM_FN:
-		if (__type_is_context_dependent(sym->ctype.base_type, visited))
-			return true;
-		FOR_EACH_PTR(sym->arguments, s) {
-			if (__type_is_context_dependent(s, visited))
-				return true;
-		} END_FOR_EACH_PTR(s);
-		return false;
-	case SYM_STRUCT:
-	case SYM_UNION:
-		FOR_EACH_PTR(sym->symbol_list, s) {
-			if (__type_is_context_dependent(s, visited))
-				return true;
-		} END_FOR_EACH_PTR(s);
-		return false;
-	default:
-		return false;
-	}
+	return ast_walk_type(&w, sym, 0) == AST_WALK_STOP;
 }
 
 /*

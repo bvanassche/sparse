@@ -7120,74 +7120,40 @@ static struct token *toplevel_asm_declaration(struct token *token, struct symbol
 	return token;
 }
 
+static enum ast_walk_action deferred_typeof_type_cb(struct ast_walker *w,
+						    struct symbol *sym,
+						    int depth)
+{
+	if (sym->type == SYM_TYPEOF || sym->type == SYM_TYPEOF_UNQUAL ||
+	    sym->typeof_resolved)
+		return AST_WALK_STOP;
+	if (!sym_visit_insert(w->data, sym))
+		return AST_WALK_SKIP;
+	switch (sym->type) {
+	case SYM_ARRAY:
+		if (first_file_stream == INT_MAX && sym->array_size)
+			return AST_WALK_STOP;
+		return AST_WALK_CONTINUE;
+	case SYM_ENUM:
+		return AST_WALK_SKIP;
+	default:
+		return AST_WALK_CONTINUE;
+	}
+}
+
 static bool sym_contains_deferred_typeof_rec(struct symbol *sym,
 					     struct sym_visit_set *visited,
 					     int depth)
 {
-	struct symbol *arg;
+	struct ast_walker w = {
+		.type = deferred_typeof_type_cb,
+		.flags = AST_WALK_TYPEDEF_SOURCE,
+		/* Keep deferred checks deferred if nesting exceeds cap. */
+		.max_depth = 256,
+		.data = visited,
+	};
 
-	if (!sym)
-		return false;
-	/* Keep deferred checks deferred if nesting exceeds cap. */
-	if (depth > 256)
-		return true;
-	if (sym->type == SYM_TYPEOF || sym->type == SYM_TYPEOF_UNQUAL ||
-	    sym->typeof_resolved)
-		return true;
-	if (!sym_visit_insert(visited, sym))
-		return false;
-	switch (sym->type) {
-	case SYM_ARRAY:
-		if (first_file_stream == INT_MAX && sym->array_size)
-			return true;
-		return sym_contains_deferred_typeof_rec(sym->ctype.base_type,
-							visited, depth + 1);
-	case SYM_STRUCT:
-	case SYM_UNION:
-		FOR_EACH_PTR(sym->symbol_list, arg) {
-			if (sym_contains_deferred_typeof_rec(arg, visited,
-							     depth + 1))
-				return true;
-		} END_FOR_EACH_PTR(arg);
-		return false;
-	case SYM_NODE:
-		if (sym->typedef_source && in_preamble(sym->typedef_source)) {
-			struct symbol *prev;
-
-			for (prev = sym->typedef_source; prev;
-			     prev = prev->visible_same) {
-				struct symbol *pbase =
-					prev->preamble_raw_fn ?
-					prev->preamble_raw_fn :
-					prev->ctype.base_type;
-
-				if (sym_contains_deferred_typeof_rec(pbase,
-								     visited,
-								     depth + 1))
-					return true;
-			}
-		}
-		return sym_contains_deferred_typeof_rec(sym->ctype.base_type,
-							visited, depth + 1);
-	case SYM_PTR:
-	case SYM_RESTRICT:
-	case SYM_FOULED:
-	case SYM_BITFIELD:
-		return sym_contains_deferred_typeof_rec(sym->ctype.base_type,
-							visited, depth + 1);
-	case SYM_FN:
-		if (sym_contains_deferred_typeof_rec(sym->ctype.base_type,
-							visited, depth + 1))
-			return true;
-		FOR_EACH_PTR(sym->arguments, arg) {
-			if (sym_contains_deferred_typeof_rec(arg, visited,
-							     depth + 1))
-				return true;
-		} END_FOR_EACH_PTR(arg);
-		return false;
-	default:
-		return false;
-	}
+	return ast_walk_type(&w, sym, depth) == AST_WALK_STOP;
 }
 
 static bool sym_contains_deferred_typeof(struct symbol *sym)

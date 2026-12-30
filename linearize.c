@@ -4126,89 +4126,25 @@ static void prepare_cleanup_scopes(struct statement *stmt, struct cleanup_scope 
 	}
 }
 
+static enum ast_walk_action prepare_cleanup_expr_cb(struct ast_walker *w,
+						    struct expression *expr,
+						    int depth)
+{
+	if (expr->type == EXPR_STATEMENT) {
+		prepare_cleanup_scopes(expr->statement, w->data);
+		return AST_WALK_SKIP;
+	}
+	return AST_WALK_CONTINUE;
+}
+
 static void prepare_expr_cleanup_scopes(struct expression *expr, struct cleanup_scope *parent)
 {
-	if (!expr)
-		return;
-	switch (expr->type) {
-	case EXPR_STATEMENT:
-		prepare_cleanup_scopes(expr->statement, parent);
-		break;
-	case EXPR_BINOP:
-	case EXPR_COMMA:
-	case EXPR_COMPARE:
-	case EXPR_LOGICAL:
-	case EXPR_ASSIGNMENT:
-		prepare_expr_cleanup_scopes(expr->left, parent);
-		prepare_expr_cleanup_scopes(expr->right, parent);
-		break;
-	case EXPR_PREOP:
-	case EXPR_POSTOP:
-		prepare_expr_cleanup_scopes(expr->unop, parent);
-		break;
-	case EXPR_CONDITIONAL:
-	case EXPR_SELECT:
-		prepare_expr_cleanup_scopes(expr->conditional, parent);
-		prepare_expr_cleanup_scopes(expr->cond_true, parent);
-		prepare_expr_cleanup_scopes(expr->cond_false, parent);
-		break;
-	case EXPR_CALL: {
-		struct expression *arg;
-		prepare_expr_cleanup_scopes(expr->fn, parent);
-		FOR_EACH_PTR(expr->args, arg) {
-			prepare_expr_cleanup_scopes(arg, parent);
-		} END_FOR_EACH_PTR(arg);
-		break;
-	}
-	case EXPR_CAST:
-	case EXPR_FORCE_CAST:
-	case EXPR_IMPLIED_CAST:
-	case EXPR_SIZEOF:
-	case EXPR_PTRSIZEOF:
-	case EXPR_ALIGNOF:
-		prepare_expr_cleanup_scopes(expr->cast_expression, parent);
-		break;
-	case EXPR_SLICE:
-		prepare_expr_cleanup_scopes(expr->base, parent);
-		break;
-	case EXPR_DEREF:
-		prepare_expr_cleanup_scopes(expr->deref, parent);
-		break;
-	case EXPR_INITIALIZER: {
-		struct expression *entry;
-		FOR_EACH_PTR(expr->expr_list, entry) {
-			prepare_expr_cleanup_scopes(entry, parent);
-		} END_FOR_EACH_PTR(entry);
-		break;
-	}
-	case EXPR_POS:
-		prepare_expr_cleanup_scopes(expr->init_expr, parent);
-		break;
-	case EXPR_INDEX:
-		prepare_expr_cleanup_scopes(expr->idx_expression, parent);
-		break;
-	case EXPR_IDENTIFIER:
-		prepare_expr_cleanup_scopes(expr->ident_expression, parent);
-		break;
-	case EXPR_GENERIC: {
-		struct type_expression *map;
-		prepare_expr_cleanup_scopes(expr->control, parent);
-		prepare_expr_cleanup_scopes(expr->def, parent);
-		for (map = expr->map; map; map = map->next)
-			prepare_expr_cleanup_scopes(map->expr, parent);
-		break;
-	}
-	case EXPR_OFFSETOF:
-		prepare_expr_cleanup_scopes(expr->down, parent);
-		if (expr->op != '.')
-			prepare_expr_cleanup_scopes(expr->index, parent);
-		break;
-	case EXPR_HAS_ATTRIBUTE:
-		prepare_expr_cleanup_scopes(expr->has_attr_expr, parent);
-		break;
-	default:
-		break;
-	}
+	struct ast_walker w = {
+		.expr = prepare_cleanup_expr_cb,
+		.data = parent,
+	};
+
+	ast_walk_expr(&w, expr, 0);
 }
 
 static void emit_cleanups_to(struct entrypoint *ep, struct cleanup_scope *target_scope)

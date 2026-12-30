@@ -264,334 +264,91 @@ static struct symbol *get_tu0_enum_snapshot(struct symbol *orig)
 static unsigned int copy_type_replace_hits;
 
 static bool is_fn_local_tag(struct symbol *type);
-static bool preamble_tag_clone_examined_rec(struct symbol *s,
-					    struct sym_visit_set *vis,
-					    int depth);
-static bool stmt_has_examined_tag_clone_rec(struct statement *stmt,
-					    struct sym_visit_set *vis,
-					    int depth);
-
-static bool expr_has_examined_tag_clone_rec(struct expression *expr,
-					    struct sym_visit_set *vis,
-					    int depth)
+static enum ast_walk_action tag_clone_type_cb(struct ast_walker *w,
+					      struct symbol *s, int depth)
 {
-	struct expression *e;
-
-	if (!expr || depth > 64)
-		return false;
-	if (expr->ctype &&
-	    preamble_tag_clone_examined_rec(expr->ctype, vis, depth + 1))
-		return true;
-	switch (expr->type) {
-	case EXPR_TYPE:
-		return preamble_tag_clone_examined_rec(expr->symbol, vis,
-						       depth + 1);
-	case EXPR_SYMBOL: {
-		struct symbol *s = expr->symbol;
-
-		if (!s)
-			return false;
-		if (preamble_tag_clone_examined_rec(s, vis, depth + 1))
-			return true;
-		if (!s->ident || is_fn_local_tag(s)) {
-			if (expr_has_examined_tag_clone_rec(s->initializer,
-							    vis, depth + 1) ||
-			    expr_has_examined_tag_clone_rec(s->raw_initializer,
-							    vis, depth + 1))
-				return true;
-		}
-		return false;
-	}
-	case EXPR_CAST:
-	case EXPR_FORCE_CAST:
-	case EXPR_IMPLIED_CAST:
-	case EXPR_SIZEOF:
-	case EXPR_ALIGNOF:
-	case EXPR_PTRSIZEOF:
-		return preamble_tag_clone_examined_rec(expr->cast_type, vis,
-						       depth + 1) ||
-		       expr_has_examined_tag_clone_rec(expr->cast_expression,
-						       vis, depth + 1);
-	case EXPR_OFFSETOF:
-		return preamble_tag_clone_examined_rec(expr->in, vis,
-						       depth + 1) ||
-		       expr_has_examined_tag_clone_rec(expr->down, vis,
-						       depth + 1) ||
-		       (expr->op == '[' &&
-			expr_has_examined_tag_clone_rec(expr->index, vis,
-							depth + 1));
-	case EXPR_HAS_ATTRIBUTE:
-		return preamble_tag_clone_examined_rec(expr->has_attr_sym, vis,
-						       depth + 1) ||
-		       expr_has_examined_tag_clone_rec(expr->has_attr_expr, vis,
-						       depth + 1);
-	case EXPR_GENERIC: {
-		struct type_expression *map;
-
-		if (expr_has_examined_tag_clone_rec(expr->control, vis,
-						    depth + 1) ||
-		    expr_has_examined_tag_clone_rec(expr->def, vis, depth + 1))
-			return true;
-		for (map = expr->map; map; map = map->next) {
-			if (preamble_tag_clone_examined_rec(map->type, vis,
-							    depth + 1) ||
-			    expr_has_examined_tag_clone_rec(map->expr, vis,
-							    depth + 1))
-				return true;
-		}
-		return false;
-	}
-	case EXPR_PREOP:
-	case EXPR_POSTOP:
-		return expr_has_examined_tag_clone_rec(expr->unop, vis,
-						       depth + 1);
-	case EXPR_DEREF:
-		return expr_has_examined_tag_clone_rec(expr->deref, vis,
-						       depth + 1);
-	case EXPR_SLICE:
-		return expr_has_examined_tag_clone_rec(expr->base, vis,
-						       depth + 1);
-	case EXPR_BINOP:
-	case EXPR_COMMA:
-	case EXPR_COMPARE:
-	case EXPR_LOGICAL:
-	case EXPR_ASSIGNMENT:
-		return expr_has_examined_tag_clone_rec(expr->left, vis,
-						       depth + 1) ||
-		       expr_has_examined_tag_clone_rec(expr->right, vis,
-						       depth + 1);
-	case EXPR_CONDITIONAL:
-	case EXPR_SELECT:
-		return expr_has_examined_tag_clone_rec(expr->conditional, vis,
-						       depth + 1) ||
-		       expr_has_examined_tag_clone_rec(expr->cond_true, vis,
-						       depth + 1) ||
-		       expr_has_examined_tag_clone_rec(expr->cond_false, vis,
-						       depth + 1);
-	case EXPR_CALL:
-		if (expr_has_examined_tag_clone_rec(expr->fn, vis, depth + 1))
-			return true;
-		FOR_EACH_PTR(expr->args, e) {
-			if (expr_has_examined_tag_clone_rec(e, vis, depth + 1))
-				return true;
-		} END_FOR_EACH_PTR(e);
-		FOR_EACH_PTR(expr->raw_args, e) {
-			if (expr_has_examined_tag_clone_rec(e, vis, depth + 1))
-				return true;
-		} END_FOR_EACH_PTR(e);
-		return false;
-	case EXPR_INITIALIZER:
-		FOR_EACH_PTR(expr->expr_list, e) {
-			if (expr_has_examined_tag_clone_rec(e, vis, depth + 1))
-				return true;
-		} END_FOR_EACH_PTR(e);
-		return false;
-	case EXPR_POS:
-		return expr_has_examined_tag_clone_rec(expr->init_expr, vis,
-						       depth + 1);
-	case EXPR_IDENTIFIER:
-		return expr_has_examined_tag_clone_rec(expr->ident_expression,
-						       vis, depth + 1);
-	case EXPR_INDEX:
-		return expr_has_examined_tag_clone_rec(expr->idx_expression,
-						       vis, depth + 1);
-	case EXPR_STATEMENT:
-		return stmt_has_examined_tag_clone_rec(expr->statement, vis,
-						       depth + 1);
-	default:
-		return false;
-	}
-}
-
-static bool stmt_has_examined_tag_clone_rec(struct statement *stmt,
-					    struct sym_visit_set *vis,
-					    int depth)
-{
-	struct statement *s;
-	struct symbol *sym;
-	struct asm_operand *op;
-
-	if (!stmt || depth > 64)
-		return false;
-	switch (stmt->type) {
-	case STMT_COMPOUND:
-		if (preamble_tag_clone_examined_rec(stmt->ret, vis, depth + 1) ||
-		    stmt_has_examined_tag_clone_rec(stmt->args, vis, depth + 1))
-			return true;
-		FOR_EACH_PTR(stmt->stmts, s) {
-			if (stmt_has_examined_tag_clone_rec(s, vis, depth + 1))
-				return true;
-		} END_FOR_EACH_PTR(s);
-		return false;
-	case STMT_DECLARATION:
-		FOR_EACH_PTR(stmt->declaration, sym) {
-			if (preamble_tag_clone_examined_rec(sym, vis,
-							    depth + 1) ||
-			    expr_has_examined_tag_clone_rec(sym->initializer,
-							    vis, depth + 1) ||
-			    expr_has_examined_tag_clone_rec(sym->raw_initializer,
-							    vis, depth + 1))
-				return true;
-		} END_FOR_EACH_PTR(sym);
-		return false;
-	case STMT_EXPRESSION:
-		return expr_has_examined_tag_clone_rec(stmt->expression, vis,
-						       depth + 1);
-	case STMT_CONTEXT:
-		return expr_has_examined_tag_clone_rec(stmt->expression, vis,
-						       depth + 1) ||
-		       expr_has_examined_tag_clone_rec(stmt->context, vis,
-						       depth + 1);
-	case STMT_RETURN:
-		return expr_has_examined_tag_clone_rec(stmt->ret_value, vis,
-						       depth + 1);
-	case STMT_IF:
-		return expr_has_examined_tag_clone_rec(stmt->if_conditional,
-						       vis, depth + 1) ||
-		       stmt_has_examined_tag_clone_rec(stmt->if_true, vis,
-						       depth + 1) ||
-		       stmt_has_examined_tag_clone_rec(stmt->if_false, vis,
-						       depth + 1);
-	case STMT_SWITCH:
-		return expr_has_examined_tag_clone_rec(stmt->switch_expression,
-						       vis, depth + 1) ||
-		       stmt_has_examined_tag_clone_rec(stmt->switch_statement,
-						       vis, depth + 1);
-	case STMT_CASE:
-		return expr_has_examined_tag_clone_rec(stmt->case_expression,
-						       vis, depth + 1) ||
-		       expr_has_examined_tag_clone_rec(stmt->case_to, vis,
-						       depth + 1) ||
-		       stmt_has_examined_tag_clone_rec(stmt->case_statement,
-						       vis, depth + 1);
-	case STMT_ITERATOR:
-		FOR_EACH_PTR(stmt->iterator_syms, sym) {
-			if (preamble_tag_clone_examined_rec(sym, vis,
-							    depth + 1) ||
-			    expr_has_examined_tag_clone_rec(sym->initializer,
-							    vis, depth + 1) ||
-			    expr_has_examined_tag_clone_rec(sym->raw_initializer,
-							    vis, depth + 1))
-				return true;
-		} END_FOR_EACH_PTR(sym);
-		return stmt_has_examined_tag_clone_rec(stmt->iterator_pre_statement,
-						       vis, depth + 1) ||
-		       expr_has_examined_tag_clone_rec(stmt->iterator_pre_condition,
-						       vis, depth + 1) ||
-		       stmt_has_examined_tag_clone_rec(stmt->iterator_statement,
-						       vis, depth + 1) ||
-		       stmt_has_examined_tag_clone_rec(stmt->iterator_post_statement,
-						       vis, depth + 1) ||
-		       expr_has_examined_tag_clone_rec(stmt->iterator_post_condition,
-						       vis, depth + 1);
-	case STMT_LABEL:
-		return stmt_has_examined_tag_clone_rec(stmt->label_statement,
-						       vis, depth + 1);
-	case STMT_GOTO:
-		return expr_has_examined_tag_clone_rec(stmt->goto_expression,
-						       vis, depth + 1);
-	case STMT_RANGE:
-		return expr_has_examined_tag_clone_rec(stmt->range_expression,
-						       vis, depth + 1) ||
-		       expr_has_examined_tag_clone_rec(stmt->range_low, vis,
-						       depth + 1) ||
-		       expr_has_examined_tag_clone_rec(stmt->range_high, vis,
-						       depth + 1);
-	case STMT_ASM:
-		FOR_EACH_PTR(stmt->asm_inputs, op) {
-			if (expr_has_examined_tag_clone_rec(op->expr, vis,
-							    depth + 1))
-				return true;
-		} END_FOR_EACH_PTR(op);
-		FOR_EACH_PTR(stmt->asm_outputs, op) {
-			if (expr_has_examined_tag_clone_rec(op->expr, vis,
-							    depth + 1))
-				return true;
-		} END_FOR_EACH_PTR(op);
-		return false;
-	default:
-		return false;
-	}
-}
-
-static bool preamble_tag_clone_examined_rec(struct symbol *s,
-					    struct sym_visit_set *vis,
-					    int depth)
-{
-	struct symbol *m;
-
-	if (!s || depth > 64)
-		return false;
-	if (!sym_visit_insert(vis, s))
-		return false;
+	if (!sym_visit_insert(w->data, s))
+		return AST_WALK_SKIP;
 
 	switch (s->type) {
 	case SYM_BASETYPE:
-		return false;
+		return AST_WALK_SKIP;
 	case SYM_STRUCT:
 	case SYM_UNION:
 	case SYM_ENUM:
 	case SYM_RESTRICT:
 	case SYM_FOULED:
 		if (!s->preamble_tag_clone)
-			return false;
-		if (s->examined)
-			return true;
-		if (s->type == SYM_STRUCT || s->type == SYM_UNION) {
-			FOR_EACH_PTR(s->symbol_list, m) {
-				if (preamble_tag_clone_examined_rec(m, vis,
-								    depth + 1))
-					return true;
-			} END_FOR_EACH_PTR(m);
-			return false;
-		}
-		return preamble_tag_clone_examined_rec(s->ctype.base_type, vis,
-						       depth + 1);
+			return AST_WALK_SKIP;
+		return s->examined ? AST_WALK_STOP : AST_WALK_CONTINUE;
 	case SYM_NODE:
 		if (s->preamble_tag_clone &&
 		    (s->examined || s->typeof_resolved ||
 		     s->typeof_unqual_resolved))
-			return true;
-		if (s->decayed_array &&
-		    preamble_tag_clone_examined_rec(s->decayed_array, vis,
-						    depth + 1))
-			return true;
-		return preamble_tag_clone_examined_rec(s->ctype.base_type, vis,
-						       depth + 1);
+			return AST_WALK_STOP;
+		return AST_WALK_CONTINUE;
 	case SYM_ARRAY:
-		if (s->preamble_tag_clone && s->examined)
-			return true;
-		if (s->array_size &&
-		    expr_has_examined_tag_clone_rec(s->array_size, vis,
-						    depth + 1))
-			return true;
-		return preamble_tag_clone_examined_rec(s->ctype.base_type, vis,
-						       depth + 1);
-	case SYM_PTR:
-	case SYM_BITFIELD:
-		return preamble_tag_clone_examined_rec(s->ctype.base_type, vis,
-						       depth + 1);
-	case SYM_FN:
-		if (preamble_tag_clone_examined_rec(s->ctype.base_type, vis,
-						    depth + 1))
-			return true;
-		FOR_EACH_PTR(s->arguments, m) {
-			if (preamble_tag_clone_examined_rec(m, vis, depth + 1))
-				return true;
-		} END_FOR_EACH_PTR(m);
-		return false;
+		return (s->preamble_tag_clone && s->examined) ?
+			AST_WALK_STOP : AST_WALK_CONTINUE;
 	case SYM_TYPEOF:
 	case SYM_TYPEOF_UNQUAL:
 		if (s->preamble_tag_clone && s->examined)
-			return true;
+			return AST_WALK_STOP;
 		if (s->initializer)
-			return expr_has_examined_tag_clone_rec(s->initializer,
-							       vis, depth + 1);
-		return preamble_tag_clone_examined_rec(s->ctype.base_type, vis,
-						       depth + 1);
+			return ast_walk_expr(w, s->initializer, depth + 1) == AST_WALK_STOP ?
+				AST_WALK_STOP : AST_WALK_SKIP;
+		return AST_WALK_CONTINUE;
 	default:
-		return false;
+		return AST_WALK_CONTINUE;
 	}
+}
+
+static enum ast_walk_action tag_clone_expr_cb(struct ast_walker *w,
+					      struct expression *expr,
+					      int depth)
+{
+	if (expr->type == EXPR_SYMBOL) {
+		struct symbol *s = expr->symbol;
+
+		if (!s)
+			return AST_WALK_SKIP;
+		if (ast_walk_type(w, s, depth + 1) == AST_WALK_STOP)
+			return AST_WALK_STOP;
+		if ((!s->ident || is_fn_local_tag(s)) &&
+		    (ast_walk_expr(w, s->initializer, depth + 1) == AST_WALK_STOP ||
+		     ast_walk_expr(w, s->raw_initializer, depth + 1) == AST_WALK_STOP))
+			return AST_WALK_STOP;
+		return AST_WALK_SKIP;
+	}
+	return AST_WALK_CONTINUE;
+}
+
+static enum ast_walk_action tag_clone_stmt_cb(struct ast_walker *w,
+					      struct statement *stmt,
+					      int depth)
+{
+	if (stmt->type == STMT_COMPOUND &&
+	    ast_walk_type(w, stmt->ret, depth + 1) == AST_WALK_STOP)
+		return AST_WALK_STOP;
+	return AST_WALK_CONTINUE;
+}
+
+static bool preamble_tag_clone_examined_rec(struct symbol *s,
+					    struct sym_visit_set *vis,
+					    int depth)
+{
+	struct ast_walker w = {
+		.expr = tag_clone_expr_cb,
+		.stmt = tag_clone_stmt_cb,
+		.type = tag_clone_type_cb,
+		.flags = AST_WALK_RAW_ARGS | AST_WALK_SYM_RAW_INIT |
+			 AST_WALK_DECAYED_ARRAY | AST_WALK_TYPE_EXPRS,
+		.max_depth = 64,
+		.data = vis,
+	};
+
+	return ast_walk_type(&w, s, depth) == AST_WALK_STOP &&
+	       !w.hit_max_depth;
 }
 
 static bool preamble_tag_clone_examined(struct symbol *clone)
@@ -792,276 +549,97 @@ static bool is_unreplaced_local_decl(const struct symbol *s)
 
 static void pin_local_tags(struct symbol *type, int depth,
 			   struct sym_visit_set *visited);
-static void pin_local_tags_stmt(struct statement *stmt, int depth,
-				struct sym_visit_set *visited);
-
-static void pin_local_tags_expr(struct expression *expr, int depth,
-				struct sym_visit_set *visited)
+static enum ast_walk_action pin_local_tags_type_cb(struct ast_walker *w,
+						   struct symbol *type,
+						   int depth)
 {
-	if (!expr || depth > 64)
-		return;
-	pin_local_tags(expr->ctype, depth + 1, visited);
-	switch (expr->type) {
-	case EXPR_SYMBOL:
-		if (expr->symbol) {
-			pin_local_tags(expr->symbol, depth + 1, visited);
-			if (expr->symbol->ctype.base_type == &autotype_ctype ||
-			    expr->symbol->c23_auto)
-				pin_local_tags_expr(expr->symbol->initializer,
-						    depth + 1, visited);
-		}
-		break;
-	case EXPR_TYPE:
-		pin_local_tags(expr->symbol, depth + 1, visited);
-		break;
-	case EXPR_CAST:
-	case EXPR_FORCE_CAST:
-	case EXPR_IMPLIED_CAST:
-	case EXPR_SIZEOF:
-	case EXPR_ALIGNOF:
-	case EXPR_PTRSIZEOF:
-		pin_local_tags(expr->cast_type, depth + 1, visited);
-		pin_local_tags_expr(expr->cast_expression, depth + 1, visited);
-		break;
-	case EXPR_GENERIC: {
-		struct type_expression *map;
-		pin_local_tags_expr(expr->control, depth + 1, visited);
-		pin_local_tags_expr(expr->def, depth + 1, visited);
-		for (map = expr->map; map; map = map->next) {
-			pin_local_tags(map->type, depth + 1, visited);
-			pin_local_tags_expr(map->expr, depth + 1, visited);
-		}
-		break;
-	}
-	case EXPR_OFFSETOF:
-		pin_local_tags(expr->in, depth + 1, visited);
-		pin_local_tags_expr(expr->down, depth + 1, visited);
-		if (expr->op == '[')
-			pin_local_tags_expr(expr->index, depth + 1, visited);
-		break;
-	case EXPR_HAS_ATTRIBUTE:
-		pin_local_tags(expr->has_attr_sym, depth + 1, visited);
-		pin_local_tags_expr(expr->has_attr_expr, depth + 1, visited);
-		break;
-	case EXPR_PREOP:
-	case EXPR_POSTOP:
-		pin_local_tags_expr(expr->unop, depth + 1, visited);
-		break;
-	case EXPR_DEREF:
-		pin_local_tags_expr(expr->deref, depth + 1, visited);
-		break;
-	case EXPR_SLICE:
-		pin_local_tags_expr(expr->base, depth + 1, visited);
-		break;
-	case EXPR_BINOP:
-	case EXPR_COMMA:
-	case EXPR_COMPARE:
-	case EXPR_LOGICAL:
-	case EXPR_ASSIGNMENT:
-		pin_local_tags_expr(expr->left, depth + 1, visited);
-		pin_local_tags_expr(expr->right, depth + 1, visited);
-		break;
-	case EXPR_CONDITIONAL:
-	case EXPR_SELECT:
-		pin_local_tags_expr(expr->conditional, depth + 1, visited);
-		pin_local_tags_expr(expr->cond_true, depth + 1, visited);
-		pin_local_tags_expr(expr->cond_false, depth + 1, visited);
-		break;
-	case EXPR_CALL: {
-		struct expression *arg;
-		pin_local_tags_expr(expr->fn, depth + 1, visited);
-		FOR_EACH_PTR(expr->args, arg) {
-			pin_local_tags_expr(arg, depth + 1, visited);
-		} END_FOR_EACH_PTR(arg);
-		FOR_EACH_PTR(expr->raw_args, arg) {
-			pin_local_tags_expr(arg, depth + 1, visited);
-		} END_FOR_EACH_PTR(arg);
-		break;
-	}
-	case EXPR_INITIALIZER: {
-		struct expression *entry;
-		FOR_EACH_PTR(expr->expr_list, entry) {
-			pin_local_tags_expr(entry, depth + 1, visited);
-		} END_FOR_EACH_PTR(entry);
-		break;
-	}
-	case EXPR_POS:
-		pin_local_tags_expr(expr->init_expr, depth + 1, visited);
-		break;
-	case EXPR_IDENTIFIER:
-		pin_local_tags_expr(expr->ident_expression, depth + 1, visited);
-		break;
-	case EXPR_INDEX:
-		pin_local_tags_expr(expr->idx_expression, depth + 1, visited);
-		break;
-	case EXPR_STATEMENT:
-		pin_local_tags_stmt(expr->statement, depth + 1, visited);
-		break;
-	default:
-		break;
-	}
-}
-
-static void pin_local_tags_stmt(struct statement *stmt, int depth,
-				struct sym_visit_set *visited)
-{
-	if (!stmt || depth > 64)
-		return;
-	switch (stmt->type) {
-	case STMT_COMPOUND: {
-		struct statement *s;
-		pin_local_tags_stmt(stmt->args, depth + 1, visited);
-		FOR_EACH_PTR(stmt->stmts, s) {
-			pin_local_tags_stmt(s, depth + 1, visited);
-		} END_FOR_EACH_PTR(s);
-		break;
-	}
-	case STMT_DECLARATION: {
-		struct symbol *s;
-		FOR_EACH_PTR(stmt->declaration, s) {
-			pin_local_tags(s, depth + 1, visited);
-			pin_local_tags_expr(s->initializer, depth + 1, visited);
-			pin_local_tags_expr(s->cleanup, depth + 1, visited);
-		} END_FOR_EACH_PTR(s);
-		FOR_EACH_PTR(stmt->deferred_checks, s) {
-			pin_local_tags(s, depth + 1, visited);
-		} END_FOR_EACH_PTR(s);
-		FOR_EACH_PTR(stmt->deferred_member_checks, s) {
-			pin_local_tags(s, depth + 1, visited);
-		} END_FOR_EACH_PTR(s);
-		break;
-	}
-	case STMT_ITERATOR: {
-		struct symbol *s;
-		FOR_EACH_PTR(stmt->iterator_syms, s) {
-			pin_local_tags(s, depth + 1, visited);
-			pin_local_tags_expr(s->initializer, depth + 1, visited);
-			pin_local_tags_expr(s->cleanup, depth + 1, visited);
-		} END_FOR_EACH_PTR(s);
-		pin_local_tags_stmt(stmt->iterator_pre_statement, depth + 1, visited);
-		pin_local_tags_expr(stmt->iterator_pre_condition, depth + 1, visited);
-		pin_local_tags_stmt(stmt->iterator_statement, depth + 1, visited);
-		pin_local_tags_stmt(stmt->iterator_post_statement, depth + 1, visited);
-		pin_local_tags_expr(stmt->iterator_post_condition, depth + 1, visited);
-		break;
-	}
-	case STMT_IF:
-		pin_local_tags_expr(stmt->if_conditional, depth + 1, visited);
-		pin_local_tags_stmt(stmt->if_true, depth + 1, visited);
-		pin_local_tags_stmt(stmt->if_false, depth + 1, visited);
-		break;
-	case STMT_SWITCH:
-		pin_local_tags_expr(stmt->switch_expression, depth + 1, visited);
-		pin_local_tags_stmt(stmt->switch_statement, depth + 1, visited);
-		break;
-	case STMT_CASE:
-		pin_local_tags_expr(stmt->case_expression, depth + 1, visited);
-		pin_local_tags_expr(stmt->case_to, depth + 1, visited);
-		pin_local_tags_stmt(stmt->case_statement, depth + 1, visited);
-		break;
-	case STMT_LABEL:
-		pin_local_tags_stmt(stmt->label_statement, depth + 1, visited);
-		break;
-	case STMT_EXPRESSION:
-		pin_local_tags_expr(stmt->expression, depth + 1, visited);
-		break;
-	case STMT_CONTEXT:
-		pin_local_tags_expr(stmt->expression, depth + 1, visited);
-		pin_local_tags_expr(stmt->context, depth + 1, visited);
-		break;
-	case STMT_RANGE:
-		pin_local_tags_expr(stmt->range_expression, depth + 1, visited);
-		pin_local_tags_expr(stmt->range_low, depth + 1, visited);
-		pin_local_tags_expr(stmt->range_high, depth + 1, visited);
-		break;
-	case STMT_RETURN:
-		pin_local_tags_expr(stmt->ret_value, depth + 1, visited);
-		break;
-	case STMT_GOTO:
-		pin_local_tags_expr(stmt->goto_expression, depth + 1, visited);
-		break;
-	case STMT_ASM: {
-		struct asm_operand *op;
-		FOR_EACH_PTR(stmt->asm_inputs, op) {
-			pin_local_tags_expr(op->expr, depth + 1, visited);
-		} END_FOR_EACH_PTR(op);
-		FOR_EACH_PTR(stmt->asm_outputs, op) {
-			pin_local_tags_expr(op->expr, depth + 1, visited);
-		} END_FOR_EACH_PTR(op);
-		break;
-	}
-	default:
-		break;
-	}
-}
-
-static void pin_local_tags(struct symbol *type, int depth,
-			   struct sym_visit_set *visited)
-{
-	struct symbol *m;
-
-	if (!type || depth > 64)
-		return;
 	switch (type->type) {
 	case SYM_NODE:
-		if (!sym_visit_insert(visited, type))
-			return;
-		pin_local_tags(type->ctype.base_type, depth + 1, visited);
-		pin_local_tags(type->decayed_array, depth + 1, visited);
+		if (!sym_visit_insert(w->data, type))
+			return AST_WALK_SKIP;
 		if (type->ctype.base_type == &autotype_ctype || type->c23_auto)
-			pin_local_tags_expr(type->initializer, depth + 1, visited);
+			ast_walk_expr(w, type->initializer, depth + 1);
 		if (is_fn_local_tag(type) && type->ctype.base_type &&
 		    type->ctype.base_type->type == SYM_FN) {
-			pin_local_tags_stmt(type->ctype.base_type->stmt,
-					    depth + 1, visited);
-			pin_local_tags_stmt(type->ctype.base_type->inline_stmt,
-					    depth + 1, visited);
+			ast_walk_stmt(w, type->ctype.base_type->stmt,
+				      depth + 1);
+			ast_walk_stmt(w, type->ctype.base_type->inline_stmt,
+				      depth + 1);
 		}
-		break;
-	case SYM_PTR:
-	case SYM_BITFIELD:
-	case SYM_FOULED:
-		pin_local_tags(type->ctype.base_type, depth + 1, visited);
-		break;
+		return AST_WALK_CONTINUE;
 	case SYM_RESTRICT:
 		if (is_fn_local_tag(type) && !type->replace) {
 			type->replace = type;
 			add_symbol(&current_copied_types, type);
 		}
-		pin_local_tags(type->ctype.base_type, depth + 1, visited);
-		break;
-	case SYM_ARRAY:
-		pin_local_tags(type->ctype.base_type, depth + 1, visited);
-		pin_local_tags_expr(type->array_size, depth + 1, visited);
-		break;
+		return AST_WALK_CONTINUE;
 	case SYM_TYPEOF:
 	case SYM_TYPEOF_UNQUAL:
-		if (!sym_visit_insert(visited, type))
-			return;
-		pin_local_tags(type->ctype.base_type, depth + 1, visited);
-		pin_local_tags_expr(type->initializer, depth + 1, visited);
-		break;
 	case SYM_FN:
-		if (!sym_visit_insert(visited, type))
-			return;
-		pin_local_tags(type->ctype.base_type, depth + 1, visited);
-		FOR_EACH_PTR(type->arguments, m) {
-			pin_local_tags(m, depth + 1, visited);
-		} END_FOR_EACH_PTR(m);
-		break;
+		return sym_visit_insert(w->data, type) ?
+			AST_WALK_CONTINUE : AST_WALK_SKIP;
 	case SYM_STRUCT:
 	case SYM_UNION:
 		if (is_fn_local_tag(type) && !type->replace) {
 			type->replace = type;
 			add_symbol(&current_copied_types, type);
-			FOR_EACH_PTR(type->symbol_list, m) {
-				pin_local_tags(m, depth + 1, visited);
-			} END_FOR_EACH_PTR(m);
+			return AST_WALK_CONTINUE;
 		}
-		break;
+		return AST_WALK_SKIP;
+	case SYM_ENUM:
+		return AST_WALK_SKIP;
 	default:
-		break;
+		return AST_WALK_CONTINUE;
 	}
+}
+
+static enum ast_walk_action pin_local_tags_expr_cb(struct ast_walker *w,
+						   struct expression *expr,
+						   int depth)
+{
+	if (expr->type == EXPR_SYMBOL) {
+		if (expr->symbol) {
+			ast_walk_type(w, expr->symbol, depth + 1);
+			if (expr->symbol->ctype.base_type == &autotype_ctype ||
+			    expr->symbol->c23_auto)
+				ast_walk_expr(w, expr->symbol->initializer,
+					      depth + 1);
+		}
+		return AST_WALK_SKIP;
+	}
+	return AST_WALK_CONTINUE;
+}
+
+static void pin_local_tags_expr(struct expression *expr, int depth,
+				struct sym_visit_set *visited)
+{
+	struct ast_walker w = {
+		.expr = pin_local_tags_expr_cb,
+		.type = pin_local_tags_type_cb,
+		.flags = AST_WALK_RAW_ARGS | AST_WALK_SYM_CLEANUP |
+			 AST_WALK_DEFERRED | AST_WALK_DECAYED_ARRAY |
+			 AST_WALK_TYPE_EXPRS,
+		.max_depth = 64,
+		.data = visited,
+	};
+
+	ast_walk_expr(&w, expr, depth);
+}
+
+static void pin_local_tags(struct symbol *type, int depth,
+			   struct sym_visit_set *visited)
+{
+	struct ast_walker w = {
+		.expr = pin_local_tags_expr_cb,
+		.type = pin_local_tags_type_cb,
+		.flags = AST_WALK_RAW_ARGS | AST_WALK_SYM_CLEANUP |
+			 AST_WALK_DEFERRED | AST_WALK_DECAYED_ARRAY |
+			 AST_WALK_TYPE_EXPRS,
+		.max_depth = 64,
+		.data = visited,
+	};
+
+	ast_walk_type(&w, type, depth);
 }
 
 struct typeof_tu_ctx {
@@ -1083,32 +661,77 @@ static bool sym_uses_typeof_rec(struct symbol *type, int depth,
 static bool stmt_uses_typeof_rec(struct statement *stmt, int depth,
 				 struct typeof_tu_ctx *ctx);
 
-static bool expr_uses_typeof_rec(struct expression *expr, int depth,
-				 struct typeof_tu_ctx *ctx)
+static enum ast_walk_action typeof_type_cb(struct ast_walker *w,
+					   struct symbol *type, int depth)
 {
-	struct expression *e;
+	struct typeof_tu_ctx *ctx = w->data;
 
-	if (!expr || depth > 64)
-		return false;
+	if (!sym_visit_insert(ctx->in_has_attr ? &ctx->has_attr_vis : &ctx->vis,
+			      type))
+		return AST_WALK_SKIP;
+	if (ctx->check_tu_types && type->tu_collapsed_restrict)
+		return AST_WALK_STOP;
+	if (ctx->check_tu_types && !ctx->check_only_changed &&
+	    (type == &autotype_ctype ||
+	     (ctx->check_reexam && type->needs_reexam) ||
+	     type->typeof_resolved || type->typeof_target ||
+	     ast_walk_expr(w, type->raw_type_expr, depth + 1) == AST_WALK_STOP))
+		return AST_WALK_STOP;
+	if (ctx->follow_callees &&
+	    ast_walk_expr(w, type->raw_type_expr, depth + 1) == AST_WALK_STOP)
+		return AST_WALK_STOP;
+	switch (type->type) {
+	case SYM_TYPEOF:
+	case SYM_TYPEOF_UNQUAL:
+		if (!ctx->check_only_changed)
+			return AST_WALK_STOP;
+		if (type->initializer)
+			return ast_walk_expr(w, type->initializer, depth + 1) == AST_WALK_STOP ?
+				AST_WALK_STOP : AST_WALK_SKIP;
+		return AST_WALK_CONTINUE;
+	case SYM_STRUCT:
+	case SYM_UNION:
+		if (ctx->check_tu_types &&
+		    ((!ctx->check_only_changed && !type->defined) ||
+		     type->defined_gen > ctx->since_tag_gen ||
+		     (ctx->in_has_attr && type->attr_gen > ctx->since_tag_gen)))
+			return AST_WALK_STOP;
+		return AST_WALK_CONTINUE;
+	case SYM_ENUM:
+		if (ctx->check_tu_types &&
+		    ((!ctx->check_only_changed && !type->defined &&
+		      !(ctx->skip_fixed_enum && type->fixed_type)) ||
+		     type->defined_gen > ctx->since_tag_gen ||
+		     (ctx->in_has_attr && type->attr_gen > ctx->since_tag_gen)))
+			return AST_WALK_STOP;
+		return AST_WALK_CONTINUE;
+	default:
+		return AST_WALK_CONTINUE;
+	}
+}
+
+static enum ast_walk_action typeof_expr_cb(struct ast_walker *w,
+					   struct expression *expr, int depth)
+{
+	struct typeof_tu_ctx *ctx = w->data;
+
 	switch (expr->type) {
 	case EXPR_VALUE:
-		return sym_uses_typeof_rec(expr->ctype, depth + 1, ctx);
-	case EXPR_TYPE:
-		return sym_uses_typeof_rec(expr->symbol, depth + 1, ctx);
+		return ast_walk_type(w, expr->ctype, depth + 1) == AST_WALK_STOP ?
+			AST_WALK_STOP : AST_WALK_SKIP;
 	case EXPR_SYMBOL: {
 		struct symbol *s = expr->symbol;
 
 		if (!s)
-			return false;
+			return AST_WALK_SKIP;
 		if (!s->ident || is_fn_local_tag(s)) {
 			if (!sym_visit_insert(&ctx->vis, s))
-				return false;
-			return sym_uses_typeof_rec(s->ctype.base_type,
-						   depth + 1, ctx) ||
-			       expr_uses_typeof_rec(s->initializer,
-						    depth + 1, ctx) ||
-			       expr_uses_typeof_rec(s->raw_initializer,
-						    depth + 1, ctx);
+				return AST_WALK_SKIP;
+			if (ast_walk_type(w, s->ctype.base_type, depth + 1) == AST_WALK_STOP ||
+			    ast_walk_expr(w, s->initializer, depth + 1) == AST_WALK_STOP ||
+			    ast_walk_expr(w, s->raw_initializer, depth + 1) == AST_WALK_STOP)
+				return AST_WALK_STOP;
+			return AST_WALK_SKIP;
 		}
 		if (ctx->check_only_changed) {
 			struct symbol *def = current_tu_definition(s);
@@ -1117,64 +740,30 @@ static bool expr_uses_typeof_rec(struct expression *expr, int depth,
 			    s->defined_gen > ctx->since_tag_gen ||
 			    (def && (!in_preamble(def) ||
 				     def->defined_gen > ctx->since_tag_gen)))
-				return true;
+				return AST_WALK_STOP;
 		}
 		if (ctx->check_tu_types || ctx->follow_callees) {
 			struct symbol *prev;
 
-			if (sym_uses_typeof_rec(s->ctype.base_type,
-						depth + 1, ctx) ||
+			if (ast_walk_type(w, s->ctype.base_type, depth + 1) == AST_WALK_STOP ||
 			    (s->preamble_raw_fn &&
-			     sym_uses_typeof_rec(s->preamble_raw_fn,
-						 depth + 1, ctx)))
-				return true;
+			     ast_walk_type(w, s->preamble_raw_fn, depth + 1) == AST_WALK_STOP))
+				return AST_WALK_STOP;
 			for (prev = s->visible_same; prev;
 			     prev = prev->visible_same) {
 				if (!in_preamble(prev))
 					continue;
-				if (sym_uses_typeof_rec(prev->ctype.base_type,
-							depth + 1, ctx) ||
+				if (ast_walk_type(w, prev->ctype.base_type, depth + 1) == AST_WALK_STOP ||
 				    (prev->preamble_raw_fn &&
-				     sym_uses_typeof_rec(prev->preamble_raw_fn,
-							 depth + 1, ctx)))
-					return true;
+				     ast_walk_type(w, prev->preamble_raw_fn, depth + 1) == AST_WALK_STOP))
+					return AST_WALK_STOP;
 			}
 		}
-		return false;
+		return AST_WALK_SKIP;
 	}
-	case EXPR_STATEMENT:
-		return stmt_uses_typeof_rec(expr->statement, depth + 1, ctx);
-	case EXPR_PREOP:
-	case EXPR_POSTOP:
-		return expr_uses_typeof_rec(expr->unop, depth + 1, ctx);
-	case EXPR_DEREF:
-		return expr_uses_typeof_rec(expr->deref, depth + 1, ctx);
-	case EXPR_SLICE:
-		return expr_uses_typeof_rec(expr->base, depth + 1, ctx);
-	case EXPR_BINOP:
-	case EXPR_COMMA:
-	case EXPR_COMPARE:
-	case EXPR_LOGICAL:
-	case EXPR_ASSIGNMENT:
-		return expr_uses_typeof_rec(expr->left, depth + 1, ctx) ||
-		       expr_uses_typeof_rec(expr->right, depth + 1, ctx);
-	case EXPR_CAST:
-	case EXPR_FORCE_CAST:
-	case EXPR_IMPLIED_CAST:
-	case EXPR_SIZEOF:
-	case EXPR_ALIGNOF:
-	case EXPR_PTRSIZEOF:
-		return sym_uses_typeof_rec(expr->cast_type, depth + 1, ctx) ||
-		       expr_uses_typeof_rec(expr->cast_expression,
-					    depth + 1, ctx);
-	case EXPR_CONDITIONAL:
-	case EXPR_SELECT:
-		return expr_uses_typeof_rec(expr->conditional, depth + 1, ctx) ||
-		       expr_uses_typeof_rec(expr->cond_true, depth + 1, ctx) ||
-		       expr_uses_typeof_rec(expr->cond_false, depth + 1, ctx);
 	case EXPR_CALL:
-		if (expr_uses_typeof_rec(expr->fn, depth + 1, ctx))
-			return true;
+		if (ast_walk_expr(w, expr->fn, depth + 1) == AST_WALK_STOP)
+			return AST_WALK_STOP;
 		if ((ctx->check_tu_types || ctx->follow_callees) && expr->fn) {
 			struct expression *fn_expr = expr->fn;
 			struct symbol *callee = NULL;
@@ -1196,281 +785,106 @@ static bool expr_uses_typeof_rec(struct expression *expr, int depth,
 				if (sym_visit_insert(&ctx->call_vis, target)) {
 					struct symbol *cfn = target->ctype.base_type;
 
-					if (sym_uses_typeof_rec(callee,
-								depth + 1, ctx) ||
+					if (ast_walk_type(w, callee, depth + 1) == AST_WALK_STOP ||
 					    (callee->preamble_raw_fn &&
-					     sym_uses_typeof_rec(callee->preamble_raw_fn,
-								 depth + 1, ctx)) ||
+					     ast_walk_type(w, callee->preamble_raw_fn, depth + 1) == AST_WALK_STOP) ||
 					    (target != callee &&
-					     (sym_uses_typeof_rec(target,
-								  depth + 1, ctx) ||
+					     (ast_walk_type(w, target, depth + 1) == AST_WALK_STOP ||
 					      (target->preamble_raw_fn &&
-					       sym_uses_typeof_rec(target->preamble_raw_fn,
-								   depth + 1, ctx)))) ||
+					       ast_walk_type(w, target->preamble_raw_fn, depth + 1) == AST_WALK_STOP))) ||
 					    (cfn && cfn->type == SYM_FN &&
 					     cfn->inline_stmt &&
-					     stmt_uses_typeof_rec(cfn->inline_stmt,
-								  depth + 1, ctx)))
-						return true;
+					     ast_walk_stmt(w, cfn->inline_stmt,
+							   depth + 1) == AST_WALK_STOP))
+						return AST_WALK_STOP;
 				}
 			}
 		}
-		FOR_EACH_PTR(expr->args, e) {
-			if (expr_uses_typeof_rec(e, depth + 1, ctx))
-				return true;
-		} END_FOR_EACH_PTR(e);
-		FOR_EACH_PTR(expr->raw_args, e) {
-			if (expr_uses_typeof_rec(e, depth + 1, ctx))
-				return true;
-		} END_FOR_EACH_PTR(e);
-		return false;
-	case EXPR_INITIALIZER:
-		FOR_EACH_PTR(expr->expr_list, e) {
-			if (expr_uses_typeof_rec(e, depth + 1, ctx))
-				return true;
-		} END_FOR_EACH_PTR(e);
-		return false;
-	case EXPR_IDENTIFIER:
-		return expr_uses_typeof_rec(expr->ident_expression,
-					    depth + 1, ctx);
-	case EXPR_INDEX:
-		return expr_uses_typeof_rec(expr->idx_expression,
-					    depth + 1, ctx);
-	case EXPR_POS:
-		return expr_uses_typeof_rec(expr->init_expr, depth + 1, ctx);
-	case EXPR_OFFSETOF:
-		return sym_uses_typeof_rec(expr->in, depth + 1, ctx) ||
-		       expr_uses_typeof_rec(expr->down, depth + 1, ctx) ||
-		       (expr->op != '.' &&
-			expr_uses_typeof_rec(expr->index, depth + 1, ctx));
-	case EXPR_GENERIC: {
-		struct type_expression *map;
+		{
+			struct expression *e;
 
-		if (ctx->check_tu_types && !ctx->check_only_changed)
-			return true;
-		if (expr_uses_typeof_rec(expr->control, depth + 1, ctx) ||
-		    expr_uses_typeof_rec(expr->def, depth + 1, ctx))
-			return true;
-		for (map = expr->map; map; map = map->next) {
-			if (sym_uses_typeof_rec(map->type, depth + 1, ctx) ||
-			    expr_uses_typeof_rec(map->expr, depth + 1, ctx))
-				return true;
+			FOR_EACH_PTR(expr->args, e) {
+				if (ast_walk_expr(w, e, depth + 1) == AST_WALK_STOP)
+					return AST_WALK_STOP;
+			} END_FOR_EACH_PTR(e);
+			FOR_EACH_PTR(expr->raw_args, e) {
+				if (ast_walk_expr(w, e, depth + 1) == AST_WALK_STOP)
+					return AST_WALK_STOP;
+			} END_FOR_EACH_PTR(e);
 		}
-		return false;
-	}
+		return AST_WALK_SKIP;
+	case EXPR_GENERIC:
+		if (ctx->check_tu_types && !ctx->check_only_changed)
+			return AST_WALK_STOP;
+		return AST_WALK_CONTINUE;
 	case EXPR_HAS_ATTRIBUTE: {
 		bool saved_ha = ctx->in_has_attr;
-		bool res;
+		enum ast_walk_action res;
 
 		if ((ctx->check_tu_types && !ctx->check_only_changed) ||
 		    ctx->check_has_attr)
-			return true;
+			return AST_WALK_STOP;
 		ctx->in_has_attr = true;
-		res = expr_uses_typeof_rec(expr->has_attr_expr,
-					   depth + 1, ctx) ||
-		      (!expr->has_attr_decl &&
-		       sym_uses_typeof_rec(expr->has_attr_sym,
-					   depth + 1, ctx));
+		res = ast_walk_expr(w, expr->has_attr_expr, depth + 1);
+		if (res != AST_WALK_STOP && !expr->has_attr_decl &&
+		    ast_walk_type(w, expr->has_attr_sym, depth + 1) == AST_WALK_STOP)
+			res = AST_WALK_STOP;
 		ctx->in_has_attr = saved_ha;
-		return res;
+		return res == AST_WALK_STOP ? AST_WALK_STOP : AST_WALK_SKIP;
 	}
 	default:
-		return false;
+		return AST_WALK_CONTINUE;
 	}
+}
+
+#define TYPEOF_WALK_FLAGS (AST_WALK_RAW_ARGS | AST_WALK_SYM_RAW_INIT | \
+			   AST_WALK_SYM_CLEANUP | AST_WALK_SKIP_CTYPE | \
+			   AST_WALK_DECAYED_ARRAY | AST_WALK_TYPEDEF_SOURCE | \
+			   AST_WALK_TYPE_EXPRS)
+
+static bool expr_uses_typeof_rec(struct expression *expr, int depth,
+				 struct typeof_tu_ctx *ctx)
+{
+	struct ast_walker w = {
+		.expr = typeof_expr_cb,
+		.type = typeof_type_cb,
+		.flags = TYPEOF_WALK_FLAGS,
+		.max_depth = 64,
+		.data = ctx,
+	};
+
+	return ast_walk_expr(&w, expr, depth) == AST_WALK_STOP &&
+	       !w.hit_max_depth;
 }
 
 static bool sym_uses_typeof_rec(struct symbol *type, int depth,
 				struct typeof_tu_ctx *ctx)
 {
-	struct symbol *m;
+	struct ast_walker w = {
+		.expr = typeof_expr_cb,
+		.type = typeof_type_cb,
+		.flags = TYPEOF_WALK_FLAGS,
+		.max_depth = 64,
+		.data = ctx,
+	};
 
-	if (!type || depth > 64)
-		return false;
-	if (!sym_visit_insert(ctx->in_has_attr ? &ctx->has_attr_vis : &ctx->vis,
-			      type))
-		return false;
-	if (ctx->check_tu_types && type->tu_collapsed_restrict)
-		return true;
-	if (ctx->check_tu_types && !ctx->check_only_changed &&
-	    (type == &autotype_ctype ||
-	     (ctx->check_reexam && type->needs_reexam) ||
-	     type->typeof_resolved || type->typeof_target ||
-	     expr_uses_typeof_rec(type->raw_type_expr, depth + 1, ctx)))
-		return true;
-	if (ctx->follow_callees &&
-	    expr_uses_typeof_rec(type->raw_type_expr, depth + 1, ctx))
-		return true;
-	switch (type->type) {
-	case SYM_TYPEOF:
-	case SYM_TYPEOF_UNQUAL:
-		if (!ctx->check_only_changed)
-			return true;
-		return type->initializer ?
-		       expr_uses_typeof_rec(type->initializer, depth + 1, ctx) :
-		       sym_uses_typeof_rec(type->ctype.base_type, depth + 1,
-					   ctx);
-	case SYM_NODE:
-		if (type->typedef_source && in_preamble(type->typedef_source)) {
-			struct symbol *prev;
-
-			for (prev = type->typedef_source; prev;
-			     prev = prev->visible_same) {
-				struct symbol *pbase =
-					prev->preamble_raw_fn ?
-					prev->preamble_raw_fn :
-					prev->ctype.base_type;
-
-				if (sym_uses_typeof_rec(pbase, depth + 1, ctx))
-					return true;
-			}
-		}
-		return sym_uses_typeof_rec(type->ctype.base_type,
-					   depth + 1, ctx) ||
-		       sym_uses_typeof_rec(type->decayed_array, depth + 1, ctx);
-	case SYM_PTR:
-	case SYM_BITFIELD:
-	case SYM_RESTRICT:
-	case SYM_FOULED:
-		return sym_uses_typeof_rec(type->ctype.base_type,
-					   depth + 1, ctx);
-	case SYM_ARRAY:
-		return sym_uses_typeof_rec(type->ctype.base_type,
-					   depth + 1, ctx) ||
-		       expr_uses_typeof_rec(type->array_size, depth + 1, ctx);
-	case SYM_FN:
-		if (sym_uses_typeof_rec(type->ctype.base_type, depth + 1, ctx))
-			return true;
-		FOR_EACH_PTR(type->arguments, m) {
-			if (sym_uses_typeof_rec(m, depth + 1, ctx))
-				return true;
-		} END_FOR_EACH_PTR(m);
-		return false;
-	case SYM_STRUCT:
-	case SYM_UNION:
-		if (ctx->check_tu_types &&
-		    ((!ctx->check_only_changed && !type->defined) ||
-		     type->defined_gen > ctx->since_tag_gen ||
-		     (ctx->in_has_attr && type->attr_gen > ctx->since_tag_gen)))
-			return true;
-		FOR_EACH_PTR(type->symbol_list, m) {
-			if (sym_uses_typeof_rec(m, depth + 1, ctx))
-				return true;
-		} END_FOR_EACH_PTR(m);
-		return false;
-	case SYM_ENUM:
-		if (ctx->check_tu_types &&
-		    ((!ctx->check_only_changed && !type->defined &&
-		      !(ctx->skip_fixed_enum && type->fixed_type)) ||
-		     type->defined_gen > ctx->since_tag_gen ||
-		     (ctx->in_has_attr && type->attr_gen > ctx->since_tag_gen)))
-			return true;
-		return sym_uses_typeof_rec(type->ctype.base_type,
-					   depth + 1, ctx);
-	default:
-		return false;
-	}
+	return ast_walk_type(&w, type, depth) == AST_WALK_STOP &&
+	       !w.hit_max_depth;
 }
 
 static bool stmt_uses_typeof_rec(struct statement *stmt, int depth,
 				 struct typeof_tu_ctx *ctx)
 {
-	struct statement *s;
-	struct symbol *sym;
+	struct ast_walker w = {
+		.expr = typeof_expr_cb,
+		.type = typeof_type_cb,
+		.flags = TYPEOF_WALK_FLAGS,
+		.max_depth = 64,
+		.data = ctx,
+	};
 
-	if (!stmt || depth > 64)
-		return false;
-	switch (stmt->type) {
-	case STMT_COMPOUND:
-		if (stmt_uses_typeof_rec(stmt->args, depth + 1, ctx))
-			return true;
-		FOR_EACH_PTR(stmt->stmts, s) {
-			if (stmt_uses_typeof_rec(s, depth + 1, ctx))
-				return true;
-		} END_FOR_EACH_PTR(s);
-		return false;
-	case STMT_DECLARATION:
-		FOR_EACH_PTR(stmt->declaration, sym) {
-			if (sym_uses_typeof_rec(sym, depth + 1, ctx) ||
-			    expr_uses_typeof_rec(sym->initializer,
-						 depth + 1, ctx) ||
-			    expr_uses_typeof_rec(sym->raw_initializer,
-						 depth + 1, ctx) ||
-			    expr_uses_typeof_rec(sym->cleanup,
-						 depth + 1, ctx))
-				return true;
-		} END_FOR_EACH_PTR(sym);
-		return false;
-	case STMT_ITERATOR:
-		FOR_EACH_PTR(stmt->iterator_syms, sym) {
-			if (sym_uses_typeof_rec(sym, depth + 1, ctx) ||
-			    expr_uses_typeof_rec(sym->initializer,
-						 depth + 1, ctx) ||
-			    expr_uses_typeof_rec(sym->raw_initializer,
-						 depth + 1, ctx) ||
-			    expr_uses_typeof_rec(sym->cleanup,
-						 depth + 1, ctx))
-				return true;
-		} END_FOR_EACH_PTR(sym);
-		return stmt_uses_typeof_rec(stmt->iterator_pre_statement,
-					    depth + 1, ctx) ||
-		       expr_uses_typeof_rec(stmt->iterator_pre_condition,
-					    depth + 1, ctx) ||
-		       stmt_uses_typeof_rec(stmt->iterator_statement,
-					    depth + 1, ctx) ||
-		       stmt_uses_typeof_rec(stmt->iterator_post_statement,
-					    depth + 1, ctx) ||
-		       expr_uses_typeof_rec(stmt->iterator_post_condition,
-					    depth + 1, ctx);
-	case STMT_SWITCH:
-		return expr_uses_typeof_rec(stmt->switch_expression,
-					    depth + 1, ctx) ||
-		       stmt_uses_typeof_rec(stmt->switch_statement,
-					    depth + 1, ctx);
-	case STMT_CASE:
-		return expr_uses_typeof_rec(stmt->case_expression,
-					    depth + 1, ctx) ||
-		       expr_uses_typeof_rec(stmt->case_to, depth + 1, ctx) ||
-		       stmt_uses_typeof_rec(stmt->case_statement,
-					    depth + 1, ctx);
-	case STMT_LABEL:
-		return stmt_uses_typeof_rec(stmt->label_statement,
-					    depth + 1, ctx);
-	case STMT_IF:
-		return expr_uses_typeof_rec(stmt->if_conditional,
-					    depth + 1, ctx) ||
-		       stmt_uses_typeof_rec(stmt->if_true, depth + 1, ctx) ||
-		       stmt_uses_typeof_rec(stmt->if_false, depth + 1, ctx);
-	case STMT_EXPRESSION:
-		return expr_uses_typeof_rec(stmt->expression, depth + 1, ctx);
-	case STMT_CONTEXT:
-		return expr_uses_typeof_rec(stmt->expression, depth + 1, ctx) ||
-		       expr_uses_typeof_rec(stmt->context, depth + 1, ctx);
-	case STMT_RANGE:
-		return expr_uses_typeof_rec(stmt->range_expression,
-					    depth + 1, ctx) ||
-		       expr_uses_typeof_rec(stmt->range_low, depth + 1, ctx) ||
-		       expr_uses_typeof_rec(stmt->range_high, depth + 1, ctx);
-	case STMT_RETURN:
-		return expr_uses_typeof_rec(stmt->ret_value, depth + 1, ctx);
-	case STMT_GOTO:
-		return expr_uses_typeof_rec(stmt->goto_expression,
-					    depth + 1, ctx);
-	case STMT_ASM: {
-		struct asm_operand *op;
-
-		FOR_EACH_PTR(stmt->asm_inputs, op) {
-			if (expr_uses_typeof_rec(op->expr, depth + 1, ctx))
-				return true;
-		} END_FOR_EACH_PTR(op);
-		FOR_EACH_PTR(stmt->asm_outputs, op) {
-			if (expr_uses_typeof_rec(op->expr, depth + 1, ctx))
-				return true;
-		} END_FOR_EACH_PTR(op);
-		return false;
-	}
-	default:
-		return false;
-	}
+	return ast_walk_stmt(&w, stmt, depth) == AST_WALK_STOP &&
+	       !w.hit_max_depth;
 }
 
 bool fn_inline_uses_tu_types(struct symbol *sym, unsigned int since_tag_gen)
@@ -1578,66 +992,182 @@ static void record_preamble_typeof_static(struct symbol *s,
 			       pin_visited, preamble_cls);
 }
 
+struct pin_unreplaced_ctx {
+	struct sym_visit_set *scan_visited;
+	struct sym_visit_set *pin_visited;
+	struct symbol_list **preamble_cls;
+};
+
+static enum ast_walk_action pin_unreplaced_type_cb(struct ast_walker *w,
+						   struct symbol *type,
+						   int depth)
+{
+	struct pin_unreplaced_ctx *ctx = w->data;
+
+	if (!sym_visit_insert(ctx->scan_visited, type))
+		return AST_WALK_SKIP;
+	switch (type->type) {
+	case SYM_STRUCT:
+	case SYM_UNION:
+		return is_fn_local_tag(type) ?
+			AST_WALK_CONTINUE : AST_WALK_SKIP;
+	case SYM_ENUM:
+		return AST_WALK_SKIP;
+	default:
+		return AST_WALK_CONTINUE;
+	}
+}
+
+static enum ast_walk_action pin_unreplaced_expr_cb(struct ast_walker *w,
+						   struct expression *expr,
+						   int depth)
+{
+	struct pin_unreplaced_ctx *ctx = w->data;
+
+	switch (expr->type) {
+	case EXPR_SYMBOL:
+		if (expr->symbol && is_preamble_typeof_static(expr->symbol)) {
+			record_preamble_typeof_static(expr->symbol, depth,
+						      ctx->scan_visited,
+						      ctx->pin_visited,
+						      ctx->preamble_cls);
+		} else if (expr->symbol && is_unreplaced_local_decl(expr->symbol) &&
+			   is_fn_local_tag(expr->symbol)) {
+			if (!sym_visit_insert(ctx->scan_visited, expr->symbol))
+				return AST_WALK_SKIP;
+			pin_local_tags(expr->symbol, 0, ctx->pin_visited);
+			pin_local_tags_expr(expr->symbol->initializer, 0,
+					    ctx->pin_visited);
+		} else if (expr->symbol && !expr->symbol->ident &&
+			   expr->symbol->initializer) {
+			if (!sym_visit_insert(ctx->scan_visited, expr->symbol))
+				return AST_WALK_SKIP;
+			if (expr->symbol->ctype.modifiers &
+			    (MOD_STATIC | MOD_TLS | MOD_EXTERN | MOD_TOPLEVEL)) {
+				if (in_preamble(expr->symbol)) {
+					if (ctx->preamble_cls)
+						add_symbol(ctx->preamble_cls,
+							   expr->symbol);
+					ast_walk_expr(w, expr->symbol->initializer,
+						      depth + 1);
+					ast_walk_expr(w, expr->symbol->raw_initializer,
+						      depth + 1);
+				} else {
+					pin_local_tags(expr->symbol, 0,
+						       ctx->pin_visited);
+					pin_local_tags_expr(expr->symbol->initializer,
+							    0, ctx->pin_visited);
+				}
+			} else {
+				ast_walk_type(w, expr->symbol->ctype.base_type,
+					      depth + 1);
+				ast_walk_expr(w, expr->symbol->initializer,
+					      depth + 1);
+				ast_walk_expr(w, expr->symbol->raw_initializer,
+					      depth + 1);
+			}
+		}
+		return AST_WALK_SKIP;
+	case EXPR_CAST:
+		if (expr->cast_expression &&
+		    expr->cast_expression->type == EXPR_INITIALIZER &&
+		    expr->cast_type &&
+		    (expr->cast_type->ctype.modifiers & (MOD_STATIC | MOD_TLS))) {
+			if (in_preamble(expr->cast_type)) {
+				if (ctx->preamble_cls)
+					add_symbol(ctx->preamble_cls,
+						   expr->cast_type);
+				ast_walk_expr(w, expr->cast_expression,
+					      depth + 1);
+			} else {
+				pin_local_tags(expr->cast_type, 0,
+					       ctx->pin_visited);
+				pin_local_tags_expr(expr->cast_expression, 0,
+						    ctx->pin_visited);
+			}
+			return AST_WALK_SKIP;
+		}
+		return AST_WALK_CONTINUE;
+	default:
+		return AST_WALK_CONTINUE;
+	}
+}
+
+static void pin_unreplaced_sym_list(struct ast_walker *w,
+				    struct symbol_list *list, int depth)
+{
+	struct pin_unreplaced_ctx *ctx = w->data;
+	struct symbol *s;
+
+	FOR_EACH_PTR(list, s) {
+		if (is_preamble_typeof_static(s)) {
+			record_preamble_typeof_static(s, depth,
+						      ctx->scan_visited,
+						      ctx->pin_visited,
+						      ctx->preamble_cls);
+		} else if (is_unreplaced_local_decl(s)) {
+			pin_local_tags(s, 0, ctx->pin_visited);
+			pin_local_tags_expr(s->initializer, 0, ctx->pin_visited);
+		} else {
+			ast_walk_type(w, s->ctype.base_type, depth + 1);
+			ast_walk_expr(w, s->initializer, depth + 1);
+			ast_walk_expr(w, s->cleanup, depth + 1);
+		}
+	} END_FOR_EACH_PTR(s);
+}
+
+static enum ast_walk_action pin_unreplaced_stmt_cb(struct ast_walker *w,
+						   struct statement *stmt,
+						   int depth)
+{
+	struct symbol *s;
+
+	switch (stmt->type) {
+	case STMT_DECLARATION:
+		pin_unreplaced_sym_list(w, stmt->declaration, depth);
+		FOR_EACH_PTR(stmt->deferred_checks, s) {
+			ast_walk_type(w, s, depth + 1);
+		} END_FOR_EACH_PTR(s);
+		FOR_EACH_PTR(stmt->deferred_member_checks, s) {
+			ast_walk_type(w, s, depth + 1);
+		} END_FOR_EACH_PTR(s);
+		return AST_WALK_SKIP;
+	case STMT_ITERATOR:
+		pin_unreplaced_sym_list(w, stmt->iterator_syms, depth);
+		ast_walk_stmt(w, stmt->iterator_pre_statement, depth + 1);
+		ast_walk_expr(w, stmt->iterator_pre_condition, depth + 1);
+		ast_walk_stmt(w, stmt->iterator_statement, depth + 1);
+		ast_walk_stmt(w, stmt->iterator_post_statement, depth + 1);
+		ast_walk_expr(w, stmt->iterator_post_condition, depth + 1);
+		return AST_WALK_SKIP;
+	default:
+		return AST_WALK_CONTINUE;
+	}
+}
+
+#define PIN_UNREPLACED_FLAGS (AST_WALK_RAW_ARGS | AST_WALK_SKIP_CTYPE | \
+			      AST_WALK_DECAYED_ARRAY | AST_WALK_TYPE_EXPRS)
+
 static void pin_unreplaced_in_type(struct symbol *type, int depth,
 				   struct sym_visit_set *scan_visited,
 				   struct sym_visit_set *pin_visited,
 				   struct symbol_list **preamble_cls)
 {
-	struct symbol *m;
+	struct pin_unreplaced_ctx ctx = {
+		.scan_visited = scan_visited,
+		.pin_visited = pin_visited,
+		.preamble_cls = preamble_cls,
+	};
+	struct ast_walker w = {
+		.expr = pin_unreplaced_expr_cb,
+		.stmt = pin_unreplaced_stmt_cb,
+		.type = pin_unreplaced_type_cb,
+		.flags = PIN_UNREPLACED_FLAGS,
+		.max_depth = 64,
+		.data = &ctx,
+	};
 
-	if (!type || depth > 64)
-		return;
-	if (!sym_visit_insert(scan_visited, type))
-		return;
-	switch (type->type) {
-	case SYM_NODE:
-		pin_unreplaced_in_type(type->ctype.base_type, depth + 1,
-				       scan_visited, pin_visited, preamble_cls);
-		pin_unreplaced_in_type(type->decayed_array, depth + 1,
-				       scan_visited, pin_visited, preamble_cls);
-		break;
-	case SYM_PTR:
-	case SYM_BITFIELD:
-	case SYM_RESTRICT:
-	case SYM_FOULED:
-		pin_unreplaced_in_type(type->ctype.base_type, depth + 1,
-				       scan_visited, pin_visited, preamble_cls);
-		break;
-	case SYM_ARRAY:
-		pin_unreplaced_in_type(type->ctype.base_type, depth + 1,
-				       scan_visited, pin_visited, preamble_cls);
-		pin_unreplaced_in_expr(type->array_size, depth + 1,
-				       scan_visited, pin_visited, preamble_cls);
-		break;
-	case SYM_TYPEOF:
-	case SYM_TYPEOF_UNQUAL:
-		pin_unreplaced_in_type(type->ctype.base_type, depth + 1,
-				       scan_visited, pin_visited, preamble_cls);
-		pin_unreplaced_in_expr(type->initializer, depth + 1,
-				       scan_visited, pin_visited, preamble_cls);
-		break;
-	case SYM_FN:
-		pin_unreplaced_in_type(type->ctype.base_type, depth + 1,
-				       scan_visited, pin_visited, preamble_cls);
-		FOR_EACH_PTR(type->arguments, m) {
-			pin_unreplaced_in_type(m, depth + 1, scan_visited,
-					       pin_visited, preamble_cls);
-		} END_FOR_EACH_PTR(m);
-		break;
-	case SYM_STRUCT:
-	case SYM_UNION:
-		if (is_fn_local_tag(type)) {
-			FOR_EACH_PTR(type->symbol_list, m) {
-				pin_unreplaced_in_type(m, depth + 1,
-						       scan_visited,
-						       pin_visited,
-						       preamble_cls);
-			} END_FOR_EACH_PTR(m);
-		}
-		break;
-	default:
-		break;
-	}
+	ast_walk_type(&w, type, depth);
 }
 
 static void pin_unreplaced_in_expr(struct expression *expr, int depth,
@@ -1645,191 +1175,21 @@ static void pin_unreplaced_in_expr(struct expression *expr, int depth,
 				   struct sym_visit_set *pin_visited,
 				   struct symbol_list **preamble_cls)
 {
-	if (!expr || depth > 64)
-		return;
-	switch (expr->type) {
-	case EXPR_SYMBOL:
-		if (expr->symbol && is_preamble_typeof_static(expr->symbol)) {
-			record_preamble_typeof_static(expr->symbol, depth,
-						      scan_visited, pin_visited,
-						      preamble_cls);
-		} else if (expr->symbol && is_unreplaced_local_decl(expr->symbol) &&
-		    is_fn_local_tag(expr->symbol)) {
-			if (!sym_visit_insert(scan_visited, expr->symbol))
-				break;
-			pin_local_tags(expr->symbol, 0, pin_visited);
-			pin_local_tags_expr(expr->symbol->initializer, 0, pin_visited);
-		} else if (expr->symbol && !expr->symbol->ident &&
-			   expr->symbol->initializer) {
-			if (!sym_visit_insert(scan_visited, expr->symbol))
-				break;
-			if (expr->symbol->ctype.modifiers &
-			    (MOD_STATIC | MOD_TLS | MOD_EXTERN | MOD_TOPLEVEL)) {
-				if (in_preamble(expr->symbol)) {
-					if (preamble_cls)
-						add_symbol(preamble_cls, expr->symbol);
-					pin_unreplaced_in_expr(expr->symbol->initializer,
-							       depth + 1, scan_visited,
-							       pin_visited, preamble_cls);
-					pin_unreplaced_in_expr(expr->symbol->raw_initializer,
-							       depth + 1, scan_visited,
-							       pin_visited, preamble_cls);
-				} else {
-					pin_local_tags(expr->symbol, 0, pin_visited);
-					pin_local_tags_expr(expr->symbol->initializer, 0,
-							    pin_visited);
-				}
-			} else {
-				pin_unreplaced_in_type(expr->symbol->ctype.base_type,
-						       depth + 1, scan_visited,
-						       pin_visited, preamble_cls);
-				pin_unreplaced_in_expr(expr->symbol->initializer,
-						       depth + 1, scan_visited,
-						       pin_visited, preamble_cls);
-				pin_unreplaced_in_expr(expr->symbol->raw_initializer,
-						       depth + 1, scan_visited,
-						       pin_visited, preamble_cls);
-			}
-		}
-		break;
-	case EXPR_TYPE:
-		pin_unreplaced_in_type(expr->symbol, depth + 1, scan_visited,
-				       pin_visited, preamble_cls);
-		break;
-	case EXPR_STATEMENT:
-		pin_unreplaced_in_stmt(expr->statement, depth + 1, scan_visited,
-				       pin_visited, preamble_cls);
-		break;
-	case EXPR_PREOP:
-	case EXPR_POSTOP:
-		pin_unreplaced_in_expr(expr->unop, depth + 1, scan_visited,
-				       pin_visited, preamble_cls);
-		break;
-	case EXPR_DEREF:
-		pin_unreplaced_in_expr(expr->deref, depth + 1, scan_visited,
-				       pin_visited, preamble_cls);
-		break;
-	case EXPR_SLICE:
-		pin_unreplaced_in_expr(expr->base, depth + 1, scan_visited,
-				       pin_visited, preamble_cls);
-		break;
-	case EXPR_BINOP:
-	case EXPR_COMMA:
-	case EXPR_COMPARE:
-	case EXPR_LOGICAL:
-	case EXPR_ASSIGNMENT:
-		pin_unreplaced_in_expr(expr->left, depth + 1, scan_visited,
-				       pin_visited, preamble_cls);
-		pin_unreplaced_in_expr(expr->right, depth + 1, scan_visited,
-				       pin_visited, preamble_cls);
-		break;
-	case EXPR_CAST:
-		if (expr->cast_expression &&
-		    expr->cast_expression->type == EXPR_INITIALIZER &&
-		    expr->cast_type &&
-		    (expr->cast_type->ctype.modifiers & (MOD_STATIC | MOD_TLS))) {
-			if (in_preamble(expr->cast_type)) {
-				if (preamble_cls)
-					add_symbol(preamble_cls, expr->cast_type);
-				pin_unreplaced_in_expr(expr->cast_expression,
-						       depth + 1, scan_visited,
-						       pin_visited, preamble_cls);
-			} else {
-				pin_local_tags(expr->cast_type, 0, pin_visited);
-				pin_local_tags_expr(expr->cast_expression, 0,
-						    pin_visited);
-			}
-			break;
-		}
-		/* fall through */
-	case EXPR_FORCE_CAST:
-	case EXPR_IMPLIED_CAST:
-	case EXPR_SIZEOF:
-	case EXPR_ALIGNOF:
-	case EXPR_PTRSIZEOF:
-		pin_unreplaced_in_type(expr->cast_type, depth + 1, scan_visited,
-				       pin_visited, preamble_cls);
-		pin_unreplaced_in_expr(expr->cast_expression, depth + 1,
-				       scan_visited, pin_visited, preamble_cls);
-		break;
-	case EXPR_CONDITIONAL:
-	case EXPR_SELECT:
-		pin_unreplaced_in_expr(expr->conditional, depth + 1,
-				       scan_visited, pin_visited, preamble_cls);
-		pin_unreplaced_in_expr(expr->cond_true, depth + 1, scan_visited,
-				       pin_visited, preamble_cls);
-		pin_unreplaced_in_expr(expr->cond_false, depth + 1,
-				       scan_visited, pin_visited, preamble_cls);
-		break;
-	case EXPR_GENERIC: {
-		struct type_expression *map;
-		pin_unreplaced_in_expr(expr->control, depth + 1, scan_visited,
-				       pin_visited, preamble_cls);
-		pin_unreplaced_in_expr(expr->def, depth + 1, scan_visited,
-				       pin_visited, preamble_cls);
-		for (map = expr->map; map; map = map->next) {
-			pin_unreplaced_in_type(map->type, depth + 1,
-					       scan_visited, pin_visited,
-					       preamble_cls);
-			pin_unreplaced_in_expr(map->expr, depth + 1,
-					       scan_visited, pin_visited,
-					       preamble_cls);
-		}
-		break;
-	}
-	case EXPR_OFFSETOF:
-		pin_unreplaced_in_type(expr->in, depth + 1, scan_visited,
-				       pin_visited, preamble_cls);
-		pin_unreplaced_in_expr(expr->down, depth + 1, scan_visited,
-				       pin_visited, preamble_cls);
-		if (expr->op == '[')
-			pin_unreplaced_in_expr(expr->index, depth + 1,
-					       scan_visited, pin_visited,
-					       preamble_cls);
-		break;
-	case EXPR_HAS_ATTRIBUTE:
-		pin_unreplaced_in_type(expr->has_attr_sym, depth + 1,
-				       scan_visited, pin_visited, preamble_cls);
-		pin_unreplaced_in_expr(expr->has_attr_expr, depth + 1,
-				       scan_visited, pin_visited, preamble_cls);
-		break;
-	case EXPR_CALL: {
-		struct expression *arg;
-		pin_unreplaced_in_expr(expr->fn, depth + 1, scan_visited,
-				       pin_visited, preamble_cls);
-		FOR_EACH_PTR(expr->args, arg) {
-			pin_unreplaced_in_expr(arg, depth + 1, scan_visited,
-					       pin_visited, preamble_cls);
-		} END_FOR_EACH_PTR(arg);
-		FOR_EACH_PTR(expr->raw_args, arg) {
-			pin_unreplaced_in_expr(arg, depth + 1, scan_visited,
-					       pin_visited, preamble_cls);
-		} END_FOR_EACH_PTR(arg);
-		break;
-	}
-	case EXPR_INITIALIZER: {
-		struct expression *entry;
-		FOR_EACH_PTR(expr->expr_list, entry) {
-			pin_unreplaced_in_expr(entry, depth + 1, scan_visited,
-					       pin_visited, preamble_cls);
-		} END_FOR_EACH_PTR(entry);
-		break;
-	}
-	case EXPR_POS:
-		pin_unreplaced_in_expr(expr->init_expr, depth + 1, scan_visited,
-				       pin_visited, preamble_cls);
-		break;
-	case EXPR_IDENTIFIER:
-		pin_unreplaced_in_expr(expr->ident_expression, depth + 1,
-				       scan_visited, pin_visited, preamble_cls);
-		break;
-	case EXPR_INDEX:
-		pin_unreplaced_in_expr(expr->idx_expression, depth + 1,
-				       scan_visited, pin_visited, preamble_cls);
-		break;
-	default:
-		break;
-	}
+	struct pin_unreplaced_ctx ctx = {
+		.scan_visited = scan_visited,
+		.pin_visited = pin_visited,
+		.preamble_cls = preamble_cls,
+	};
+	struct ast_walker w = {
+		.expr = pin_unreplaced_expr_cb,
+		.stmt = pin_unreplaced_stmt_cb,
+		.type = pin_unreplaced_type_cb,
+		.flags = PIN_UNREPLACED_FLAGS,
+		.max_depth = 64,
+		.data = &ctx,
+	};
+
+	ast_walk_expr(&w, expr, depth);
 }
 
 static void pin_unreplaced_in_stmt(struct statement *stmt, int depth,
@@ -1837,156 +1197,21 @@ static void pin_unreplaced_in_stmt(struct statement *stmt, int depth,
 				   struct sym_visit_set *pin_visited,
 				   struct symbol_list **preamble_cls)
 {
-	if (!stmt || depth > 64)
-		return;
-	switch (stmt->type) {
-	case STMT_COMPOUND: {
-		struct statement *s;
-		pin_unreplaced_in_stmt(stmt->args, depth + 1, scan_visited,
-				       pin_visited, preamble_cls);
-		FOR_EACH_PTR(stmt->stmts, s) {
-			pin_unreplaced_in_stmt(s, depth + 1, scan_visited,
-					       pin_visited, preamble_cls);
-		} END_FOR_EACH_PTR(s);
-		break;
-	}
-	case STMT_DECLARATION: {
-		struct symbol *s;
-		FOR_EACH_PTR(stmt->declaration, s) {
-			if (is_preamble_typeof_static(s)) {
-				record_preamble_typeof_static(s, depth,
-							      scan_visited,
-							      pin_visited,
-							      preamble_cls);
-			} else if (is_unreplaced_local_decl(s)) {
-				pin_local_tags(s, 0, pin_visited);
-				pin_local_tags_expr(s->initializer, 0, pin_visited);
-			} else {
-				pin_unreplaced_in_type(s->ctype.base_type,
-						       depth + 1, scan_visited,
-						       pin_visited, preamble_cls);
-				pin_unreplaced_in_expr(s->initializer,
-						       depth + 1, scan_visited,
-						       pin_visited, preamble_cls);
-				pin_unreplaced_in_expr(s->cleanup, depth + 1,
-						       scan_visited,
-						       pin_visited, preamble_cls);
-			}
-		} END_FOR_EACH_PTR(s);
-		FOR_EACH_PTR(stmt->deferred_checks, s) {
-			pin_unreplaced_in_type(s, depth + 1, scan_visited,
-					       pin_visited, preamble_cls);
-		} END_FOR_EACH_PTR(s);
-		FOR_EACH_PTR(stmt->deferred_member_checks, s) {
-			pin_unreplaced_in_type(s, depth + 1, scan_visited,
-					       pin_visited, preamble_cls);
-		} END_FOR_EACH_PTR(s);
-		break;
-	}
-	case STMT_ITERATOR: {
-		struct symbol *s;
-		FOR_EACH_PTR(stmt->iterator_syms, s) {
-			if (is_preamble_typeof_static(s)) {
-				record_preamble_typeof_static(s, depth,
-							      scan_visited,
-							      pin_visited,
-							      preamble_cls);
-			} else if (is_unreplaced_local_decl(s)) {
-				pin_local_tags(s, 0, pin_visited);
-				pin_local_tags_expr(s->initializer, 0, pin_visited);
-			} else {
-				pin_unreplaced_in_type(s->ctype.base_type,
-						       depth + 1, scan_visited,
-						       pin_visited, preamble_cls);
-				pin_unreplaced_in_expr(s->initializer,
-						       depth + 1, scan_visited,
-						       pin_visited, preamble_cls);
-				pin_unreplaced_in_expr(s->cleanup, depth + 1,
-						       scan_visited,
-						       pin_visited, preamble_cls);
-			}
-		} END_FOR_EACH_PTR(s);
-		pin_unreplaced_in_stmt(stmt->iterator_pre_statement, depth + 1,
-				       scan_visited, pin_visited, preamble_cls);
-		pin_unreplaced_in_expr(stmt->iterator_pre_condition, depth + 1,
-				       scan_visited, pin_visited, preamble_cls);
-		pin_unreplaced_in_stmt(stmt->iterator_statement, depth + 1,
-				       scan_visited, pin_visited, preamble_cls);
-		pin_unreplaced_in_stmt(stmt->iterator_post_statement, depth + 1,
-				       scan_visited, pin_visited, preamble_cls);
-		pin_unreplaced_in_expr(stmt->iterator_post_condition, depth + 1,
-				       scan_visited, pin_visited, preamble_cls);
-		break;
-	}
-	case STMT_IF:
-		pin_unreplaced_in_expr(stmt->if_conditional, depth + 1,
-				       scan_visited, pin_visited, preamble_cls);
-		pin_unreplaced_in_stmt(stmt->if_true, depth + 1, scan_visited,
-				       pin_visited, preamble_cls);
-		pin_unreplaced_in_stmt(stmt->if_false, depth + 1, scan_visited,
-				       pin_visited, preamble_cls);
-		break;
-	case STMT_SWITCH:
-		pin_unreplaced_in_expr(stmt->switch_expression, depth + 1,
-				       scan_visited, pin_visited, preamble_cls);
-		pin_unreplaced_in_stmt(stmt->switch_statement, depth + 1,
-				       scan_visited, pin_visited, preamble_cls);
-		break;
-	case STMT_CASE:
-		pin_unreplaced_in_expr(stmt->case_expression, depth + 1,
-				       scan_visited, pin_visited, preamble_cls);
-		pin_unreplaced_in_expr(stmt->case_to, depth + 1, scan_visited,
-				       pin_visited, preamble_cls);
-		pin_unreplaced_in_stmt(stmt->case_statement, depth + 1,
-				       scan_visited, pin_visited, preamble_cls);
-		break;
-	case STMT_LABEL:
-		pin_unreplaced_in_stmt(stmt->label_statement, depth + 1,
-				       scan_visited, pin_visited, preamble_cls);
-		break;
-	case STMT_EXPRESSION:
-		pin_unreplaced_in_expr(stmt->expression, depth + 1,
-				       scan_visited, pin_visited, preamble_cls);
-		break;
-	case STMT_CONTEXT:
-		pin_unreplaced_in_expr(stmt->expression, depth + 1,
-				       scan_visited, pin_visited, preamble_cls);
-		pin_unreplaced_in_expr(stmt->context, depth + 1, scan_visited,
-				       pin_visited, preamble_cls);
-		break;
-	case STMT_RANGE:
-		pin_unreplaced_in_expr(stmt->range_expression, depth + 1,
-				       scan_visited, pin_visited, preamble_cls);
-		pin_unreplaced_in_expr(stmt->range_low, depth + 1, scan_visited,
-				       pin_visited, preamble_cls);
-		pin_unreplaced_in_expr(stmt->range_high, depth + 1,
-				       scan_visited, pin_visited, preamble_cls);
-		break;
-	case STMT_RETURN:
-		pin_unreplaced_in_expr(stmt->ret_value, depth + 1, scan_visited,
-				       pin_visited, preamble_cls);
-		break;
-	case STMT_GOTO:
-		pin_unreplaced_in_expr(stmt->goto_expression, depth + 1,
-				       scan_visited, pin_visited, preamble_cls);
-		break;
-	case STMT_ASM: {
-		struct asm_operand *op;
-		FOR_EACH_PTR(stmt->asm_inputs, op) {
-			pin_unreplaced_in_expr(op->expr, depth + 1,
-					       scan_visited, pin_visited,
-					       preamble_cls);
-		} END_FOR_EACH_PTR(op);
-		FOR_EACH_PTR(stmt->asm_outputs, op) {
-			pin_unreplaced_in_expr(op->expr, depth + 1,
-					       scan_visited, pin_visited,
-					       preamble_cls);
-		} END_FOR_EACH_PTR(op);
-		break;
-	}
-	default:
-		break;
-	}
+	struct pin_unreplaced_ctx ctx = {
+		.scan_visited = scan_visited,
+		.pin_visited = pin_visited,
+		.preamble_cls = preamble_cls,
+	};
+	struct ast_walker w = {
+		.expr = pin_unreplaced_expr_cb,
+		.stmt = pin_unreplaced_stmt_cb,
+		.type = pin_unreplaced_type_cb,
+		.flags = PIN_UNREPLACED_FLAGS,
+		.max_depth = 64,
+		.data = &ctx,
+	};
+
+	ast_walk_stmt(&w, stmt, depth);
 }
 
 static struct symbol *tu_shared_static_obj(struct symbol *orig, bool is_cl);
@@ -2140,47 +1365,51 @@ static struct symbol *copy_decayed_array_type(struct symbol *old_decayed)
 	return new_decayed;
 }
 
+struct undef_enum_ctx {
+	struct sym_visit_set *vis;
+	bool follow_ptr;
+};
+
+static enum ast_walk_action undef_enum_type_cb(struct ast_walker *w,
+					       struct symbol *type, int depth)
+{
+	struct undef_enum_ctx *ctx = w->data;
+
+	switch (type->type) {
+	case SYM_ENUM:
+		return (in_preamble(type) && !type->defined &&
+			type->fixed_type) ? AST_WALK_STOP : AST_WALK_SKIP;
+	case SYM_PTR:
+		return ctx->follow_ptr ? AST_WALK_CONTINUE : AST_WALK_SKIP;
+	case SYM_FN:
+	case SYM_TYPEOF:
+	case SYM_TYPEOF_UNQUAL:
+		return AST_WALK_SKIP;
+	case SYM_STRUCT:
+	case SYM_UNION:
+		if (!type->defined || !type->symbol_list ||
+		    !sym_visit_insert(ctx->vis, type))
+			return AST_WALK_SKIP;
+		return AST_WALK_CONTINUE;
+	default:
+		return AST_WALK_CONTINUE;
+	}
+}
+
 static bool type_has_preamble_undef_enum_vis(struct symbol *type,
 					     bool follow_ptr,
 					     struct sym_visit_set *vis,
 					     int depth)
 {
-	struct symbol *m;
+	struct undef_enum_ctx ctx = { .vis = vis, .follow_ptr = follow_ptr };
+	struct ast_walker w = {
+		.type = undef_enum_type_cb,
+		.max_depth = 32,
+		.data = &ctx,
+	};
 
-	if (!type || depth > 32)
-		return false;
-	switch (type->type) {
-	case SYM_ENUM:
-		return in_preamble(type) && !type->defined && type->fixed_type;
-	case SYM_NODE:
-	case SYM_RESTRICT:
-	case SYM_FOULED:
-	case SYM_ARRAY:
-	case SYM_BITFIELD:
-		return type_has_preamble_undef_enum_vis(type->ctype.base_type,
-							follow_ptr, vis,
-							depth + 1);
-	case SYM_PTR:
-		if (!follow_ptr)
-			return false;
-		return type_has_preamble_undef_enum_vis(type->ctype.base_type,
-							follow_ptr, vis,
-							depth + 1);
-	case SYM_STRUCT:
-	case SYM_UNION:
-		if (!type->defined || !type->symbol_list)
-			return false;
-		if (!sym_visit_insert(vis, type))
-			return false;
-		FOR_EACH_PTR(type->symbol_list, m) {
-			if (type_has_preamble_undef_enum_vis(m, follow_ptr, vis,
-							     depth + 1))
-				return true;
-		} END_FOR_EACH_PTR(m);
-		return false;
-	default:
-		return false;
-	}
+	return ast_walk_type(&w, type, depth) == AST_WALK_STOP &&
+	       !w.hit_max_depth;
 }
 
 static bool type_has_preamble_undef_enum_opt(struct symbol *type,
@@ -3526,10 +2755,10 @@ static void register_local_sym(struct symbol *sym, struct symbol_list **list)
 	add_symbol(list, create_copy_symbol(sym));
 }
 
-static void collect_expr_local_symbols(struct expression *expr, struct symbol_list **list)
+static enum ast_walk_action collect_local_expr_cb(struct ast_walker *w,
+						  struct expression *expr,
+						  int depth)
 {
-	if (!expr)
-		return;
 	switch (expr->type) {
 	case EXPR_SYMBOL:
 		/*
@@ -3539,191 +2768,98 @@ static void collect_expr_local_symbols(struct expression *expr, struct symbol_li
 		 */
 		if (expr->symbol && !expr->symbol->ident &&
 		    expr->symbol->initializer)
-			collect_expr_local_symbols(expr->symbol->initializer, list);
-		break;
-	case EXPR_STATEMENT:
-		collect_stmt_local_symbols(expr->statement, list);
-		break;
-	case EXPR_PREOP:
-	case EXPR_POSTOP:
-		collect_expr_local_symbols(expr->unop, list);
-		break;
-	case EXPR_SLICE:
-		collect_expr_local_symbols(expr->base, list);
-		break;
-	case EXPR_BINOP:
-	case EXPR_COMMA:
-	case EXPR_COMPARE:
-	case EXPR_LOGICAL:
-	case EXPR_ASSIGNMENT:
-		collect_expr_local_symbols(expr->left, list);
-		collect_expr_local_symbols(expr->right, list);
-		break;
-	case EXPR_DEREF:
-		collect_expr_local_symbols(expr->deref, list);
-		break;
-	case EXPR_CAST:
-	case EXPR_FORCE_CAST:
-	case EXPR_IMPLIED_CAST:
-	case EXPR_SIZEOF:
-	case EXPR_PTRSIZEOF:
-	case EXPR_ALIGNOF:
-		collect_expr_local_symbols(expr->cast_expression, list);
-		break;
-	case EXPR_SELECT:
-	case EXPR_CONDITIONAL:
-		collect_expr_local_symbols(expr->conditional, list);
-		collect_expr_local_symbols(expr->cond_true, list);
-		collect_expr_local_symbols(expr->cond_false, list);
-		break;
+			ast_walk_expr(w, expr->symbol->initializer, depth + 1);
+		return AST_WALK_SKIP;
 	case EXPR_CALL: {
 		struct expression *arg;
-		collect_expr_local_symbols(expr->fn, list);
+
+		ast_walk_expr(w, expr->fn, depth + 1);
 		if (expr->raw_args) {
 			int nraw = 0, narg = 0;
 
 			FOR_EACH_PTR(expr->raw_args, arg) {
-				collect_expr_local_symbols(arg, list);
+				ast_walk_expr(w, arg, depth + 1);
 				nraw++;
 			} END_FOR_EACH_PTR(arg);
 			FOR_EACH_PTR(expr->args, arg) {
 				if (narg >= nraw)
-					collect_expr_local_symbols(arg, list);
+					ast_walk_expr(w, arg, depth + 1);
 				narg++;
 			} END_FOR_EACH_PTR(arg);
 		} else {
 			FOR_EACH_PTR(expr->args, arg) {
-				collect_expr_local_symbols(arg, list);
+				ast_walk_expr(w, arg, depth + 1);
 			} END_FOR_EACH_PTR(arg);
 		}
-		break;
+		return AST_WALK_SKIP;
 	}
-	case EXPR_INITIALIZER: {
-		struct expression *entry;
-		FOR_EACH_PTR(expr->expr_list, entry) {
-			collect_expr_local_symbols(entry, list);
-		} END_FOR_EACH_PTR(entry);
-		break;
-	}
-	case EXPR_INDEX:
-		collect_expr_local_symbols(expr->idx_expression, list);
-		break;
-	case EXPR_IDENTIFIER:
-		collect_expr_local_symbols(expr->ident_expression, list);
-		break;
-	case EXPR_POS:
-		collect_expr_local_symbols(expr->init_expr, list);
-		break;
-	case EXPR_OFFSETOF:
-		collect_expr_local_symbols(expr->down, list);
-		if (expr->op == '[')
-			collect_expr_local_symbols(expr->index, list);
-		break;
-	case EXPR_GENERIC: {
-		struct type_expression *map;
-		collect_expr_local_symbols(expr->control, list);
-		collect_expr_local_symbols(expr->def, list);
-		for (map = expr->map; map; map = map->next)
-			collect_expr_local_symbols(map->expr, list);
-		break;
-	}
-	case EXPR_HAS_ATTRIBUTE:
-		collect_expr_local_symbols(expr->has_attr_expr, list);
-		break;
 	default:
-		break;
+		return AST_WALK_CONTINUE;
 	}
 }
 
-static void collect_stmt_local_symbols(struct statement *stmt, struct symbol_list **list)
+static enum ast_walk_action collect_local_stmt_cb(struct ast_walker *w,
+						  struct statement *stmt,
+						  int depth)
 {
+	struct symbol_list **list = w->data;
 	struct symbol *sym;
 
-	if (!stmt)
-		return;
 	switch (stmt->type) {
-	case STMT_COMPOUND: {
-		struct statement *s;
+	case STMT_COMPOUND:
 		register_local_sym(stmt->ret, list);
-		collect_stmt_local_symbols(stmt->args, list);
-		FOR_EACH_PTR(stmt->stmts, s) {
-			collect_stmt_local_symbols(s, list);
-		} END_FOR_EACH_PTR(s);
-		break;
-	}
+		return AST_WALK_CONTINUE;
 	case STMT_DECLARATION:
 		FOR_EACH_PTR(stmt->declaration, sym) {
 			register_local_sym(sym, list);
-			collect_expr_local_symbols(sym->initializer, list);
-			collect_expr_local_symbols(sym->cleanup, list);
 		} END_FOR_EACH_PTR(sym);
-		break;
+		return AST_WALK_CONTINUE;
 	case STMT_ITERATOR:
 		register_local_sym(stmt->iterator_break, list);
 		register_local_sym(stmt->iterator_continue, list);
 		FOR_EACH_PTR(stmt->iterator_syms, sym) {
 			register_local_sym(sym, list);
-			collect_expr_local_symbols(sym->initializer, list);
-			collect_expr_local_symbols(sym->cleanup, list);
 		} END_FOR_EACH_PTR(sym);
-		collect_stmt_local_symbols(stmt->iterator_pre_statement, list);
-		collect_expr_local_symbols(stmt->iterator_pre_condition, list);
-		collect_stmt_local_symbols(stmt->iterator_statement, list);
-		collect_stmt_local_symbols(stmt->iterator_post_statement, list);
-		collect_expr_local_symbols(stmt->iterator_post_condition, list);
-		break;
+		return AST_WALK_CONTINUE;
 	case STMT_SWITCH:
 		register_local_sym(stmt->switch_break, list);
 		register_local_sym(stmt->switch_case, list);
-		collect_expr_local_symbols(stmt->switch_expression, list);
-		collect_stmt_local_symbols(stmt->switch_statement, list);
-		break;
+		return AST_WALK_CONTINUE;
 	case STMT_CASE:
 		register_local_sym(stmt->case_label, list);
-		collect_expr_local_symbols(stmt->case_expression, list);
-		collect_expr_local_symbols(stmt->case_to, list);
-		collect_stmt_local_symbols(stmt->case_statement, list);
-		break;
+		return AST_WALK_CONTINUE;
 	case STMT_LABEL:
 		register_local_sym(stmt->label_identifier, list);
-		collect_stmt_local_symbols(stmt->label_statement, list);
-		break;
-	case STMT_IF:
-		collect_expr_local_symbols(stmt->if_conditional, list);
-		collect_stmt_local_symbols(stmt->if_true, list);
-		collect_stmt_local_symbols(stmt->if_false, list);
-		break;
-	case STMT_EXPRESSION:
-		collect_expr_local_symbols(stmt->expression, list);
-		break;
-	case STMT_CONTEXT:
-		collect_expr_local_symbols(stmt->expression, list);
-		collect_expr_local_symbols(stmt->context, list);
-		break;
-	case STMT_RANGE:
-		collect_expr_local_symbols(stmt->range_expression, list);
-		collect_expr_local_symbols(stmt->range_low, list);
-		collect_expr_local_symbols(stmt->range_high, list);
-		break;
-	case STMT_RETURN:
-		collect_expr_local_symbols(stmt->ret_value, list);
-		break;
-	case STMT_GOTO:
-		collect_expr_local_symbols(stmt->goto_expression, list);
-		break;
-	case STMT_ASM: {
-		struct asm_operand *op;
-		FOR_EACH_PTR(stmt->asm_inputs, op) {
-			collect_expr_local_symbols(op->expr, list);
-		} END_FOR_EACH_PTR(op);
-		FOR_EACH_PTR(stmt->asm_outputs, op) {
-			collect_expr_local_symbols(op->expr, list);
-		} END_FOR_EACH_PTR(op);
-		break;
-	}
+		return AST_WALK_CONTINUE;
 	default:
-		break;
+		return AST_WALK_CONTINUE;
 	}
+}
+
+static void collect_expr_local_symbols(struct expression *expr,
+				       struct symbol_list **list)
+{
+	struct ast_walker w = {
+		.expr = collect_local_expr_cb,
+		.stmt = collect_local_stmt_cb,
+		.flags = AST_WALK_SYM_CLEANUP | AST_WALK_SKIP_CTYPE,
+		.data = list,
+	};
+
+	ast_walk_expr(&w, expr, 0);
+}
+
+static void collect_stmt_local_symbols(struct statement *stmt,
+				       struct symbol_list **list)
+{
+	struct ast_walker w = {
+		.expr = collect_local_expr_cb,
+		.stmt = collect_local_stmt_cb,
+		.flags = AST_WALK_SYM_CLEANUP | AST_WALK_SKIP_CTYPE,
+		.data = list,
+	};
+
+	ast_walk_stmt(&w, stmt, 0);
 }
 
 struct expression *copy_cleanup_expression(struct expression *expr)
@@ -3951,72 +3087,45 @@ static bool preamble_expr_has_typeof(struct expression *expr)
 	return res;
 }
 
+static enum ast_walk_action preamble_typeof_type_cb(struct ast_walker *w,
+						    struct symbol *type,
+						    int depth)
+{
+	if (!sym_visit_insert(w->data, type))
+		return AST_WALK_SKIP;
+	switch (type->type) {
+	case SYM_TYPEOF:
+	case SYM_TYPEOF_UNQUAL:
+		return preamble_typeof_is_tu_dependent(type) ?
+			AST_WALK_STOP : AST_WALK_SKIP;
+	case SYM_ARRAY:
+		return preamble_expr_has_typeof(type->array_size) ?
+			AST_WALK_STOP : AST_WALK_CONTINUE;
+	case SYM_STRUCT:
+	case SYM_UNION:
+		return (!type->defined || !type->symbol_list) ?
+			AST_WALK_SKIP : AST_WALK_CONTINUE;
+	case SYM_FN:
+		return (type->stmt || type->inline_stmt) ?
+			AST_WALK_SKIP : AST_WALK_CONTINUE;
+	default:
+		return AST_WALK_CONTINUE;
+	}
+}
+
 static bool preamble_type_has_typeof_rec(struct symbol *type,
 					 struct sym_visit_set *vis,
 					 int depth)
 {
-	struct symbol *arg, *m;
+	struct ast_walker w = {
+		.type = preamble_typeof_type_cb,
+		.flags = AST_WALK_TYPEDEF_SOURCE,
+		.max_depth = 64,
+		.data = vis,
+	};
 
-	if (!type || depth > 64 || !sym_visit_insert(vis, type))
-		return false;
-	switch (type->type) {
-	case SYM_TYPEOF:
-	case SYM_TYPEOF_UNQUAL:
-		return preamble_typeof_is_tu_dependent(type);
-	case SYM_NODE:
-		if (type->typedef_source && in_preamble(type->typedef_source)) {
-			struct symbol *prev;
-
-			for (prev = type->typedef_source; prev;
-			     prev = prev->visible_same) {
-				struct symbol *pbase =
-					prev->preamble_raw_fn ?
-					prev->preamble_raw_fn :
-					prev->ctype.base_type;
-
-				if (preamble_type_has_typeof_rec(pbase, vis,
-								 depth + 1))
-					return true;
-			}
-		}
-		return preamble_type_has_typeof_rec(type->ctype.base_type,
-						    vis, depth + 1);
-	case SYM_PTR:
-	case SYM_BITFIELD:
-	case SYM_RESTRICT:
-	case SYM_FOULED:
-		return preamble_type_has_typeof_rec(type->ctype.base_type,
-						    vis, depth + 1);
-	case SYM_ENUM:
-		return preamble_type_has_typeof_rec(type->ctype.base_type,
-						    vis, depth + 1);
-	case SYM_ARRAY:
-		return preamble_type_has_typeof_rec(type->ctype.base_type,
-						    vis, depth + 1) ||
-		       preamble_expr_has_typeof(type->array_size);
-	case SYM_STRUCT:
-	case SYM_UNION:
-		if (!type->defined || !type->symbol_list)
-			return false;
-		FOR_EACH_PTR(type->symbol_list, m) {
-			if (preamble_type_has_typeof_rec(m, vis, depth + 1))
-				return true;
-		} END_FOR_EACH_PTR(m);
-		return false;
-	case SYM_FN:
-		if (type->stmt || type->inline_stmt)
-			return false;
-		if (preamble_type_has_typeof_rec(type->ctype.base_type,
-						 vis, depth + 1))
-			return true;
-		FOR_EACH_PTR(type->arguments, arg) {
-			if (preamble_type_has_typeof_rec(arg, vis, depth + 1))
-				return true;
-		} END_FOR_EACH_PTR(arg);
-		return false;
-	default:
-		return false;
-	}
+	return ast_walk_type(&w, type, depth) == AST_WALK_STOP &&
+	       !w.hit_max_depth;
 }
 
 bool preamble_type_has_typeof(struct symbol *type, int depth)
@@ -4369,22 +3478,19 @@ static bool is_tu0_preamble_def(const struct symbol *sym,
 	return find_tu0_preamble_obj_def(sym) != NULL;
 }
 
-static void resolve_tu0_typeof_in_type(struct symbol *type, int depth,
-				       struct sym_visit_set *vis)
+static enum ast_walk_action resolve_tu0_typeof_type_cb(struct ast_walker *w,
+						       struct symbol *type,
+						       int depth)
 {
-	struct symbol *arg, *m;
-
-	if (!type || depth > 64 || !sym_visit_insert(vis, type))
-		return;
+	if (!sym_visit_insert(w->data, type))
+		return AST_WALK_SKIP;
 	switch (type->type) {
 	case SYM_TYPEOF:
 	case SYM_TYPEOF_UNQUAL:
 		unevaluated_expr_depth++;
 		examine_symbol_type(type);
 		unevaluated_expr_depth--;
-		resolve_tu0_typeof_in_type(type->ctype.base_type, depth + 1,
-					   vis);
-		break;
+		return AST_WALK_CONTINUE;
 	case SYM_ARRAY:
 		if (type->array_size) {
 			struct symbol *elem;
@@ -4405,35 +3511,27 @@ static void resolve_tu0_typeof_in_type(struct symbol *type, int depth,
 				type->needs_reexam = 0;
 			}
 		}
-		resolve_tu0_typeof_in_type(type->ctype.base_type, depth + 1,
-					   vis);
-		break;
+		return AST_WALK_CONTINUE;
 	case SYM_STRUCT:
 	case SYM_UNION:
-		if (type->defined) {
-			FOR_EACH_PTR(type->symbol_list, m) {
-				resolve_tu0_typeof_in_type(m, depth + 1, vis);
-			} END_FOR_EACH_PTR(m);
-		}
-		break;
-	case SYM_NODE:
-	case SYM_PTR:
-	case SYM_RESTRICT:
-	case SYM_FOULED:
-	case SYM_BITFIELD:
-		resolve_tu0_typeof_in_type(type->ctype.base_type, depth + 1,
-					   vis);
-		break;
-	case SYM_FN:
-		resolve_tu0_typeof_in_type(type->ctype.base_type, depth + 1,
-					   vis);
-		FOR_EACH_PTR(type->arguments, arg) {
-			resolve_tu0_typeof_in_type(arg, depth + 1, vis);
-		} END_FOR_EACH_PTR(arg);
-		break;
+		return type->defined ? AST_WALK_CONTINUE : AST_WALK_SKIP;
+	case SYM_ENUM:
+		return AST_WALK_SKIP;
 	default:
-		break;
+		return AST_WALK_CONTINUE;
 	}
+}
+
+static void resolve_tu0_typeof_in_type(struct symbol *type, int depth,
+				       struct sym_visit_set *vis)
+{
+	struct ast_walker w = {
+		.type = resolve_tu0_typeof_type_cb,
+		.max_depth = 64,
+		.data = vis,
+	};
+
+	ast_walk_type(&w, type, depth);
 }
 
 static struct symbol *clone_tu0_snapshot_type(struct symbol *type,

@@ -173,13 +173,10 @@ bool is_uneval_builtin_name(const char *name)
  * operator with a constant condition, and short-circuited right-hand
  * operands of logical operators, are ignored.
  */
-bool expr_has_call_or_stmt(struct expression *expr, int depth)
+static enum ast_walk_action call_or_stmt_expr_cb(struct ast_walker *w,
+						 struct expression *expr,
+						 int depth)
 {
-	if (!expr)
-		return false;
-	if (depth > 64)
-		return true;
-
 	switch (expr->type) {
 	case EXPR_CALL: {
 		struct expression *fn = expr->fn;
@@ -195,15 +192,15 @@ bool expr_has_call_or_stmt(struct expression *expr, int depth)
 		}
 		if (name) {
 			if (is_uneval_builtin_name(name))
-				return false;
+				return AST_WALK_SKIP;
 			if (!strcmp(name, "__builtin_expect")) {
 				struct expression *arg;
 
 				FOR_EACH_PTR(expr->args, arg) {
-					if (expr_has_call_or_stmt(arg, depth + 1))
-						return true;
+					if (ast_walk_expr(w, arg, depth + 1) == AST_WALK_STOP)
+						return AST_WALK_STOP;
 				} END_FOR_EACH_PTR(arg);
-				return false;
+				return AST_WALK_SKIP;
 			}
 			if (!strcmp(name, "__builtin_choose_expr")) {
 				struct expression *arg;
@@ -213,11 +210,11 @@ bool expr_has_call_or_stmt(struct expression *expr, int depth)
 					if (idx == 0)
 						cond = probe_truth_value(arg);
 					else if ((cond < 0 || cond == (idx == 1)) &&
-						 expr_has_call_or_stmt(arg, depth + 1))
-						return true;
+						 ast_walk_expr(w, arg, depth + 1) == AST_WALK_STOP)
+						return AST_WALK_STOP;
 					idx++;
 				} END_FOR_EACH_PTR(arg);
-				return false;
+				return AST_WALK_SKIP;
 			}
 			if (!strcmp(name, "__builtin_object_size") ||
 			    !strcmp(name, "__builtin_dynamic_object_size")) {
@@ -226,94 +223,88 @@ bool expr_has_call_or_stmt(struct expression *expr, int depth)
 
 				FOR_EACH_PTR(expr->args, arg) {
 					if (idx < 2 &&
-					    expr_has_call_or_stmt(arg, depth + 1))
-						return true;
+					    ast_walk_expr(w, arg, depth + 1) == AST_WALK_STOP)
+						return AST_WALK_STOP;
 					idx++;
 				} END_FOR_EACH_PTR(arg);
-				return false;
+				return AST_WALK_SKIP;
 			}
 		}
-		return true;
+		return AST_WALK_STOP;
 	}
 	case EXPR_STATEMENT:
-		return true;
-	case EXPR_PREOP:
-	case EXPR_POSTOP:
-		return expr_has_call_or_stmt(expr->unop, depth + 1);
-	case EXPR_DEREF:
-		return expr_has_call_or_stmt(expr->deref, depth + 1);
-	case EXPR_SLICE:
-		return expr_has_call_or_stmt(expr->base, depth + 1);
-	case EXPR_BINOP:
-	case EXPR_COMPARE:
-	case EXPR_COMMA:
-	case EXPR_ASSIGNMENT:
-		return expr_has_call_or_stmt(expr->left, depth + 1) ||
-		       expr_has_call_or_stmt(expr->right, depth + 1);
+		return AST_WALK_STOP;
 	case EXPR_LOGICAL: {
 		int cond;
 
-		if (expr_has_call_or_stmt(expr->left, depth + 1))
-			return true;
+		if (ast_walk_expr(w, expr->left, depth + 1) == AST_WALK_STOP)
+			return AST_WALK_STOP;
 		cond = probe_truth_value(expr->left);
 		if ((expr->op == SPECIAL_LOGICAL_AND && cond == 0) ||
 		    (expr->op == SPECIAL_LOGICAL_OR && cond == 1))
-			return false;
-		return expr_has_call_or_stmt(expr->right, depth + 1);
+			return AST_WALK_SKIP;
+		if (ast_walk_expr(w, expr->right, depth + 1) == AST_WALK_STOP)
+			return AST_WALK_STOP;
+		return AST_WALK_SKIP;
 	}
-	case EXPR_CAST:
-	case EXPR_FORCE_CAST:
-	case EXPR_IMPLIED_CAST:
-		return expr_has_call_or_stmt(expr->cast_expression, depth + 1);
 	case EXPR_CONDITIONAL:
 	case EXPR_SELECT:
-		if (expr_has_call_or_stmt(expr->conditional, depth + 1))
-			return true;
+		if (ast_walk_expr(w, expr->conditional, depth + 1) == AST_WALK_STOP)
+			return AST_WALK_STOP;
 		switch (probe_truth_value(expr->conditional)) {
 		case 0:
-			return expr_has_call_or_stmt(expr->cond_false, depth + 1);
+			return ast_walk_expr(w, expr->cond_false, depth + 1) == AST_WALK_STOP ?
+				AST_WALK_STOP : AST_WALK_SKIP;
 		case 1:
-			return expr_has_call_or_stmt(expr->cond_true, depth + 1);
+			return ast_walk_expr(w, expr->cond_true, depth + 1) == AST_WALK_STOP ?
+				AST_WALK_STOP : AST_WALK_SKIP;
 		}
-		return expr_has_call_or_stmt(expr->cond_true, depth + 1) ||
-		       expr_has_call_or_stmt(expr->cond_false, depth + 1);
-	case EXPR_INITIALIZER: {
-		struct expression *e;
-		FOR_EACH_PTR(expr->expr_list, e) {
-			if (expr_has_call_or_stmt(e, depth + 1))
-				return true;
-		} END_FOR_EACH_PTR(e);
-		return false;
-	}
-	case EXPR_POS:
-		return expr_has_call_or_stmt(expr->init_expr, depth + 1);
-	case EXPR_IDENTIFIER:
-		return expr_has_call_or_stmt(expr->ident_expression, depth + 1);
-	case EXPR_INDEX:
-		return expr_has_call_or_stmt(expr->idx_expression, depth + 1);
+		if (ast_walk_expr(w, expr->cond_true, depth + 1) == AST_WALK_STOP ||
+		    ast_walk_expr(w, expr->cond_false, depth + 1) == AST_WALK_STOP)
+			return AST_WALK_STOP;
+		return AST_WALK_SKIP;
 	case EXPR_GENERIC: {
 		struct type_expression *map;
 		struct expression *sel = probe_generic_selection(expr);
 
 		if (sel)
-			return expr_has_call_or_stmt(sel, depth + 1);
-		if (expr_has_call_or_stmt(expr->def, depth + 1))
-			return true;
+			return ast_walk_expr(w, sel, depth + 1) == AST_WALK_STOP ?
+				AST_WALK_STOP : AST_WALK_SKIP;
+		if (ast_walk_expr(w, expr->def, depth + 1) == AST_WALK_STOP)
+			return AST_WALK_STOP;
 		for (map = expr->map; map; map = map->next) {
-			if (expr_has_call_or_stmt(map->expr, depth + 1))
-				return true;
+			if (ast_walk_expr(w, map->expr, depth + 1) == AST_WALK_STOP)
+				return AST_WALK_STOP;
 		}
-		return false;
+		return AST_WALK_SKIP;
 	}
 	case EXPR_SYMBOL: {
 		struct symbol *sym = expr->symbol;
-		if (sym && !sym->ident && sym->initializer)
-			return expr_has_call_or_stmt(sym->initializer, depth + 1);
-		return false;
+
+		if (sym && !sym->ident && sym->initializer &&
+		    ast_walk_expr(w, sym->initializer, depth + 1) == AST_WALK_STOP)
+			return AST_WALK_STOP;
+		return AST_WALK_SKIP;
 	}
+	case EXPR_SIZEOF:
+	case EXPR_ALIGNOF:
+	case EXPR_PTRSIZEOF:
+	case EXPR_OFFSETOF:
+	case EXPR_HAS_ATTRIBUTE:
+		return AST_WALK_SKIP;
 	default:
-		return false;
+		return AST_WALK_CONTINUE;
 	}
+}
+
+bool expr_has_call_or_stmt(struct expression *expr, int depth)
+{
+	struct ast_walker w = {
+		.expr = call_or_stmt_expr_cb,
+		.max_depth = 64,
+	};
+
+	return ast_walk_expr(&w, expr, depth) == AST_WALK_STOP;
 }
 
 static bool expr_list_has_reexam_type(struct expression_list *list)

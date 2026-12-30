@@ -331,6 +331,45 @@ extern unsigned int context_dependent_tags;
 extern unsigned int inline_fn_body_depth;
 extern bool type_is_context_dependent(struct symbol *sym);
 
+enum ast_walk_action {
+	AST_WALK_CONTINUE = 0,
+	AST_WALK_SKIP,
+	AST_WALK_STOP,
+};
+
+enum ast_walk_flags {
+	AST_WALK_RAW_ARGS	= 1 << 0,
+	AST_WALK_SYM_RAW_INIT	= 1 << 1,
+	AST_WALK_SYM_CLEANUP	= 1 << 2,
+	AST_WALK_DEFERRED	= 1 << 3,
+	AST_WALK_SKIP_CTYPE	= 1 << 4,
+	AST_WALK_DECAYED_ARRAY	= 1 << 5,
+	AST_WALK_TYPEDEF_SOURCE	= 1 << 6,
+	AST_WALK_TYPE_EXPRS	= 1 << 7,
+};
+
+struct ast_walker {
+	enum ast_walk_action (*expr)(struct ast_walker *w,
+				     struct expression *expr, int depth);
+	enum ast_walk_action (*stmt)(struct ast_walker *w,
+				     struct statement *stmt, int depth);
+	enum ast_walk_action (*sym)(struct ast_walker *w,
+				    struct symbol *sym, int depth);
+	enum ast_walk_action (*type)(struct ast_walker *w,
+				     struct symbol *type, int depth);
+	unsigned int flags;
+	int max_depth;
+	bool hit_max_depth;
+	void *data;
+};
+
+enum ast_walk_action ast_walk_expr(struct ast_walker *w,
+				   struct expression *expr, int depth);
+enum ast_walk_action ast_walk_stmt(struct ast_walker *w,
+				   struct statement *stmt, int depth);
+enum ast_walk_action ast_walk_type(struct ast_walker *w,
+				   struct symbol *type, int depth);
+
 long long get_expression_value(struct expression *);
 long long const_expression_value(struct expression *);
 long long get_expression_value_silent(struct expression *expr);
