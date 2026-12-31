@@ -1377,6 +1377,32 @@ static inline struct position directive_tok_pos(const struct token *t,
 	return (!t || eof_token(t)) ? fallback : t->pos;
 }
 
+static struct token *find_matching_rparen(struct token *token,
+					  struct token **start,
+					  struct token ***endp)
+{
+	struct token **p = start;
+	struct token *rparen = scan_next(p);
+	int depth = 1;
+
+	while (!eof_token(rparen)) {
+		if (match_op(rparen, '('))
+			depth++;
+		else if (match_op(rparen, ')') && !--depth)
+			break;
+		p = &rparen->next;
+		rparen = scan_next(p);
+	}
+	if (!match_op(rparen, ')')) {
+		sparse_error(directive_tok_pos(rparen, token->pos),
+			     "expected ')'");
+		token->next = rparen;
+		return NULL;
+	}
+	*endp = p;
+	return rparen;
+}
+
 static bool parse_has_include(struct token **list, int how)
 {
 	struct token *token = *list;
@@ -1426,24 +1452,11 @@ static bool parse_has_include(struct token **list, int how)
 		fast_ok = match_op(next, ')') != 0;
 	}
 	if (!fast_ok && had_literal && lit_tail) {
-		struct token **p = lit_tail;
-		struct token *rparen = scan_next(p);
-		int depth = 1;
+		struct token **p;
+		struct token *rparen = find_matching_rparen(token, lit_tail, &p);
 
-		while (!eof_token(rparen)) {
-			if (match_op(rparen, '('))
-				depth++;
-			else if (match_op(rparen, ')') && !--depth)
-				break;
-			p = &rparen->next;
-			rparen = scan_next(p);
-		}
-		if (!match_op(rparen, ')')) {
-			sparse_error(directive_tok_pos(rparen, token->pos),
-				     "expected ')'");
-			token->next = rparen;
+		if (!rparen)
 			return false;
-		}
 		*p = &eof_token_entry;
 		expand_list(lit_tail);
 		p = lit_tail;
@@ -1460,25 +1473,13 @@ static bool parse_has_include(struct token **list, int how)
 		fast_ok = true;
 	}
 	if (!fast_ok) {
-		struct token **p = &lparen->next;
-		struct token *rparen = scan_next(p);
-		int depth = 1;
+		struct token **p;
+		struct token *rparen;
 
 		expect = 0;
-		while (!eof_token(rparen)) {
-			if (match_op(rparen, '('))
-				depth++;
-			else if (match_op(rparen, ')') && !--depth)
-				break;
-			p = &rparen->next;
-			rparen = scan_next(p);
-		}
-		if (!match_op(rparen, ')')) {
-			sparse_error(directive_tok_pos(rparen, token->pos),
-				     "expected ')'");
-			token->next = rparen;
+		rparen = find_matching_rparen(token, &lparen->next, &p);
+		if (!rparen)
 			return false;
-		}
 		*p = &eof_token_entry;
 		if (!had_literal) {
 			while (token_type(next = scan_next(&lparen->next)) ==
@@ -2092,24 +2093,11 @@ static bool parse_has_embed(struct token **list)
 		if (!extract_string_filename(&next, filename, sizeof(filename)))
 			goto err;
 	} else {
-		struct token **p = &lparen->next;
-		int depth = 1;
+		struct token **p;
 
-		rparen = scan_next(p);
-		while (!eof_token(rparen)) {
-			if (match_op(rparen, '('))
-				depth++;
-			else if (match_op(rparen, ')') && !--depth)
-				break;
-			p = &rparen->next;
-			rparen = scan_next(p);
-		}
-		if (!match_op(rparen, ')')) {
-			sparse_error(directive_tok_pos(rparen, token->pos),
-				     "expected ')'");
-			token->next = rparen;
+		rparen = find_matching_rparen(token, &lparen->next, &p);
+		if (!rparen)
 			return false;
-		}
 		*p = &eof_token_entry;
 		while (token_type(next = scan_next(&lparen->next)) ==
 			       TOKEN_IDENT &&
