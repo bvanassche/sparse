@@ -1901,6 +1901,16 @@ static LLVMValueRef get_sym_value(LLVMModuleRef module, struct symbol *sym)
 	return result;
 }
 
+static LLVMValueRef llvm_const_int(LLVMTypeRef dtype, unsigned long long val,
+				   bool is_signed)
+{
+	unsigned int width = LLVMGetIntTypeWidth(dtype);
+
+	if (width > 0 && width < 64)
+		return LLVMConstInt(dtype, val & ((1ULL << width) - 1), false);
+	return LLVMConstInt(dtype, val, is_signed);
+}
+
 static LLVMValueRef constant_value_sign(unsigned long long val, LLVMTypeRef dtype,
 					  bool is_signed)
 {
@@ -1910,14 +1920,14 @@ static LLVMValueRef constant_value_sign(unsigned long long val, LLVMTypeRef dtyp
 	case LLVMPointerTypeKind:
 		if (val != 0) {	 // for example: ... = (void*) 0x123;
 			LLVMTypeRef itype = LLVMIntTypeInContext(context, bits_in_pointer);
-			result = LLVMConstInt(itype, val, 1);
+			result = llvm_const_int(itype, val, true);
 			result = LLVMConstIntToPtr(result, dtype);
 		} else {
 			result = LLVMConstPointerNull(dtype);
 		}
 		break;
 	case LLVMIntegerTypeKind:
-		result = LLVMConstInt(dtype, val, is_signed);
+		result = llvm_const_int(dtype, val, is_signed);
 		break;
 	case LLVMArrayTypeKind:
 	case LLVMStructTypeKind:
@@ -1988,7 +1998,7 @@ static LLVMValueRef val_to_value(unsigned long long val, struct symbol *ctype)
 		LLVMTypeRef itype = LLVMIntTypeInContext(context,
 						bytes_to_bits(bytes));
 
-		return LLVMConstInt(itype, val, 1);
+		return llvm_const_int(itype, val, true);
 	}
 	sparse_error(ctype->pos, "no value possible for %s", show_typename(ctype));
 	return LLVMGetUndef(dtype);
