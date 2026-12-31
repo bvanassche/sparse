@@ -325,6 +325,33 @@ static inline bool is_bool_value_type(struct symbol *type)
 	return is_bool_underlying_type(type);
 }
 
+static void set_cast_fvalue_b128(struct expression *expr,
+				 struct symbol *newtype,
+				 unsigned long long fhi,
+				 unsigned long long flo,
+				 unsigned int taint)
+{
+	long double fval = decode_binary128_ld(fhi, flo);
+
+	if (is_binary128_float_type(newtype))
+		expr_set_fvalue_b128(expr, fhi, flo, fval);
+	else
+		expr_set_fvalue(expr, fval);
+	expr->taint = taint;
+	expr->ctype = newtype;
+}
+
+static void set_cast_fvalue_dd(struct expression *expr,
+			       struct symbol *newtype,
+			       unsigned long long dhi,
+			       unsigned long long dlo,
+			       unsigned int taint)
+{
+	expr_set_fvalue_dd(expr, dhi, dlo, decode_ibm_dd_ld(dhi, dlo));
+	expr->taint = taint;
+	expr->ctype = newtype;
+}
+
 void cast_value(struct expression *expr, struct symbol *newtype, struct expression *old)
 {
 	struct symbol *oldtype = old->ctype;
@@ -544,21 +571,12 @@ Float:
 		}
 		if (is_ibm_double_double_type(newtype)) {
 			int128_to_ibm_dd(ilo, ihi, is_signed, &fhi, &flo);
-			expr_set_fvalue_dd(expr, fhi, flo,
-					   decode_ibm_dd_ld(fhi, flo));
+			set_cast_fvalue_dd(expr, newtype, fhi, flo, taint);
 		} else {
 			int128_to_binary128(ilo, ihi, is_signed, newtype,
 					    &fhi, &flo);
-			if (is_binary128_float_type(newtype))
-				expr_set_fvalue_b128(expr, fhi, flo,
-						     decode_binary128_ld(fhi,
-									  flo));
-			else
-				expr_set_fvalue(expr,
-						decode_binary128_ld(fhi, flo));
+			set_cast_fvalue_b128(expr, newtype, fhi, flo, taint);
 		}
-		expr->taint = taint;
-		expr->ctype = newtype;
 		return;
 	}
 
@@ -570,20 +588,11 @@ Float:
 			unsigned long long dhi, dlo;
 
 			binary128_to_ibm_dd(fhi, flo, &dhi, &dlo);
-			expr_set_fvalue_dd(expr, dhi, dlo,
-					   decode_ibm_dd_ld(dhi, dlo));
+			set_cast_fvalue_dd(expr, newtype, dhi, dlo, taint);
 		} else {
 			round_binary128(&fhi, &flo, newtype);
-			if (is_binary128_float_type(newtype))
-				expr_set_fvalue_b128(expr, fhi, flo,
-						     decode_binary128_ld(fhi,
-									  flo));
-			else
-				expr_set_fvalue(expr,
-						decode_binary128_ld(fhi, flo));
+			set_cast_fvalue_b128(expr, newtype, fhi, flo, taint);
 		}
-		expr->taint = taint;
-		expr->ctype = newtype;
 		return;
 	}
 
@@ -592,22 +601,13 @@ Float:
 		unsigned long long dlo = old->fvalue_b128_lo;
 
 		if (is_ibm_double_double_type(newtype)) {
-			expr_set_fvalue_dd(expr, dhi, dlo,
-					   decode_ibm_dd_ld(dhi, dlo));
+			set_cast_fvalue_dd(expr, newtype, dhi, dlo, taint);
 		} else {
 			unsigned long long fhi, flo;
 
 			ibm_dd_to_float_b128(dhi, dlo, newtype, &fhi, &flo);
-			if (is_binary128_float_type(newtype))
-				expr_set_fvalue_b128(expr, fhi, flo,
-						     decode_binary128_ld(fhi,
-									  flo));
-			else
-				expr_set_fvalue(expr,
-						decode_binary128_ld(fhi, flo));
+			set_cast_fvalue_b128(expr, newtype, fhi, flo, taint);
 		}
-		expr->taint = taint;
-		expr->ctype = newtype;
 		return;
 	}
 
@@ -619,10 +619,7 @@ Float:
 
 			encode_binary128(fval, &fhi, &flo);
 			round_binary128(&fhi, &flo, newtype);
-			expr_set_fvalue_b128(expr, fhi, flo,
-					     decode_binary128_ld(fhi, flo));
-			expr->taint = taint;
-			expr->ctype = newtype;
+			set_cast_fvalue_b128(expr, newtype, fhi, flo, taint);
 			return;
 		}
 
@@ -631,10 +628,7 @@ Float:
 
 			encode_binary128(fval, &fhi, &flo);
 			binary128_to_ibm_dd(fhi, flo, &dhi, &dlo);
-			expr_set_fvalue_dd(expr, dhi, dlo,
-					   decode_ibm_dd_ld(dhi, dlo));
-			expr->taint = taint;
-			expr->ctype = newtype;
+			set_cast_fvalue_dd(expr, newtype, dhi, dlo, taint);
 			return;
 		}
 
