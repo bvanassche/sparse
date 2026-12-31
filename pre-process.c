@@ -3590,48 +3590,6 @@ static void add_path_entry(struct token *token, const char *path,
 	} while (next);
 }
 
-static int handle_add_include(struct stream *stream, struct token **line, struct token *token)
-{
-	for (;;) {
-		token = token->next;
-		if (eof_token(token))
-			return 1;
-		if (token_type(token) != TOKEN_STRING) {
-			warning(token->pos, "expected path string");
-			return 1;
-		}
-		add_path_entry(token, token->string->data, &isys_includepath);
-	}
-}
-
-static int handle_add_isystem(struct stream *stream, struct token **line, struct token *token)
-{
-	for (;;) {
-		token = token->next;
-		if (eof_token(token))
-			return 1;
-		if (token_type(token) != TOKEN_STRING) {
-			sparse_error(token->pos, "expected path string");
-			return 1;
-		}
-		add_path_entry(token, token->string->data, &sys_includepath);
-	}
-}
-
-static int handle_add_system(struct stream *stream, struct token **line, struct token *token)
-{
-	for (;;) {
-		token = token->next;
-		if (eof_token(token))
-			return 1;
-		if (token_type(token) != TOKEN_STRING) {
-			sparse_error(token->pos, "expected path string");
-			return 1;
-		}
-		add_path_entry(token, token->string->data, &dirafter_includepath);
-	}
-}
-
 /* Add to end on includepath list - no pointer updates */
 static void add_dirafter_entry(struct token *token, const char *path)
 {
@@ -3649,18 +3607,45 @@ static void add_dirafter_entry(struct token *token, const char *path)
 	*dst = NULL;
 }
 
-static int handle_add_dirafter(struct stream *stream, struct token **line, struct token *token)
+static int add_include_path_tokens(struct token *token, const char ***where,
+				   bool is_error)
 {
 	for (;;) {
 		token = token->next;
 		if (eof_token(token))
 			return 1;
 		if (token_type(token) != TOKEN_STRING) {
-			sparse_error(token->pos, "expected path string");
+			if (is_error)
+				sparse_error(token->pos, "expected path string");
+			else
+				warning(token->pos, "expected path string");
 			return 1;
 		}
-		add_dirafter_entry(token, token->string->data);
+		if (where)
+			add_path_entry(token, token->string->data, where);
+		else
+			add_dirafter_entry(token, token->string->data);
 	}
+}
+
+static int handle_add_include(struct stream *stream, struct token **line, struct token *token)
+{
+	return add_include_path_tokens(token, &isys_includepath, false);
+}
+
+static int handle_add_isystem(struct stream *stream, struct token **line, struct token *token)
+{
+	return add_include_path_tokens(token, &sys_includepath, true);
+}
+
+static int handle_add_system(struct stream *stream, struct token **line, struct token *token)
+{
+	return add_include_path_tokens(token, &dirafter_includepath, true);
+}
+
+static int handle_add_dirafter(struct stream *stream, struct token **line, struct token *token)
+{
+	return add_include_path_tokens(token, NULL, true);
 }
 
 static int handle_split_include(struct stream *stream, struct token **line, struct token *token)
