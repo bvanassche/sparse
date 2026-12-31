@@ -118,6 +118,74 @@ static LLVMTypeRef func_full_type(struct symbol *type)
 }
 #endif
 
+static LLVMTypeRef *opaque_fn_types;
+static size_t opaque_fn_types_nr;
+static size_t opaque_fn_types_cap;
+static bool fn_type_used_opaque;
+
+static void record_opaque_fn_type(LLVMTypeRef type)
+{
+	size_t i;
+
+	for (i = 0; i < opaque_fn_types_nr; i++) {
+		if (opaque_fn_types[i] == type)
+			return;
+	}
+	if (opaque_fn_types_nr == opaque_fn_types_cap) {
+		size_t new_cap = opaque_fn_types_cap ?
+				 opaque_fn_types_cap * 2 : 16;
+		LLVMTypeRef *tmp = realloc(opaque_fn_types,
+					   new_cap * sizeof(*opaque_fn_types));
+
+		if (!tmp)
+			die("out of memory");
+		opaque_fn_types = tmp;
+		opaque_fn_types_cap = new_cap;
+	}
+	opaque_fn_types[opaque_fn_types_nr++] = type;
+}
+
+static bool is_opaque_struct_type(LLVMTypeRef type)
+{
+	while (LLVMGetTypeKind(type) == LLVMArrayTypeKind)
+		type = LLVMGetElementType(type);
+	return LLVMGetTypeKind(type) == LLVMStructTypeKind &&
+	       LLVMIsOpaqueStruct(type);
+}
+
+static LLVMTypeRef placeholder_for_opaque(LLVMTypeRef type)
+{
+	if (LLVMGetTypeKind(type) == LLVMArrayTypeKind)
+		return LLVMArrayType(
+			placeholder_for_opaque(LLVMGetElementType(type)),
+			LLVMGetArrayLength(type));
+	return LLVMStructTypeInContext(context, NULL, 0, 0);
+}
+
+static bool sym_fn_has_opaque_struct(struct symbol *sym)
+{
+	struct symbol *fn = sym;
+	struct symbol *arg;
+
+	while (fn && fn->type == SYM_NODE)
+		fn = fn->ctype.base_type;
+	if (!fn || fn->type != SYM_FN)
+		return false;
+	FOR_EACH_PTR(fn->arguments, arg) {
+		struct symbol *b = arg ? arg->ctype.base_type : NULL;
+		int depth = 0;
+
+		while (b && depth++ < 64 &&
+		       (b->type == SYM_NODE || b->type == SYM_RESTRICT ||
+			b->type == SYM_ARRAY || b->type == SYM_TYPEOF ||
+			b->type == SYM_TYPEOF_UNQUAL))
+			b = b->ctype.base_type;
+		if (b && b->aux && is_opaque_struct_type(b->aux))
+			return true;
+	} END_FOR_EACH_PTR(arg);
+	return false;
+}
+
 static LLVMTypeRef sym_func_type(struct symbol *sym)
 {
 	int n_arg = symbol_list_size(sym->arguments);
@@ -130,15 +198,25 @@ static LLVMTypeRef sym_func_type(struct symbol *sym)
 	if (is_polymorphic_fn(sym))
 		return LLVMFunctionType(ret_type, NULL, 0, 1);
 
+	if (is_opaque_struct_type(ret_type))
+		record_opaque_fn_type(ret_type);
+
 	arg_type = xcalloc(n_arg, sizeof(LLVMTypeRef));
 
 	FOR_EACH_PTR(sym->arguments, arg) {
 		struct symbol *arg_sym = arg->ctype.base_type;
 		struct symbol *promoted;
+		LLVMTypeRef atype;
 
 		if (sym->kr_args && (promoted = kr_promoted_param_type_abi(arg_sym)))
 			arg_sym = promoted;
-		arg_type[idx++] = symbol_type(arg_sym);
+		atype = symbol_type(arg_sym);
+		if (is_opaque_struct_type(atype)) {
+			record_opaque_fn_type(atype);
+			atype = placeholder_for_opaque(atype);
+			fn_type_used_opaque = true;
+		}
+		arg_type[idx++] = atype;
 	} END_FOR_EACH_PTR(arg);
 
 	fn_type = LLVMFunctionType(ret_type, arg_type, n_arg, sym->variadic);
@@ -197,6 +275,7 @@ struct incomplete_enum_entry {
 };
 static struct incomplete_enum_entry *incomplete_enum_globals;
 static struct incomplete_enum_entry *incomplete_enum_fns;
+static struct incomplete_enum_entry *incomplete_opaque_fns;
 
 static void record_incomplete_enum_entry(struct incomplete_enum_entry **list,
 					 struct symbol *sym, LLVMValueRef val)
@@ -224,6 +303,17 @@ static void record_incomplete_enum_global(struct symbol *sym, LLVMValueRef val)
 static void record_incomplete_enum_fn(struct symbol *sym, LLVMValueRef val)
 {
 	record_incomplete_enum_entry(&incomplete_enum_fns, sym, val);
+}
+
+static bool is_incomplete_opaque_fn(LLVMValueRef fn)
+{
+	struct incomplete_enum_entry *e;
+
+	for (e = incomplete_opaque_fns; e; e = e->next) {
+		if (e->val == fn)
+			return true;
+	}
+	return false;
 }
 
 static bool is_incomplete_enum_fn(LLVMValueRef fn)
@@ -271,6 +361,14 @@ static void replace_incomplete_enum_fn(LLVMValueRef old_fn,
 			if (e->sym->aux == old_fn)
 				e->sym->aux = new_fn;
 			e->val = NULL;
+		}
+	}
+	for (e = incomplete_opaque_fns; e; e = e->next) {
+		if (e->val == old_fn) {
+			if (e->sym->aux == old_fn)
+				e->sym->aux = new_fn;
+			e->val = sym_fn_has_opaque_struct(e->sym) ?
+				 new_fn : NULL;
 		}
 	}
 }
@@ -646,14 +744,22 @@ static void complete_opaque_struct(LLVMTypeRef type)
  * all translation units have been compiled. Opaque types only used through
  * pointers or by external global declarations are left alone.
  */
+static LLVMValueRef replace_decl_fn(LLVMModuleRef module, struct symbol *sym,
+				    LLVMValueRef old_fn, LLVMTypeRef type);
+
 static void complete_by_value_structs(LLVMModuleRef module)
 {
 	LLVMValueRef fn, global;
+	struct incomplete_enum_entry *e;
+	size_t i;
+
+	for (i = 0; i < opaque_fn_types_nr; i++)
+		complete_opaque_struct(opaque_fn_types[i]);
 
 	for (fn = LLVMGetFirstFunction(module); fn;
 	     fn = LLVMGetNextFunction(fn)) {
 		LLVMTypeRef fn_type = LLVMGlobalGetValueType(fn);
-		unsigned int i, n = LLVMCountParamTypes(fn_type);
+		unsigned int j, n = LLVMCountParamTypes(fn_type);
 		LLVMTypeRef *params;
 
 		complete_opaque_struct(LLVMGetReturnType(fn_type));
@@ -661,8 +767,8 @@ static void complete_by_value_structs(LLVMModuleRef module)
 			continue;
 		params = xcalloc(n, sizeof(*params));
 		LLVMGetParamTypes(fn_type, params);
-		for (i = 0; i < n; i++)
-			complete_opaque_struct(params[i]);
+		for (j = 0; j < n; j++)
+			complete_opaque_struct(params[j]);
 		free(params);
 	}
 	for (global = LLVMGetFirstGlobal(module); global;
@@ -682,6 +788,20 @@ static void complete_by_value_structs(LLVMModuleRef module)
 				sym_aggregate_set_body(sym, sym->aux);
 			}
 		} END_FOR_EACH_PTR(sym);
+	}
+	for (e = incomplete_opaque_fns; e; e = e->next) {
+		struct symbol *sym = e->sym;
+		LLVMValueRef old = e->val;
+		LLVMTypeRef ftype;
+
+		if (!sym || !old || LLVMCountBasicBlocks(old) > 0) {
+			e->val = NULL;
+			continue;
+		}
+		ftype = symbol_type(sym);
+		if (ftype && LLVMGlobalGetValueType(old) != ftype)
+			replace_decl_fn(module, sym, old, ftype);
+		e->val = NULL;
 	}
 }
 
@@ -825,9 +945,18 @@ static LLVMTypeRef symbol_type(struct symbol *sym)
 	case SYM_ARRAY:
 		ret = sym_array_type(sym);
 		break;
-	case SYM_FN:
+	case SYM_FN: {
+		bool saved_opaque = fn_type_used_opaque;
+
+		fn_type_used_opaque = false;
 		ret = sym_func_type(sym);
+		if (fn_type_used_opaque) {
+			fn_type_used_opaque = saved_opaque;
+			return ret;
+		}
+		fn_type_used_opaque = saved_opaque;
 		break;
+	}
 	default:
 		assert(0);
 	}
@@ -1491,10 +1620,15 @@ static LLVMValueRef get_fn_value(LLVMModuleRef module, struct symbol *sym,
 		}
 		if (type_has_incomplete_enum(sym))
 			record_incomplete_enum_fn(sym, fn);
+		if (sym_fn_has_opaque_struct(sym))
+			record_incomplete_enum_entry(&incomplete_opaque_fns,
+						     sym, fn);
 	} else if (LLVMCountBasicBlocks(fn) == 0 &&
 		   LLVMGlobalGetValueType(fn) != type &&
-		   !type_has_incomplete_enum(sym) &&
-		   is_incomplete_enum_fn(fn)) {
+		   ((!type_has_incomplete_enum(sym) &&
+		     is_incomplete_enum_fn(fn)) ||
+		    (!sym_fn_has_opaque_struct(sym) &&
+		     is_incomplete_opaque_fn(fn)))) {
 		fn = replace_decl_fn(module, sym, fn, type);
 	}
 	sym->aux = fn;
@@ -5857,7 +5991,12 @@ out:
 	free_ptr_list(&tu_static_fn_vals);
 	free_ptr_list(&static_fn_vals);
 	free_ptr_list(&deferred_agg_bodies);
+	free(opaque_fn_types);
+	opaque_fn_types = NULL;
+	opaque_fn_types_nr = 0;
+	opaque_fn_types_cap = 0;
 	free_ptr_list(&opaque_structs);
+	free_incomplete_enum_entries(&incomplete_opaque_fns);
 	free_incomplete_enum_entries(&incomplete_enum_globals);
 	free_incomplete_enum_entries(&incomplete_enum_fns);
 	llvm_module = NULL;
