@@ -697,16 +697,6 @@ int show_statement(struct statement *stmt)
 		int val, target;
 		struct expression *cond = stmt->if_conditional;
 
-/* This is only valid if nobody can jump into the "dead" statement */
-#if 0
-		if (cond->type == EXPR_VALUE) {
-			struct statement *s = stmt->if_true;
-			if (!cond->value)
-				s = stmt->if_false;
-			show_statement(s);
-			break;
-		}
-#endif
 		val = show_expression(cond);
 		target = new_label();
 		printf("\tje\t\tv%d,.L%d\n", val, target);

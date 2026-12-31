@@ -4173,23 +4173,6 @@ static int expand_if_statement(struct statement *stmt)
 	dead_true = (cond == 0) && is_unreachable_branch_arm(stmt->if_true);
 	dead_false = (cond == 1) && is_unreachable_branch_arm(stmt->if_false);
 
-/* This is only valid if nobody jumps into the "dead" side */
-#if 0
-	/* Simplify constant conditionals without even evaluating the false side */
-	if (expr->type == EXPR_VALUE) {
-		struct statement *simple;
-		simple = expr->value ? stmt->if_true : stmt->if_false;
-
-		/* Nothing? */
-		if (!simple) {
-			stmt->type = STMT_NONE;
-			return 0;
-		}
-		expand_statement(simple);
-		*stmt = *simple;
-		return SIDE_EFFECTS;
-	}
-#endif
 	if (dead_true)
 		dead_arm_depth++;
 	expand_statement(stmt->if_true);

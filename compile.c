@@ -213,16 +213,5 @@ int main(int argc, char **argv)
 		first_unit = false;
 	} END_FOR_EACH_PTR(file);
 	emit_program_end();
-
-#if 0
-	// And show the allocation statistics
-	show_ident_alloc();
-	show_token_alloc();
-	show_symbol_alloc();
-	show_expression_alloc();
-	show_statement_alloc();
-	show_string_alloc();
-	show_bytes_alloc();
-#endif
 	return 0;
 }
