@@ -2038,6 +2038,25 @@ static int simplify_associative_binop(struct instruction *insn)
 	return 0;
 }
 
+static int factor_binop_common(struct instruction *insn,
+			       struct instruction *def,
+			       struct instruction *defr)
+{
+	if (defr->src2 == def->src2 && can_move_to(def->src1, defr)) {
+		swap_insn(insn, defr, def->src1, defr->src1, def->src2);
+		return REPEAT_CSE;
+	}
+	if (defr->src1 == def->src1 && can_move_to(def->src2, defr)) {
+		swap_insn(insn, defr, def->src2, defr->src2, def->src1);
+		return REPEAT_CSE;
+	}
+	if (defr->src1 == def->src2 && can_move_to(def->src1, defr)) {
+		swap_insn(insn, defr, def->src1, defr->src2, def->src2);
+		return REPEAT_CSE;
+	}
+	return 0;
+}
+
 static int simplify_add_one_side(struct instruction *insn, pseudo_t *p1, pseudo_t *p2)
 {
 	struct instruction *defr = NULL;
@@ -2047,23 +2066,9 @@ static int simplify_add_one_side(struct instruction *insn, pseudo_t *p1, pseudo_
 
 	switch (DEF_OPCODE(def, src1)) {
 	case OP_MUL:
-		if (DEF_OPCODE(defr, *p2) == OP_MUL) {
-			if (defr->src2 == def->src2 && can_move_to(def->src1, defr)) {
-				// ((x * z) + (y * z)) into ((x + y) * z)
-				swap_insn(insn, defr, def->src1, defr->src1, def->src2);
-				return REPEAT_CSE;
-			}
-			if (defr->src1 == def->src1 && can_move_to(def->src2, defr)) {
-				// ((z * x) + (z * y)) into ((x + y) * z)
-				swap_insn(insn, defr, def->src2, defr->src2, def->src1);
-				return REPEAT_CSE;
-			}
-			if (defr->src1 == def->src2 && can_move_to(def->src1, defr)) {
-				// ((x * z) + (z * y)) into ((x + y) * z)
-				swap_insn(insn, defr, def->src1, defr->src2, def->src2);
-				return REPEAT_CSE;
-			}
-		}
+		if (DEF_OPCODE(defr, *p2) == OP_MUL)
+			// ((x * z) + (y * z)) into ((x + y) * z)
+			return factor_binop_common(insn, def, defr);
 		break;
 
 	case OP_NEG:				// (-x + y) --> (y - x)
@@ -2193,23 +2198,9 @@ static int simplify_and_one_side(struct instruction *insn, pseudo_t *p1, pseudo_
 		}
 		break;
 	case OP_OR:
-		if (DEF_OPCODE(defr, *p2) == OP_OR) {
-			if (defr->src2 == def->src2 && can_move_to(def->src1, defr)) {
-				// ((x | z) & (y | z)) into ((x & y) | z)
-				swap_insn(insn, defr, def->src1, defr->src1, def->src2);
-				return REPEAT_CSE;
-			}
-			if (defr->src1 == def->src1 && can_move_to(def->src2, defr)) {
-				// ((z | x) & (z | y)) into ((x & y) | z)
-				swap_insn(insn, defr, def->src2, defr->src2, def->src1);
-				return REPEAT_CSE;
-			}
-			if (defr->src1 == def->src2 && can_move_to(def->src1, defr)) {
-				// ((x | z) & (z | y)) into ((x & y) | z)
-				swap_insn(insn, defr, def->src1, defr->src2, def->src2);
-				return REPEAT_CSE;
-			}
-		}
+		if (DEF_OPCODE(defr, *p2) == OP_OR)
+			// ((x | z) & (y | z)) into ((x & y) | z)
+			return factor_binop_common(insn, def, defr);
 		break;
 	case OP_SHL: case OP_LSR: case OP_ASR:
 		return factor_binop_shift(insn, def,
@@ -2224,30 +2215,16 @@ static int simplify_and(struct instruction *insn)
 	       simplify_and_one_side(insn, &insn->src2, &insn->src1);
 }
 
-static int simplify_ior_one_side(struct instruction *insn, pseudo_t *p1, pseudo_t *p2)
+static int simplify_ior_xor_one_side(struct instruction *insn, pseudo_t *p1, pseudo_t *p2)
 {
 	struct instruction *def, *defr = NULL;
 	pseudo_t src1 = *p1;
 
 	switch (DEF_OPCODE(def, src1)) {
 	case OP_AND:
-		if (DEF_OPCODE(defr, *p2) == OP_AND) {
-			if (defr->src2 == def->src2 && can_move_to(def->src1, defr)) {
-				// ((x & z) | (y & z)) into ((x | y) & z)
-				swap_insn(insn, defr, def->src1, defr->src1, def->src2);
-				return REPEAT_CSE;
-			}
-			if (defr->src1 == def->src1 && can_move_to(def->src2, defr)) {
-				// ((z & x) | (z & y)) into ((x | y) & z)
-				swap_insn(insn, defr, def->src2, defr->src2, def->src1);
-				return REPEAT_CSE;
-			}
-			if (defr->src1 == def->src2 && can_move_to(def->src1, defr)) {
-				// ((x & z) | (z & y)) into ((x | y) & z)
-				swap_insn(insn, defr, def->src1, defr->src2, def->src2);
-				return REPEAT_CSE;
-			}
-		}
+		if (DEF_OPCODE(defr, *p2) == OP_AND)
+			// ((x & z) op (y & z)) into ((x op y) & z)
+			return factor_binop_common(insn, def, defr);
 		break;
 	case OP_NOT: {
 		unsigned int size = insn_effective_width(insn);
@@ -2272,60 +2249,14 @@ static int simplify_ior_one_side(struct instruction *insn, pseudo_t *p1, pseudo_
 
 static int simplify_ior(struct instruction *insn)
 {
-	return simplify_ior_one_side(insn, &insn->src1, &insn->src2) ||
-	       simplify_ior_one_side(insn, &insn->src2, &insn->src1);
-}
-
-static int simplify_xor_one_side(struct instruction *insn, pseudo_t *p1, pseudo_t *p2)
-{
-	struct instruction *def, *defr = NULL;
-	pseudo_t src1 = *p1;
-
-	switch (DEF_OPCODE(def, src1)) {
-	case OP_AND:
-		if (DEF_OPCODE(defr, *p2) == OP_AND) {
-			if (defr->src2 == def->src2 && can_move_to(def->src1, defr)) {
-				// ((x & z) ^ (y & z)) into ((x ^ y) & z)
-				swap_insn(insn, defr, def->src1, defr->src1, def->src2);
-				return REPEAT_CSE;
-			}
-			if (defr->src1 == def->src1 && can_move_to(def->src2, defr)) {
-				// ((z & x) ^ (z & y)) into ((x ^ y) & z)
-				swap_insn(insn, defr, def->src2, defr->src2, def->src1);
-				return REPEAT_CSE;
-			}
-			if (defr->src1 == def->src2 && can_move_to(def->src1, defr)) {
-				// ((x & z) ^ (z & y)) into ((x ^ y) & z)
-				swap_insn(insn, defr, def->src1, defr->src2, def->src2);
-				return REPEAT_CSE;
-			}
-		}
-		break;
-	case OP_NOT: {
-		unsigned int size = insn_effective_width(insn);
-		if (!size || size > 64)
-			break;
-		if (def->src == *p2)
-			return replace_with_value(insn, bits_mask(size));
-		break;
-	}
-	case OP_BINCMP ... OP_BINCMP_END:
-		if (DEF_OPCODE(defr, *p2) == opcode_negate(def->opcode)) {
-			if (def->src1 == defr->src1 && def->src2 == defr->src2)
-				return replace_with_value(insn, 1);
-		}
-		break;
-	case OP_SHL: case OP_LSR: case OP_ASR:
-		return factor_binop_shift(insn, def,
-			(DEF_OPCODE(defr, *p2) == def->opcode) ? defr : NULL);
-	}
-	return 0;
+	return simplify_ior_xor_one_side(insn, &insn->src1, &insn->src2) ||
+	       simplify_ior_xor_one_side(insn, &insn->src2, &insn->src1);
 }
 
 static int simplify_xor(struct instruction *insn)
 {
-	return simplify_xor_one_side(insn, &insn->src1, &insn->src2) ||
-	       simplify_xor_one_side(insn, &insn->src2, &insn->src1);
+	return simplify_ior_xor_one_side(insn, &insn->src1, &insn->src2) ||
+	       simplify_ior_xor_one_side(insn, &insn->src2, &insn->src1);
 }
 
 static int simplify_constant_unop(struct instruction *insn)
