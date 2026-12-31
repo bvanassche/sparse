@@ -165,6 +165,12 @@ bool is_uneval_builtin_name(const char *name)
 	       !strcmp(name, "__builtin_infer_alloc_token");
 }
 
+bool is_object_size_builtin_name(const char *name)
+{
+	return !strcmp(name, "__builtin_object_size") ||
+	       !strcmp(name, "__builtin_dynamic_object_size");
+}
+
 /*
  * Whether evaluating @expr may involve a function call or a statement
  * expression. Subexpressions that are never evaluated, e.g. the controlling
@@ -216,8 +222,7 @@ static enum ast_walk_action call_or_stmt_expr_cb(struct ast_walker *w,
 				} END_FOR_EACH_PTR(arg);
 				return AST_WALK_SKIP;
 			}
-			if (!strcmp(name, "__builtin_object_size") ||
-			    !strcmp(name, "__builtin_dynamic_object_size")) {
+			if (is_object_size_builtin_name(name)) {
 				struct expression *arg;
 				int idx = 0;
 

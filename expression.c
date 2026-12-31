@@ -1079,8 +1079,7 @@ static struct token *postfix_expression(struct token *token, struct expression *
 				const char *name = expr->symbol_name->name;
 				if (is_uneval_builtin_name(name) ||
 				    !strcmp(name, "__builtin_choose_expr") ||
-				    !strcmp(name, "__builtin_object_size") ||
-				    !strcmp(name, "__builtin_dynamic_object_size"))
+				    is_object_size_builtin_name(name))
 					uneval_args = true;
 			}
 			call->op = '(';

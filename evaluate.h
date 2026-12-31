@@ -66,6 +66,7 @@ struct symbol *clone_probe_symbol_readonly(struct symbol *sym);
 bool expr_has_call_or_stmt(struct expression *expr, int depth);
 bool bos_arg1_is_uneval(struct expression *arg1);
 bool is_uneval_builtin_name(const char *name);
+bool is_object_size_builtin_name(const char *name);
 bool is_uneval_builtin_call(struct expression *expr);
 bool is_constant_p_call(struct expression *expr);
 int builtin_no_mode2_collapse(struct expression *expr);

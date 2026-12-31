@@ -5742,8 +5742,7 @@ static enum ast_walk_action refreeze_uneval_expr_cb(struct ast_walker *w,
 
 			if (is_uneval_builtin_name(name))
 				return AST_WALK_SKIP;
-			if (!strcmp(name, "__builtin_object_size") ||
-			    !strcmp(name, "__builtin_dynamic_object_size")) {
+			if (is_object_size_builtin_name(name)) {
 				struct expression *args[2];
 				int n = 0;
 
