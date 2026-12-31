@@ -1243,26 +1243,8 @@ static struct token *unary_expression(struct token *token, struct expression **t
 	if (token_type(token) == TOKEN_SPECIAL) {
 		if (match_oplist(token->special,
 		    SPECIAL_INCREMENT, SPECIAL_DECREMENT,
-		    '&', '*', 0)) {
-		    	struct expression *unop;
-			struct expression *unary;
-			struct token *next;
-
-			next = cast_expression(token->next, &unop);
-			if (!unop) {
-				sparse_error(token->pos, "Syntax error in unary expression");
-				*tree = NULL;
-				return next;
-			}
-			unary = alloc_expression(token->pos, EXPR_PREOP);
-			unary->op = token->special;
-			unary->unop = unop;
-			*tree = unary;
-			return next;
-		}
-		/* possibly constant ones */
-		if (match_oplist(token->special, '+', '-', '~', '!', 0)) {
-		    	struct expression *unop;
+		    '&', '*', '+', '-', '~', '!', 0)) {
+			struct expression *unop;
 			struct expression *unary;
 			struct token *next;
 
