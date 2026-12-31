@@ -1121,31 +1121,21 @@ static int simplify_float_cmp(struct expression *expr, struct symbol *ctype)
 	if (left->type != EXPR_FVALUE || right->type != EXPR_FVALUE)
 		return 0;
 
-	if (left->fvalue_b128 || right->fvalue_b128) {
+	if (left->fvalue_b128 || right->fvalue_b128 ||
+	    left->fvalue_dd || right->fvalue_dd) {
 		unsigned long long hi1, lo1, hi2, lo2;
 		bool unordered;
 		int cmp;
 
-		expr_fvalue_b128(left, &hi1, &lo1);
-		expr_fvalue_b128(right, &hi2, &lo2);
-		cmp = compare_binary128(hi1, lo1, hi2, lo2, &unordered);
-		switch (expr->op) {
-		case '<':		val = !unordered && cmp < 0; break;
-		case '>':		val = !unordered && cmp > 0; break;
-		case SPECIAL_LTE:	val = !unordered && cmp <= 0; break;
-		case SPECIAL_GTE:	val = !unordered && cmp >= 0; break;
-		case SPECIAL_EQUAL:	val = !unordered && cmp == 0; break;
-		case SPECIAL_NOTEQUAL:	val = unordered || cmp != 0; break;
-		default:		return 0;
+		if (left->fvalue_b128 || right->fvalue_b128) {
+			expr_fvalue_b128(left, &hi1, &lo1);
+			expr_fvalue_b128(right, &hi2, &lo2);
+			cmp = compare_binary128(hi1, lo1, hi2, lo2, &unordered);
+		} else {
+			expr_fvalue_dd(left, &hi1, &lo1);
+			expr_fvalue_dd(right, &hi2, &lo2);
+			cmp = compare_ibm_dd(hi1, lo1, hi2, lo2, &unordered);
 		}
-	} else if (left->fvalue_dd || right->fvalue_dd) {
-		unsigned long long hi1, lo1, hi2, lo2;
-		bool unordered;
-		int cmp;
-
-		expr_fvalue_dd(left, &hi1, &lo1);
-		expr_fvalue_dd(right, &hi2, &lo2);
-		cmp = compare_ibm_dd(hi1, lo1, hi2, lo2, &unordered);
 		switch (expr->op) {
 		case '<':		val = !unordered && cmp < 0; break;
 		case '>':		val = !unordered && cmp > 0; break;
