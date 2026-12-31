@@ -18,8 +18,8 @@ int *ga = (int[2]){ 3, 4 };
  * check-command: sparse-llvm-dis -Wno-decl $file
  *
  * check-output-ignore
- * check-output-contains: @0 = private global
- * check-output-excludes: @0 = global
- * check-output-excludes: @1 = global
- * check-output-excludes: @2 = global
+ * check-output-contains: @\\.anon = private global
+ * check-output-excludes: @\\.anon = global
+ * check-output-excludes: @\\.anon\\.1 = global
+ * check-output-excludes: @\\.anon\\.2 = global
  */

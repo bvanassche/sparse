@@ -15,5 +15,5 @@ int tu2_cl(void)
  * check-output-ignore
  * check-output-pattern(2): private constant \\[3 x i32\\] \\[i32 10, i32 20, i32 30\\]
  * check-output-contains: define i32 @tu2_cl()
- * check-output-contains: load i32, ptr getelementptr inbounds (i8, ptr @1, i64 4)
+ * check-output-contains: load i32, ptr getelementptr inbounds (i8, ptr @\\.anon\\.1, i64 4)
  */

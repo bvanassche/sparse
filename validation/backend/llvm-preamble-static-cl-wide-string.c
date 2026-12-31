@@ -13,8 +13,8 @@ const struct S *tu0_ws(void)
  * check-command: sparse-llvm-dis -std=gnu23 -Wno-decl -include backend/llvm-preamble-static-cl-wide-string.inc $file
  *
  * check-output-ignore
- * check-output-pattern(1): = private constant %struct\\.S { ptr @1 }
+ * check-output-pattern(1): = private constant %struct\\.S { ptr @\\.anon\\.[0-9][0-9]* }
  * check-output-pattern(1): = private constant \\[3 x i32\\] zeroinitializer, align 4
- * check-output-pattern(2): ret ptr @0$
+ * check-output-pattern(2): ret ptr @\\.anon$
  * check-error-ignore
  */

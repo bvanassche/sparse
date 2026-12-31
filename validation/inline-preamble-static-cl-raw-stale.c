@@ -15,9 +15,9 @@ int live_cl_b7(void)
  * check-command: sparse-llvm-dis -std=gnu23 -Wno-decl -include ./inline-preamble-static-cl-raw-stale.inc ./inline-preamble-static-cl-raw-stale-tu1.inc $file
  *
  * check-output-ignore
- * check-output-contains: @1 = private global i32 4,
- * check-output-contains: @2 = private thread_local global i32 8,
+ * check-output-contains: @\\.anon\\.1 = private global i32 4,
+ * check-output-contains: @\\.anon\\.2 = private thread_local global i32 8,
  * check-output-contains: define i32 @live_cl_b7()
- * check-output-contains: load i32, ptr @1,
- * check-output-contains: load i32, ptr @2,
+ * check-output-contains: load i32, ptr @\\.anon\\.1,
+ * check-output-contains: load i32, ptr @\\.anon\\.2,
  */

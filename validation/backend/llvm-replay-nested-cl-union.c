@@ -98,7 +98,7 @@ int test_box(void)
  * check-command: sparse-llvm-dis -std=gnu23 -Wno-decl $file
  *
  * check-output-ignore
- * check-output-contains: @0 = private constant %struct\\.Box { i32 1, i32 42 }
+ * check-output-contains: @\\.anon = private constant %struct\\.Box { i32 1, i32 42 }
  * check-output-excludes: { i32 1, i32 0 }
  * check-output-excludes: ret i32 0$
  */

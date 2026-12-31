@@ -8,6 +8,6 @@ int *tu1_use(void)
  * check-command: sparse-llvm-dis -std=gnu23 -Wno-decl -include backend/llvm-preamble-static-cl-tu0-reuse.inc $file
  *
  * check-output-ignore
- * check-output-pattern(2): ret ptr @0
- * check-output-excludes: @1 =
+ * check-output-pattern(2): ret ptr @\\.anon$
+ * check-output-excludes: @\\.anon\\.
  */

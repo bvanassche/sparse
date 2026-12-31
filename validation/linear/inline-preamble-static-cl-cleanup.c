@@ -34,6 +34,6 @@ int test_tls_fn(int c)
  * check-output-pattern(1): = private global i32 10,
  * check-output-pattern(1): = private thread_local global i32 20,
  * check-output-contains: select i1 %ARG1\.1, i32 0, i32 104
- * check-output-contains: store i32 104, ptr @0
+ * check-output-contains: store i32 104, ptr @\\.anon,
  * check-output-excludes: ret i32 99
  */

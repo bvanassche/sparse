@@ -14,9 +14,9 @@ int *tu1_inlined(void)
  * check-command: sparse-llvm-dis -std=gnu23 -Wno-decl -include backend/llvm-preamble-static-cl-tu0-stale-fnptr.inc $file
  *
  * check-output-ignore
- * check-output-contains: @0 = private global i32 1,
- * check-output-contains: @1 = private global i32 4,
+ * check-output-contains: @\\.anon = private global i32 1,
+ * check-output-contains: @\\.anon\\.[0-9][0-9]* = private global i32 4,
  * check-output-contains: @tu1_fp = global ptr @get_sz\\.1
  * check-output-contains: define internal ptr @get_sz\\.1()
- * check-output-pattern(2): ret ptr @1
+ * check-output-pattern(2): ret ptr @\\.anon\\.[0-9][0-9]*
  */

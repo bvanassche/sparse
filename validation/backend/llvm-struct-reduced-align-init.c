@@ -48,5 +48,5 @@ PackedWrap g_pwrap_zero = {};
  * check-output-contains: @g_o6 = global %struct\\.Outer6 { i128 1, %struct\\.Normal128 { i128 2 } }, align 16
  * check-output-contains: @g_pwrap = global %struct\\.PackedWrap zeroinitializer, align 1
  * check-output-contains: @g_pwrap_zero = global %struct\\.PackedWrap zeroinitializer, align 1
- * check-output-contains: @0 = private global %struct\\.Normal128 { i128 4 }, align 4
+ * check-output-contains: @\\.anon = private global %struct\\.Normal128 { i128 4 }, align 4
  */

@@ -20,9 +20,9 @@ int f2(void)
  * check-output-pattern(2): private global i32 20,
  * check-output-pattern(2): private global i32 25,
  * check-output-pattern(2): private global i32 35,
- * check-output-contains: @p = private global \\(i32\\* .*@0[^0-9]\\|ptr @0,\\)
- * check-output-contains: @p\\.[0-9][0-9]* = private global \\(i32\\* .*@[1-9][0-9]*[^0-9]\\|ptr @[1-9][0-9]*,\\)
- * check-output-excludes: @p\\.[0-9][0-9]* = private global \\(i32\\* .*@0[^0-9]\\|ptr @0,\\)
- * check-output-contains: @q = private global \\(i32\\*\\|ptr\\) @[0-9][0-9]*,
- * check-output-contains: @q\\.[0-9][0-9]* = private global \\(i32\\*\\|ptr\\) @[1-9][0-9]*,
+ * check-output-contains: @p = private global \\(i32\\* .*@\\.anon[^.0-9]\\|ptr @\\.anon,\\)
+ * check-output-contains: @p\\.[0-9][0-9]* = private global \\(i32\\* .*@\\.anon\\.[1-9][0-9]*[^0-9]\\|ptr @\\.anon\\.[1-9][0-9]*,\\)
+ * check-output-excludes: @p\\.[0-9][0-9]* = private global \\(i32\\* .*@\\.anon[^.0-9]\\|ptr @\\.anon,\\)
+ * check-output-contains: @q = private global \\(i32\\*\\|ptr\\) @\\.anon\\(\\.[0-9][0-9]*\\)\\?,
+ * check-output-contains: @q\\.[0-9][0-9]* = private global \\(i32\\*\\|ptr\\) @\\.anon\\.[1-9][0-9]*,
  */

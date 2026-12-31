@@ -60,8 +60,8 @@ struct Sflex *get_cl(void)
  * check-output-contains: @ls = private global { i32, \\[3 x i8\\] } { i32 4, \\[3 x i8\\] c"hi\\\\00" }, align 4
  * check-output-contains: @ls2 = private global { i32, \\[3 x i8\\] } { i32 4, \\[3 x i8\\] c"abc" }, align 4
  * check-output-contains: @self_s = private global { \\(%struct\\.Sself\\*\\|ptr\\), \\[2 x i32\\] } { \\(%struct\\.Sself\\* .*@self_s.*\\|ptr @self_s\\), \\[2 x i32\\] \\[i32 11, i32 22\\] }, align 8
- * check-output-contains: @0 = private global { i32, \\[3 x i32\\] } { i32 10, \\[3 x i32\\] \\[i32 20, i32 30, i32 40\\] }, align 4
- * check-output-contains: @cl_p = private global \\(%struct\\.Sflex\\* .*@0.*\\|ptr @0\\), align 8
+ * check-output-contains: @\\.anon = private global { i32, \\[3 x i32\\] } { i32 10, \\[3 x i32\\] \\[i32 20, i32 30, i32 40\\] }, align 4
+ * check-output-contains: @cl_p = private global \\(%struct\\.Sflex\\* .*@\\.anon.*\\|ptr @\\.anon\\), align 8
  * check-output-contains: @lpf = private global { i32, \\[2 x %struct\\.Pair\\] } { i32 5, \\[2 x %struct\\.Pair\\] \\[%struct\\.Pair { i32 6, i32 7 }, %struct\\.Pair { i32 8, i32 9 }\\] }, align 4
  * check-output-contains: @cl = private global { i32, \\[3 x i32\\] } { i32 7, \\[3 x i32\\] \\[i32 8, i32 9, i32 10\\] }, align 4
  */
