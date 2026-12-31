@@ -3943,21 +3943,9 @@ static bool symbol_has_attr(struct symbol *sym, const char *attr_name,
 		if (base->type != SYM_PTR)
 			return check_symbol_has_attr(base, attr_name, false);
 		if (base->ctype.base_type && is_fun_attr_name(attr_name)) {
-			struct symbol *target = base->ctype.base_type;
-			int depth = 0;
+			struct symbol *target =
+				unwrap_examined_typeof_fn_target(base->ctype.base_type);
 
-			while (target &&
-			       (target->type == SYM_NODE ||
-				target->type == SYM_TYPEOF ||
-				target->type == SYM_TYPEOF_UNQUAL) &&
-			       depth++ < 64) {
-				if (!target->examined)
-					examine_symbol_type(target);
-				if (target->type == SYM_NODE)
-					target = target->ctype.base_type;
-				else
-					break;
-			}
 			if (target && target->type == SYM_FN)
 				return check_symbol_has_attr(base, attr_name, false);
 		}

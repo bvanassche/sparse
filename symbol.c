@@ -2616,21 +2616,9 @@ static struct symbol * examine_node_type(struct symbol *sym)
 			sym->ctype.modifiers |= sym->deferred_f_modifiers;
 		} else if (base_type->type == SYM_PTR &&
 			   base_type->ctype.base_type) {
-			struct symbol *target = base_type->ctype.base_type;
-			int depth = 0;
+			struct symbol *target =
+				unwrap_examined_typeof_fn_target(base_type->ctype.base_type);
 
-			while (target &&
-			       (target->type == SYM_NODE ||
-				target->type == SYM_TYPEOF ||
-				target->type == SYM_TYPEOF_UNQUAL) &&
-			       depth++ < 64) {
-				if (!target->examined)
-					examine_symbol_type(target);
-				if (target->type == SYM_NODE)
-					target = target->ctype.base_type;
-				else
-					break;
-			}
 			if (target && target->type == SYM_FN) {
 				struct symbol *ptr = alloc_symbol(sym->pos, SYM_PTR);
 				*ptr = *base_type;

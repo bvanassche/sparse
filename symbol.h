@@ -792,6 +792,25 @@ static inline bool decl_has_explicit_alignment(const struct symbol *p)
 	return false;
 }
 
+static inline struct symbol *unwrap_examined_typeof_fn_target(struct symbol *target)
+{
+	int depth = 0;
+
+	while (target &&
+	       (target->type == SYM_NODE ||
+		target->type == SYM_TYPEOF ||
+		target->type == SYM_TYPEOF_UNQUAL) &&
+	       depth++ < 64) {
+		if (!target->examined)
+			examine_symbol_type(target);
+		if (target->type == SYM_NODE)
+			target = target->ctype.base_type;
+		else
+			break;
+	}
+	return target;
+}
+
 static inline void set_decayed_array_ptr_align(struct symbol *ptr,
 					       const struct symbol *node,
 					       const struct symbol *array)
