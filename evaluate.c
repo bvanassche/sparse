@@ -458,20 +458,6 @@ again:
 	}
 }
 
-static bool decl_has_explicit_align(const struct symbol *p)
-{
-	const struct symbol *s;
-
-	for (s = p; s; s = s->ctype.base_type) {
-		if (s->explicit_alignment || s->typedef_alignment ||
-		    s->has_aligned || s->has_alignas)
-			return true;
-		if (s->type != SYM_NODE && s->type != SYM_ARRAY)
-			break;
-	}
-	return false;
-}
-
 static bool has_align_redecl_prev(struct symbol *sym, struct symbol *td_src)
 {
 	struct sym_visit_set vis;
@@ -586,7 +572,7 @@ struct symbol *inherit_composite_prototype(struct symbol *sym,
 				unsigned long sa = sym_access_align(sym);
 				struct symbol *q;
 
-				if (decl_has_explicit_align(sym) && sa > max_exp)
+				if (decl_has_explicit_alignment(sym) && sa > max_exp)
 					max_exp = sa;
 				for (q = sym->visible_same; q; q = q->visible_same) {
 					unsigned long qa;
@@ -594,7 +580,7 @@ struct symbol *inherit_composite_prototype(struct symbol *sym,
 					if (in_earlier_translation_unit(q))
 						continue;
 					qa = sym_access_align(q);
-					if (decl_has_explicit_align(q) && qa > max_exp)
+					if (decl_has_explicit_alignment(q) && qa > max_exp)
 						max_exp = qa;
 				}
 				if (max_exp) {
@@ -604,7 +590,7 @@ struct symbol *inherit_composite_prototype(struct symbol *sym,
 						sym->container_align = 0;
 					if (prev->namespace == NS_SYMBOL &&
 					    !in_earlier_translation_unit(prev) &&
-					    !decl_has_explicit_align(prev)) {
+					    !decl_has_explicit_alignment(prev)) {
 						unsigned long pa = sym_access_align(prev);
 
 						if (!pa || max_exp < pa)
@@ -3012,18 +2998,7 @@ OK:
 static unsigned int cond_ptr_access_align(const struct symbol *ptr,
 					  const struct symbol *target)
 {
-	unsigned long align = sym_access_align(target);
-
-	if (target && target->container_align &&
-	    (!align || target->container_align < align))
-		align = target->container_align;
-	if (ptr->typedef_alignment &&
-	    (!align || ptr->typedef_alignment < align))
-		align = ptr->typedef_alignment;
-	if (ptr->container_align &&
-	    (!align || ptr->container_align < align))
-		align = ptr->container_align;
-	return (unsigned int)align;
+	return ptr_target_access_align(ptr, target);
 }
 
 static struct symbol *cond_ptr_composite_align(struct symbol *ltype,

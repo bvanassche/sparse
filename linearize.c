@@ -990,7 +990,6 @@ static bool is_ptr_or_array_type(const struct symbol *sym)
 static unsigned int ptr_container_align(const struct symbol *ptr)
 {
 	const struct symbol *target, *base;
-	unsigned long align;
 
 	while (ptr && ptr->type == SYM_NODE)
 		ptr = ptr->ctype.base_type;
@@ -1007,23 +1006,12 @@ static unsigned int ptr_container_align(const struct symbol *ptr)
 		      base->type != SYM_UNION &&
 		      base->type != SYM_ARRAY))
 		return 0;
-	align = sym_access_align(target);
-	if (target->container_align &&
-	    (!align || target->container_align < align))
-		align = target->container_align;
-	if (ptr->typedef_alignment &&
-	    (!align || ptr->typedef_alignment < align))
-		align = ptr->typedef_alignment;
-	if (ptr->container_align &&
-	    (!align || ptr->container_align < align))
-		align = ptr->container_align;
-	return (unsigned int)align;
+	return ptr_target_access_align(ptr, target);
 }
 
 static void note_access_align(struct access_data *ad, unsigned long align)
 {
-	if (align && (!ad->align || align < ad->align))
-		ad->align = (unsigned int)align;
+	ad->align = min_nonzero_align(ad->align, align);
 }
 
 static void note_expr_align_rec(const struct expression *addr,

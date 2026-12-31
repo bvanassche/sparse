@@ -1290,27 +1290,12 @@ static unsigned int decl_natural_alignment(const struct symbol *p)
 	return s ? s->ctype.alignment : 0;
 }
 
-static bool decl_has_explicit_alignment(const struct symbol *p)
-{
-	const struct symbol *s;
-
-	for (s = p; s; s = s->ctype.base_type) {
-		if (s->explicit_alignment || s->typedef_alignment ||
-		    s->has_aligned || s->has_alignas)
-			return true;
-		if (s->type != SYM_NODE && s->type != SYM_ARRAY)
-			break;
-	}
-	return false;
-}
-
 static unsigned int decl_effective_alignment(const struct symbol *p)
 {
 	unsigned int align = p->ctype.alignment;
 
-	if (!decl_has_explicit_alignment(p) && p->container_align &&
-	    (!align || p->container_align < align))
-		align = p->container_align;
+	if (!decl_has_explicit_alignment(p))
+		align = min_nonzero_align(align, p->container_align);
 	return align;
 }
 

@@ -762,6 +762,36 @@ static inline unsigned long clamp_align_by_offset(unsigned long align,
 	return align;
 }
 
+static inline unsigned int min_nonzero_align(unsigned long a, unsigned long b)
+{
+	return (unsigned int)((b && (!a || b < a)) ? b : a);
+}
+
+static inline unsigned int ptr_target_access_align(const struct symbol *ptr,
+						   const struct symbol *target)
+{
+	unsigned long align = sym_access_align(target);
+
+	if (target)
+		align = min_nonzero_align(align, target->container_align);
+	align = min_nonzero_align(align, ptr->typedef_alignment);
+	return min_nonzero_align(align, ptr->container_align);
+}
+
+static inline bool decl_has_explicit_alignment(const struct symbol *p)
+{
+	const struct symbol *s;
+
+	for (s = p; s; s = s->ctype.base_type) {
+		if (s->explicit_alignment || s->typedef_alignment ||
+		    s->has_aligned || s->has_alignas)
+			return true;
+		if (s->type != SYM_NODE && s->type != SYM_ARRAY)
+			break;
+	}
+	return false;
+}
+
 static inline void set_decayed_array_ptr_align(struct symbol *ptr,
 					       const struct symbol *node,
 					       const struct symbol *array)
@@ -769,17 +799,13 @@ static inline void set_decayed_array_ptr_align(struct symbol *ptr,
 	unsigned long arr_align = sym_access_align(array);
 	unsigned long elem_align;
 
-	if (array && array->container_align &&
-	    (!arr_align || array->container_align < arr_align))
-		arr_align = array->container_align;
+	if (array)
+		arr_align = min_nonzero_align(arr_align, array->container_align);
 	if (node && node->type == SYM_NODE) {
-		unsigned long nalign = sym_access_align(node);
+		unsigned long nalign = min_nonzero_align(sym_access_align(node),
+							 node->container_align);
 
-		if (node->container_align &&
-		    (!nalign || node->container_align < nalign))
-			nalign = node->container_align;
-		if (nalign && (!arr_align || nalign < arr_align))
-			arr_align = nalign;
+		arr_align = min_nonzero_align(arr_align, nalign);
 	}
 	if (!arr_align || !array || !array->ctype.base_type)
 		return;
