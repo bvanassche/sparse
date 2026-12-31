@@ -1769,6 +1769,23 @@ lookup_initializer_offset_rec(struct expression *value, unsigned int offset,
 			      const struct init_lookup_ctx *ctx,
 			      bool *inactive_union, unsigned int delta);
 
+static void update_sub_lookup_result(struct expression *sub, bool sub_inactive,
+				     bool covers, struct expression *fallback,
+				     struct expression **found,
+				     bool *inactive_union)
+{
+	if (sub) {
+		*found = sub;
+		*inactive_union = false;
+	} else if (sub_inactive) {
+		*found = NULL;
+		*inactive_union = true;
+	} else {
+		*found = covers ? NULL : fallback;
+		*inactive_union = false;
+	}
+}
+
 static bool lookup_pos_entry(struct expression *entry, unsigned int offset,
 			     const struct init_lookup_ctx *ctx,
 			     struct expression **found, bool *inactive_union,
@@ -1782,11 +1799,9 @@ static bool lookup_pos_entry(struct expression *entry, unsigned int offset,
 	if (entry->init_nr == 1) {
 		unsigned long long e_start, e_end;
 
-		if (entry->pos_union_steps)
-			apply_union_steps(ctx->au, entry->pos_union_steps,
-					  delta, ctx->root_target_start,
-					  ctx->root_target_end, found,
-					  inactive_union);
+		apply_union_steps(ctx->au, entry->pos_union_steps, delta,
+				  ctx->root_target_start, ctx->root_target_end,
+				  found, inactive_union);
 		if (!entry->ctype || entry->ctype->bit_size <= 0)
 			return false;
 		elem_bits = entry->ctype->bit_size;
@@ -1814,80 +1829,53 @@ static bool lookup_pos_entry(struct expression *entry, unsigned int offset,
 		}
 		if (entry->init_expr && entry->init_expr->type == EXPR_INITIALIZER) {
 			struct expression *init = entry->init_expr;
+			bool covers = (e_start <= target_start && e_end >= target_end);
 
+			if ((!ctx->recurse || offset >= entry->init_offset) && covers) {
+				unsigned long long base =
+					bytes_to_bits((unsigned long long)delta);
+
+				active_union_set_drop_within(ctx->au, 0,
+							     base + e_start,
+							     base + e_end);
+				apply_union_steps(ctx->au, entry->pos_union_steps,
+						  delta, ctx->root_target_start,
+						  ctx->root_target_end, found,
+						  inactive_union);
+			}
 			if (!ctx->recurse) {
-				if (e_start <= target_start && e_end >= target_end) {
-					active_union_set_drop_within(
-						ctx->au, 0,
-						bytes_to_bits((unsigned long long)delta) + e_start,
-						bytes_to_bits((unsigned long long)delta) + e_end);
-					if (entry->pos_union_steps)
-						apply_union_steps(
-							ctx->au,
-							entry->pos_union_steps,
-							delta,
-							ctx->root_target_start,
-							ctx->root_target_end,
-							found, inactive_union);
-				}
 				*found = init;
 				*inactive_union = false;
 				return true;
 			}
 			if (offset >= entry->init_offset) {
 				bool sub_inactive = false;
-				struct expression *sub;
-
-				if (e_start <= target_start && e_end >= target_end) {
-					active_union_set_drop_within(
-						ctx->au, 0,
-						bytes_to_bits((unsigned long long)delta) + e_start,
-						bytes_to_bits((unsigned long long)delta) + e_end);
-					if (entry->pos_union_steps)
-						apply_union_steps(
-							ctx->au,
-							entry->pos_union_steps,
-							delta,
-							ctx->root_target_start,
-							ctx->root_target_end,
-							found, inactive_union);
-				}
-				sub = lookup_initializer_offset_rec(
+				struct expression *sub = lookup_initializer_offset_rec(
 					init, offset - entry->init_offset,
 					ctx, &sub_inactive,
 					delta + entry->init_offset);
-				if (sub) {
-					*found = sub;
-					*inactive_union = false;
-					return true;
-				}
-				if (sub_inactive) {
-					*found = NULL;
-					*inactive_union = true;
-					return true;
-				}
+
+				update_sub_lookup_result(sub, sub_inactive,
+							 covers, entry, found,
+							 inactive_union);
+				return true;
 			}
-			if (e_start <= target_start && e_end >= target_end) {
-				*found = NULL;
-				*inactive_union = false;
-			} else {
-				*found = entry;
-				*inactive_union = false;
-			}
+			*found = covers ? NULL : entry;
+			*inactive_union = false;
 			return true;
 		}
 		if (e_start <= target_start && e_end >= target_end &&
 		    is_aggregate_type(entry->ctype)) {
-			active_union_set_drop_within(
-				ctx->au, 0,
-				bytes_to_bits((unsigned long long)delta) + e_start,
-				bytes_to_bits((unsigned long long)delta) + e_end);
-			if (entry->pos_union_steps)
-				apply_union_steps(ctx->au,
-						  entry->pos_union_steps,
-						  delta, ctx->root_target_start,
-						  ctx->root_target_end, found,
-						  inactive_union);
+			unsigned long long base =
+				bytes_to_bits((unsigned long long)delta);
+
+			active_union_set_drop_within(ctx->au, 0,
+						     base + e_start,
+						     base + e_end);
+			apply_union_steps(ctx->au, entry->pos_union_steps,
+					  delta, ctx->root_target_start,
+					  ctx->root_target_end, found,
+					  inactive_union);
 		}
 		if (ctx->recurse && offset >= entry->init_offset &&
 		    e_start <= target_start && e_end >= target_end) {
@@ -1901,10 +1889,8 @@ static bool lookup_pos_entry(struct expression *entry, unsigned int offset,
 				return true;
 			}
 		}
-		if (e_start == target_start && e_end == target_end)
-			*found = entry->init_expr;
-		else
-			*found = entry;
+		*found = (e_start == target_start && e_end == target_end) ?
+			 entry->init_expr : entry;
 		*inactive_union = false;
 		return true;
 	}
@@ -1914,11 +1900,9 @@ static bool lookup_pos_entry(struct expression *entry, unsigned int offset,
 		unsigned long long r_start, r_end, sub, sub_bits;
 		unsigned int elem_base;
 
-		if (entry->pos_union_steps)
-			apply_union_steps(ctx->au, entry->pos_union_steps,
-					  delta, ctx->root_target_start,
-					  ctx->root_target_end, found,
-					  inactive_union);
+		apply_union_steps(ctx->au, entry->pos_union_steps, delta,
+				  ctx->root_target_start, ctx->root_target_end,
+				  found, inactive_union);
 		if (!entry->ctype || entry->ctype->bit_size <= 0)
 			return false;
 		elem_bits = entry->ctype->bit_size;
@@ -1953,6 +1937,9 @@ static bool lookup_pos_entry(struct expression *entry, unsigned int offset,
 		if (entry->init_expr->type == EXPR_INITIALIZER) {
 			struct expression *init = entry->init_expr;
 			unsigned long long e_bits, e_start, e_end;
+			unsigned long long base =
+				bytes_to_bits((unsigned long long)(delta + elem_base));
+			bool covers;
 
 			e_bits = (init->ctype && init->ctype->bit_size > 0) ?
 				 (unsigned long long)init->ctype->bit_size : 0;
@@ -1960,70 +1947,40 @@ static bool lookup_pos_entry(struct expression *entry, unsigned int offset,
 			e_end = e_start + e_bits;
 			if (!e_bits || e_end <= sub_bits ||
 			    e_start >= sub_bits + ctx->bit_size) {
-				if (init->init_union_steps)
-					apply_union_steps(
-						ctx->au,
-						init->init_union_steps,
-						delta + elem_base,
-						ctx->root_target_start,
-						ctx->root_target_end, found,
-						inactive_union);
+				apply_union_steps(ctx->au,
+						  init->init_union_steps,
+						  delta + elem_base,
+						  ctx->root_target_start,
+						  ctx->root_target_end, found,
+						  inactive_union);
 				return false;
 			}
+			covers = (e_start <= sub_bits &&
+				  e_end >= sub_bits + ctx->bit_size);
+			if (covers)
+				active_union_set_drop_within(ctx->au, 0,
+							     base + e_start,
+							     base + e_end);
+			apply_union_steps(ctx->au, init->init_union_steps,
+					  delta + elem_base,
+					  ctx->root_target_start,
+					  ctx->root_target_end, found,
+					  inactive_union);
 			if (!ctx->recurse) {
-				if (e_start <= sub_bits &&
-				    e_end >= sub_bits + ctx->bit_size)
-					active_union_set_drop_within(
-						ctx->au, 0,
-						bytes_to_bits((unsigned long long)(delta + elem_base)) + e_start,
-						bytes_to_bits((unsigned long long)(delta + elem_base)) + e_end);
-				if (init->init_union_steps)
-					apply_union_steps(
-						ctx->au,
-						init->init_union_steps,
-						delta + elem_base,
-						ctx->root_target_start,
-						ctx->root_target_end, found,
-						inactive_union);
 				*found = init;
 				*inactive_union = false;
 				return true;
 			}
 			{
 				bool sub_inactive = false;
-				struct expression *res;
+				struct expression *res =
+					lookup_initializer_offset_rec(
+						init, sub, ctx, &sub_inactive,
+						delta + elem_base);
 
-				if (e_start <= sub_bits &&
-				    e_end >= sub_bits + ctx->bit_size)
-					active_union_set_drop_within(
-						ctx->au, 0,
-						bytes_to_bits((unsigned long long)(delta + elem_base)) + e_start,
-						bytes_to_bits((unsigned long long)(delta + elem_base)) + e_end);
-				if (init->init_union_steps)
-					apply_union_steps(
-						ctx->au,
-						init->init_union_steps,
-						delta + elem_base,
-						ctx->root_target_start,
-						ctx->root_target_end, found,
-						inactive_union);
-				res = lookup_initializer_offset_rec(
-					init, sub, ctx, &sub_inactive,
-					delta + elem_base);
-				if (res) {
-					*found = res;
-					*inactive_union = false;
-				} else if (sub_inactive) {
-					*found = NULL;
-					*inactive_union = true;
-				} else if (e_start <= sub_bits &&
-					   e_end >= sub_bits + ctx->bit_size) {
-					*found = NULL;
-					*inactive_union = false;
-				} else {
-					*found = entry;
-					*inactive_union = false;
-				}
+				update_sub_lookup_result(res, sub_inactive,
+							 covers, entry, found,
+							 inactive_union);
 			}
 			return true;
 		}
@@ -2033,12 +1990,10 @@ static bool lookup_pos_entry(struct expression *entry, unsigned int offset,
 
 			active_union_set_drop_within(ctx->au, 0, elem_start,
 						     elem_start + elem_bits);
-			if (entry->pos_union_steps)
-				apply_union_steps(ctx->au,
-						  entry->pos_union_steps,
-						  delta, ctx->root_target_start,
-						  ctx->root_target_end, found,
-						  inactive_union);
+			apply_union_steps(ctx->au, entry->pos_union_steps,
+					  delta, ctx->root_target_start,
+					  ctx->root_target_end, found,
+					  inactive_union);
 		}
 		if (ctx->recurse) {
 			struct expression *res = resolve_constexpr_subobject(
@@ -2051,11 +2006,8 @@ static bool lookup_pos_entry(struct expression *entry, unsigned int offset,
 				return true;
 			}
 		}
-		if (sub == 0 && entry->ctype->bit_offset == 0 &&
-		    elem_bits == ctx->bit_size)
-			*found = entry->init_expr;
-		else
-			*found = entry;
+		*found = (sub == 0 && entry->ctype->bit_offset == 0 &&
+			  elem_bits == ctx->bit_size) ? entry->init_expr : entry;
 		*inactive_union = false;
 		return true;
 	}
@@ -2088,89 +2040,48 @@ lookup_initializer_offset_rec(struct expression *value, unsigned int offset,
 	FOR_EACH_PTR(value->expr_list, entry) {
 		if (entry->type == EXPR_INITIALIZER) {
 			unsigned long long e_start, e_bits, e_end;
+			unsigned long long base;
+			bool covers;
 
 			e_bits = (entry->ctype && entry->ctype->bit_size > 0) ?
 				 (unsigned long long)entry->ctype->bit_size : 0;
-			if (!e_bits) {
-				if (entry->init_union_steps)
-					apply_union_steps(
-						ctx->au,
-						entry->init_union_steps, delta,
-						ctx->root_target_start,
-						ctx->root_target_end, &found,
-						inactive_union);
-				continue;
-			}
-			e_start = bytes_to_bits((unsigned long long)entry->init_base_offset);
+			e_start = e_bits ?
+				  bytes_to_bits((unsigned long long)entry->init_base_offset) : 0;
 			e_end = e_start + e_bits;
-			if (e_end <= target_start) {
-				if (entry->init_union_steps)
-					apply_union_steps(
-						ctx->au,
-						entry->init_union_steps, delta,
-						ctx->root_target_start,
-						ctx->root_target_end, &found,
-						inactive_union);
-				continue;
-			}
-			if (e_start >= target_end) {
-				if (entry->init_union_steps)
-					apply_union_steps(
-						ctx->au,
-						entry->init_union_steps, delta,
-						ctx->root_target_start,
-						ctx->root_target_end, &found,
-						inactive_union);
-				if (!is_union && !value->init_unsorted &&
+			if (!e_bits || e_end <= target_start ||
+			    e_start >= target_end) {
+				apply_union_steps(ctx->au,
+						  entry->init_union_steps,
+						  delta, ctx->root_target_start,
+						  ctx->root_target_end, &found,
+						  inactive_union);
+				if (e_bits && e_start >= target_end &&
+				    !is_union && !value->init_unsorted &&
 				    !entry_has_union_steps(entry))
 					break;
 				continue;
 			}
+			base = bytes_to_bits((unsigned long long)delta);
+			covers = (e_start <= target_start && e_end >= target_end);
+			if (covers)
+				active_union_set_drop_within(ctx->au, 0,
+							     base + e_start,
+							     base + e_end);
+			apply_union_steps(ctx->au, entry->init_union_steps,
+					  delta, ctx->root_target_start,
+					  ctx->root_target_end, &found,
+					  inactive_union);
 			if (ctx->recurse) {
 				bool sub_inactive = false;
-				struct expression *sub;
+				struct expression *sub =
+					lookup_initializer_offset_rec(
+						entry, offset, ctx,
+						&sub_inactive, delta);
 
-				if (e_start <= target_start && e_end >= target_end)
-					active_union_set_drop_within(
-						ctx->au, 0,
-						bytes_to_bits((unsigned long long)delta) + e_start,
-						bytes_to_bits((unsigned long long)delta) + e_end);
-				if (entry->init_union_steps)
-					apply_union_steps(
-						ctx->au,
-						entry->init_union_steps, delta,
-						ctx->root_target_start,
-						ctx->root_target_end, &found,
-						inactive_union);
-				sub = lookup_initializer_offset_rec(
-					entry, offset, ctx, &sub_inactive,
-					delta);
-				if (sub) {
-					found = sub;
-					*inactive_union = false;
-				} else if (sub_inactive) {
-					found = NULL;
-					*inactive_union = true;
-				} else if (e_start <= target_start && e_end >= target_end) {
-					found = NULL;
-					*inactive_union = false;
-				} else {
-					found = entry;
-					*inactive_union = false;
-				}
+				update_sub_lookup_result(sub, sub_inactive,
+							 covers, entry, &found,
+							 inactive_union);
 			} else {
-				if (e_start <= target_start && e_end >= target_end)
-					active_union_set_drop_within(
-						ctx->au, 0,
-						bytes_to_bits((unsigned long long)delta) + e_start,
-						bytes_to_bits((unsigned long long)delta) + e_end);
-				if (entry->init_union_steps)
-					apply_union_steps(
-						ctx->au,
-						entry->init_union_steps, delta,
-						ctx->root_target_start,
-						ctx->root_target_end, &found,
-						inactive_union);
 				found = entry;
 				*inactive_union = false;
 			}
