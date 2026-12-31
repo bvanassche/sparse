@@ -370,6 +370,49 @@ enum ast_walk_action ast_walk_stmt(struct ast_walker *w,
 enum ast_walk_action ast_walk_type(struct ast_walker *w,
 				   struct symbol *type, int depth);
 
+struct union_box_dim {
+	unsigned int nr;
+	unsigned int stride;
+};
+
+static inline bool union_box_span(unsigned long long base,
+				  const struct union_box_dim *dims,
+				  unsigned int ndims,
+				  unsigned long long *span_out,
+				  bool *hierarchical)
+{
+	unsigned long long span = 0;
+	int i;
+
+	*hierarchical = true;
+	for (i = (int)ndims - 1; i >= 0; i--) {
+		unsigned int nr = dims[i].nr;
+		unsigned int stride = dims[i].stride;
+		unsigned long long step;
+
+		if (nr < 2 || stride == 0) {
+			*hierarchical = false;
+			return false;
+		}
+		if (i + 1 < (int)ndims && stride <= dims[i + 1].stride)
+			*hierarchical = false;
+		if (span >= stride)
+			*hierarchical = false;
+		step = (unsigned long long)(nr - 1) * stride;
+		if (step / stride != nr - 1 || step > ~0ULL - span) {
+			*hierarchical = false;
+			return false;
+		}
+		span += step;
+	}
+	if (base > ~0ULL - span) {
+		*hierarchical = false;
+		return false;
+	}
+	*span_out = span;
+	return true;
+}
+
 long long get_expression_value(struct expression *);
 long long const_expression_value(struct expression *);
 long long get_expression_value_silent(struct expression *expr);

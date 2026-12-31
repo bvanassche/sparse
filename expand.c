@@ -3260,15 +3260,10 @@ static int compare_init_entries(const void *_a, const void *_b)
  */
 #define MAX_INIT_UNION_DIMS 8
 
-struct init_union_dim {
-	unsigned int nr;
-	unsigned int stride;
-};
-
 struct init_union_box {
 	unsigned long long base;
 	unsigned int ndims;
-	struct init_union_dim dims[MAX_INIT_UNION_DIMS];
+	struct union_box_dim dims[MAX_INIT_UNION_DIMS];
 };
 
 struct seen_union_item {
@@ -3321,44 +3316,30 @@ static void seen_union_set_push(struct seen_union_set *set,
 	set->nr++;
 }
 
+#define SPLIT_BOX_OUTER(src, sub, n_out, s, S) do {		\
+	if ((s) == (S)) {					\
+		unsigned int _d;				\
+		(n_out) = (src)->dims[0].nr;			\
+		(sub).ndims = (src)->ndims - 1;			\
+		for (_d = 0; _d < (sub).ndims; _d++)		\
+			(sub).dims[_d] = (src)->dims[_d + 1];	\
+	} else {						\
+		(n_out) = 1;					\
+		(sub) = *(src);					\
+	}							\
+	(sub).base = 0;						\
+} while (0)
+
 static bool init_union_box_span(const struct init_union_box *b,
 				unsigned long long *span_out,
 				bool *hierarchical)
 {
-	unsigned long long span = 0;
-	int i;
-
-	*hierarchical = true;
 	if (b->ndims > MAX_INIT_UNION_DIMS) {
 		*hierarchical = false;
 		return false;
 	}
-	for (i = (int)b->ndims - 1; i >= 0; i--) {
-		unsigned int nr = b->dims[i].nr;
-		unsigned int stride = b->dims[i].stride;
-		unsigned long long step;
-
-		if (nr < 2 || stride == 0) {
-			*hierarchical = false;
-			return false;
-		}
-		if (i + 1 < (int)b->ndims && stride <= b->dims[i + 1].stride)
-			*hierarchical = false;
-		if (span >= stride)
-			*hierarchical = false;
-		step = (unsigned long long)(nr - 1) * stride;
-		if (step / stride != nr - 1 || step > ~0ULL - span) {
-			*hierarchical = false;
-			return false;
-		}
-		span += step;
-	}
-	if (b->base > ~0ULL - span) {
-		*hierarchical = false;
-		return false;
-	}
-	*span_out = span;
-	return true;
+	return union_box_span(b->base, b->dims, b->ndims,
+			      span_out, hierarchical);
 }
 
 static bool init_union_boxes_intersect_rec(const struct init_union_box *a,
@@ -3384,29 +3365,8 @@ static bool init_union_boxes_intersect_rec(const struct init_union_box *a,
 	sB = b->ndims > 0 ? b->dims[0].stride : 0;
 	S = sA >= sB ? sA : sB;
 
-	if (sA == S) {
-		unsigned int d;
-		nA = a->dims[0].nr;
-		a_sub.ndims = a->ndims - 1;
-		for (d = 0; d < a_sub.ndims; d++)
-			a_sub.dims[d] = a->dims[d + 1];
-	} else {
-		nA = 1;
-		a_sub = *a;
-	}
-	a_sub.base = 0;
-
-	if (sB == S) {
-		unsigned int d;
-		nB = b->dims[0].nr;
-		b_sub.ndims = b->ndims - 1;
-		for (d = 0; d < b_sub.ndims; d++)
-			b_sub.dims[d] = b->dims[d + 1];
-	} else {
-		nB = 1;
-		b_sub = *b;
-	}
-	b_sub.base = 0;
+	SPLIT_BOX_OUTER(a, a_sub, nA, sA, S);
+	SPLIT_BOX_OUTER(b, b_sub, nB, sB, S);
 
 	if (!init_union_box_span(&a_sub, &a_span, &a_hier) ||
 	    !init_union_box_span(&b_sub, &b_span, &b_hier) ||
@@ -3694,32 +3654,9 @@ static bool init_bit_boxes_intersect(const struct init_bit_box *a,
 	sB = b->ndims > 0 ? b->dims[0].stride : 0;
 	S = sA >= sB ? sA : sB;
 
-	if (sA == S) {
-		unsigned int d;
-
-		nA = a->dims[0].nr;
-		a_sub.ndims = a->ndims - 1;
-		for (d = 0; d < a_sub.ndims; d++)
-			a_sub.dims[d] = a->dims[d + 1];
-	} else {
-		nA = 1;
-		a_sub = *a;
-	}
-	a_sub.base = 0;
+	SPLIT_BOX_OUTER(a, a_sub, nA, sA, S);
 	a_sub.len = a->len;
-
-	if (sB == S) {
-		unsigned int d;
-
-		nB = b->dims[0].nr;
-		b_sub.ndims = b->ndims - 1;
-		for (d = 0; d < b_sub.ndims; d++)
-			b_sub.dims[d] = b->dims[d + 1];
-	} else {
-		nB = 1;
-		b_sub = *b;
-	}
-	b_sub.base = 0;
+	SPLIT_BOX_OUTER(b, b_sub, nB, sB, S);
 	b_sub.len = b->len;
 
 	if (!init_bit_box_total(&a_sub, &a_total, &a_hier) ||

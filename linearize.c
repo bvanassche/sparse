@@ -2607,25 +2607,20 @@ static void emit_init_stores(struct entrypoint *ep, pseudo_t value,
 
 #define LIN_UNION_INLINE_DIMS 8
 
-struct lin_union_dim {
-	unsigned int nr;
-	unsigned int stride;
-};
-
 struct lin_union_box {
 	unsigned long long base;
 	unsigned int ndims;
 	unsigned int cap;
-	struct lin_union_dim inline_dims[LIN_UNION_INLINE_DIMS];
-	struct lin_union_dim *heap_dims;
+	struct union_box_dim inline_dims[LIN_UNION_INLINE_DIMS];
+	struct union_box_dim *heap_dims;
 };
 
-static inline struct lin_union_dim *lin_box_dims(struct lin_union_box *b)
+static inline struct union_box_dim *lin_box_dims(struct lin_union_box *b)
 {
 	return b->heap_dims ? b->heap_dims : b->inline_dims;
 }
 
-static inline const struct lin_union_dim *
+static inline const struct union_box_dim *
 lin_box_dims_const(const struct lin_union_box *b)
 {
 	return b->heap_dims ? b->heap_dims : b->inline_dims;
@@ -2642,7 +2637,7 @@ static void lin_box_free(struct lin_union_box *b)
 static bool lin_box_ensure_cap(struct lin_union_box *b, unsigned int need)
 {
 	unsigned int new_cap;
-	struct lin_union_dim *buf;
+	struct union_box_dim *buf;
 
 	if (need <= LIN_UNION_INLINE_DIMS)
 		return true;
@@ -2671,7 +2666,7 @@ static bool lin_box_copy(struct lin_union_box *dst,
 		return false;
 	if (src->ndims)
 		memcpy(lin_box_dims(dst), lin_box_dims_const(src),
-		       src->ndims * sizeof(struct lin_union_dim));
+		       src->ndims * sizeof(struct union_box_dim));
 	dst->ndims = src->ndims;
 	return true;
 }
@@ -2689,7 +2684,7 @@ static bool lin_box_slice_tail(struct lin_union_box *dst,
 		return false;
 	if (n)
 		memcpy(lin_box_dims(dst), lin_box_dims_const(src) + 1,
-		       n * sizeof(struct lin_union_dim));
+		       n * sizeof(struct union_box_dim));
 	dst->ndims = n;
 	return true;
 }
@@ -2697,7 +2692,7 @@ static bool lin_box_slice_tail(struct lin_union_box *dst,
 static bool lin_box_append_dim(struct lin_union_box *b,
 			       unsigned int nr, unsigned int stride)
 {
-	struct lin_union_dim *dims;
+	struct union_box_dim *dims;
 
 	if (nr <= 1)
 		return true;
@@ -2831,43 +2826,14 @@ static bool lin_box_span(const struct lin_union_box *b,
 			 unsigned long long *span_out,
 			 bool *hierarchical)
 {
-	const struct lin_union_dim *dims = lin_box_dims_const(b);
-	unsigned long long span = 0;
-	int i;
-
-	*hierarchical = true;
-	for (i = (int)b->ndims - 1; i >= 0; i--) {
-		unsigned int nr = dims[i].nr;
-		unsigned int stride = dims[i].stride;
-		unsigned long long step;
-
-		if (nr < 2 || stride == 0) {
-			*hierarchical = false;
-			return false;
-		}
-		if (i + 1 < (int)b->ndims && stride <= dims[i + 1].stride)
-			*hierarchical = false;
-		if (span >= stride)
-			*hierarchical = false;
-		step = (unsigned long long)(nr - 1) * stride;
-		if (step / stride != nr - 1 || step > ~0ULL - span) {
-			*hierarchical = false;
-			return false;
-		}
-		span += step;
-	}
-	if (b->base > ~0ULL - span) {
-		*hierarchical = false;
-		return false;
-	}
-	*span_out = span;
-	return true;
+	return union_box_span(b->base, lin_box_dims_const(b), b->ndims,
+			      span_out, hierarchical);
 }
 
 static bool lin_box_prepend_dim(struct lin_union_box *b,
 				unsigned int nr, unsigned int stride)
 {
-	struct lin_union_dim *dims;
+	struct union_box_dim *dims;
 
 	if (nr <= 1)
 		return true;
@@ -2887,8 +2853,8 @@ static bool lin_box_intersect_span(const struct lin_union_box *e,
 				   unsigned long long w,
 				   struct lin_box_list *out)
 {
-	const struct lin_union_dim *e_dims = lin_box_dims_const(e);
-	const struct lin_union_dim *b_dims = lin_box_dims_const(b);
+	const struct union_box_dim *e_dims = lin_box_dims_const(e);
+	const struct union_box_dim *b_dims = lin_box_dims_const(b);
 	unsigned long long e_span, b_span, b_hi;
 	bool e_hier, b_hier;
 
@@ -3116,8 +3082,8 @@ static bool lin_box_to_coords(const struct lin_union_box *root,
 			      const struct lin_union_box *sub,
 			      unsigned int *lo, unsigned int *hi)
 {
-	const struct lin_union_dim *r_dims = lin_box_dims_const(root);
-	const struct lin_union_dim *s_dims = lin_box_dims_const(sub);
+	const struct union_box_dim *r_dims = lin_box_dims_const(root);
+	const struct union_box_dim *s_dims = lin_box_dims_const(sub);
 	unsigned long long rem;
 	unsigned int k, m = 0;
 
@@ -3147,7 +3113,7 @@ static bool lin_box_from_coords(const struct lin_union_box *root,
 				const unsigned int *lo, const unsigned int *hi,
 				struct lin_union_box *out)
 {
-	const struct lin_union_dim *r_dims = lin_box_dims_const(root);
+	const struct union_box_dim *r_dims = lin_box_dims_const(root);
 	unsigned int k;
 
 	out->base = root->base;
@@ -3313,7 +3279,7 @@ static void emit_union_zero_box(struct entrypoint *ep,
 				const struct init_repeat *rep,
 				unsigned int total_stores)
 {
-	const struct lin_union_dim *dims = lin_box_dims_const(box);
+	const struct union_box_dim *dims = lin_box_dims_const(box);
 	struct init_repeat inline_reps[LIN_UNION_INLINE_DIMS];
 	struct init_repeat *reps = inline_reps;
 	const struct init_repeat *cur_rep = rep;
