@@ -3913,6 +3913,22 @@ static int count_cleanups_to(struct cleanup_scope *from, struct cleanup_scope *t
 
 static void prepare_expr_cleanup_scopes(struct expression *expr, struct cleanup_scope *parent);
 
+static struct cleanup_scope *ensure_cleanup_scope(struct statement *stmt,
+						  struct cleanup_scope *parent)
+{
+	struct cleanup_scope *scope = stmt->cleanup_scope;
+
+	if (!scope) {
+		scope = alloc_cleanup_scope(parent, stmt);
+		stmt->cleanup_scope = scope;
+	} else {
+		scope->parent = parent;
+		scope->depth = parent ? parent->depth + 1 : 0;
+		scope->cleanups = NULL;
+	}
+	return scope;
+}
+
 static void prepare_cleanup_scopes(struct statement *stmt, struct cleanup_scope *parent)
 {
 	if (!stmt)
@@ -3920,17 +3936,9 @@ static void prepare_cleanup_scopes(struct statement *stmt, struct cleanup_scope 
 
 	switch (stmt->type) {
 	case STMT_COMPOUND: {
-		struct cleanup_scope *scope = stmt->cleanup_scope;
+		struct cleanup_scope *scope = ensure_cleanup_scope(stmt, parent);
 		struct cleanup_scope *cur;
 		struct statement *s;
-		if (!scope) {
-			scope = alloc_cleanup_scope(parent, stmt);
-			stmt->cleanup_scope = scope;
-		} else {
-			scope->parent = parent;
-			scope->depth = parent ? parent->depth + 1 : 0;
-			scope->cleanups = NULL;
-		}
 		if (stmt->ret) {
 			stmt->ret->cleanup_scope = parent;
 			stmt->ret->bb_target = NULL;
@@ -3952,17 +3960,8 @@ static void prepare_cleanup_scopes(struct statement *stmt, struct cleanup_scope 
 		struct cleanup_scope *scope = NULL;
 		struct symbol *sym;
 
-		if (has_cleanup_decl(stmt->declaration)) {
-			scope = stmt->cleanup_scope;
-			if (!scope) {
-				scope = alloc_cleanup_scope(parent, stmt);
-				stmt->cleanup_scope = scope;
-			} else {
-				scope->parent = parent;
-				scope->depth = parent ? parent->depth + 1 : 0;
-				scope->cleanups = NULL;
-			}
-		}
+		if (has_cleanup_decl(stmt->declaration))
+			scope = ensure_cleanup_scope(stmt, parent);
 		FOR_EACH_PTR(stmt->declaration, sym) {
 			sym->initialized = 0;
 			prepare_expr_cleanup_scopes(sym->initializer,
@@ -3971,15 +3970,7 @@ static void prepare_cleanup_scopes(struct statement *stmt, struct cleanup_scope 
 		break;
 	}
 	case STMT_SWITCH: {
-		struct cleanup_scope *scope = stmt->cleanup_scope;
-		if (!scope) {
-			scope = alloc_cleanup_scope(parent, stmt);
-			stmt->cleanup_scope = scope;
-		} else {
-			scope->parent = parent;
-			scope->depth = parent ? parent->depth + 1 : 0;
-			scope->cleanups = NULL;
-		}
+		struct cleanup_scope *scope = ensure_cleanup_scope(stmt, parent);
 		if (stmt->switch_break) {
 			stmt->switch_break->cleanup_scope = parent;
 			stmt->switch_break->bb_target = NULL;
@@ -3995,16 +3986,8 @@ static void prepare_cleanup_scopes(struct statement *stmt, struct cleanup_scope 
 		break;
 	}
 	case STMT_ITERATOR: {
-		struct cleanup_scope *scope = stmt->cleanup_scope;
+		struct cleanup_scope *scope = ensure_cleanup_scope(stmt, parent);
 		struct symbol *sym;
-		if (!scope) {
-			scope = alloc_cleanup_scope(parent, stmt);
-			stmt->cleanup_scope = scope;
-		} else {
-			scope->parent = parent;
-			scope->depth = parent ? parent->depth + 1 : 0;
-			scope->cleanups = NULL;
-		}
 		if (stmt->iterator_break) {
 			stmt->iterator_break->cleanup_scope = scope;
 			stmt->iterator_break->bb_target = NULL;
