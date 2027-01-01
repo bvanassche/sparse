@@ -500,7 +500,7 @@ int init_stream(const struct position *pos, const char *name, int fd, const char
 
 static struct token * alloc_token(stream_t *stream)
 {
-	struct token *token = __alloc_token(0);
+	struct token *token = __alloc_token_fast();
 	token->pos = stream_pos(stream);
 	return token;
 }
@@ -1346,7 +1346,7 @@ struct token *built_in_token(int stream, struct ident *ident)
 {
 	struct token *token;
 
-	token = __alloc_token(0);
+	token = __alloc_token_fast();
 	token->pos.stream = stream;
 	token_type(token) = TOKEN_IDENT;
 	token->ident = ident;

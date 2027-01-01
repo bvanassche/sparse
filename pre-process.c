@@ -97,7 +97,7 @@ static const char **dirafter_includepath = includepath + 3;
 
 static struct token *alloc_token(struct position *pos)
 {
-	struct token *token = __alloc_token(0);
+	struct token *token = __alloc_token_fast();
 
 	token->pos.stream = pos->stream;
 	token->pos.line = pos->line;
@@ -410,7 +410,7 @@ static struct token *dup_list(struct token *list)
 	struct token **p = &res;
 
 	while (!eof_token(list)) {
-		struct token *newtok = __alloc_token(0);
+		struct token *newtok = __alloc_token_fast();
 		*newtok = *list;
 		*p = newtok;
 		p = &newtok->next;
@@ -478,7 +478,7 @@ static struct token *stringify(struct token *arg)
 
 	if (size > INT_MAX - sizeof(struct string))
 		die("string too large");
-	token = __alloc_token(0);
+	token = __alloc_token_fast();
 	string = __alloc_string(size);
 
 	memcpy(string->data, s, size);
@@ -651,7 +651,7 @@ static int merge(struct token *left, struct token *right)
 static struct token *dup_token(const struct token *token, struct position *streampos)
 {
 	struct position pos = *streampos;
-	struct token *alloc = __alloc_token(0);
+	struct token *alloc = __alloc_token_fast();
 
 	alloc->pos = token->pos;
 	alloc->number = token->number;
@@ -1702,7 +1702,7 @@ static struct token *dup_token_range(struct token *start, struct token *end)
 	if (!start || !end)
 		return &eof_token_entry;
 	for (p = start;; p = p->next) {
-		struct token *t = __alloc_token(0);
+		struct token *t = __alloc_token_fast();
 		*t = *p;
 		*tail = t;
 		tail = &t->next;

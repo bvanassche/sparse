@@ -156,7 +156,7 @@ void get_allocator_stats(struct allocator_struct *x, struct allocator_stats *s)
 }
 
 ALLOCATOR(ident, "identifiers");
-ALLOCATOR(token, "tokens");
+EXPORT_ALLOCATOR(token, "tokens");
 ALLOCATOR(context, "contexts");
 ALLOCATOR(symbol, "symbols");
 ALLOCATOR(asm_operand, "asmops");
