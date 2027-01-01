@@ -5946,9 +5946,13 @@ struct probe_sym_map {
 	unsigned int nr_member_idents;
 	struct probe_sym_pair inline_buf[16];
 	unsigned int label_gen;
+	unsigned int unexam_clean_stamp;
+	unsigned int unexam_dirty_stamp;
 	struct probe_visit no_clone_top;
 	struct probe_visit no_clone_rec;
 };
+
+static unsigned int probe_unexam_gen_next;
 
 static void probe_sym_map_init(struct probe_sym_map *map,
 			       bool clone_outer_locals,
@@ -5968,6 +5972,10 @@ static void probe_sym_map_init(struct probe_sym_map *map,
 	map->filter_members = clone_outer_locals && clone_named_restrict;
 	map->nr_member_idents = 0;
 	map->label_gen = sym_next_label_gen();
+	if (!(++probe_unexam_gen_next & 0x7fffffffu))
+		die("probe unexamined generation counter exhausted");
+	map->unexam_clean_stamp = (probe_unexam_gen_next & 0x7fffffffu) << 1;
+	map->unexam_dirty_stamp = map->unexam_clean_stamp | 1u;
 	probe_visit_init(&map->no_clone_top);
 	probe_visit_init(&map->no_clone_rec);
 }
@@ -6206,7 +6214,7 @@ static bool sym_type_has_ptr(struct symbol *sym)
 }
 
 struct ptr_unexam_ctx {
-	const struct probe_sym_map *map;
+	struct probe_sym_map *map;
 	struct probe_visit *vis;
 };
 
@@ -6220,6 +6228,8 @@ static enum ast_walk_action ptr_unexam_type_cb(struct ast_walker *w,
 		return AST_WALK_SKIP;
 	if (tgt == &autotype_ctype)
 		return AST_WALK_STOP;
+	if (ctx->map && tgt->probe_unexam_gen == ctx->map->unexam_clean_stamp)
+		return AST_WALK_SKIP;
 	if (!probe_visit_add(ctx->vis, tgt))
 		return AST_WALK_SKIP;
 	switch (tgt->type) {
@@ -6261,7 +6271,7 @@ static enum ast_walk_action ptr_unexam_type_cb(struct ast_walker *w,
 	}
 }
 
-static bool ptr_target_has_unexamined_rec(const struct probe_sym_map *map,
+static bool ptr_target_has_unexamined_rec(struct probe_sym_map *map,
 					  struct symbol *tgt,
 					  struct probe_visit *vis)
 {
@@ -6275,30 +6285,376 @@ static bool ptr_target_has_unexamined_rec(const struct probe_sym_map *map,
 	return ast_walk_type(&w, tgt, 0) == AST_WALK_STOP;
 }
 
-static bool ptr_target_has_unexamined(const struct probe_sym_map *map,
+/*
+ * Classify @sym for unfiltered reachability:
+ *  -1 = clean leaf (verified clean or has no outgoing type edges)
+ *   1 = dirty (directly unexamined/reexam/typeof/autotype or cached dirty)
+ *   0 = unclassified (needs DFS exploration)
+ */
+static int unexam_classify(struct probe_sym_map *map, struct symbol *sym)
+{
+	if (!sym)
+		return -1;
+	if (sym->probe_clean_tag_gen == tag_def_gen && !sym_will_reexamine(sym))
+		return -1;
+	if (sym == &autotype_ctype)
+		return 1;
+	if (map) {
+		if (sym->probe_unexam_gen == map->unexam_clean_stamp)
+			return -1;
+		if (sym->probe_unexam_gen == map->unexam_dirty_stamp)
+			return 1;
+	}
+	switch (sym->type) {
+	case SYM_TYPEOF:
+	case SYM_TYPEOF_UNQUAL:
+		return 1;
+	case SYM_ARRAY:
+		return (sym->array_size_vla ||
+			((sym->needs_reexam || sym->array_size) &&
+			 sym_will_reexamine(sym))) ? 1 : 0;
+	case SYM_NODE:
+	case SYM_PTR:
+	case SYM_BITFIELD:
+	case SYM_FN:
+		return (sym->needs_reexam && sym_will_reexamine(sym)) ? 1 : 0;
+	case SYM_RESTRICT:
+	case SYM_FOULED:
+	case SYM_ENUM:
+	case SYM_STRUCT:
+	case SYM_UNION:
+		return sym_will_reexamine(sym) ? 1 : 0;
+	default:
+		return -1;
+	}
+}
+
+struct unexam_node {
+	struct symbol *sym;
+	unsigned int disc;
+	unsigned int low;
+	bool on_stack;
+};
+
+struct unexam_frame {
+	unsigned int id;
+	unsigned int stage;
+	struct ptr_list *head;
+	struct ptr_list *cur;
+	int idx;
+};
+
+struct unexam_tarjan {
+	struct unexam_node *nodes;
+	unsigned int nodes_nr;
+	unsigned int nodes_cap;
+	unsigned int *ht;
+	unsigned int ht_mask;
+	unsigned int *stack;
+	unsigned int stack_nr;
+	unsigned int stack_cap;
+	struct unexam_frame *frames;
+	unsigned int frames_nr;
+	unsigned int frames_cap;
+	struct unexam_node inline_nodes[64];
+	unsigned int inline_ht[128];
+	unsigned int inline_stack[64];
+	struct unexam_frame inline_frames[64];
+};
+
+static void unexam_tarjan_init(struct unexam_tarjan *t)
+{
+	t->nodes = t->inline_nodes;
+	t->nodes_nr = 0;
+	t->nodes_cap = ARRAY_SIZE(t->inline_nodes);
+	t->ht = t->inline_ht;
+	t->ht_mask = ARRAY_SIZE(t->inline_ht) - 1;
+	memset(t->inline_ht, 0, sizeof(t->inline_ht));
+	t->stack = t->inline_stack;
+	t->stack_nr = 0;
+	t->stack_cap = ARRAY_SIZE(t->inline_stack);
+	t->frames = t->inline_frames;
+	t->frames_nr = 0;
+	t->frames_cap = ARRAY_SIZE(t->inline_frames);
+}
+
+static void unexam_tarjan_free(struct unexam_tarjan *t)
+{
+	if (t->nodes != t->inline_nodes)
+		free(t->nodes);
+	if (t->ht != t->inline_ht)
+		free(t->ht);
+	if (t->stack != t->inline_stack)
+		free(t->stack);
+	if (t->frames != t->inline_frames)
+		free(t->frames);
+}
+
+static void unexam_tarjan_rehash(struct unexam_tarjan *t, unsigned int new_size)
+{
+	unsigned int *ht = xcalloc(new_size, sizeof(*ht));
+	unsigned int mask = new_size - 1;
+	unsigned int i;
+
+	for (i = 0; i < t->nodes_nr; i++) {
+		unsigned int slot = probe_ptr_hash(t->nodes[i].sym) & mask;
+
+		while (ht[slot])
+			slot = (slot + 1) & mask;
+		ht[slot] = i + 1;
+	}
+	if (t->ht != t->inline_ht)
+		free(t->ht);
+	t->ht = ht;
+	t->ht_mask = mask;
+}
+
+static unsigned int unexam_tarjan_push(struct unexam_tarjan *t,
+				       struct symbol *sym, bool *is_new)
+{
+	unsigned int slot = probe_ptr_hash(sym) & t->ht_mask;
+	unsigned int id;
+
+	while (t->ht[slot]) {
+		id = t->ht[slot] - 1;
+		if (t->nodes[id].sym == sym) {
+			*is_new = false;
+			return id;
+		}
+		slot = (slot + 1) & t->ht_mask;
+	}
+	if (t->nodes_nr == t->nodes_cap) {
+		unsigned int new_cap = t->nodes_cap * 2;
+		struct unexam_node *buf;
+
+		if (new_cap <= t->nodes_cap || new_cap > SIZE_MAX / sizeof(*buf))
+			die("out of memory");
+		buf = xcalloc(new_cap, sizeof(*buf));
+
+		memcpy(buf, t->nodes, t->nodes_nr * sizeof(*buf));
+		if (t->nodes != t->inline_nodes)
+			free(t->nodes);
+		t->nodes = buf;
+		t->nodes_cap = new_cap;
+	}
+	id = t->nodes_nr++;
+	t->nodes[id] = (struct unexam_node){
+		.sym = sym,
+		.disc = id + 1,
+		.low = id + 1,
+		.on_stack = true,
+	};
+	if (t->nodes_nr > (t->ht_mask + 1) / 2) {
+		unsigned int new_size = (t->ht_mask + 1) * 2;
+
+		if (new_size <= t->ht_mask + 1 ||
+		    new_size > SIZE_MAX / sizeof(*t->ht))
+			die("out of memory");
+		unexam_tarjan_rehash(t, new_size);
+	} else {
+		t->ht[slot] = id + 1;
+	}
+	if (t->stack_nr == t->stack_cap) {
+		unsigned int new_cap = t->stack_cap * 2;
+		unsigned int *buf;
+
+		if (new_cap <= t->stack_cap || new_cap > SIZE_MAX / sizeof(*buf))
+			die("out of memory");
+		buf = xcalloc(new_cap, sizeof(*buf));
+
+		memcpy(buf, t->stack, t->stack_nr * sizeof(*buf));
+		if (t->stack != t->inline_stack)
+			free(t->stack);
+		t->stack = buf;
+		t->stack_cap = new_cap;
+	}
+	t->stack[t->stack_nr++] = id;
+	if (t->frames_nr == t->frames_cap) {
+		unsigned int new_cap = t->frames_cap * 2;
+		struct unexam_frame *buf;
+
+		if (new_cap <= t->frames_cap || new_cap > SIZE_MAX / sizeof(*buf))
+			die("out of memory");
+		buf = xcalloc(new_cap, sizeof(*buf));
+
+		memcpy(buf, t->frames, t->frames_nr * sizeof(*buf));
+		if (t->frames != t->inline_frames)
+			free(t->frames);
+		t->frames = buf;
+		t->frames_cap = new_cap;
+	}
+	t->frames[t->frames_nr++] = (struct unexam_frame){
+		.id = id,
+		.stage = 0,
+	};
+	*is_new = true;
+	return id;
+}
+
+static struct symbol *unexam_next_list_sym(struct unexam_frame *f)
+{
+	struct ptr_list *list = f->cur;
+
+	while (list) {
+		while (f->idx < list->nr) {
+			struct symbol *m = list->list[f->idx++];
+
+			if (m)
+				return m;
+		}
+		list = list->next;
+		if (list == f->head) {
+			f->head = NULL;
+			f->cur = NULL;
+			return NULL;
+		}
+		f->cur = list;
+		f->idx = 0;
+	}
+	return NULL;
+}
+
+/*
+ * Iterative Tarjan SCC reachability over the unfiltered AST_WALK_DECAYED_ARRAY
+ * type graph. Every closed SCC without a dirty edge is permanently clean for
+ * the current tag_def_gen (or cached via @map->unexam_clean_stamp); on
+ * hitting any dirty node, every node on the Tarjan stack can reach it and is
+ * stamped with @map->unexam_dirty_stamp.
+ */
+static bool ptr_target_has_unexamined_unfiltered(struct probe_sym_map *map,
+						 struct symbol *tgt)
+{
+	struct unexam_tarjan t;
+	bool is_new, dirty = false;
+	int cls;
+
+	cls = unexam_classify(map, tgt);
+	if (cls != 0)
+		return cls > 0;
+
+	unexam_tarjan_init(&t);
+	unexam_tarjan_push(&t, tgt, &is_new);
+
+	while (t.frames_nr) {
+		struct unexam_frame *f = &t.frames[t.frames_nr - 1];
+		unsigned int uid = f->id;
+		struct symbol *sym = t.nodes[uid].sym;
+		struct symbol *child = NULL;
+
+		if (f->stage == 0) {
+			f->stage = 1;
+			switch (sym->type) {
+			case SYM_NODE:
+				child = sym->ctype.base_type;
+				break;
+			case SYM_PTR:
+			case SYM_BITFIELD:
+			case SYM_RESTRICT:
+			case SYM_FOULED:
+			case SYM_ENUM:
+			case SYM_ARRAY:
+				f->stage = 2;
+				child = sym->ctype.base_type;
+				break;
+			case SYM_FN:
+				f->head = f->cur = (struct ptr_list *)sym->arguments;
+				f->idx = 0;
+				child = sym->ctype.base_type;
+				break;
+			case SYM_STRUCT:
+			case SYM_UNION:
+				f->head = f->cur = (struct ptr_list *)sym->symbol_list;
+				f->idx = 0;
+				break;
+			default:
+				f->stage = 2;
+				break;
+			}
+		} else if (f->stage == 1) {
+			if (sym->type == SYM_NODE) {
+				f->stage = 2;
+				child = sym->decayed_array;
+			} else {
+				child = unexam_next_list_sym(f);
+				if (!f->head)
+					f->stage = 2;
+			}
+		} else {
+			if (t.nodes[uid].low == t.nodes[uid].disc) {
+				unsigned int wid;
+
+				do {
+					struct symbol *ws;
+
+					wid = t.stack[--t.stack_nr];
+					t.nodes[wid].on_stack = false;
+					ws = t.nodes[wid].sym;
+					if (can_cache_probe_clean(ws))
+						ws->probe_clean_tag_gen = tag_def_gen;
+					else if (map)
+						ws->probe_unexam_gen = map->unexam_clean_stamp;
+				} while (wid != uid);
+			}
+			t.frames_nr--;
+			if (t.frames_nr) {
+				unsigned int pid = t.frames[t.frames_nr - 1].id;
+
+				if (t.nodes[uid].low < t.nodes[pid].low)
+					t.nodes[pid].low = t.nodes[uid].low;
+			}
+			continue;
+		}
+
+		if (!child)
+			continue;
+		cls = unexam_classify(map, child);
+		if (cls < 0)
+			continue;
+		if (cls > 0) {
+			if (map) {
+				unsigned int i;
+
+				for (i = 0; i < t.stack_nr; i++)
+					t.nodes[t.stack[i]].sym->probe_unexam_gen =
+						map->unexam_dirty_stamp;
+			}
+			dirty = true;
+			break;
+		}
+		{
+			unsigned int cid = unexam_tarjan_push(&t, child, &is_new);
+
+			if (!is_new && t.nodes[cid].on_stack &&
+			    t.nodes[cid].disc < t.nodes[uid].low)
+				t.nodes[uid].low = t.nodes[cid].disc;
+		}
+	}
+
+	unexam_tarjan_free(&t);
+	return dirty;
+}
+
+static bool ptr_target_has_unexamined(struct probe_sym_map *map,
 				      struct symbol *tgt)
 {
 	struct probe_visit vis;
 	bool res;
-	unsigned int i;
 
 	if (!tgt)
 		return false;
+	if (!map || !map->filter_members)
+		return ptr_target_has_unexamined_unfiltered(map, tgt);
 	if (tgt->probe_clean_tag_gen == tag_def_gen && !sym_will_reexamine(tgt))
+		return false;
+	if (tgt->probe_unexam_gen == map->unexam_clean_stamp)
 		return false;
 	probe_visit_init(&vis);
 	res = ptr_target_has_unexamined_rec(map, tgt, &vis);
-	if (!res && (!map || !map->filter_members)) {
-		for (i = 0; i < vis.nr; i++) {
-			if (can_cache_probe_clean(vis.items[i]))
-				vis.items[i]->probe_clean_tag_gen = tag_def_gen;
-		}
-	}
 	probe_visit_free(&vis);
 	return res;
 }
 
-static bool ptr_target_is_toplevel_record(const struct probe_sym_map *map,
+static bool ptr_target_is_toplevel_record(struct probe_sym_map *map,
 					  struct symbol *sym)
 {
 	while (sym && sym->type == SYM_NODE)
@@ -6324,7 +6680,7 @@ static bool probe_stack_contains(struct symbol *const *stack,
 	return false;
 }
 
-static bool type_needs_probe_clone_rec(const struct probe_sym_map *map,
+static bool type_needs_probe_clone_rec(struct probe_sym_map *map,
 				       struct symbol *sym,
 				       struct probe_visit *vis,
 				       struct symbol **stack,
@@ -6473,7 +6829,7 @@ static bool type_needs_probe_clone_rec(const struct probe_sym_map *map,
 	}
 }
 
-static bool type_needs_probe_clone_ctx(const struct probe_sym_map *map,
+static bool type_needs_probe_clone_ctx(struct probe_sym_map *map,
 				       struct symbol *sym, int depth,
 				       bool in_record, bool clone_restrict,
 				       bool clone_tags)
@@ -6547,6 +6903,7 @@ static struct symbol *probe_clone_type_ctx(struct probe_sym_map *map,
 	copy->probe_initializer = NULL;
 	copy->folded_initializer = NULL;
 	copy->probe_label_gen = 0;
+	copy->probe_unexam_gen = 0;
 	copy->array_size_vla = 0;
 	copy->array_size_probed = 0;
 	copy->array_size_probed_error = 0;
@@ -6633,6 +6990,7 @@ static struct symbol *probe_alloc_sym_copy(struct probe_sym_map *map,
 	copy->probe_initializer = NULL;
 	copy->folded_initializer = NULL;
 	copy->probe_label_gen = 0;
+	copy->probe_unexam_gen = 0;
 	if (clear_vla_freezes)
 		copy->vla_freezes = NULL;
 	probe_sym_map_add(map, orig, copy);
@@ -6797,12 +7155,12 @@ again:
 	case SYM_STRUCT:
 	case SYM_UNION:
 		if (type->examined && !type->needs_reexam) {
-			if (!ptr_target_has_unexamined(NULL, type))
+			if (!ptr_target_has_unexamined_unfiltered(map, type))
 				return;
 			FOR_EACH_PTR(type->symbol_list, m) {
 				if (map->failed)
 					return;
-				if (ptr_target_has_unexamined(NULL, m))
+				if (ptr_target_has_unexamined_unfiltered(map, m))
 					probe_collect_local_labels_type(map, m,
 									depth + 1);
 			} END_FOR_EACH_PTR(m);

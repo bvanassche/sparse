@@ -332,6 +332,7 @@ struct symbol {
 			struct expression *raw_initializer;
 			struct expression *raw_type_expr;
 			unsigned int probe_init_gen;
+			unsigned int probe_unexam_gen;
 			struct expression *probe_initializer;
 			struct expression *folded_initializer;
 			struct symbol *typeof_target;
