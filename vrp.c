@@ -284,6 +284,18 @@ static struct int_range range_top(unsigned int w)
 	};
 }
 
+static inline unsigned long long u64_mask(unsigned int w)
+{
+	return w == 64 ? ~0ULL : (1ULL << w) - 1;
+}
+
+static inline long long u64_sext(unsigned long long v, unsigned int w)
+{
+	unsigned long long sbit = 1ULL << (w - 1);
+
+	return (long long)((v ^ sbit) - sbit);
+}
+
 static void range_normalize(struct int_range *r)
 {
 	vrp_u128 umax_ty, sbit, smin_ty, smax_ty, zero, one, neg1;
@@ -292,7 +304,98 @@ static void range_normalize(struct int_range *r)
 		*r = range_unknown();
 		return;
 	}
-	if (r->empty || u128_ucmp(r->umin, r->umax) > 0 ||
+	if (r->empty) {
+		*r = range_empty(r->width);
+		return;
+	}
+	if (r->width <= 64 && !r->umin.hi && !r->umax.hi &&
+	    r->smin.hi == ((long long)r->smin.lo < 0 ? ~0ULL : 0ULL) &&
+	    r->smax.hi == ((long long)r->smax.lo < 0 ? ~0ULL : 0ULL)) {
+		unsigned int w = r->width;
+		unsigned long long umin = r->umin.lo;
+		unsigned long long umax = r->umax.lo;
+		long long smin = (long long)r->smin.lo;
+		long long smax = (long long)r->smax.lo;
+		unsigned long long umax_w = u64_mask(w);
+		unsigned long long sbit_w = 1ULL << (w - 1);
+		long long smax_w = (long long)(sbit_w - 1);
+		long long smin_w = -smax_w - 1;
+
+		if (umin > umax || smin > smax) {
+			*r = range_empty(w);
+			return;
+		}
+		if (umax > umax_w)
+			umax = umax_w;
+		if (smin < smin_w)
+			smin = smin_w;
+		if (smax > smax_w)
+			smax = smax_w;
+		if (umin > umax || smin > smax) {
+			*r = range_empty(w);
+			return;
+		}
+
+		for (int iter = 0; iter < 2; iter++) {
+			if (umax < sbit_w) {
+				if ((long long)umin > smin)
+					smin = (long long)umin;
+				if ((long long)umax < smax)
+					smax = (long long)umax;
+			} else if (umin >= sbit_w) {
+				long long su = u64_sext(umin, w);
+				long long eu = u64_sext(umax, w);
+
+				if (su > smin)
+					smin = su;
+				if (eu < smax)
+					smax = eu;
+			}
+			if (umin) {
+				if (!smin)
+					smin = 1;
+				if (!smax)
+					smax = -1;
+			}
+			if (smin > smax) {
+				*r = range_empty(w);
+				return;
+			}
+
+			if (smin >= 0) {
+				if ((unsigned long long)smin > umin)
+					umin = (unsigned long long)smin;
+				if ((unsigned long long)smax < umax)
+					umax = (unsigned long long)smax;
+			} else if (smax < 0) {
+				unsigned long long us = (unsigned long long)smin & umax_w;
+				unsigned long long ue = (unsigned long long)smax & umax_w;
+
+				if (us > umin)
+					umin = us;
+				if (ue < umax)
+					umax = ue;
+			}
+			if (smin > 0 || smax < 0) {
+				if (!umin)
+					umin = 1;
+			}
+			if (umin > umax) {
+				*r = range_empty(w);
+				return;
+			}
+		}
+		r->umin.lo = umin;
+		r->umin.hi = 0ULL;
+		r->umax.lo = umax;
+		r->umax.hi = 0ULL;
+		r->smin.lo = (unsigned long long)smin;
+		r->smin.hi = smin < 0 ? ~0ULL : 0ULL;
+		r->smax.lo = (unsigned long long)smax;
+		r->smax.hi = smax < 0 ? ~0ULL : 0ULL;
+		return;
+	}
+	if (u128_ucmp(r->umin, r->umax) > 0 ||
 	    u128_scmp(r->smin, r->smax) > 0) {
 		*r = range_empty(r->width);
 		return;
