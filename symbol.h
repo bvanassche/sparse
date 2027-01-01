@@ -177,6 +177,7 @@ struct symbol {
 	enum type type:8;
 	unsigned int namespace:10;
 	unsigned char used:1, attr:2, enum_member:1, bound:1, defined:1;
+	unsigned int probe_label_gen;
 	struct position pos;		/* Where this symbol was declared */
 	struct position endpos;		/* Where this symbol ends*/
 	struct ident *ident;		/* What identifier this symbol is associated with */
@@ -364,6 +365,8 @@ struct symbol {
 	pseudo_t pseudo;
 	struct cleanup_scope *cleanup_scope;
 };
+
+extern unsigned int sym_next_label_gen(void);
 
 /* Modifiers */
 #define MOD_AUTO		0x00000001

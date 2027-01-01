@@ -310,6 +310,15 @@ void track_preamble_static_access(struct symbol *sym, bool replay)
 		replay_preamble_static_fn(sym);
 }
 
+unsigned int sym_next_label_gen(void)
+{
+	static unsigned int gen_next;
+
+	if (!++gen_next)
+		die("symbol label generation counter exhausted");
+	return gen_next;
+}
+
 /*
  * If the symbol is an inline symbol, add it to the list of symbols to parse
  */

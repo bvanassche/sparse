@@ -5945,7 +5945,7 @@ struct probe_sym_map {
 	struct ident *member_idents[64];
 	unsigned int nr_member_idents;
 	struct probe_sym_pair inline_buf[16];
-	struct probe_visit label_type_visited;
+	unsigned int label_gen;
 	struct probe_visit no_clone_top;
 	struct probe_visit no_clone_rec;
 };
@@ -5967,7 +5967,7 @@ static void probe_sym_map_init(struct probe_sym_map *map,
 	map->replay_only = replay_only;
 	map->filter_members = clone_outer_locals && clone_named_restrict;
 	map->nr_member_idents = 0;
-	probe_visit_init(&map->label_type_visited);
+	map->label_gen = sym_next_label_gen();
 	probe_visit_init(&map->no_clone_top);
 	probe_visit_init(&map->no_clone_rec);
 }
@@ -5976,7 +5976,6 @@ static void probe_sym_map_free(struct probe_sym_map *map)
 {
 	probe_visit_free(&map->no_clone_rec);
 	probe_visit_free(&map->no_clone_top);
-	probe_visit_free(&map->label_type_visited);
 	free(map->orig_ht);
 	free(map->copy_ht);
 	if (map->items != map->inline_buf)
@@ -6547,6 +6546,7 @@ static struct symbol *probe_clone_type_ctx(struct probe_sym_map *map,
 	copy->init_has_wide_cast = 0;
 	copy->probe_initializer = NULL;
 	copy->folded_initializer = NULL;
+	copy->probe_label_gen = 0;
 	copy->array_size_vla = 0;
 	copy->array_size_probed = 0;
 	copy->array_size_probed_error = 0;
@@ -6632,6 +6632,7 @@ static struct symbol *probe_alloc_sym_copy(struct probe_sym_map *map,
 	copy->init_has_wide_cast = 0;
 	copy->probe_initializer = NULL;
 	copy->folded_initializer = NULL;
+	copy->probe_label_gen = 0;
 	if (clear_vla_freezes)
 		copy->vla_freezes = NULL;
 	probe_sym_map_add(map, orig, copy);
@@ -6746,8 +6747,9 @@ again:
 		map->failed = true;
 		return;
 	}
-	if (!probe_visit_add(&map->label_type_visited, type))
+	if (type->probe_label_gen == map->label_gen)
 		return;
+	type->probe_label_gen = map->label_gen;
 
 	switch (type->type) {
 	case SYM_NODE:
