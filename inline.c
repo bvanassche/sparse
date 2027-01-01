@@ -3192,41 +3192,6 @@ static void restore_preamble_node(struct symbol *sym, const struct symbol *snap,
 	sym->suppressed_type_warn = snap->suppressed_type_warn;
 }
 
-static bool preamble_raw_deps_changed(struct symbol *raw_fn, bool is_fn)
-{
-	struct typeof_tu_ctx ctx = {
-		.check_tu_types = true,
-		.check_only_changed = true,
-		.follow_callees = true,
-		.since_tag_gen = preamble_tag_def_gen,
-	};
-	struct symbol *arg;
-	bool res;
-
-	if (!raw_fn)
-		return false;
-	sym_visit_init(&ctx.vis);
-	sym_visit_init(&ctx.has_attr_vis);
-	sym_visit_init(&ctx.call_vis);
-	if (is_fn) {
-		res = sym_uses_typeof_rec(raw_fn->ctype.base_type, 0, &ctx);
-		if (!res) {
-			FOR_EACH_PTR(raw_fn->arguments, arg) {
-				if (sym_uses_typeof_rec(arg, 0, &ctx)) {
-					res = true;
-					break;
-				}
-			} END_FOR_EACH_PTR(arg);
-		}
-	} else {
-		res = sym_uses_typeof_rec(raw_fn, 0, &ctx);
-	}
-	sym_visit_free(&ctx.call_vis);
-	sym_visit_free(&ctx.has_attr_vis);
-	sym_visit_free(&ctx.vis);
-	return res;
-}
-
 static bool preamble_sig_deps_changed(const struct symbol *sym,
 				      struct symbol *raw_fn, bool is_fn)
 {
@@ -3239,6 +3204,8 @@ static bool preamble_sig_deps_changed(const struct symbol *sym,
 	struct symbol *arg;
 	bool res;
 
+	if (!raw_fn)
+		return false;
 	sym_visit_init(&ctx.vis);
 	sym_visit_init(&ctx.has_attr_vis);
 	sym_visit_init(&ctx.call_vis);
@@ -3296,6 +3263,11 @@ static bool preamble_sig_deps_changed(const struct symbol *sym,
 	sym_visit_free(&ctx.has_attr_vis);
 	sym_visit_free(&ctx.vis);
 	return res;
+}
+
+static bool preamble_raw_deps_changed(struct symbol *raw_fn, bool is_fn)
+{
+	return preamble_sig_deps_changed(NULL, raw_fn, is_fn);
 }
 
 static bool preamble_decl_is_fn(const struct symbol *s)
