@@ -1359,23 +1359,68 @@ static int get_one_identifier(int c, stream_t *stream)
 	struct ident *ident;
 	unsigned long hash;
 	char buf[4096];
+	const char *name = buf;
 	int len = 1;
 	int next;
+	int offset = stream->offset;
+	int size = stream->size;
 
 	hash = ident_hash_init(c);
-	buf[0] = c;
+	if (offset > 0 && offset < size &&
+	    stream->buffer[offset - 1] == (unsigned char)c) {
+		const unsigned char *start = stream->buffer + offset - 1;
+		int limit = size;
+		int i = offset;
+
+		if (limit - (offset - 1) > (int)sizeof(buf))
+			limit = offset - 1 + (int)sizeof(buf);
+		while (i < limit) {
+			unsigned char ch = stream->buffer[i];
+
+			if (!(cclass[ch + 1] & (Letter | Digit)))
+				break;
+			hash = ident_hash_add(hash, ch);
+			i++;
+		}
+		len = i - (offset - 1);
+		if (i < size && len < (int)sizeof(buf)) {
+			unsigned char ch = stream->buffer[i];
+
+			if (ch != '\\' && ch != '\r' &&
+			    ch != '\n' && ch != '\t') {
+				name = (const char *)start;
+				stream->offset = i + 1;
+				stream->pos += len;
+				next = ch;
+				goto done_scan;
+			}
+			if (ch == '\n' || ch == '\t') {
+				name = (const char *)start;
+				stream->offset = i;
+				stream->pos += len - 1;
+				next = nextchar_slow(stream);
+				goto done_scan;
+			}
+		}
+		memcpy(buf, start, len);
+		stream->offset = i;
+		stream->pos += len - 1;
+	} else {
+		buf[0] = c;
+	}
 	for (;;) {
 		next = nextchar(stream);
 		if (!(cclass[next + 1] & (Letter | Digit)))
 			break;
-		if (len < sizeof(buf)) {
+		if (len < (int)sizeof(buf)) {
 			hash = ident_hash_add(hash, next);
 			buf[len] = next;
 			len++;
 		}
-	};
+	}
+done_scan:
 	if (cclass[next + 1] & Quote) {
-		if (len == 1 && buf[0] == 'L') {
+		if (len == 1 && name[0] == 'L') {
 			if (next == '\'')
 				return eat_string(nextchar(stream), stream,
 							TOKEN_WIDE_CHAR);
@@ -1383,7 +1428,7 @@ static int get_one_identifier(int c, stream_t *stream)
 				return eat_string(nextchar(stream), stream,
 							TOKEN_WIDE_STRING);
 		}
-		if (len == 2 && buf[0] == 'u' && buf[1] == '8') {
+		if (len == 2 && name[0] == 'u' && name[1] == '8') {
 			if (next == '\'')
 				return eat_string(nextchar(stream), stream,
 						  TOKEN_UTF8_CHAR);
@@ -1393,7 +1438,7 @@ static int get_one_identifier(int c, stream_t *stream)
 		}
 	}
 	hash = ident_hash_end(hash);
-	ident = create_hashed_ident(buf, len, hash);
+	ident = create_hashed_ident(name, len, hash);
 
 	/* Pass it on.. */
 	token = stream->token;
