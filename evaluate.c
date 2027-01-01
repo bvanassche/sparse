@@ -96,18 +96,34 @@ again:
 	case SYM_TYPEOF:
 	case SYM_TYPEOF_UNQUAL:
 		return true;
-	case SYM_FN:
+	case SYM_FN: {
+		struct sym_visit_set local_vis;
+		bool owns_vis = !vis;
+		bool res = false;
+
 		if (sym->no_proto && !sym->kr_args)
 			return true;
+		if (owns_vis) {
+			sym_visit_init(&local_vis);
+			vis = &local_vis;
+		}
 		if (!sym_visit_insert(vis, sym))
-			return false;
-		if (has_unprototyped_fn_rec(sym->ctype.base_type, depth + 1, vis))
-			return true;
+			goto out;
+		if (has_unprototyped_fn_rec(sym->ctype.base_type, depth + 1, vis)) {
+			res = true;
+			goto out;
+		}
 		FOR_EACH_PTR(sym->arguments, arg) {
-			if (has_unprototyped_fn_rec(arg, depth + 1, vis))
-				return true;
+			if (has_unprototyped_fn_rec(arg, depth + 1, vis)) {
+				res = true;
+				break;
+			}
 		} END_FOR_EACH_PTR(arg);
-		return false;
+out:
+		if (owns_vis)
+			sym_visit_free(&local_vis);
+		return res;
+	}
 	default:
 		return false;
 	}
@@ -115,33 +131,7 @@ again:
 
 bool has_unprototyped_fn(struct symbol *sym, int depth)
 {
-	struct sym_visit_set vis;
-	bool res;
-
-again:
-	if (!sym || depth > 128)
-		return false;
-
-	switch (sym->type) {
-	case SYM_NODE:
-	case SYM_PTR:
-	case SYM_ARRAY:
-		sym = sym->ctype.base_type;
-		depth++;
-		goto again;
-	case SYM_TYPEOF:
-	case SYM_TYPEOF_UNQUAL:
-		return true;
-	case SYM_FN:
-		if (sym->no_proto && !sym->kr_args)
-			return true;
-		sym_visit_init(&vis);
-		res = has_unprototyped_fn_rec(sym, depth, &vis);
-		sym_visit_free(&vis);
-		return res;
-	default:
-		return false;
-	}
+	return has_unprototyped_fn_rec(sym, depth, NULL);
 }
 
 static void promote_kr_arg(struct ctype *c);
