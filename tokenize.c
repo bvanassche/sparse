@@ -48,7 +48,7 @@ struct stream *input_streams;
 static int input_streams_allocated;
 unsigned int tabstop = 8;
 
-#define BUFSIZE (8192)
+#define BUFSIZE (32768)
 
 typedef struct {
 	int fd, offset, size, cap;
