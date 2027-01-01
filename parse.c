@@ -7252,7 +7252,7 @@ static void defer_typeof_check_sym(struct symbol *sym)
 
 static void queue_deferred_typeof_checks(struct symbol *sym)
 {
-	struct sym_visit_set visited;
+	unsigned int gen;
 	struct symbol **stack = NULL;
 	size_t nr = 0, cap = 0;
 	bool saved_is_member;
@@ -7266,14 +7266,15 @@ static void queue_deferred_typeof_checks(struct symbol *sym)
 			 ((sym->namespace == NS_SYMBOL && !sym->is_member &&
 			   toplevel(sym->scope)) ||
 			  (sym->is_member && toplevel(block_scope)));
-	sym_visit_init(&visited);
+	gen = sym_next_label_gen();
 	push_deferred_typeof_sym(&stack, &nr, &cap, sym);
 	while (nr > 0) {
 		struct symbol *cur = stack[--nr];
 		struct symbol *arg;
 
-		if (!cur || !sym_visit_insert(&visited, cur))
+		if (!cur || cur->probe_label_gen == gen)
 			continue;
+		cur->probe_label_gen = gen;
 		switch (cur->type) {
 		case SYM_NODE:
 		case SYM_PTR:
@@ -7329,66 +7330,67 @@ static void queue_deferred_typeof_checks(struct symbol *sym)
 		}
 	}
 	free(stack);
-	sym_visit_free(&visited);
 	current_defer_is_member = saved_is_member;
 }
 
-static bool attach_fn_typedef_deps_rec(struct symbol *owner, struct symbol *sym,
-				       struct sym_visit_set *visited,
-				       int depth)
+static void attach_fn_typedef_deps_rec(struct symbol *owner,
+				       struct symbol *sym, unsigned int gen,
+				       int depth, bool *found)
 {
 	struct symbol *arg;
-	bool found = false;
 
-	if (!sym || depth > 256 || !sym_visit_insert(visited, sym))
-		return false;
+again:
+	if (!sym || depth > 256 || sym->probe_label_gen == gen)
+		return;
+	sym->probe_label_gen = gen;
 	switch (sym->type) {
-	case SYM_NODE:
-	case SYM_PTR:
-	case SYM_ARRAY:
-	case SYM_RESTRICT:
-	case SYM_FOULED:
-	case SYM_BITFIELD:
-		return attach_fn_typedef_deps_rec(owner, sym->ctype.base_type,
-						  visited, depth + 1);
+	case SYM_ENUM:
+	case SYM_STRUCT:
+	case SYM_UNION:
+		return;
 	case SYM_TYPEOF:
 	case SYM_TYPEOF_UNQUAL:
-		if (!sym->initializer)
-			return attach_fn_typedef_deps_rec(owner,
-							  sym->ctype.base_type,
-							  visited, depth + 1);
-		return false;
+		if (sym->initializer)
+			return;
+		sym = sym->ctype.base_type;
+		depth++;
+		goto again;
+	case SYM_NODE:
+	case SYM_PTR:
+	case SYM_BITFIELD:
+	case SYM_RESTRICT:
+	case SYM_FOULED:
+	case SYM_ARRAY:
+		sym = sym->ctype.base_type;
+		depth++;
+		goto again;
 	case SYM_FN:
-		if (attach_fn_typedef_deps_rec(owner, sym->ctype.base_type,
-					       visited, depth + 1))
-			found = true;
 		FOR_EACH_PTR(sym->arguments, arg) {
 			if (arg && (sym_extra_get(arg, typedef_source) ||
 				    arg->typedef_user_chain)) {
 				add_unique_typedef_user(arg, owner);
-				found = true;
+				*found = true;
 			}
-			if (attach_fn_typedef_deps_rec(owner, arg, visited,
-						       depth + 1))
-				found = true;
+			attach_fn_typedef_deps_rec(owner, arg, gen,
+						   depth + 1, found);
 		} END_FOR_EACH_PTR(arg);
-		return found;
+		sym = sym->ctype.base_type;
+		depth++;
+		goto again;
 	default:
-		return false;
+		return;
 	}
 }
 
 static void attach_fn_typedef_deps(struct symbol *decl)
 {
-	struct sym_visit_set visited;
+	bool found = false;
 
 	if (!decl || in_preamble(decl))
 		return;
-	sym_visit_init(&visited);
-	if (attach_fn_typedef_deps_rec(decl, decl, &visited, 0) &&
-	    (decl->namespace == NS_TYPEDEF || decl->is_param))
+	attach_fn_typedef_deps_rec(decl, decl, sym_next_label_gen(), 0, &found);
+	if (found && (decl->namespace == NS_TYPEDEF || decl->is_param))
 		decl->typedef_user_chain = 1;
-	sym_visit_free(&visited);
 }
 
 static void check_declarator_type(struct symbol *decl, struct decl_state *ctx,
