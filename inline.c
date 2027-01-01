@@ -1461,6 +1461,81 @@ static struct symbol *get_tu0_restrict_snapshot(struct symbol *orig)
 	return snap;
 }
 
+static struct symbol *copy_restrict_or_enum_type(struct symbol *type)
+{
+	bool is_restrict = type->type == SYM_RESTRICT;
+	bool fn_local = is_fn_local_tag(type);
+	bool preamble_tu = false;
+	struct symbol *base, *copy;
+
+	if (copy_tu0_snapshot && !fn_local && in_preamble(type)) {
+		if (is_restrict && !preamble_type_has_typeof(type, 0))
+			return get_tu0_restrict_snapshot(type);
+		if (!is_restrict && !type->defined && type->fixed_type)
+			return get_tu0_enum_snapshot(type);
+	}
+	if (!fn_local) {
+		if (copy_allow_unreplaced ||
+		    (!input_stream_tu_gen && first_file_stream == INT_MAX) ||
+		    !in_preamble(type) || (!is_restrict && !type->defined) ||
+		    !preamble_type_has_typeof(type, 0))
+			return type;
+		preamble_tu = true;
+		if (!type->replace) {
+			struct symbol *cached = find_preamble_tag_clone(type);
+
+			if (cached)
+				return cached;
+		}
+	}
+	if (type->replace) {
+		copy_type_replace_hits++;
+		return type->replace;
+	}
+	if (!copy_allow_unreplaced) {
+		unsigned int saved_hits = copy_type_replace_hits;
+		size_t saved_cache_nr = preamble_tag_cache_nr;
+
+		copy = alloc_symbol(type->pos, type->type);
+		clone_symbol_fields(copy, type);
+		copy->tag_origin = type->tag_origin ? type->tag_origin : type;
+		copy->type_accessed_syms =
+			dup_symbol_list(type->type_accessed_syms);
+		copy->bit_size = 0;
+		copy->ctype.alignment = node_init_alignment(copy);
+		copy->examined = 0;
+		clear_suppressed_type_warnings(copy);
+		copy->examined_once = 0;
+		if (is_restrict)
+			copy->deferred_typeof_check = 0;
+		set_replace(type, copy);
+		if (preamble_tu)
+			record_preamble_tag_clone(type, copy);
+		base = copy_type(type->ctype.base_type);
+		if (base == type->ctype.base_type &&
+		    copy_type_replace_hits == saved_hits) {
+			unset_replace(type);
+			if (preamble_tu)
+				preamble_tag_cache_nr = saved_cache_nr;
+			return type;
+		}
+		if (is_restrict && !unevaluated_expr_depth)
+			type->deferred_typeof_check = 0;
+		add_symbol(&current_copied_types, type);
+		copy->ctype.base_type = base;
+		return copy;
+	}
+	base = copy_type(type->ctype.base_type);
+	if (base == type->ctype.base_type)
+		return type;
+	copy = alloc_symbol(type->pos, type->type);
+	clone_symbol_fields(copy, type);
+	copy->tag_origin = type->tag_origin ? type->tag_origin : type;
+	copy->ctype.base_type = base;
+	copy->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
+	return copy;
+}
+
 static struct symbol *copy_type(struct symbol *type)
 {
 	if (!type)
@@ -1586,73 +1661,9 @@ static struct symbol *copy_type(struct symbol *type)
 		}
 		return bf;
 	}
-	case SYM_RESTRICT: {
-		struct symbol *base, *r;
-		bool fn_local = is_fn_local_tag(type);
-		bool preamble_tu = false;
-
-		if (copy_tu0_snapshot && !fn_local && in_preamble(type) &&
-		    !preamble_type_has_typeof(type, 0))
-			return get_tu0_restrict_snapshot(type);
-		if (!fn_local) {
-			if (copy_allow_unreplaced ||
-			    (!input_stream_tu_gen && first_file_stream == INT_MAX) ||
-			    !in_preamble(type) ||
-			    !preamble_type_has_typeof(type, 0))
-				return type;
-			preamble_tu = true;
-			if (!type->replace) {
-				struct symbol *cached =
-					find_preamble_tag_clone(type);
-				if (cached)
-					return cached;
-			}
-		}
-		if (type->replace) {
-			copy_type_replace_hits++;
-			return type->replace;
-		}
-		if (!copy_allow_unreplaced) {
-			unsigned int saved_hits = copy_type_replace_hits;
-			size_t saved_cache_nr = preamble_tag_cache_nr;
-
-			r = alloc_symbol(type->pos, SYM_RESTRICT);
-			clone_symbol_fields(r, type);
-			r->tag_origin = type->tag_origin ? type->tag_origin : type;
-			r->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
-			r->bit_size = 0;
-			r->ctype.alignment = node_init_alignment(r);
-			r->examined = 0;
-			clear_suppressed_type_warnings(r);
-			r->examined_once = 0;
-			r->deferred_typeof_check = 0;
-			set_replace(type, r);
-			if (preamble_tu)
-				record_preamble_tag_clone(type, r);
-			base = copy_type(type->ctype.base_type);
-			if (base == type->ctype.base_type &&
-			    copy_type_replace_hits == saved_hits) {
-				unset_replace(type);
-				if (preamble_tu)
-					preamble_tag_cache_nr = saved_cache_nr;
-				return type;
-			}
-			if (!unevaluated_expr_depth)
-				type->deferred_typeof_check = 0;
-			add_symbol(&current_copied_types, type);
-			r->ctype.base_type = base;
-			return r;
-		}
-		base = copy_type(type->ctype.base_type);
-		if (base == type->ctype.base_type)
-			return type;
-		r = alloc_symbol(type->pos, SYM_RESTRICT);
-		clone_symbol_fields(r, type);
-		r->tag_origin = type->tag_origin ? type->tag_origin : type;
-		r->ctype.base_type = base;
-		r->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
-		return r;
-	}
+	case SYM_RESTRICT:
+	case SYM_ENUM:
+		return copy_restrict_or_enum_type(type);
 	case SYM_FOULED: {
 		struct symbol *base = copy_type(type->ctype.base_type);
 		struct symbol *rbase, *f;
@@ -1677,73 +1688,6 @@ static struct symbol *copy_type(struct symbol *type)
 			f = befoul(rbase);
 		}
 		return f ? f : base;
-	}
-	case SYM_ENUM: {
-		struct symbol *base, *ne;
-		bool fn_local = is_fn_local_tag(type);
-		bool preamble_tu = false;
-
-		if (copy_tu0_snapshot && !fn_local && in_preamble(type) &&
-		    !type->defined && type->fixed_type)
-			return get_tu0_enum_snapshot(type);
-		if (!fn_local) {
-			if (copy_allow_unreplaced ||
-			    (!input_stream_tu_gen && first_file_stream == INT_MAX) ||
-			    !in_preamble(type) || !type->defined ||
-			    !preamble_type_has_typeof(type, 0))
-				return type;
-			preamble_tu = true;
-			if (!type->replace) {
-				struct symbol *cached =
-					find_preamble_tag_clone(type);
-				if (cached)
-					return cached;
-			}
-		}
-		if (type->replace) {
-			copy_type_replace_hits++;
-			return type->replace;
-		}
-		if (!copy_allow_unreplaced) {
-			unsigned int saved_hits = copy_type_replace_hits;
-			size_t saved_cache_nr = preamble_tag_cache_nr;
-
-			ne = alloc_symbol(type->pos, SYM_ENUM);
-			clone_symbol_fields(ne, type);
-			ne->tag_origin = type->tag_origin ? type->tag_origin :
-					 type;
-			ne->type_accessed_syms =
-				dup_symbol_list(type->type_accessed_syms);
-			ne->bit_size = 0;
-			ne->ctype.alignment = node_init_alignment(ne);
-			ne->examined = 0;
-			clear_suppressed_type_warnings(ne);
-			ne->examined_once = 0;
-			set_replace(type, ne);
-			if (preamble_tu)
-				record_preamble_tag_clone(type, ne);
-			base = copy_type(type->ctype.base_type);
-			if (base == type->ctype.base_type &&
-			    copy_type_replace_hits == saved_hits) {
-				unset_replace(type);
-				if (preamble_tu)
-					preamble_tag_cache_nr = saved_cache_nr;
-				return type;
-			}
-			add_symbol(&current_copied_types, type);
-			ne->ctype.base_type = base;
-			return ne;
-		}
-		base = copy_type(type->ctype.base_type);
-		if (base == type->ctype.base_type)
-			return type;
-		ne = alloc_symbol(type->pos, SYM_ENUM);
-		clone_symbol_fields(ne, type);
-		ne->tag_origin = type->tag_origin ? type->tag_origin : type;
-		ne->ctype.base_type = base;
-		ne->type_accessed_syms =
-			dup_symbol_list(type->type_accessed_syms);
-		return ne;
 	}
 	case SYM_STRUCT:
 	case SYM_UNION: {
