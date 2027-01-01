@@ -4,6 +4,7 @@
  * Copyright (C) 2004 Linus Torvalds
  */
 
+#include <stdint.h>
 #include <string.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -17,6 +18,7 @@
 #include "linearize.h"
 #include "simplify.h"
 #include "flow.h"
+#include "utils.h"
 
 static bool rewrite_load_instruction(struct instruction *insn, struct pseudo_list *dominators)
 {
@@ -325,6 +327,210 @@ next_store:
 	}
 }
 
+struct memop_bb_info {
+	void *saved_priv;
+	struct basic_block *bb;
+	unsigned int mem_off;
+	unsigned int mem_nr;
+	unsigned int parent_off;
+	unsigned int parent_nr;
+	unsigned int visit_gen;
+	unsigned int scan_gen;
+	pseudo_t scan_val;
+	struct symbol *scan_ptype;
+	unsigned char scan_res;
+	unsigned char ends_with_nonlocal_kill:1;
+	unsigned char ends_with_local_kill:1;
+};
+
+enum {
+	MEMOP_SCAN_TRANSPARENT = 0,
+	MEMOP_SCAN_STOP_FOUND = 1,
+};
+
+struct memop_ctx {
+	bool initialized;
+	struct memop_bb_info *infos;
+	unsigned int infos_nr;
+	struct instruction **mem_insns;
+	unsigned int mem_nr;
+	unsigned int mem_cap;
+	unsigned int *parents;
+	unsigned int parents_nr;
+	unsigned int parents_cap;
+	unsigned int visit_gen;
+	unsigned int load_gen;
+	struct memop_bb_info inline_infos[64];
+	struct instruction *inline_mem[256];
+	unsigned int inline_parents[256];
+};
+
+static bool is_mem_kill_asm(const struct instruction *insn)
+{
+	return insn->clobber_memory || insn->output_memory;
+}
+
+static void memop_ctx_init(struct memop_ctx *ctx, struct entrypoint *ep)
+{
+	struct basic_block *bb;
+	unsigned int i, count = 0;
+
+	ctx->initialized = true;
+	ctx->infos = ctx->inline_infos;
+	ctx->infos_nr = 0;
+	ctx->mem_insns = ctx->inline_mem;
+	ctx->mem_nr = 0;
+	ctx->mem_cap = ARRAY_SIZE(ctx->inline_mem);
+	ctx->parents = ctx->inline_parents;
+	ctx->parents_nr = 0;
+	ctx->parents_cap = ARRAY_SIZE(ctx->inline_parents);
+	ctx->visit_gen = 0;
+	ctx->load_gen = 0;
+
+	FOR_EACH_PTR(ep->bbs, bb) {
+		count++;
+	} END_FOR_EACH_PTR(bb);
+	if (count > ARRAY_SIZE(ctx->inline_infos)) {
+		ctx->infos = malloc(count * sizeof(*ctx->infos));
+		if (!ctx->infos)
+			die("out of memory");
+	}
+	ctx->infos_nr = count;
+
+	/* Pass 1: assign dense IDs and save bb->priv. */
+	i = 0;
+	FOR_EACH_PTR(ep->bbs, bb) {
+		struct memop_bb_info *bi = &ctx->infos[i];
+
+		bi->saved_priv = bb->priv;
+		bi->bb = bb;
+		bi->mem_off = 0;
+		bi->mem_nr = 0;
+		bi->parent_off = 0;
+		bi->parent_nr = 0;
+		bi->visit_gen = 0;
+		bi->scan_gen = 0;
+		bi->scan_val = NULL;
+		bi->scan_ptype = NULL;
+		bi->scan_res = MEMOP_SCAN_TRANSPARENT;
+		bi->ends_with_nonlocal_kill = 0;
+		bi->ends_with_local_kill = 0;
+		bb->priv = bi;
+		i++;
+	} END_FOR_EACH_PTR(bb);
+
+	/* Pass 2: pack reverse memory-relevant insns and parent IDs. */
+	for (i = 0; i < count; i++) {
+		struct memop_bb_info *bi = &ctx->infos[i];
+		struct basic_block *parent;
+		struct instruction *one;
+		bool seen_any = false;
+
+		bi->mem_off = ctx->mem_nr;
+		FOR_EACH_PTR_REVERSE(bi->bb->insns, one) {
+			bool keep = false;
+
+			if (!one->bb)
+				continue;
+			switch (one->opcode) {
+			case OP_ASM:
+				if (is_mem_kill_asm(one)) {
+					if (!seen_any) {
+						bi->ends_with_local_kill = 1;
+						bi->ends_with_nonlocal_kill = 1;
+					}
+					keep = true;
+				}
+				break;
+			case OP_CALL:
+			case OP_ENTRY:
+				if (!seen_any)
+					bi->ends_with_nonlocal_kill = 1;
+				keep = true;
+				break;
+			case OP_LOAD:
+			case OP_STORE:
+				keep = true;
+				break;
+			default:
+				break;
+			}
+			if (!keep)
+				continue;
+			seen_any = true;
+			if (ctx->mem_nr == ctx->mem_cap) {
+				unsigned int ncap = ctx->mem_cap * 2;
+				struct instruction **nb;
+
+				if (ncap <= ctx->mem_cap ||
+				    ncap > SIZE_MAX / sizeof(*nb))
+					die("out of memory");
+				if (ctx->mem_insns == ctx->inline_mem) {
+					nb = malloc(ncap * sizeof(*nb));
+					if (nb)
+						memcpy(nb, ctx->mem_insns,
+						       ctx->mem_nr * sizeof(*nb));
+				} else {
+					nb = realloc(ctx->mem_insns,
+						     ncap * sizeof(*nb));
+				}
+				if (!nb)
+					die("out of memory");
+				ctx->mem_insns = nb;
+				ctx->mem_cap = ncap;
+			}
+			ctx->mem_insns[ctx->mem_nr++] = one;
+		} END_FOR_EACH_PTR_REVERSE(one);
+		bi->mem_nr = ctx->mem_nr - bi->mem_off;
+
+		bi->parent_off = ctx->parents_nr;
+		FOR_EACH_PTR(bi->bb->parents, parent) {
+			struct memop_bb_info *pi = parent->priv;
+			unsigned int pid = (unsigned int)(pi - ctx->infos);
+
+			if (ctx->parents_nr == ctx->parents_cap) {
+				unsigned int ncap = ctx->parents_cap * 2;
+				unsigned int *nb;
+
+				if (ncap <= ctx->parents_cap ||
+				    ncap > SIZE_MAX / sizeof(*nb))
+					die("out of memory");
+				if (ctx->parents == ctx->inline_parents) {
+					nb = malloc(ncap * sizeof(*nb));
+					if (nb)
+						memcpy(nb, ctx->parents,
+						       ctx->parents_nr * sizeof(*nb));
+				} else {
+					nb = realloc(ctx->parents,
+						     ncap * sizeof(*nb));
+				}
+				if (!nb)
+					die("out of memory");
+				ctx->parents = nb;
+				ctx->parents_cap = ncap;
+			}
+			ctx->parents[ctx->parents_nr++] = pid;
+		} END_FOR_EACH_PTR(parent);
+		bi->parent_nr = ctx->parents_nr - bi->parent_off;
+	}
+}
+
+static void memop_ctx_free(struct memop_ctx *ctx)
+{
+	unsigned int i;
+
+	if (!ctx->initialized)
+		return;
+	for (i = 0; i < ctx->infos_nr; i++)
+		ctx->infos[i].bb->priv = ctx->infos[i].saved_priv;
+	if (ctx->infos && ctx->infos != ctx->inline_infos)
+		free(ctx->infos);
+	if (ctx->mem_insns != ctx->inline_mem)
+		free(ctx->mem_insns);
+	if (ctx->parents != ctx->inline_parents)
+		free(ctx->parents);
+}
+
 struct memop_pred_info {
 	struct basic_block *pred;
 	pseudo_t val;
@@ -334,10 +540,10 @@ struct memop_pred_info {
 	bool saw_entry;
 };
 
-static bool scan_bb_for_dominator(struct instruction *insn,
-				  struct basic_block *bb, int local,
-				  pseudo_t *val, struct symbol **ptype,
-				  bool *found, bool *hit_self, bool *stop)
+static bool scan_bb_for_dominator_raw(struct instruction *insn,
+				      struct basic_block *bb, int local,
+				      pseudo_t *val, struct symbol **ptype,
+				      bool *found, bool *hit_self, bool *stop)
 {
 	struct instruction *one;
 
@@ -388,53 +594,166 @@ static bool scan_bb_for_dominator(struct instruction *insn,
 	return true;
 }
 
-static bool find_pred_dominator_rec(struct instruction *insn,
-				    struct basic_block *bb, int local,
-				    unsigned long gen,
+static bool scan_bb_for_dominator(struct memop_ctx *ctx,
+				  struct instruction *insn,
+				  struct memop_bb_info *bi, int local,
+				  pseudo_t *val, struct symbol **ptype,
+				  bool *found, bool *hit_self, bool *stop)
+{
+	unsigned int i, end;
+	bool src_is_sym;
+
+	if (bi->bb == insn->bb)
+		return scan_bb_for_dominator_raw(insn, bi->bb, local, val,
+						 ptype, found, hit_self, stop);
+	if (bi->scan_gen == ctx->load_gen) {
+		if (bi->scan_res == MEMOP_SCAN_TRANSPARENT) {
+			*stop = false;
+			return true;
+		}
+		if (*found && *val != bi->scan_val)
+			return false;
+		*val = bi->scan_val;
+		*ptype = bi->scan_ptype;
+		*found = true;
+		*stop = true;
+		return true;
+	}
+	if (bi->ends_with_local_kill ||
+	    (!local && bi->ends_with_nonlocal_kill))
+		return false;
+
+	src_is_sym = insn->src->type == PSEUDO_SYM;
+	end = bi->mem_off + bi->mem_nr;
+	for (i = bi->mem_off; i < end; i++) {
+		struct instruction *one = ctx->mem_insns[i];
+		int dominance;
+
+		if (!one->bb || one->opcode == OP_PHI)
+			continue;
+		if (one->opcode == OP_ASM)
+			return false;
+		if (one->opcode == OP_CALL || one->opcode == OP_ENTRY) {
+			if (!local)
+				return false;
+			continue;
+		}
+		if (one->src != insn->src) {
+			if (local ||
+			    (src_is_sym && one->src->type == PSEUDO_SYM &&
+			     insn->src->sym != one->src->sym))
+				continue;
+			if (one->opcode == OP_LOAD)
+				continue;
+			return false;
+		}
+		dominance = dominates(insn, one, local);
+		if (dominance < 0) {
+			if (one->opcode == OP_LOAD)
+				continue;
+			if (one->opcode == OP_STORE) {
+				pseudo_t sub = resolve_stored_subload(
+					one, insn->offset, insn->size,
+					insn->type);
+				if (sub) {
+					bi->scan_gen = ctx->load_gen;
+					bi->scan_res = MEMOP_SCAN_STOP_FOUND;
+					bi->scan_val = sub;
+					bi->scan_ptype = insn->type;
+					if (*found && *val != sub)
+						return false;
+					*val = sub;
+					*ptype = insn->type;
+					*found = true;
+					*stop = true;
+					return true;
+				}
+			}
+			return false;
+		}
+		if (!dominance)
+			continue;
+		if (!compatible_loads(insn, one))
+			return false;
+		bi->scan_gen = ctx->load_gen;
+		bi->scan_res = MEMOP_SCAN_STOP_FOUND;
+		bi->scan_val = one->target;
+		bi->scan_ptype = one->type;
+		if (*found && *val != one->target)
+			return false;
+		*val = one->target;
+		*ptype = one->type;
+		*found = true;
+		*stop = true;
+		return true;
+	}
+
+	bi->scan_gen = ctx->load_gen;
+	bi->scan_res = MEMOP_SCAN_TRANSPARENT;
+	*stop = false;
+	return true;
+}
+
+static bool find_pred_dominator_rec(struct memop_ctx *ctx,
+				    struct instruction *insn,
+				    struct memop_bb_info *bi, int local,
+				    unsigned int gen,
 				    struct memop_pred_info *info)
 {
-	struct basic_block *parent;
+	unsigned int i, end;
 
-	if (!bb->parents || bb_list_size(bb->parents) == 0) {
+	if (!bi->parent_nr) {
+		if (!local)
+			return false;
 		info->saw_entry = true;
 		return true;
 	}
 
-	FOR_EACH_PTR(bb->parents, parent) {
+	end = bi->parent_off + bi->parent_nr;
+	for (i = bi->parent_off; i < end; i++) {
+		struct memop_bb_info *pi = &ctx->infos[ctx->parents[i]];
 		bool stop = false;
 
-		if (parent->generation == gen)
+		if (pi->visit_gen == gen)
 			continue;
-		parent->generation = gen;
-		if (!scan_bb_for_dominator(insn, parent, local,
+		pi->visit_gen = gen;
+		if (!scan_bb_for_dominator(ctx, insn, pi, local,
 					   &info->val, &info->ptype,
 					   &info->found, &info->saw_self,
 					   &stop))
 			return false;
 		if (stop)
 			continue;
-		if (!find_pred_dominator_rec(insn, parent, local, gen, info))
+		if (!find_pred_dominator_rec(ctx, insn, pi, local, gen, info))
 			return false;
-	} END_FOR_EACH_PTR(parent);
+	}
 	return true;
 }
 
-static bool find_pred_dominator(struct instruction *insn,
-				struct basic_block *pred, int local,
+static bool find_pred_dominator(struct memop_ctx *ctx,
+				struct instruction *insn,
+				struct memop_bb_info *pi, int local,
 				struct memop_pred_info *info)
 {
-	unsigned long gen = ++bb_generation;
+	unsigned int gen = ++ctx->visit_gen;
 	bool stop = false;
 
-	info->pred = pred;
-	if (!scan_bb_for_dominator(insn, pred, local, &info->val,
+	if (!gen) {
+		unsigned int i;
+
+		for (i = 0; i < ctx->infos_nr; i++)
+			ctx->infos[i].visit_gen = 0;
+		gen = ++ctx->visit_gen;
+	}
+	info->pred = pi->bb;
+	if (!scan_bb_for_dominator(ctx, insn, pi, local, &info->val,
 				   &info->ptype, &info->found, &info->saw_self,
 				   &stop))
 		return false;
 	if (stop)
 		return true;
-	pred->generation = gen;
-	return find_pred_dominator_rec(insn, pred, local, gen, info);
+	pi->visit_gen = gen;
+	return find_pred_dominator_rec(ctx, insn, pi, local, gen, info);
 }
 
 static bool reaches_entry_without(struct basic_block *bb,
@@ -504,35 +823,52 @@ static bool pseudo_redefined_in_loop(pseudo_t val)
 	return bb_reaches_target(def_bb, def_bb, gen);
 }
 
-static bool simplify_load_parents(struct instruction *insn,
+static bool simplify_load_parents(struct entrypoint *ep,
+				  struct memop_ctx *ctx,
+				  struct instruction *insn,
 				  struct basic_block *bb, int local)
 {
-	struct memop_pred_info *preds;
-	struct basic_block *parent;
+	struct memop_bb_info *bi;
+	struct memop_pred_info preds_buf[16];
+	struct memop_pred_info *preds = preds_buf;
 	struct pseudo_list *dominators = NULL;
 	pseudo_t common_val = NULL;
 	bool all_same = true;
 	bool any_found = false;
 	bool any_entry = false;
 	bool created_phi = false;
-	int npreds, i;
+	unsigned int npreds, i;
 
-	npreds = bb_list_size(bb->parents);
-	if (!npreds) {
+	if (!bb->parents || ptr_list_empty((struct ptr_list *)bb->parents)) {
 		if (local && zero_store_compatible(NULL, insn->type, insn->size)) {
 			assert(insn->src->type != PSEUDO_ARG);
 			replace_with_pseudo(insn, value_pseudo(0));
 		}
 		return false;
 	}
+	if (!ctx->initialized)
+		memop_ctx_init(ctx, ep);
+	bi = bb->priv;
+	npreds = bi->parent_nr;
 
-	preds = calloc(npreds, sizeof(*preds));
-	if (!preds)
-		return false;
+	if (npreds > ARRAY_SIZE(preds_buf)) {
+		preds = calloc(npreds, sizeof(*preds));
+		if (!preds)
+			return false;
+	} else {
+		memset(preds, 0, npreds * sizeof(*preds));
+	}
 
-	i = 0;
-	FOR_EACH_PTR(bb->parents, parent) {
-		if (!find_pred_dominator(insn, parent, local, &preds[i]))
+	if (!++ctx->load_gen) {
+		for (i = 0; i < ctx->infos_nr; i++)
+			ctx->infos[i].scan_gen = 0;
+		ctx->load_gen = 1;
+	}
+
+	for (i = 0; i < npreds; i++) {
+		struct memop_bb_info *pi = &ctx->infos[ctx->parents[bi->parent_off + i]];
+
+		if (!find_pred_dominator(ctx, insn, pi, local, &preds[i]))
 			goto out;
 		if (preds[i].found) {
 			if (!any_found) {
@@ -544,8 +880,7 @@ static bool simplify_load_parents(struct instruction *insn,
 		}
 		if (preds[i].saw_entry)
 			any_entry = true;
-		i++;
-	} END_FOR_EACH_PTR(parent);
+	}
 
 	if (!any_found) {
 		if (local && any_entry &&
@@ -592,7 +927,8 @@ static bool simplify_load_parents(struct instruction *insn,
 	}
 	created_phi = rewrite_load_instruction(insn, dominators);
 out:
-	free(preds);
+	if (preds != preds_buf)
+		free(preds);
 	return created_phi;
 }
 
@@ -623,7 +959,8 @@ static void hoist_phi_nodes(struct basic_block *bb)
 	free_ptr_list(&hoisted);
 }
 
-static void simplify_loads(struct basic_block *bb)
+static void simplify_loads(struct entrypoint *ep, struct memop_ctx *ctx,
+			   struct basic_block *bb)
 {
 	struct instruction *insn;
 	bool created_phi = false;
@@ -676,7 +1013,7 @@ static void simplify_loads(struct basic_block *bb)
 			} END_FOR_EACH_PTR_REVERSE(dom);
 
 			/* OK, go find the parents */
-			if (simplify_load_parents(insn, bb, local))
+			if (simplify_load_parents(ep, ctx, insn, bb, local))
 				created_phi = true;
 		}
 next_load:
@@ -761,12 +1098,15 @@ next_store:
 
 void simplify_memops(struct entrypoint *ep)
 {
+	struct memop_ctx ctx;
 	struct basic_block *bb;
 	pseudo_t pseudo;
 
+	ctx.initialized = false;
 	FOR_EACH_PTR_REVERSE(ep->bbs, bb) {
-		simplify_loads(bb);
+		simplify_loads(ep, &ctx, bb);
 	} END_FOR_EACH_PTR_REVERSE(bb);
+	memop_ctx_free(&ctx);
 
 	FOR_EACH_PTR_REVERSE(ep->bbs, bb) {
 		kill_dominated_stores(bb);
