@@ -24,6 +24,7 @@
  *
  * Evaluate constant expressions.
  */
+#include <stdint.h>
 #include <stdlib.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -5806,6 +5807,7 @@ struct probe_visit {
 	unsigned int nr;
 	unsigned int cap;
 	struct symbol *inline_buf[64];
+	unsigned int inline_ht[128];
 };
 
 static void probe_visit_init(struct probe_visit *v)
@@ -5819,14 +5821,15 @@ static void probe_visit_init(struct probe_visit *v)
 
 static void probe_visit_free(struct probe_visit *v)
 {
-	free(v->ht);
+	if (v->ht != v->inline_ht)
+		free(v->ht);
 	if (v->items != v->inline_buf)
 		free(v->items);
 }
 
-static void probe_visit_rehash(struct probe_visit *v, unsigned int new_size)
+static void probe_visit_rehash(struct probe_visit *v, unsigned int *ht,
+			       unsigned int new_size)
 {
-	unsigned int *ht = xcalloc(new_size, sizeof(*ht));
 	unsigned int mask = new_size - 1;
 	unsigned int i;
 
@@ -5837,7 +5840,8 @@ static void probe_visit_rehash(struct probe_visit *v, unsigned int new_size)
 			slot = (slot + 1) & mask;
 		ht[slot] = i + 1;
 	}
-	free(v->ht);
+	if (v->ht != v->inline_ht)
+		free(v->ht);
 	v->ht = ht;
 	v->ht_mask = mask;
 }
@@ -5866,12 +5870,34 @@ static bool probe_visit_contains(const struct probe_visit *v,
 
 static bool probe_visit_add(struct probe_visit *v, struct symbol *sym)
 {
-	if (probe_visit_contains(v, sym))
-		return false;
+	unsigned int slot = 0;
+
+	if (v->ht) {
+		unsigned int h = probe_ptr_hash(sym);
+
+		slot = h & v->ht_mask;
+		while (v->ht[slot]) {
+			if (v->items[v->ht[slot] - 1] == sym)
+				return false;
+			slot = (slot + 1) & v->ht_mask;
+		}
+	} else {
+		unsigned int i;
+
+		for (i = 0; i < v->nr; i++) {
+			if (v->items[i] == sym)
+				return false;
+		}
+	}
 	if (v->nr == v->cap) {
 		unsigned int new_cap = v->cap * 2;
-		struct symbol **buf = xcalloc(new_cap, sizeof(*buf));
+		struct symbol **buf;
 
+		if (new_cap <= v->cap || new_cap > SIZE_MAX / sizeof(*buf))
+			die("out of memory");
+		buf = malloc(new_cap * sizeof(*buf));
+		if (!buf)
+			die("out of memory");
 		memcpy(buf, v->items, v->nr * sizeof(*buf));
 		if (v->items != v->inline_buf)
 			free(v->items);
@@ -5880,18 +5906,24 @@ static bool probe_visit_add(struct probe_visit *v, struct symbol *sym)
 	}
 	v->items[v->nr] = sym;
 	if (v->ht) {
-		unsigned int slot;
+		if (v->nr + 1 > (v->ht_mask + 1) / 2) {
+			unsigned int new_size = (v->ht_mask + 1) * 2;
+			unsigned int *ht;
 
-		if ((v->nr + 1) * 2 > v->ht_mask + 1)
-			probe_visit_rehash(v, (v->ht_mask + 1) * 2);
-		slot = probe_ptr_hash(sym) & v->ht_mask;
+			if (new_size <= v->ht_mask + 1 ||
+			    new_size > SIZE_MAX / sizeof(*ht))
+				die("out of memory");
+			ht = xcalloc(new_size, sizeof(*ht));
 
-		while (v->ht[slot])
-			slot = (slot + 1) & v->ht_mask;
+			v->nr++;
+			probe_visit_rehash(v, ht, new_size);
+			return true;
+		}
 		v->ht[slot] = v->nr + 1;
-	} else if (v->nr >= 64) {
+	} else if (v->nr >= 8) {
+		memset(v->inline_ht, 0, sizeof(v->inline_ht));
 		v->nr++;
-		probe_visit_rehash(v, 256);
+		probe_visit_rehash(v, v->inline_ht, ARRAY_SIZE(v->inline_ht));
 		return true;
 	}
 	v->nr++;
