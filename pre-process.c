@@ -1133,11 +1133,119 @@ static void set_stream_include_path(struct stream *stream)
 	includepath[0] = path;
 }
 
+struct missing_inc_entry {
+	char *path;
+	uint32_t hash;
+	size_t len;
+};
+
+static struct missing_inc_entry *missing_incs;
+static size_t missing_incs_cap;
+static size_t missing_incs_nr;
+static unsigned int missing_incs_tu_gen = ~0U;
+
+static uint32_t hash_missing_inc(const char *path, size_t len)
+{
+	uint32_t h = 2166136261U;
+	size_t i;
+
+	for (i = 0; i < len; i++) {
+		h ^= (unsigned char)path[i];
+		h *= 16777619U;
+	}
+	return h;
+}
+
+static void reset_missing_incs_if_needed(void)
+{
+	size_t i;
+
+	if (missing_incs_tu_gen == input_stream_tu_gen)
+		return;
+	for (i = 0; i < missing_incs_cap; i++) {
+		free(missing_incs[i].path);
+		missing_incs[i].path = NULL;
+		missing_incs[i].hash = 0;
+		missing_incs[i].len = 0;
+	}
+	missing_incs_nr = 0;
+	missing_incs_tu_gen = input_stream_tu_gen;
+}
+
+static bool is_missing_include(const char *path, size_t len)
+{
+	uint32_t h;
+	size_t mask, idx;
+
+	reset_missing_incs_if_needed();
+	if (!missing_incs_nr)
+		return false;
+	h = hash_missing_inc(path, len);
+	mask = missing_incs_cap - 1;
+	idx = h & mask;
+	while (missing_incs[idx].path) {
+		if (missing_incs[idx].hash == h &&
+		    missing_incs[idx].len == len &&
+		    memcmp(missing_incs[idx].path, path, len) == 0)
+			return true;
+		idx = (idx + 1) & mask;
+	}
+	return false;
+}
+
+static void record_missing_include(const char *path, size_t len)
+{
+	uint32_t h;
+	size_t mask, idx;
+	char *copy;
+
+	reset_missing_incs_if_needed();
+	if (!missing_incs_cap || missing_incs_nr * 2 >= missing_incs_cap) {
+		size_t new_cap = missing_incs_cap ? missing_incs_cap * 2 : 1024;
+		struct missing_inc_entry *nt = calloc(new_cap, sizeof(*nt));
+		size_t i;
+
+		if (!nt)
+			return;
+		mask = new_cap - 1;
+		for (i = 0; i < missing_incs_cap; i++) {
+			if (!missing_incs[i].path)
+				continue;
+			idx = missing_incs[i].hash & mask;
+			while (nt[idx].path)
+				idx = (idx + 1) & mask;
+			nt[idx] = missing_incs[i];
+		}
+		free(missing_incs);
+		missing_incs = nt;
+		missing_incs_cap = new_cap;
+	}
+	h = hash_missing_inc(path, len);
+	mask = missing_incs_cap - 1;
+	idx = h & mask;
+	while (missing_incs[idx].path) {
+		if (missing_incs[idx].hash == h &&
+		    missing_incs[idx].len == len &&
+		    memcmp(missing_incs[idx].path, path, len) == 0)
+			return;
+		idx = (idx + 1) & mask;
+	}
+	copy = malloc(len + 1);
+	if (!copy)
+		return;
+	memcpy(copy, path, len + 1);
+	missing_incs[idx].path = copy;
+	missing_incs[idx].hash = h;
+	missing_incs[idx].len = len;
+	missing_incs_nr++;
+}
+
 static int try_include(struct position pos, const char *path, const char *filename, int flen, struct token **where, const char **next_path)
 {
 	int fd;
 	struct stat st;
 	int plen = strlen(path);
+	size_t full_len;
 	char fullname[PATH_MAX];
 
 	if (!flen || plen + flen + 2 > sizeof(fullname))
@@ -1148,9 +1256,12 @@ static int try_include(struct position pos, const char *path, const char *filena
 		plen++;
 	}
 	memcpy(fullname+plen, filename, flen);
-	fullname[plen + flen] = '\0';
+	full_len = (size_t)plen + (size_t)flen;
+	fullname[full_len] = '\0';
 	if (already_tokenized(fullname))
 		return 1;
+	if (is_missing_include(fullname, full_len))
+		return 0;
 	fd = open(fullname, O_RDONLY);
 	if (fd >= 0) {
 		if (fstat(fd, &st) == 0 && !S_ISDIR(st.st_mode)) {
@@ -1159,12 +1270,14 @@ static int try_include(struct position pos, const char *path, const char *filena
 				close(fd);
 				return 1;
 			}
-			char *streamname = xmemdup(fullname, plen + flen + 1);
+			char *streamname = xmemdup(fullname, full_len + 1);
 			*where = tokenize_stat(&pos, streamname, fd, &st, *where, next_path);
 			close(fd);
 			return 1;
 		}
 		close(fd);
+	} else if (errno == ENOENT || errno == ENOTDIR) {
+		record_missing_include(fullname, full_len);
 	}
 	return 0;
 }
@@ -1187,6 +1300,7 @@ static int test_include(const char *path, const char *filename)
 	struct stat st;
 	int plen = strlen(path);
 	int flen = strlen(filename);
+	size_t full_len;
 	char fullname[PATH_MAX];
 
 	if (plen + flen + 2 > sizeof(fullname))
@@ -1196,9 +1310,12 @@ static int test_include(const char *path, const char *filename)
 		fullname[plen] = '/';
 		plen++;
 	}
+	full_len = (size_t)plen + (size_t)flen;
 	memcpy(fullname + plen, filename, flen + 1);
 	if (already_tokenized(fullname))
 		return 1;
+	if (is_missing_include(fullname, full_len))
+		return 0;
 	fd = open(fullname, O_RDONLY);
 	if (fd >= 0) {
 		if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
@@ -1206,6 +1323,8 @@ static int test_include(const char *path, const char *filename)
 			return 1;
 		}
 		close(fd);
+	} else if (errno == ENOENT || errno == ENOTDIR) {
+		record_missing_include(fullname, full_len);
 	}
 	return 0;
 }
