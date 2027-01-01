@@ -50,11 +50,14 @@ void protect_allocations(struct allocator_struct *desc)
 	desc->blobs = NULL;
 }
 
+#define MAX_CHUNK (1UL << 20)
+
 void drop_all_allocations(struct allocator_struct *desc)
 {
 	struct allocation_blob *blob = desc->blobs;
 
 	desc->blobs = NULL;
+	desc->chunking = CHUNK;
 	desc->allocations = 0;
 	desc->total_bytes = 0;
 	desc->useful_bytes = 0;
@@ -101,6 +104,10 @@ void *allocate(struct allocator_struct *desc, unsigned int size)
 		unsigned long offset, chunking = desc->chunking;
 		struct allocation_blob *newblob;
 
+		if (blob && chunking < MAX_CHUNK) {
+			chunking <<= 1;
+			desc->chunking = chunking;
+		}
 		offset = offsetof(struct allocation_blob, data);
 		offset = (offset + alignment - 1) & ~(alignment-1);
 		if (size > chunking - offset) {
