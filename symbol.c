@@ -4714,15 +4714,14 @@ struct symbol *get_bitint_type(int width, int is_signed)
 
 void sym_visit_init(struct sym_visit_set *set)
 {
-	memset(set->inline_buf, 0, sizeof(set->inline_buf));
-	set->slots = set->inline_buf;
-	set->cap = ARRAY_SIZE(set->inline_buf);
+	set->slots = NULL;
+	set->cap = 0;
 	set->count = 0;
 }
 
 void sym_visit_free(struct sym_visit_set *set)
 {
-	if (set->slots != set->inline_buf)
+	if (set->slots && set->slots != set->inline_buf)
 		free(set->slots);
 }
 
@@ -4740,6 +4739,11 @@ bool sym_visit_insert(struct sym_visit_set *set, struct symbol *sym)
 
 	if (!sym)
 		return false;
+	if (!set->slots) {
+		memset(set->inline_buf, 0, sizeof(set->inline_buf));
+		set->slots = set->inline_buf;
+		set->cap = ARRAY_SIZE(set->inline_buf);
+	}
 	if (set->count * 2 >= set->cap) {
 		unsigned int new_cap = set->cap * 2;
 		struct symbol **new_slots = xcalloc(new_cap, sizeof(*new_slots));
