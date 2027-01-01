@@ -6575,6 +6575,37 @@ static struct symbol *probe_clone_type_ctx(struct probe_sym_map *map,
 	return copy;
 }
 
+static struct symbol *probe_alloc_sym_copy(struct probe_sym_map *map,
+					   struct symbol *orig, int depth,
+					   bool clear_examined,
+					   bool clear_vla_freezes)
+{
+	struct symbol *copy;
+
+	if (!orig || map->failed)
+		return NULL;
+	if (depth > PROBE_CLONE_MAX_DEPTH) {
+		map->failed = true;
+		return NULL;
+	}
+	copy = alloc_symbol(orig->pos, orig->type);
+	*copy = *orig;
+	clear_suppressed_type_warnings(copy);
+	if (clear_examined)
+		copy->examined = 0;
+	if (!orig->evaluated) {
+		copy->evaluated = 0;
+		copy->init_expanded = 0;
+	}
+	copy->init_has_wide_cast = 0;
+	copy->probe_initializer = NULL;
+	copy->folded_initializer = NULL;
+	if (clear_vla_freezes)
+		copy->vla_freezes = NULL;
+	probe_sym_map_add(map, orig, copy);
+	return copy;
+}
+
 static struct symbol *probe_clone_outer_sym(struct probe_sym_map *map,
 					    struct symbol *orig, int depth)
 {
@@ -6585,22 +6616,9 @@ static struct symbol *probe_clone_outer_sym(struct probe_sym_map *map,
 	copy = probe_sym_map_find(map, orig);
 	if (copy)
 		return copy;
-	if (depth > PROBE_CLONE_MAX_DEPTH) {
-		map->failed = true;
+	copy = probe_alloc_sym_copy(map, orig, depth, true, false);
+	if (!copy)
 		return NULL;
-	}
-	copy = alloc_symbol(orig->pos, orig->type);
-	*copy = *orig;
-	clear_suppressed_type_warnings(copy);
-	copy->examined = 0;
-	if (!orig->evaluated) {
-		copy->evaluated = 0;
-		copy->init_expanded = 0;
-	}
-	copy->init_has_wide_cast = 0;
-	copy->probe_initializer = NULL;
-	copy->folded_initializer = NULL;
-	probe_sym_map_add(map, orig, copy);
 	copy->ctype.base_type = probe_clone_type(map, orig->ctype.base_type,
 						 depth + 1);
 	if (map->failed)
@@ -6650,22 +6668,9 @@ static struct symbol *probe_clone_sym_ctx(struct probe_sym_map *map,
 	copy = probe_sym_map_find(map, orig);
 	if (copy)
 		return copy;
-	if (depth > PROBE_CLONE_MAX_DEPTH) {
-		map->failed = true;
+	copy = probe_alloc_sym_copy(map, orig, depth, false, true);
+	if (!copy)
 		return NULL;
-	}
-	copy = alloc_symbol(orig->pos, orig->type);
-	*copy = *orig;
-	clear_suppressed_type_warnings(copy);
-	if (!orig->evaluated) {
-		copy->evaluated = 0;
-		copy->init_expanded = 0;
-	}
-	copy->init_has_wide_cast = 0;
-	copy->probe_initializer = NULL;
-	copy->folded_initializer = NULL;
-	copy->vla_freezes = NULL;
-	probe_sym_map_add(map, orig, copy);
 	if (!(allow_filter && orig->ident &&
 	      !probe_has_member_ident(map, orig->ident) &&
 	      sym_type_has_ptr(orig)) &&
