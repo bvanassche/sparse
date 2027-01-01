@@ -431,7 +431,7 @@ static void examine_sym_node(struct symbol *node, struct symbol *parent)
 			res = base->initializer ?
 				do_expression(U_VOID, base->initializer) :
 				base->ctype.base_type;
-			if (base->typeof_mode && res) {
+			if (sym_extra_get(base, typeof_mode) && res) {
 				struct symbol *orig_res = res;
 				struct symbol *mtype;
 
@@ -448,7 +448,7 @@ static void examine_sym_node(struct symbol *node, struct symbol *parent)
 					res = orig_res;
 				}
 				if (res) {
-					mtype = base->typeof_mode->to_mode(res);
+					mtype = sym_extra_get(base, typeof_mode)->to_mode(res);
 					if (mtype)
 						res = mtype;
 				}

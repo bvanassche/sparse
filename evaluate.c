@@ -158,7 +158,7 @@ static struct symbol *merge_composite_type(struct symbol *t1,
 		if (nb == t1->ctype.base_type)
 			return t1;
 		res = alloc_symbol(t1->pos, SYM_NODE);
-		*res = *t1;
+		sym_copy(res, t1);
 		res->expanding = 0;
 		res->ctype.base_type = nb;
 		return res;
@@ -180,7 +180,7 @@ static struct symbol *merge_composite_type(struct symbol *t1,
 		if (nb == b1)
 			return aligned;
 		res = alloc_symbol(aligned->pos, SYM_PTR);
-		*res = *aligned;
+		sym_copy(res, aligned);
 		res->aux = NULL;
 		res->expanding = 0;
 		res->ctype.base_type = nb;
@@ -207,28 +207,28 @@ static struct symbol *merge_composite_type(struct symbol *t1,
 		unsigned long min_a;
 		unsigned int ca_align;
 
-		if (t1->container_align && (!a1 || t1->container_align < a1))
-			a1 = t1->container_align;
-		if (t2->container_align && (!a2 || t2->container_align < a2))
-			a2 = t2->container_align;
+		if (sym_extra_get(t1, container_align) && (!a1 || sym_extra_get(t1, container_align) < a1))
+			a1 = sym_extra_get(t1, container_align);
+		if (sym_extra_get(t2, container_align) && (!a2 || sym_extra_get(t2, container_align) < a2))
+			a2 = sym_extra_get(t2, container_align);
 		min_a = (!a1 || (a2 && a2 < a1)) ? a2 : a1;
 		ca_align = (min_a && (!base_a || min_a < base_a)) ?
 			   (unsigned int)min_a : 0;
 		if (nb == b1 &&
 		    td_align == t1->typedef_alignment &&
 		    td_locked == t1->typedef_align_locked &&
-		    ca_align == t1->container_align)
+		    ca_align == sym_extra_get(t1, container_align))
 			return t1;
 		res = alloc_symbol(t1->pos, SYM_ARRAY);
-		*res = *t1;
+		sym_copy(res, t1);
 		res->aux = NULL;
-		res->orig_array = t1->orig_array ? t1->orig_array : t1;
+		sym_extra_set(res, orig_array, sym_extra_get(t1, orig_array) ? sym_extra_get(t1, orig_array) : t1);
 		res->expanding = 0;
 		res->ctype.base_type = nb;
 		res->typedef_alignment = td_align;
 		res->typedef_align_locked = td_locked;
-		res->container_align = ca_align;
-		res->vla_freezes = dup_symbol_list(t1->vla_freezes);
+		sym_extra_set(res, container_align, ca_align);
+		sym_extra_set(res, vla_freezes, dup_symbol_list(sym_extra_get(t1, vla_freezes)));
 		return res;
 	}
 	case SYM_FN: {
@@ -252,7 +252,7 @@ static struct symbol *merge_composite_type(struct symbol *t1,
 				    td_locked == t1->typedef_align_locked)
 					return t1;
 				res = alloc_symbol(t1->pos, SYM_FN);
-				*res = *t1;
+				sym_copy(res, t1);
 				res->aux = NULL;
 				res->expanding = 0;
 				res->ctype.base_type = nr;
@@ -261,7 +261,7 @@ static struct symbol *merge_composite_type(struct symbol *t1,
 				return res;
 			}
 			res = alloc_symbol(t1->pos, SYM_FN);
-			*res = *t1;
+			sym_copy(res, t1);
 			res->aux = NULL;
 			res->expanding = 0;
 			res->ctype.base_type = nr;
@@ -272,7 +272,7 @@ static struct symbol *merge_composite_type(struct symbol *t1,
 				res->variadic = t2->variadic;
 				res->no_proto = 1;
 				res->kr_args = 1;
-				res->kr_proto = t2->kr_proto;
+				sym_extra_set(res, kr_proto, sym_extra_get(t2, kr_proto));
 			} else {
 				res->arguments = preserve_fn_args ? t1->arguments
 								  : t2->arguments;
@@ -314,7 +314,7 @@ static struct symbol *merge_composite_type(struct symbol *t1,
 					    c1.modifiers != a1->ctype.modifiers ||
 					    c1.as != a1->ctype.as) {
 						ma1 = alloc_symbol(a1->pos, SYM_NODE);
-						*ma1 = *a1;
+						sym_copy(ma1, a1);
 						ma1->ctype = c1;
 						ma1->examined = 0;
 						examine_symbol_type(ma1);
@@ -328,7 +328,7 @@ static struct symbol *merge_composite_type(struct symbol *t1,
 					    c2.modifiers != a2->ctype.modifiers ||
 					    c2.as != a2->ctype.as) {
 						ma2 = alloc_symbol(a2->pos, SYM_NODE);
-						*ma2 = *a2;
+						sym_copy(ma2, a2);
 						ma2->ctype = c2;
 						ma2->examined = 0;
 						examine_symbol_type(ma2);
@@ -366,7 +366,7 @@ static struct symbol *merge_composite_type(struct symbol *t1,
 				return t1;
 			}
 			res = alloc_symbol(t1->pos, SYM_FN);
-			*res = *t1;
+			sym_copy(res, t1);
 			res->aux = NULL;
 			res->expanding = 0;
 			res->ctype.base_type = nr;
@@ -375,7 +375,7 @@ static struct symbol *merge_composite_type(struct symbol *t1,
 			if (force_proto) {
 				res->no_proto = 0;
 				res->kr_args = 0;
-				res->kr_proto = NULL;
+				sym_extra_set(res, kr_proto, NULL);
 			}
 			if (args_changed)
 				res->arguments = new_args;
@@ -387,7 +387,7 @@ static struct symbol *merge_composite_type(struct symbol *t1,
 		    td_locked == t1->typedef_align_locked)
 			return t1;
 		res = alloc_symbol(t1->pos, SYM_FN);
-		*res = *t1;
+		sym_copy(res, t1);
 		res->aux = NULL;
 		res->expanding = 0;
 		res->ctype.base_type = nr;
@@ -416,7 +416,7 @@ static bool type_has_reduced_align_rec(struct symbol *sym, int depth,
 again:
 	if (!sym || depth > 64)
 		return false;
-	if (sym->container_align || sym->packed)
+	if (sym_extra_get(sym, container_align) || sym->packed)
 		return true;
 	switch (sym->type) {
 	case SYM_NODE:
@@ -461,9 +461,9 @@ static bool has_align_redecl_prev(struct symbol *sym, struct symbol *td_src)
 		return true;
 	}
 	for (pass = 0; pass < 2 && !found; pass++) {
-		struct symbol *prev = pass == 0 ? sym->visible_same : td_src;
+		struct symbol *prev = pass == 0 ? sym_extra_get(sym, visible_same) : td_src;
 
-		for (; prev; prev = prev->visible_same) {
+		for (; prev; prev = sym_extra_get(prev, visible_same)) {
 			if (in_earlier_translation_unit(prev))
 				continue;
 			if (type_is_context_dependent(prev) &&
@@ -492,16 +492,16 @@ struct symbol *inherit_composite_prototype(struct symbol *sym,
 	bool check_align;
 	int pass;
 
-	td_src = (sym->typedef_source && in_preamble(sym->typedef_source) &&
-		  sym->typedef_source->visible_same) ? sym->typedef_source : NULL;
+	td_src = (sym_extra_get(sym, typedef_source) && in_preamble(sym_extra_get(sym, typedef_source)) &&
+		  sym_extra_get(sym_extra_get(sym, typedef_source), visible_same)) ? sym_extra_get(sym, typedef_source) : NULL;
 	if (sym->type != SYM_NODE || sym->ctype.base_type != base_type ||
-	    (!sym->visible_same && !td_src))
+	    (!sym_extra_get(sym, visible_same) && !td_src))
 		return base_type;
 
 	is_kr = base_type->type == SYM_FN && base_type->kr_args;
 	need_proto = has_unprototyped_fn(base_type, 0) ||
-		     (is_kr && (!base_type->kr_proto ||
-				has_unprototyped_fn(base_type->kr_proto, 0)));
+		     (is_kr && (!sym_extra_get(base_type, kr_proto) ||
+				has_unprototyped_fn(sym_extra_get(base_type, kr_proto), 0)));
 	check_align = (base_type->type == SYM_FN ||
 		       base_type->type == SYM_PTR ||
 		       base_type->type == SYM_ARRAY ||
@@ -517,8 +517,8 @@ struct symbol *inherit_composite_prototype(struct symbol *sym,
 			   (base_type->stmt || base_type->inline_stmt);
 
 	for (pass = 0; pass < 2; pass++) {
-		prev = pass == 0 ? sym->visible_same : td_src;
-		for (; prev; prev = prev->visible_same) {
+		prev = pass == 0 ? sym_extra_get(sym, visible_same) : td_src;
+		for (; prev; prev = sym_extra_get(prev, visible_same)) {
 			struct symbol *pbase, *merged;
 			struct ctype cur_ctype;
 			unsigned long ignore = 0;
@@ -565,7 +565,7 @@ struct symbol *inherit_composite_prototype(struct symbol *sym,
 
 				if (decl_has_explicit_alignment(sym) && sa > max_exp)
 					max_exp = sa;
-				for (q = sym->visible_same; q; q = q->visible_same) {
+				for (q = sym_extra_get(sym, visible_same); q; q = sym_extra_get(q, visible_same)) {
 					unsigned long qa;
 
 					if (in_earlier_translation_unit(q))
@@ -576,34 +576,34 @@ struct symbol *inherit_composite_prototype(struct symbol *sym,
 				}
 				if (max_exp) {
 					if (!sa || max_exp < sa)
-						sym->container_align = (unsigned int)max_exp;
+						sym_extra_set(sym, container_align, (unsigned int)max_exp);
 					else
-						sym->container_align = 0;
+						sym_extra_set(sym, container_align, 0);
 					if (prev->namespace == NS_SYMBOL &&
 					    !in_earlier_translation_unit(prev) &&
 					    !decl_has_explicit_alignment(prev)) {
 						unsigned long pa = sym_access_align(prev);
 
 						if (!pa || max_exp < pa)
-							prev->container_align =
-								(unsigned int)max_exp;
+							sym_extra_set(prev, container_align,
+								      (unsigned int)max_exp);
 						else
-							prev->container_align = 0;
+							sym_extra_set(prev, container_align, 0);
 					}
-				} else if (cur->container_align &&
-					   (!sa || cur->container_align < sa) &&
-					   (!sym->container_align ||
-					    cur->container_align < sym->container_align)) {
-					sym->container_align = cur->container_align;
+				} else if (sym_extra_get(cur, container_align) &&
+					   (!sa || sym_extra_get(cur, container_align) < sa) &&
+					   (!sym_extra_get(sym, container_align) ||
+					    sym_extra_get(cur, container_align) < sym_extra_get(sym, container_align))) {
+					sym_extra_set(sym, container_align, sym_extra_get(cur, container_align));
 				}
 			}
 			if (is_kr && pbase->type == SYM_FN &&
-			    (!pbase->no_proto || cur->kr_proto)) {
-				struct symbol *kp = cur->kr_proto;
+			    (!pbase->no_proto || sym_extra_get(cur, kr_proto))) {
+				struct symbol *kp = sym_extra_get(cur, kr_proto);
 
 				if (!kp) {
 					kp = alloc_symbol(cur->pos, SYM_FN);
-					*kp = *cur;
+					sym_copy(kp, cur);
 					kp->aux = NULL;
 					kp->expanding = 0;
 					kp->arguments = pbase->arguments;
@@ -612,19 +612,19 @@ struct symbol *inherit_composite_prototype(struct symbol *sym,
 					kp->kr_args = 0;
 					kp->stmt = NULL;
 					kp->inline_stmt = NULL;
-					kp->kr_proto = NULL;
+					sym_extra_set(kp, kr_proto, NULL);
 				}
 				kp = merge_composite_type(kp, pbase, false, 0);
-				cur->kr_proto = merge_composite_type(kp, cur, false, 0);
+				sym_extra_set(cur, kr_proto, merge_composite_type(kp, cur, false, 0));
 			}
 			if (!check_align && !has_unprototyped_fn(cur, 0) &&
-			    (!is_kr || (cur->kr_proto &&
-					!has_unprototyped_fn(cur->kr_proto, 0))))
+			    (!is_kr || (sym_extra_get(cur, kr_proto) &&
+					!has_unprototyped_fn(sym_extra_get(cur, kr_proto), 0))))
 				break;
 		}
 		if (!check_align && !has_unprototyped_fn(cur, 0) &&
-		    (!is_kr || (cur->kr_proto &&
-				!has_unprototyped_fn(cur->kr_proto, 0))))
+		    (!is_kr || (sym_extra_get(cur, kr_proto) &&
+				!has_unprototyped_fn(sym_extra_get(cur, kr_proto), 0))))
 			break;
 	}
 	if (cur != base_type)
@@ -650,7 +650,7 @@ static struct symbol *unqualify_type(struct symbol *ctype)
 	if (ctype->type == SYM_NODE && (ctype->ctype.modifiers & MOD_QUALIFIER)) {
 		struct symbol *unqual = alloc_symbol(ctype->pos, 0);
 
-		*unqual = *ctype;
+		sym_copy(unqual, ctype);
 		unqual->ctype.modifiers &= ~MOD_QUALIFIER;
 		return unqual;
 	}
@@ -756,7 +756,7 @@ static struct symbol *evaluate_symbol_expression(struct expression *expr)
 		if (!sym->examined)
 			clone_tu0_preamble_symbol_type(sym);
 		examine_symbol_type(sym);
-		if (in_preamble(sym) && sym->visible_same &&
+		if (in_preamble(sym) && sym_extra_get(sym, visible_same) &&
 		    sym->ctype.base_type)
 			sym->ctype.base_type =
 				inherit_composite_prototype(sym,
@@ -978,8 +978,8 @@ static inline struct symbol *symbol_tag_origin(struct symbol *t)
 
 	if (!t)
 		return NULL;
-	if (t->tag_origin)
-		t = t->tag_origin;
+	if (sym_extra_get(t, tag_origin))
+		t = sym_extra_get(t, tag_origin);
 	if (t->type != SYM_NODE && t->type != SYM_RESTRICT)
 		return t;
 	b = t->ctype.base_type;
@@ -3018,14 +3018,14 @@ static struct symbol *cond_ptr_composite_align(struct symbol *ltype,
 
 	if (td_align == ltype->typedef_alignment &&
 	    td_locked == ltype->typedef_align_locked &&
-	    ca_align == ltype->container_align)
+	    ca_align == sym_extra_get(ltype, container_align))
 		return ltype;
 	sym = alloc_symbol(ltype->pos, SYM_PTR);
-	*sym = *ltype;
+	sym_copy(sym, ltype);
 	sym->aux = NULL;
 	sym->typedef_alignment = td_align;
 	sym->typedef_align_locked = td_locked;
-	sym->container_align = ca_align;
+	sym_extra_set(sym, container_align, ca_align);
 	return sym;
 }
 
@@ -3204,7 +3204,7 @@ static struct symbol *evaluate_conditional_expression(struct expression *expr)
 					struct symbol *sym =
 						alloc_symbol(ltype->pos, SYM_PTR);
 
-					*sym = *ltype;
+					sym_copy(sym, ltype);
 					sym->aux = NULL;
 					ctype = sym;
 				}
@@ -3255,7 +3255,7 @@ out:
 Qual:
 	if (qual & ~ctype->ctype.modifiers) {
 		struct symbol *sym = alloc_symbol(ctype->pos, SYM_PTR);
-		*sym = *ctype;
+		sym_copy(sym, ctype);
 		sym->ctype.modifiers |= qual;
 		ctype = sym;
 	}
@@ -3683,7 +3683,7 @@ static void examine_fn_arguments(struct symbol *fn)
 				ptr = alloc_symbol(s->pos, SYM_PTR);
 				if (arg->type == SYM_ARRAY) {
 					init_decayed_array_ptr(ptr, s->pos, s, arg);
-					s->decayed_array = arg;
+					sym_extra_set(s, decayed_array, arg);
 				} else {
 					ptr->ctype.base_type = arg;
 					combine_address_space(s->pos,
@@ -3708,7 +3708,7 @@ static void examine_fn_arguments(struct symbol *fn)
 			}
 		}
 		if (s->needs_reexam ||
-		    (s->decayed_array && s->decayed_array->needs_reexam))
+		    (sym_extra_get(s, decayed_array) && sym_extra_get(s, decayed_array)->needs_reexam))
 			fn->needs_reexam = 1;
 	} END_FOR_EACH_PTR(s);
 	fn->expanding = saved_expanding;
@@ -3721,7 +3721,7 @@ static struct symbol *convert_to_as_mod(struct symbol *sym, struct ident *as, in
 	mod |= sym->ctype.modifiers;
 	if (sym->ctype.as != as || sym->ctype.modifiers != mod) {
 		struct symbol *newsym = alloc_symbol(sym->pos, SYM_NODE);
-		*newsym = *sym;
+		sym_copy(newsym, sym);
 		newsym->ctype.as = as;
 		newsym->ctype.modifiers = mod;
 		sym = newsym;
@@ -3766,7 +3766,7 @@ static struct symbol *create_pointer(struct expression *expr, struct symbol *sym
 
 		init_decayed_array_ptr(ptr, sym->pos, sym, array);
 		if (array->suppressed_type_warn || sym->suppressed_type_warn) {
-			ptr->decayed_array = array;
+			sym_extra_set(ptr, decayed_array, array);
 			ptr->suppressed_type_warn = 1;
 			node->suppressed_type_warn = 1;
 		}
@@ -3776,7 +3776,7 @@ static struct symbol *create_pointer(struct expression *expr, struct symbol *sym
 	if (sym->type == SYM_NODE) {
 		unsigned long na = sym_access_align(sym);
 
-		src_align = sym->container_align;
+		src_align = sym_extra_get(sym, container_align);
 		if (na && (!src_align || na < src_align))
 			src_align = na;
 		td_align = sym->typedef_alignment;
@@ -3785,14 +3785,14 @@ static struct symbol *create_pointer(struct expression *expr, struct symbol *sym
 		ptr->ctype.modifiers |= sym->ctype.modifiers & MOD_PTRINHERIT;
 		sym = sym->ctype.base_type;
 	} else {
-		src_align = sym->container_align;
+		src_align = sym_extra_get(sym, container_align);
 	}
 	inherit_target_typedef_alignment(ptr, sym, td_align, td_locked);
 	if (src_align) {
 		unsigned long base_a = sym_access_align(sym);
 
 		if (!base_a || src_align < base_a)
-			ptr->container_align = (unsigned int)src_align;
+			sym_extra_set(ptr, container_align, (unsigned int)src_align);
 	}
 	ptr->ctype.base_type = sym;
 	if (orig_sup || (sym && sym->suppressed_type_warn)) {
@@ -3929,7 +3929,7 @@ static struct symbol *evaluate_dereference(struct expression *expr)
 
 	examine_symbol_type(ctype);
 
-	unsigned int outer_ca = ctype->container_align;
+	unsigned int outer_ca = sym_extra_get(ctype, container_align);
 
 	/* Dereferencing a node drops all the node information. */
 	if (ctype->type == SYM_NODE) {
@@ -3982,9 +3982,9 @@ static struct symbol *evaluate_dereference(struct expression *expr)
 			arr_align = outer_ca;
 		target_align = sym_access_align(target);
 		if (arr_align && (!target_align || arr_align < target_align) &&
-		    (!node->container_align ||
-		     arr_align < node->container_align))
-			node->container_align = (unsigned int)arr_align;
+		    (!sym_extra_get(node, container_align) ||
+		     arr_align < sym_extra_get(node, container_align)))
+			sym_extra_set(node, container_align, (unsigned int)arr_align);
 		break;
 	}
 	}
@@ -3997,10 +3997,10 @@ static struct symbol *evaluate_dereference(struct expression *expr)
 		if (ctype->typedef_align_locked)
 			node->typedef_align_locked = 1;
 	}
-	if (ctype->container_align &&
-	    (!node->container_align ||
-	     ctype->container_align < node->container_align))
-		node->container_align = ctype->container_align;
+	if (sym_extra_get(ctype, container_align) &&
+	    (!sym_extra_get(node, container_align) ||
+	     sym_extra_get(ctype, container_align) < sym_extra_get(node, container_align)))
+		sym_extra_set(node, container_align, sym_extra_get(ctype, container_align));
 
 	if (target && !is_void_type(target))
 		freeze_or_capture_expr_layout(expr, target);
@@ -4271,7 +4271,7 @@ static struct symbol *evaluate_member_dereference(struct expression *expr)
 
 	ctype = deref->ctype;
 	examine_symbol_type(ctype);
-	c_align = ctype->container_align;
+	c_align = sym_extra_get(ctype, container_align);
 	{
 		unsigned long access_align = sym_access_align(ctype);
 
@@ -4282,9 +4282,9 @@ static struct symbol *evaluate_member_dereference(struct expression *expr)
 	mod = ctype->ctype.modifiers;
 	if (ctype->type == SYM_NODE) {
 		ctype = ctype->ctype.base_type;
-		if (ctype->container_align &&
-		    (!c_align || ctype->container_align < c_align))
-			c_align = ctype->container_align;
+		if (sym_extra_get(ctype, container_align) &&
+		    (!c_align || sym_extra_get(ctype, container_align) < c_align))
+			c_align = sym_extra_get(ctype, container_align);
 		combine_address_space(deref->pos, &address_space, ctype->ctype.as);
 		mod |= ctype->ctype.modifiers;
 	}
@@ -4325,13 +4325,13 @@ static struct symbol *evaluate_member_dereference(struct expression *expr)
 
 		if (clamped &&
 		    (!mem_align || clamped < mem_align) &&
-		    (!member->container_align ||
-		     clamped < member->container_align)) {
+		    (!sym_extra_get(member, container_align) ||
+		     clamped < sym_extra_get(member, container_align))) {
 			struct symbol *mcopy = alloc_symbol(member->pos,
 							    member->type);
 
-			*mcopy = *member;
-			mcopy->container_align = clamped;
+			sym_copy(mcopy, member);
+			sym_extra_set(mcopy, container_align, clamped);
 			member = mcopy;
 		}
 	}
@@ -6573,7 +6573,7 @@ static bool ptr_target_has_unexamined_unfiltered(struct probe_sym_map *map,
 		} else if (f->stage == 1) {
 			if (sym->type == SYM_NODE) {
 				f->stage = 2;
-				child = sym->decayed_array;
+				child = sym_extra_get(sym, decayed_array);
 			} else {
 				child = unexam_next_list_sym(f);
 				if (!f->head)
@@ -6894,23 +6894,23 @@ static struct symbol *probe_clone_type_ctx(struct probe_sym_map *map,
 	if (copy)
 		return copy;
 	copy = alloc_symbol(orig->pos, orig->type);
-	*copy = *orig;
+	sym_copy(copy, orig);
 	clear_suppressed_type_warnings(copy);
 	copy->examined = 0;
 	copy->evaluated = 0;
 	copy->init_expanded = 0;
 	copy->init_has_wide_cast = 0;
-	copy->probe_initializer = NULL;
-	copy->folded_initializer = NULL;
+	sym_extra_set(copy, probe_initializer, NULL);
+	sym_extra_set(copy, folded_initializer, NULL);
 	copy->probe_label_gen = 0;
 	copy->probe_unexam_gen = 0;
 	copy->array_size_vla = 0;
 	copy->array_size_probed = 0;
 	copy->array_size_probed_error = 0;
-	copy->vla_freezes = NULL;
+	sym_extra_set(copy, vla_freezes, NULL);
 	probe_sym_map_add(map, orig, copy);
 	if (orig->type == SYM_ARRAY) {
-		copy->orig_array = orig->orig_array ? orig->orig_array : orig;
+		sym_extra_set(copy, orig_array, sym_extra_get(orig, orig_array) ? sym_extra_get(orig, orig_array) : orig);
 		copy->array_size = clone_probe_expr_rec(map, orig->array_size,
 							depth + 1);
 	} else if (orig->type == SYM_TYPEOF || orig->type == SYM_TYPEOF_UNQUAL) {
@@ -6978,7 +6978,7 @@ static struct symbol *probe_alloc_sym_copy(struct probe_sym_map *map,
 		return NULL;
 	}
 	copy = alloc_symbol(orig->pos, orig->type);
-	*copy = *orig;
+	sym_copy(copy, orig);
 	clear_suppressed_type_warnings(copy);
 	if (clear_examined)
 		copy->examined = 0;
@@ -6987,12 +6987,12 @@ static struct symbol *probe_alloc_sym_copy(struct probe_sym_map *map,
 		copy->init_expanded = 0;
 	}
 	copy->init_has_wide_cast = 0;
-	copy->probe_initializer = NULL;
-	copy->folded_initializer = NULL;
+	sym_extra_set(copy, probe_initializer, NULL);
+	sym_extra_set(copy, folded_initializer, NULL);
 	copy->probe_label_gen = 0;
 	copy->probe_unexam_gen = 0;
 	if (clear_vla_freezes)
-		copy->vla_freezes = NULL;
+		sym_extra_set(copy, vla_freezes, NULL);
 	probe_sym_map_add(map, orig, copy);
 	return copy;
 }
@@ -7021,10 +7021,11 @@ static struct symbol *probe_clone_outer_sym(struct probe_sym_map *map,
 		struct symbol *arr = alloc_symbol(orig->ctype.base_type->pos,
 						  SYM_ARRAY);
 
-		*arr = *orig->ctype.base_type;
-		arr->orig_array = orig->ctype.base_type->orig_array ?
-				  orig->ctype.base_type->orig_array :
-				  orig->ctype.base_type;
+		sym_copy(arr, orig->ctype.base_type);
+		sym_extra_set(arr, orig_array,
+			      sym_extra_get(orig->ctype.base_type, orig_array) ?
+			      sym_extra_get(orig->ctype.base_type, orig_array) :
+			      orig->ctype.base_type);
 		clear_suppressed_type_warnings(arr);
 		arr->examined = 0;
 		arr->evaluated = 0;
@@ -7039,10 +7040,11 @@ static struct symbol *probe_clone_outer_sym(struct probe_sym_map *map,
 	     orig->initializer->ctype))
 		copy->initializer = clone_probe_expr_rec(map, orig->initializer,
 							 depth + 1);
-	if (orig->visible_same && in_preamble(orig))
-		copy->visible_same = probe_clone_outer_sym(map,
-							   orig->visible_same,
-							   depth + 1);
+	if (sym_extra_get(orig, visible_same) && in_preamble(orig))
+		sym_extra_set(copy, visible_same,
+			      probe_clone_outer_sym(map,
+						    sym_extra_get(orig, visible_same),
+						    depth + 1));
 	if (map->failed)
 		return NULL;
 	return copy;
@@ -7077,7 +7079,7 @@ static struct symbol *probe_clone_sym_ctx(struct probe_sym_map *map,
 						depth + 1);
 	copy->initializer = clone_probe_expr_rec(map, orig->initializer,
 						 depth + 1);
-	copy->cleanup = clone_probe_expr_rec(map, orig->cleanup, depth + 1);
+	sym_extra_set(copy, cleanup, clone_probe_expr_rec(map, sym_extra_get(orig, cleanup), depth + 1));
 	if (map->failed)
 		return NULL;
 	return copy;
@@ -7287,7 +7289,7 @@ static enum ast_walk_action probe_labels_sym_list(struct ast_walker *w,
 						depth + 1);
 		if (map->failed ||
 		    ast_walk_expr(w, s->initializer, depth + 1) == AST_WALK_STOP ||
-		    ast_walk_expr(w, s->cleanup, depth + 1) == AST_WALK_STOP)
+		    ast_walk_expr(w, sym_extra_get(s, cleanup), depth + 1) == AST_WALK_STOP)
 			return AST_WALK_STOP;
 	} END_FOR_EACH_PTR(s);
 	return AST_WALK_CONTINUE;
@@ -7411,7 +7413,7 @@ static struct expression *clone_probe_expr_rec(struct probe_sym_map *map,
 						expr->symbol->ctype.base_type,
 						false) ||
 				  (in_preamble(expr->symbol) &&
-				   expr->symbol->visible_same &&
+				   sym_extra_get(expr->symbol, visible_same) &&
 				   has_unprototyped_fn(
 					expr->symbol->ctype.base_type, 0)) ||
 				  (map->clone_outer_locals &&
@@ -7827,9 +7829,9 @@ recurse:
 			type->ctype.base_type =
 				unprobe_type_rec(map, type->ctype.base_type,
 						 vis, in_ptr, depth + 1);
-			type->decayed_array =
-				unprobe_type_rec(map, type->decayed_array,
-						 vis, in_ptr, depth + 1);
+			sym_extra_set(type, decayed_array,
+				      unprobe_type_rec(map, sym_extra_get(type, decayed_array),
+						       vis, in_ptr, depth + 1));
 		}
 		break;
 	case SYM_PTR:
@@ -8007,7 +8009,7 @@ static struct symbol *probe_clone_symbol_map(struct probe_sym_map *map,
 		return NULL;
 	probe_collect_local_labels_type(map, sym->ctype.base_type, 0);
 	probe_collect_local_labels_expr(map, sym->initializer, 0);
-	probe_collect_local_labels_expr(map, sym->cleanup, 0);
+	probe_collect_local_labels_expr(map, sym_extra_get(sym, cleanup), 0);
 	res = probe_clone_sym(map, sym, 0);
 	return map->failed ? NULL : res;
 }
@@ -8088,15 +8090,15 @@ static void freeze_vm_type_vlas(struct symbol *type, int depth)
 		    type->ctype.base_type->type == SYM_ARRAY &&
 		    type->ctype.base_type->suppressed_type_warn)
 			examine_symbol_type(type);
-		if (type->decayed_array) {
-			examine_symbol_type(type->decayed_array);
-			freeze_vm_type_vlas(type->decayed_array, depth + 1);
+		if (sym_extra_get(type, decayed_array)) {
+			examine_symbol_type(sym_extra_get(type, decayed_array));
+			freeze_vm_type_vlas(sym_extra_get(type, decayed_array), depth + 1);
 		}
-		if (type->vla_freezes) {
+		if (sym_extra_get(type, vla_freezes)) {
 			if (in_preamble(type))
-				freeze_symbol_list_keep(type->vla_freezes);
-			else
-				freeze_symbol_list(&type->vla_freezes);
+				freeze_symbol_list_keep(sym_extra_get(type, vla_freezes));
+			else if (type->extra)
+				freeze_symbol_list(&type->extra->vla_freezes);
 		}
 		/* fall through */
 	case SYM_PTR:
@@ -8143,7 +8145,7 @@ static void freeze_vm_type_vlas(struct symbol *type, int depth)
 				unevaluated_expr_depth--;
 				if (captured) {
 					concat_ptr_list((struct ptr_list *)captured,
-							(struct ptr_list **)&type->vla_freezes);
+							(struct ptr_list **)&sym_ensure_extra(type)->vla_freezes);
 					free_ptr_list(&captured);
 				}
 			} else {
@@ -8154,11 +8156,11 @@ static void freeze_vm_type_vlas(struct symbol *type, int depth)
 			if (type->array_size_probed)
 				suppress_warnings--;
 		}
-		if (type->vla_freezes) {
+		if (sym_extra_get(type, vla_freezes)) {
 			if (in_preamble(type))
-				freeze_symbol_list_keep(type->vla_freezes);
-			else
-				freeze_symbol_list(&type->vla_freezes);
+				freeze_symbol_list_keep(sym_extra_get(type, vla_freezes));
+			else if (type->extra)
+				freeze_symbol_list(&type->extra->vla_freezes);
 		}
 		freeze_vm_type_vlas(type->ctype.base_type, depth + 1);
 		break;
@@ -8341,8 +8343,8 @@ static struct symbol *evaluate_compound_literal(struct expression *expr, struct 
 			sym->examined = 0;
 			sym->bit_size = 0;
 			sym->ctype.alignment = node_init_alignment(sym);
-			if (sym->raw_initializer)
-				source = clone_probe_expr_replay(sym->raw_initializer);
+			if (sym_extra_get(sym, raw_initializer))
+				source = clone_probe_expr_replay(sym_extra_get(sym, raw_initializer));
 		}
 		if (unevaluated_expr_depth) {
 			if (!sym->evaluated)
@@ -8357,10 +8359,10 @@ static struct symbol *evaluate_compound_literal(struct expression *expr, struct 
 			int saved_err = has_error;
 			int saved_show_info = show_info;
 
-			if (!sym->raw_initializer &&
+			if (!sym_extra_get(sym, raw_initializer) &&
 			    (is_static_cl || inline_fn_body_depth) &&
 			    source)
-				sym->raw_initializer = clone_probe_expr_replay(source);
+				sym_extra_set(sym, raw_initializer, clone_probe_expr_replay(source));
 			sym->initializer = source;
 			if (is_static_cl) {
 				unsigned int saved_type_err = emitted_errors;
@@ -8566,8 +8568,8 @@ static bool ptr_or_array_has_restricted(struct symbol *sym, int depth,
 		if (sym->type == SYM_FN) {
 			bool sub_cutoff = false;
 
-			if (sym->kr_args && sym->kr_proto)
-				sym = sym->kr_proto;
+			if (sym->kr_args && sym_extra_get(sym, kr_proto))
+				sym = sym_extra_get(sym, kr_proto);
 			if (!bw_pair_enter(vis, sym, NULL, depth, hit_cutoff))
 				return false;
 			if (ptr_or_array_has_restricted(sym->ctype.base_type,
@@ -8656,10 +8658,10 @@ static int bitwise_ptr_mismatch_rec(struct symbol *ttype, struct symbol *stype,
 			bool sub_cutoff = false;
 			int r;
 
-			if (t->kr_args && t->kr_proto)
-				t = t->kr_proto;
-			if (s->kr_args && s->kr_proto)
-				s = s->kr_proto;
+			if (t->kr_args && sym_extra_get(t, kr_proto))
+				t = sym_extra_get(t, kr_proto);
+			if (s->kr_args && sym_extra_get(s, kr_proto))
+				s = sym_extra_get(s, kr_proto);
 			if (!bw_pair_enter(pairs, t, s, depth, hit_cutoff))
 				return 0;
 			r = bitwise_ptr_mismatch_rec(t->ctype.base_type,
@@ -9054,7 +9056,7 @@ static struct symbol *evaluate_call(struct expression *expr)
 			return NULL;
 	} else {
 		struct symbol *call_ctype =
-			(ctype->kr_args && ctype->kr_proto) ? ctype->kr_proto :
+			(ctype->kr_args && sym_extra_get(ctype, kr_proto)) ? sym_extra_get(ctype, kr_proto) :
 							      ctype;
 
 		if (call_ctype != ctype)
@@ -9723,12 +9725,12 @@ static void evaluate_cleanup(struct symbol *sym)
 {
 	struct expression *var_expr, *addr_expr, *fn_expr, *call;
 
-	if (!sym->cleanup || sym->cleanup->type != EXPR_SYMBOL)
+	if (!sym_extra_get(sym, cleanup) || sym_extra_get(sym, cleanup)->type != EXPR_SYMBOL)
 		return;
 
 	if (sym->ctype.modifiers & (MOD_TOPLEVEL | MOD_STATIC | MOD_EXTERN)) {
 		sparse_error(sym->pos, "cleanup attribute may only be applied to local variables");
-		sym->cleanup = NULL;
+		sym_extra_set(sym, cleanup, NULL);
 		return;
 	}
 
@@ -9742,16 +9744,16 @@ static void evaluate_cleanup(struct symbol *sym)
 	addr_expr->unop = var_expr;
 	evaluate_expression(addr_expr);
 
-	fn_expr = alloc_expression(sym->cleanup->pos, EXPR_SYMBOL);
-	fn_expr->symbol = sym->cleanup->symbol;
-	fn_expr->symbol_name = sym->cleanup->symbol_name;
+	fn_expr = alloc_expression(sym_extra_get(sym, cleanup)->pos, EXPR_SYMBOL);
+	fn_expr->symbol = sym_extra_get(sym, cleanup)->symbol;
+	fn_expr->symbol_name = sym_extra_get(sym, cleanup)->symbol_name;
 
 	call = alloc_expression(sym->pos, EXPR_CALL);
 	call->fn = fn_expr;
 	add_expression(&call->args, addr_expr);
 	evaluate_call(call);
 
-	sym->cleanup = call;
+	sym_extra_set(sym, cleanup, call);
 }
 
 static bool check_constexpr_vm_type(struct symbol *type,
@@ -9921,7 +9923,7 @@ static bool has_non_preamble_callee(struct symbol *sym,
 	    cur_tag_gen != tag_def_gen &&
 	    fn_inline_uses_tu_types(sym, cur_tag_gen))
 		return true;
-	FOR_EACH_PTR(sym->called_syms, s) {
+	FOR_EACH_PTR(sym_extra_get(sym, called_syms), s) {
 		struct symbol *def;
 
 		def = s ? current_tu_definition(s) : NULL;
@@ -9940,7 +9942,7 @@ static bool has_non_preamble_callee(struct symbol *sym,
 					     cur_tag_gen)))
 			return true;
 	} END_FOR_EACH_PTR(s);
-	FOR_EACH_PTR(sym->accessed_syms, s) {
+	FOR_EACH_PTR(sym_extra_get(sym, accessed_syms), s) {
 		struct symbol *def;
 
 		if (!s)
@@ -10068,7 +10070,7 @@ void reuninline_preamble_symbol(struct symbol *sym)
 	current_fn = sym;
 	base_type->expanding = 1;
 	base_type->stmt = NULL;
-	sym->ep = NULL;
+	sym_extra_set(sym, ep, NULL);
 	sym->reuninline_tag_changed = tag_changed;
 	sym->bogus_linear = 0;
 	examine_fn_arguments(base_type);
@@ -10104,8 +10106,8 @@ static void evaluate_symbol_decl_checks(struct symbol *sym,
 	if ((warn_sup || err_sup ||
 	     (in_preamble(sym) && (sym->ctype.modifiers & (MOD_STATIC | MOD_TLS)) &&
 	      !sym->inline_clone)) &&
-	    sym->initializer && !sym->raw_initializer)
-		sym->raw_initializer = clone_probe_expr_replay(sym->initializer);
+	    sym->initializer && !sym_extra_get(sym, raw_initializer))
+		sym_extra_set(sym, raw_initializer, clone_probe_expr_replay(sym->initializer));
 
 	if (check_constexpr) {
 		if (check_constexpr_vm_type(sym, NULL))
@@ -10134,8 +10136,8 @@ static void evaluate_symbol_decl_checks(struct symbol *sym,
 		sym->expanding = saved_expanding;
 		sym->init_expanded = 0;
 		sym->init_has_wide_cast = 0;
-		sym->probe_initializer = NULL;
-		sym->folded_initializer = NULL;
+		sym_extra_set(sym, probe_initializer, NULL);
+		sym_extra_set(sym, folded_initializer, NULL);
 		if (mark_underspec)
 			sym->underspecified = 0;
 	}
@@ -10181,11 +10183,11 @@ struct symbol *evaluate_symbol(struct symbol *sym)
 				sym->suppressed_eval_err = 0;
 			if (warn_ready)
 				sym->suppressed_eval_warn = 0;
-			if (!sym->initializer || sym->raw_initializer ||
+			if (!sym->initializer || sym_extra_get(sym, raw_initializer) ||
 			    sym->initializer->type != EXPR_INITIALIZER) {
-				if (sym->raw_initializer) {
+				if (sym_extra_get(sym, raw_initializer)) {
 					struct expression *cloned =
-						clone_probe_expr_replay(sym->raw_initializer);
+						clone_probe_expr_replay(sym_extra_get(sym, raw_initializer));
 
 					if (cloned)
 						sym->initializer = cloned;
@@ -10219,25 +10221,25 @@ struct symbol *evaluate_symbol(struct symbol *sym)
 
 			FOR_EACH_PTR(base_type->arguments, arg) {
 				examine_symbol_type(arg);
-				if (arg->decayed_array) {
-					examine_symbol_type(arg->decayed_array);
+				if (sym_extra_get(arg, decayed_array)) {
+					examine_symbol_type(sym_extra_get(arg, decayed_array));
 					if (!unevaluated_expr_depth)
-						freeze_vm_type_vlas(arg->decayed_array, 0);
+						freeze_vm_type_vlas(sym_extra_get(arg, decayed_array), 0);
 				}
 			} END_FOR_EACH_PTR(arg);
 		}
-		if (!unevaluated_expr_depth && sym->decayed_array) {
-			examine_symbol_type(sym->decayed_array);
-			freeze_vm_type_vlas(sym->decayed_array, 0);
+		if (!unevaluated_expr_depth && sym_extra_get(sym, decayed_array)) {
+			examine_symbol_type(sym_extra_get(sym, decayed_array));
+			freeze_vm_type_vlas(sym_extra_get(sym, decayed_array), 0);
 		}
 		if (!deferring_duplicate_checks) {
 			struct symbol *s;
 
-			FOR_EACH_PTR(sym->accessed_syms, s) {
+			FOR_EACH_PTR(sym_extra_get(sym, accessed_syms), s) {
 				access_symbol(s);
 			} END_FOR_EACH_PTR(s);
 			if (in_preamble(sym)) {
-				FOR_EACH_PTR(sym->called_syms, s) {
+				FOR_EACH_PTR(sym_extra_get(sym, called_syms), s) {
 					replay_called_symbol(s);
 				} END_FOR_EACH_PTR(s);
 			}
@@ -10270,20 +10272,20 @@ struct symbol *evaluate_symbol(struct symbol *sym)
 					struct access_frame_state saved;
 
 					isolate_access_frames(&saved);
-					FOR_EACH_PTR(def->accessed_syms, s) {
+					FOR_EACH_PTR(sym_extra_get(def, accessed_syms), s) {
 						access_symbol(s);
 					} END_FOR_EACH_PTR(s);
 					if (!did_expand) {
-						FOR_EACH_PTR(def->called_syms, s) {
+						FOR_EACH_PTR(sym_extra_get(def, called_syms), s) {
 							replay_called_symbol(s);
 						} END_FOR_EACH_PTR(s);
 					}
 					restore_access_frames(&saved);
 				} else {
-					FOR_EACH_PTR(def->accessed_syms, s) {
+					FOR_EACH_PTR(sym_extra_get(def, accessed_syms), s) {
 						access_symbol(s);
 					} END_FOR_EACH_PTR(s);
-					FOR_EACH_PTR(def->called_syms, s) {
+					FOR_EACH_PTR(sym_extra_get(def, called_syms), s) {
 						replay_called_symbol(s);
 					} END_FOR_EACH_PTR(s);
 				}
@@ -10291,10 +10293,10 @@ struct symbol *evaluate_symbol(struct symbol *sym)
 		} else {
 			struct symbol *s;
 
-			FOR_EACH_PTR(sym->accessed_syms, s) {
+			FOR_EACH_PTR(sym_extra_get(sym, accessed_syms), s) {
 				record_access_frames(s);
 			} END_FOR_EACH_PTR(s);
-			FOR_EACH_PTR(sym->called_syms, s) {
+			FOR_EACH_PTR(sym_extra_get(sym, called_syms), s) {
 				record_call_frames(s);
 			} END_FOR_EACH_PTR(s);
 		}
@@ -10326,16 +10328,16 @@ struct symbol *evaluate_symbol(struct symbol *sym)
 	base_type = inherit_composite_prototype(sym, base_type);
 
 	if (!unevaluated_expr_depth) {
-		if (sym->decayed_array) {
-			examine_symbol_type(sym->decayed_array);
-			freeze_vm_type_vlas(sym->decayed_array, 0);
+		if (sym_extra_get(sym, decayed_array)) {
+			examine_symbol_type(sym_extra_get(sym, decayed_array));
+			freeze_vm_type_vlas(sym_extra_get(sym, decayed_array), 0);
 		}
 		freeze_vm_type_vlas(base_type, 0);
 	}
 
 	evaluate_symbol_decl_checks(sym, base_type);
 
-	if (sym->cleanup)
+	if (sym_extra_get(sym, cleanup))
 		evaluate_cleanup(sym);
 
 	/* And finally, evaluate the body of the symbol too */
@@ -10675,8 +10677,9 @@ static void propagate_typedef_users_rec(struct symbol *sym, int depth,
 	if (!sym_visit_insert(visited, sym))
 		return;
 	collect_propagated_typedef_attrs(sym, &attrs);
-	propagate_typedef_users_list(&sym->typedef_users, &attrs, depth,
-				     root_in_preamble, visited, changed);
+	if (sym->extra)
+		propagate_typedef_users_list(&sym->extra->typedef_users, &attrs, depth,
+					     root_in_preamble, visited, changed);
 	if (!is_root)
 		return;
 	for (p = sym->same_symbol; p; p = p->same_symbol) {
@@ -10689,8 +10692,8 @@ static void propagate_typedef_users_rec(struct symbol *sym, int depth,
 				    !is_deferred_typeof(attrs.ubase))
 					examine_symbol_type(p);
 			}
-			if (sym_visit_insert(visited, p))
-				propagate_typedef_users_list(&p->typedef_users,
+			if (sym_visit_insert(visited, p) && p->extra)
+				propagate_typedef_users_list(&p->extra->typedef_users,
 							     &attrs, depth,
 							     root_in_preamble,
 							     visited, changed);
@@ -10748,11 +10751,11 @@ static void propagate_typedef_users_list(struct symbol_list **listp,
 			propagate_typedef_users_rec(u, depth + 1, false,
 						    root_in_preamble,
 						    visited, changed);
-		} else if (u->typedef_users && depth < 64 &&
+		} else if (sym_extra_get(u, typedef_users) && depth < 64 &&
 			   sym_visit_insert(visited, u)) {
 			struct symbol *w;
 
-			FOR_EACH_PTR(u->typedef_users, w) {
+			FOR_EACH_PTR(sym_extra_get(u, typedef_users), w) {
 				if (in_earlier_translation_unit(w) ||
 				    (in_preamble(w) && !root_in_preamble))
 					continue;
@@ -10760,16 +10763,16 @@ static void propagate_typedef_users_list(struct symbol_list **listp,
 					struct symbol *cur = w;
 					struct symbol *old_orig =
 						old_u_base->type == SYM_ARRAY &&
-						old_u_base->orig_array ?
-						old_u_base->orig_array : old_u_base;
+						sym_extra_get(old_u_base, orig_array) ?
+						sym_extra_get(old_u_base, orig_array) : old_u_base;
 					int wdepth = 0;
 
 					while (cur && wdepth++ < 64) {
 						struct symbol *cb = cur->ctype.base_type;
 						struct symbol *cb_orig =
 							cb && cb->type == SYM_ARRAY &&
-							cb->orig_array ?
-							cb->orig_array : cb;
+							sym_extra_get(cb, orig_array) ?
+							sym_extra_get(cb, orig_array) : cb;
 
 						if (cb == old_u_base ||
 						    (cb && cb->type == SYM_ARRAY &&
@@ -10854,13 +10857,13 @@ static enum ast_walk_action pending_typedef_redecl_cb(struct ast_walker *w,
 
 	if (depth > 64 || !probe_visit_add(&ctx->vis, sym))
 		return AST_WALK_SKIP;
-	td = sym->typedef_source;
+	td = sym_extra_get(sym, typedef_source);
 	while (td && td_depth++ < 64) {
 		if (td->namespace == NS_TYPEDEF &&
 		    !in_earlier_translation_unit(td) &&
 		    typedef_has_pending_redecl(td, ctx->for_sym))
 			return AST_WALK_STOP;
-		td = td->typedef_source;
+		td = sym_extra_get(td, typedef_source);
 	}
 	switch (sym->type) {
 	case SYM_ENUM:
@@ -11040,9 +11043,9 @@ static void check_one_deferred_duplicate(struct symbol *sym)
 				struct symbol *cp =
 					alloc_symbol(cur->pos, cur->type);
 
-				*cp = *cur;
+				sym_copy(cp, cur);
 				cp->same_symbol = NULL;
-				cp->visible_same = NULL;
+				sym_extra_set(cp, visible_same, NULL);
 				if (!cp->examined && cp->ctype.base_type)
 					cp->ctype.base_type =
 						clone_preamble_typeof_type(
@@ -11057,13 +11060,13 @@ static void check_one_deferred_duplicate(struct symbol *sym)
 			}
 			for (cur = sym, tail = head; cur && tail;
 			     cur = cur->same_symbol, tail = tail->same_symbol) {
-				if (cur->visible_same) {
+				if (sym_extra_get(cur, visible_same)) {
 					struct symbol *o, *c;
 
 					PREPARE_PTR_LIST(clones, c);
 					FOR_EACH_PTR(origs, o) {
-						if (o == cur->visible_same) {
-							tail->visible_same = c;
+						if (o == sym_extra_get(cur, visible_same)) {
+							sym_extra_set(tail, visible_same, c);
 							break;
 						}
 						NEXT_PTR_LIST(c);

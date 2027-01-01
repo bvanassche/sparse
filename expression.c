@@ -1516,10 +1516,10 @@ static enum ast_walk_action ast_walk_decl_sym(struct ast_walker *w,
 	if (ast_walk_expr(w, sym->initializer, depth) == AST_WALK_STOP)
 		return AST_WALK_STOP;
 	if ((w->flags & AST_WALK_SYM_RAW_INIT) &&
-	    ast_walk_expr(w, sym->raw_initializer, depth) == AST_WALK_STOP)
+	    ast_walk_expr(w, sym_extra_get(sym, raw_initializer), depth) == AST_WALK_STOP)
 		return AST_WALK_STOP;
 	if ((w->flags & AST_WALK_SYM_CLEANUP) &&
-	    ast_walk_expr(w, sym->cleanup, depth) == AST_WALK_STOP)
+	    ast_walk_expr(w, sym_extra_get(sym, cleanup), depth) == AST_WALK_STOP)
 		return AST_WALK_STOP;
 	return AST_WALK_CONTINUE;
 }
@@ -1559,14 +1559,14 @@ enum ast_walk_action ast_walk_type(struct ast_walker *w,
 	switch (type->type) {
 	case SYM_NODE:
 		if ((w->flags & AST_WALK_TYPEDEF_SOURCE) &&
-		    type->typedef_source && in_preamble(type->typedef_source)) {
+		    sym_extra_get(type, typedef_source) && in_preamble(sym_extra_get(type, typedef_source))) {
 			struct symbol *prev;
 
-			for (prev = type->typedef_source; prev;
-			     prev = prev->visible_same) {
+			for (prev = sym_extra_get(type, typedef_source); prev;
+			     prev = sym_extra_get(prev, visible_same)) {
 				struct symbol *pbase =
-					prev->preamble_raw_fn ?
-					prev->preamble_raw_fn :
+					sym_extra_get(prev, preamble_raw_fn) ?
+					sym_extra_get(prev, preamble_raw_fn) :
 					prev->ctype.base_type;
 
 				if (ast_walk_type(w, pbase, depth + 1) == AST_WALK_STOP)
@@ -1576,7 +1576,7 @@ enum ast_walk_action ast_walk_type(struct ast_walker *w,
 		if (ast_walk_type(w, type->ctype.base_type, depth + 1) == AST_WALK_STOP)
 			return AST_WALK_STOP;
 		if ((w->flags & AST_WALK_DECAYED_ARRAY) &&
-		    ast_walk_type(w, type->decayed_array, depth + 1) == AST_WALK_STOP)
+		    ast_walk_type(w, sym_extra_get(type, decayed_array), depth + 1) == AST_WALK_STOP)
 			return AST_WALK_STOP;
 		break;
 	case SYM_PTR:

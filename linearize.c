@@ -999,8 +999,8 @@ static unsigned int ptr_container_align(const struct symbol *ptr)
 	base = target;
 	while (base && base->type == SYM_NODE)
 		base = base->ctype.base_type;
-	if (!base || (!ptr->container_align && !ptr->typedef_alignment &&
-		      !target->container_align &&
+	if (!base || (!sym_extra_get(ptr, container_align) && !ptr->typedef_alignment &&
+		      !sym_extra_get(target, container_align) &&
 		      !node_resolved_typedef_alignment(target) &&
 		      base->type != SYM_STRUCT &&
 		      base->type != SYM_UNION &&
@@ -1025,9 +1025,9 @@ static void note_expr_align_rec(const struct expression *addr,
 				ptr_container_align(addr->symbol) :
 				sym_access_align(addr->symbol);
 
-			if (addr->symbol->container_align &&
-			    (!align || addr->symbol->container_align < align))
-				align = addr->symbol->container_align;
+			if (sym_extra_get(addr->symbol, container_align) &&
+			    (!align || sym_extra_get(addr->symbol, container_align) < align))
+				align = sym_extra_get(addr->symbol, container_align);
 			if (!align && inner_off && ad->type)
 				align = sym_access_align(ad->type);
 			note_access_align(ad, clamp_align_by_offset(align, inner_off));
@@ -1189,8 +1189,8 @@ static int linearize_simple_address(struct entrypoint *ep,
 			note_access_align(ad, ptr_container_align(addr->symbol));
 		else
 			note_access_align(ad, sym_access_align(addr->symbol));
-		if (addr->symbol->container_align)
-			note_access_align(ad, addr->symbol->container_align);
+		if (sym_extra_get(addr->symbol, container_align))
+			note_access_align(ad, sym_extra_get(addr->symbol, container_align));
 		linearize_one_symbol(ep, addr->symbol);
 		ad->address = symbol_pseudo(ep, addr->symbol);
 		return 1;
@@ -1271,7 +1271,7 @@ static struct symbol *bitfield_base_type(struct symbol *sym)
 					return is_signed ? &int128_ctype : &uint128_ctype;
 			}
 			sym = __alloc_symbol(0);
-			*sym = *base;
+			sym_copy(sym, base);
 			sym->aux = NULL;
 			sym->ctype.modifiers &= ~MOD_BITINT;
 			sym->bitint_width = 0;
@@ -3869,7 +3869,7 @@ static struct symbol *first_cleanup_decl(struct symbol_list *list)
 	struct symbol *sym;
 
 	FOR_EACH_PTR(list, sym) {
-		if (sym->cleanup)
+		if (sym_extra_get(sym, cleanup))
 			return sym;
 	} END_FOR_EACH_PTR(sym);
 	return NULL;
@@ -4099,8 +4099,8 @@ static void emit_cleanups_to(struct entrypoint *ep, struct cleanup_scope *target
 		struct symbol *sym;
 		ep->cleanup_scope = scope;
 		FOR_EACH_PTR_REVERSE(scope->cleanups, sym) {
-			if (sym->cleanup && sym->cleanup->ctype) {
-				struct expression *cleanup = copy_cleanup_expression(sym->cleanup);
+			if (sym_extra_get(sym, cleanup) && sym_extra_get(sym, cleanup)->ctype) {
+				struct expression *cleanup = copy_cleanup_expression(sym_extra_get(sym, cleanup));
 				prepare_expr_cleanup_scopes(cleanup, scope);
 				linearize_expression(ep, cleanup);
 			}
@@ -4350,7 +4350,7 @@ static pseudo_t linearize_declaration(struct entrypoint *ep, struct statement *s
 	}
 	FOR_EACH_PTR(stmt->declaration, sym) {
 		linearize_one_symbol(ep, sym);
-		if (sym->cleanup && ep->cleanup_scope)
+		if (sym_extra_get(sym, cleanup) && ep->cleanup_scope)
 			add_symbol(&ep->cleanup_scope->cleanups, sym);
 	} END_FOR_EACH_PTR(sym);
 	return VOID;
@@ -4576,7 +4576,7 @@ static pseudo_t linearize_iterator(struct entrypoint *ep, struct statement *stmt
 
 	FOR_EACH_PTR(stmt->iterator_syms, sym) {
 		linearize_one_symbol(ep, sym);
-		if (sym->cleanup)
+		if (sym_extra_get(sym, cleanup))
 			add_symbol(&iter_scope->cleanups, sym);
 	} END_FOR_EACH_PTR(sym);
 	concat_symbol_list(stmt->iterator_syms, &ep->syms);
@@ -4903,7 +4903,7 @@ static struct entrypoint *linearize_fn(struct symbol *sym, struct symbol *base_t
 
 	ep = alloc_entrypoint();
 	ep->name = sym;
-	sym->ep = ep;
+	sym_extra_set(sym, ep, ep);
 	bb = alloc_basic_block(ep, sym->pos);
 	set_activeblock(ep, bb);
 

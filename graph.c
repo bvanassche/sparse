@@ -142,14 +142,14 @@ static void graph_calls(struct entrypoint *ep, int internal)
 				struct symbol * sym;
 				for (sym = insn->func->sym->ident->symbols;
 				     sym; sym = sym->next_id) {
-					if (sym->namespace & NS_SYMBOL && sym->ep)
+					if (sym->namespace & NS_SYMBOL && sym_extra_get(sym, ep))
 						break;
 				}
 
 				if (sym)
 					printf("bb%p -> bb%p"
 					       "[label=%d,line=%d,col=%d,op=call,style=bold,weight=30];\n",
-					       bb, sym->ep->entry->bb,
+					       bb, sym_extra_get(sym, ep)->entry->bb,
 					       insn->pos.line, insn->pos.line, insn->pos.pos);
 				else
 					printf("bb%p -> \"%s\" "
@@ -187,9 +187,9 @@ int main(int argc, char **argv)
 		} END_FOR_EACH_PTR(sym);
 
 		FOR_EACH_PTR(fsyms, sym) {
-			if (sym->ep) {
-				graph_ep(sym->ep);
-				graph_calls(sym->ep, 1);
+			if (sym_extra_get(sym, ep)) {
+				graph_ep(sym_extra_get(sym, ep));
+				graph_calls(sym_extra_get(sym, ep), 1);
 			}
 		} END_FOR_EACH_PTR(sym);
 
@@ -197,8 +197,8 @@ int main(int argc, char **argv)
 
 	/* Graph inter-file calls */
 	FOR_EACH_PTR(all_syms, sym) {
-		if (sym->ep)
-			graph_calls(sym->ep, 0);
+		if (sym_extra_get(sym, ep))
+			graph_calls(sym_extra_get(sym, ep), 0);
 	} END_FOR_EACH_PTR(sym);
 
 	printf("}\n");

@@ -105,7 +105,7 @@ static struct statement * dup_statement(struct statement *stmt)
 
 static void clone_symbol_fields(struct symbol *dst, const struct symbol *src)
 {
-	*dst = *src;
+	sym_copy(dst, src);
 	dst->inline_clone = 1;
 	if (src->type == SYM_NODE)
 		dst->block_extern_origin = src->block_extern_origin ?
@@ -117,26 +117,26 @@ static void clone_symbol_fields(struct symbol *dst, const struct symbol *src)
 	dst->inline_arg = 0;
 	dst->init_expanded = 0;
 	dst->init_has_wide_cast = 0;
-	dst->probe_initializer = NULL;
-	dst->folded_initializer = NULL;
-	dst->raw_initializer = NULL;
-	dst->raw_type_expr = NULL;
+	sym_extra_set(dst, probe_initializer, NULL);
+	sym_extra_set(dst, folded_initializer, NULL);
+	sym_extra_set(dst, raw_initializer, NULL);
+	sym_extra_set(dst, raw_type_expr, NULL);
 	dst->expanding = 0;
 	dst->init_cost = 0;
-	dst->vla_freezes = NULL;
-	dst->accessed_syms = NULL;
-	dst->called_syms = NULL;
-	dst->call_replayed_gen = 0;
-	dst->type_accessed_syms = NULL;
+	sym_extra_set(dst, vla_freezes, NULL);
+	sym_extra_set(dst, accessed_syms, NULL);
+	sym_extra_set(dst, called_syms, NULL);
+	sym_extra_set(dst, call_replayed_gen, 0);
+	sym_extra_set(dst, type_accessed_syms, NULL);
 	dst->probe_clean_tag_gen = 0;
-	dst->typedef_users = NULL;
-	dst->typedef_source = NULL;
-	dst->preamble_raw_fn = NULL;
-	dst->preamble_raw_node = NULL;
-	dst->preamble_tu0_fn = NULL;
-	dst->preamble_tu0_node = NULL;
-	dst->fn_sig_tu_gen = 0;
-	dst->fn_sig_tag_gen = 0;
+	sym_extra_set(dst, typedef_users, NULL);
+	sym_extra_set(dst, typedef_source, NULL);
+	sym_extra_set(dst, preamble_raw_fn, NULL);
+	sym_extra_set(dst, preamble_raw_node, NULL);
+	sym_extra_set(dst, preamble_tu0_fn, NULL);
+	sym_extra_set(dst, preamble_tu0_node, NULL);
+	sym_extra_set(dst, fn_sig_tu_gen, 0);
+	sym_extra_set(dst, fn_sig_tag_gen, 0);
 	dst->preamble_tag_clone = 0;
 	dst->replace = NULL;
 	dst->pseudo = NULL;
@@ -147,7 +147,7 @@ static void clone_symbol_fields(struct symbol *dst, const struct symbol *src)
 static void clone_local_symbol(struct symbol *dst, const struct symbol *src)
 {
 	clone_symbol_fields(dst, src);
-	dst->type_accessed_syms = dup_symbol_list(src->type_accessed_syms);
+	sym_extra_set(dst, type_accessed_syms, dup_symbol_list(sym_extra_get(src, type_accessed_syms)));
 	dst->bb_target = NULL;
 }
 
@@ -252,8 +252,8 @@ static struct symbol *get_tu0_enum_snapshot(struct symbol *orig)
 	}
 	snap = alloc_symbol(orig->pos, SYM_ENUM);
 	clone_symbol_fields(snap, orig);
-	snap->tag_origin = orig->tag_origin ? orig->tag_origin : orig;
-	snap->type_accessed_syms = dup_symbol_list(orig->type_accessed_syms);
+	sym_extra_set(snap, tag_origin, sym_extra_get(orig, tag_origin) ? sym_extra_get(orig, tag_origin) : orig);
+	sym_extra_set(snap, type_accessed_syms, dup_symbol_list(sym_extra_get(orig, type_accessed_syms)));
 	snap->examined = 0;
 	snap->examined_once = 0;
 	snap->needs_reexam = 0;
@@ -316,7 +316,7 @@ static enum ast_walk_action tag_clone_expr_cb(struct ast_walker *w,
 			return AST_WALK_STOP;
 		if ((!s->ident || is_fn_local_tag(s)) &&
 		    (ast_walk_expr(w, s->initializer, depth + 1) == AST_WALK_STOP ||
-		     ast_walk_expr(w, s->raw_initializer, depth + 1) == AST_WALK_STOP))
+		     ast_walk_expr(w, sym_extra_get(s, raw_initializer), depth + 1) == AST_WALK_STOP))
 			return AST_WALK_STOP;
 		return AST_WALK_SKIP;
 	}
@@ -518,8 +518,8 @@ static struct symbol_list *copy_vla_freezes(struct symbol_list *src)
 		} else {
 			c = alloc_symbol(sym->pos, sym->type);
 			clone_symbol_fields(c, sym);
-			c->type_accessed_syms =
-				dup_symbol_list(sym->type_accessed_syms);
+			sym_extra_set(c, type_accessed_syms,
+				      dup_symbol_list(sym_extra_get(sym, type_accessed_syms)));
 			c->ctype.base_type = copy_type(sym->ctype.base_type);
 		}
 		add_symbol(&dst, c);
@@ -674,11 +674,11 @@ static enum ast_walk_action typeof_type_cb(struct ast_walker *w,
 	if (ctx->check_tu_types && !ctx->check_only_changed &&
 	    (type == &autotype_ctype ||
 	     (ctx->check_reexam && type->needs_reexam) ||
-	     type->typeof_resolved || type->typeof_target ||
-	     ast_walk_expr(w, type->raw_type_expr, depth + 1) == AST_WALK_STOP))
+	     type->typeof_resolved || sym_extra_get(type, typeof_target) ||
+	     ast_walk_expr(w, sym_extra_get(type, raw_type_expr), depth + 1) == AST_WALK_STOP))
 		return AST_WALK_STOP;
 	if (ctx->follow_callees &&
-	    ast_walk_expr(w, type->raw_type_expr, depth + 1) == AST_WALK_STOP)
+	    ast_walk_expr(w, sym_extra_get(type, raw_type_expr), depth + 1) == AST_WALK_STOP)
 		return AST_WALK_STOP;
 	switch (type->type) {
 	case SYM_TYPEOF:
@@ -694,7 +694,7 @@ static enum ast_walk_action typeof_type_cb(struct ast_walker *w,
 		if (ctx->check_tu_types &&
 		    ((!ctx->check_only_changed && !type->defined) ||
 		     type->defined_gen > ctx->since_tag_gen ||
-		     (ctx->in_has_attr && type->attr_gen > ctx->since_tag_gen)))
+		     (ctx->in_has_attr && sym_extra_get(type, attr_gen) > ctx->since_tag_gen)))
 			return AST_WALK_STOP;
 		return AST_WALK_CONTINUE;
 	case SYM_ENUM:
@@ -702,7 +702,7 @@ static enum ast_walk_action typeof_type_cb(struct ast_walker *w,
 		    ((!ctx->check_only_changed && !type->defined &&
 		      !(ctx->skip_fixed_enum && type->fixed_type)) ||
 		     type->defined_gen > ctx->since_tag_gen ||
-		     (ctx->in_has_attr && type->attr_gen > ctx->since_tag_gen)))
+		     (ctx->in_has_attr && sym_extra_get(type, attr_gen) > ctx->since_tag_gen)))
 			return AST_WALK_STOP;
 		return AST_WALK_CONTINUE;
 	default:
@@ -729,7 +729,7 @@ static enum ast_walk_action typeof_expr_cb(struct ast_walker *w,
 				return AST_WALK_SKIP;
 			if (ast_walk_type(w, s->ctype.base_type, depth + 1) == AST_WALK_STOP ||
 			    ast_walk_expr(w, s->initializer, depth + 1) == AST_WALK_STOP ||
-			    ast_walk_expr(w, s->raw_initializer, depth + 1) == AST_WALK_STOP)
+			    ast_walk_expr(w, sym_extra_get(s, raw_initializer), depth + 1) == AST_WALK_STOP)
 				return AST_WALK_STOP;
 			return AST_WALK_SKIP;
 		}
@@ -746,16 +746,16 @@ static enum ast_walk_action typeof_expr_cb(struct ast_walker *w,
 			struct symbol *prev;
 
 			if (ast_walk_type(w, s->ctype.base_type, depth + 1) == AST_WALK_STOP ||
-			    (s->preamble_raw_fn &&
-			     ast_walk_type(w, s->preamble_raw_fn, depth + 1) == AST_WALK_STOP))
+			    (sym_extra_get(s, preamble_raw_fn) &&
+			     ast_walk_type(w, sym_extra_get(s, preamble_raw_fn), depth + 1) == AST_WALK_STOP))
 				return AST_WALK_STOP;
-			for (prev = s->visible_same; prev;
-			     prev = prev->visible_same) {
+			for (prev = sym_extra_get(s, visible_same); prev;
+			     prev = sym_extra_get(prev, visible_same)) {
 				if (!in_preamble(prev))
 					continue;
 				if (ast_walk_type(w, prev->ctype.base_type, depth + 1) == AST_WALK_STOP ||
-				    (prev->preamble_raw_fn &&
-				     ast_walk_type(w, prev->preamble_raw_fn, depth + 1) == AST_WALK_STOP))
+				    (sym_extra_get(prev, preamble_raw_fn) &&
+				     ast_walk_type(w, sym_extra_get(prev, preamble_raw_fn), depth + 1) == AST_WALK_STOP))
 					return AST_WALK_STOP;
 			}
 		}
@@ -786,12 +786,12 @@ static enum ast_walk_action typeof_expr_cb(struct ast_walker *w,
 					struct symbol *cfn = target->ctype.base_type;
 
 					if (ast_walk_type(w, callee, depth + 1) == AST_WALK_STOP ||
-					    (callee->preamble_raw_fn &&
-					     ast_walk_type(w, callee->preamble_raw_fn, depth + 1) == AST_WALK_STOP) ||
+					    (sym_extra_get(callee, preamble_raw_fn) &&
+					     ast_walk_type(w, sym_extra_get(callee, preamble_raw_fn), depth + 1) == AST_WALK_STOP) ||
 					    (target != callee &&
 					     (ast_walk_type(w, target, depth + 1) == AST_WALK_STOP ||
-					      (target->preamble_raw_fn &&
-					       ast_walk_type(w, target->preamble_raw_fn, depth + 1) == AST_WALK_STOP))) ||
+					      (sym_extra_get(target, preamble_raw_fn) &&
+					       ast_walk_type(w, sym_extra_get(target, preamble_raw_fn), depth + 1) == AST_WALK_STOP))) ||
 					    (cfn && cfn->type == SYM_FN &&
 					     cfn->inline_stmt &&
 					     ast_walk_stmt(w, cfn->inline_stmt,
@@ -904,18 +904,18 @@ bool fn_inline_uses_tu_types(struct symbol *sym, unsigned int since_tag_gen)
 	sym_visit_init(&ctx.has_attr_vis);
 	sym_visit_init(&ctx.call_vis);
 	res = sym_uses_typeof_rec(fn, 0, &ctx) ||
-	      (sym->preamble_raw_fn && sym->preamble_raw_fn != fn &&
-	       sym_uses_typeof_rec(sym->preamble_raw_fn, 0, &ctx)) ||
+	      (sym_extra_get(sym, preamble_raw_fn) && sym_extra_get(sym, preamble_raw_fn) != fn &&
+	       sym_uses_typeof_rec(sym_extra_get(sym, preamble_raw_fn), 0, &ctx)) ||
 	      stmt_uses_typeof_rec(fn->inline_stmt, 0, &ctx);
 	if (!res) {
 		const struct symbol *prev;
 
-		for (prev = sym->visible_same; prev; prev = prev->visible_same) {
+		for (prev = sym_extra_get(sym, visible_same); prev; prev = sym_extra_get(prev, visible_same)) {
 			struct symbol *pfn;
 
 			if (!in_preamble(prev))
 				continue;
-			pfn = prev->preamble_raw_fn ? prev->preamble_raw_fn :
+			pfn = sym_extra_get(prev, preamble_raw_fn) ? sym_extra_get(prev, preamble_raw_fn) :
 			      prev->ctype.base_type;
 			if (pfn && sym_uses_typeof_rec(pfn, 0, &ctx)) {
 				res = true;
@@ -961,7 +961,7 @@ static bool is_preamble_typeof_static(struct symbol *s)
 	sym_visit_init(&ctx.call_vis);
 	res = sym_uses_typeof_rec(s->ctype.base_type, 0, &ctx) ||
 	      expr_uses_typeof_rec(s->initializer, 0, &ctx) ||
-	      expr_uses_typeof_rec(s->raw_initializer, 0, &ctx);
+	      expr_uses_typeof_rec(sym_extra_get(s, raw_initializer), 0, &ctx);
 	sym_visit_free(&ctx.call_vis);
 	sym_visit_free(&ctx.has_attr_vis);
 	sym_visit_free(&ctx.vis);
@@ -988,7 +988,7 @@ static void record_preamble_typeof_static(struct symbol *s,
 			       pin_visited, preamble_cls);
 	pin_unreplaced_in_expr(s->initializer, depth + 1, scan_visited,
 			       pin_visited, preamble_cls);
-	pin_unreplaced_in_expr(s->raw_initializer, depth + 1, scan_visited,
+	pin_unreplaced_in_expr(sym_extra_get(s, raw_initializer), depth + 1, scan_visited,
 			       pin_visited, preamble_cls);
 }
 
@@ -1050,7 +1050,7 @@ static enum ast_walk_action pin_unreplaced_expr_cb(struct ast_walker *w,
 							   expr->symbol);
 					ast_walk_expr(w, expr->symbol->initializer,
 						      depth + 1);
-					ast_walk_expr(w, expr->symbol->raw_initializer,
+					ast_walk_expr(w, sym_extra_get(expr->symbol, raw_initializer),
 						      depth + 1);
 				} else {
 					pin_local_tags(expr->symbol, 0,
@@ -1063,7 +1063,7 @@ static enum ast_walk_action pin_unreplaced_expr_cb(struct ast_walker *w,
 					      depth + 1);
 				ast_walk_expr(w, expr->symbol->initializer,
 					      depth + 1);
-				ast_walk_expr(w, expr->symbol->raw_initializer,
+				ast_walk_expr(w, sym_extra_get(expr->symbol, raw_initializer),
 					      depth + 1);
 			}
 		}
@@ -1111,7 +1111,7 @@ static void pin_unreplaced_sym_list(struct ast_walker *w,
 		} else {
 			ast_walk_type(w, s->ctype.base_type, depth + 1);
 			ast_walk_expr(w, s->initializer, depth + 1);
-			ast_walk_expr(w, s->cleanup, depth + 1);
+			ast_walk_expr(w, sym_extra_get(s, cleanup), depth + 1);
 		}
 	} END_FOR_EACH_PTR(s);
 }
@@ -1279,15 +1279,15 @@ static void pin_unreplaced_local_tags(struct symbol *outer_sym,
 
 				add_symbol(&current_copied_types, s);
 				clone->ctype.base_type = copy_type(s->ctype.base_type);
-				clone->decayed_array =
-					copy_decayed_array_type(s->decayed_array);
+				sym_extra_set(clone, decayed_array,
+					      copy_decayed_array_type(sym_extra_get(s, decayed_array)));
 				clone->examined = 0;
 				clone->evaluated = 0;
 				add_symbol(&priv_locals, s);
 			} END_FOR_EACH_PTR(s);
 			FOR_EACH_PTR(priv_locals, s) {
-				struct expression *init = s->raw_initializer ?
-							  s->raw_initializer :
+				struct expression *init = sym_extra_get(s, raw_initializer) ?
+							  sym_extra_get(s, raw_initializer) :
 							  s->initializer;
 				if (s->replace && init)
 					s->replace->initializer =
@@ -1330,15 +1330,16 @@ static void pin_unreplaced_local_tags(struct symbol *outer_sym,
 				struct symbol *orig = find_mapped_symbol(static_cl_clone,
 									 static_cl_orig, s);
 				if (orig) {
-					struct expression *init = orig->raw_initializer ?
-								  orig->raw_initializer :
+					struct expression *init = sym_extra_get(orig, raw_initializer) ?
+								  sym_extra_get(orig, raw_initializer) :
 								  orig->initializer;
 					int before = symbol_list_size(current_copied_types);
 
 					s->initializer = copy_expression(init);
 					record_tu_copied_tags(before);
-					s->raw_initializer = orig->raw_initializer ?
-						clone_probe_expr_replay(s->initializer) : NULL;
+					sym_extra_set(s, raw_initializer,
+						      sym_extra_get(orig, raw_initializer) ?
+						      clone_probe_expr_replay(s->initializer) : NULL);
 				}
 			} END_FOR_EACH_PTR(s);
 			free_ptr_list(&new_locals);
@@ -1449,8 +1450,8 @@ static struct symbol *get_tu0_restrict_snapshot(struct symbol *orig)
 	snap = alloc_symbol(orig->pos, SYM_RESTRICT);
 	clone_symbol_fields(snap, orig);
 	snap->ctype.base_type = base;
-	snap->tag_origin = orig->tag_origin ? orig->tag_origin : orig;
-	snap->type_accessed_syms = dup_symbol_list(orig->type_accessed_syms);
+	sym_extra_set(snap, tag_origin, sym_extra_get(orig, tag_origin) ? sym_extra_get(orig, tag_origin) : orig);
+	sym_extra_set(snap, type_accessed_syms, dup_symbol_list(sym_extra_get(orig, type_accessed_syms)));
 	snap->bit_size = 0;
 	snap->ctype.alignment = node_init_alignment(snap);
 	snap->examined = 0;
@@ -1498,9 +1499,9 @@ static struct symbol *copy_restrict_or_enum_type(struct symbol *type)
 
 		copy = alloc_symbol(type->pos, type->type);
 		clone_symbol_fields(copy, type);
-		copy->tag_origin = type->tag_origin ? type->tag_origin : type;
-		copy->type_accessed_syms =
-			dup_symbol_list(type->type_accessed_syms);
+		sym_extra_set(copy, tag_origin, sym_extra_get(type, tag_origin) ? sym_extra_get(type, tag_origin) : type);
+		sym_extra_set(copy, type_accessed_syms,
+			      dup_symbol_list(sym_extra_get(type, type_accessed_syms)));
 		copy->bit_size = 0;
 		copy->ctype.alignment = node_init_alignment(copy);
 		copy->examined = 0;
@@ -1530,9 +1531,9 @@ static struct symbol *copy_restrict_or_enum_type(struct symbol *type)
 		return type;
 	copy = alloc_symbol(type->pos, type->type);
 	clone_symbol_fields(copy, type);
-	copy->tag_origin = type->tag_origin ? type->tag_origin : type;
+	sym_extra_set(copy, tag_origin, sym_extra_get(type, tag_origin) ? sym_extra_get(type, tag_origin) : type);
 	copy->ctype.base_type = base;
-	copy->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
+	sym_extra_set(copy, type_accessed_syms, dup_symbol_list(sym_extra_get(type, type_accessed_syms)));
 	return copy;
 }
 
@@ -1543,25 +1544,25 @@ static struct symbol *copy_type(struct symbol *type)
 	switch (type->type) {
 	case SYM_NODE: {
 		struct symbol *base = copy_type(type->ctype.base_type);
-		struct symbol *da = copy_decayed_array_type(type->decayed_array);
+		struct symbol *da = copy_decayed_array_type(sym_extra_get(type, decayed_array));
 		struct symbol *n;
 		bool clone_undef_enum = !copy_allow_unreplaced &&
 					type_has_preamble_undef_enum(base, 0);
 		bool clone_td_wrap = !copy_allow_unreplaced && !type->ident &&
-				     type->typedef_source &&
-				     in_preamble(type->typedef_source) &&
-				     type->typedef_source->visible_same;
-		if (base == type->ctype.base_type && da == type->decayed_array &&
+				     sym_extra_get(type, typedef_source) &&
+				     in_preamble(sym_extra_get(type, typedef_source)) &&
+				     sym_extra_get(sym_extra_get(type, typedef_source), visible_same);
+		if (base == type->ctype.base_type && da == sym_extra_get(type, decayed_array) &&
 		    !clone_undef_enum && !clone_td_wrap)
 			return type;
 		n = alloc_symbol(type->pos, SYM_NODE);
-		*n = *type;
-		n->accessed_syms = NULL;
-		n->called_syms = NULL;
-		n->call_replayed_gen = 0;
+		sym_copy(n, type);
+		sym_extra_set(n, accessed_syms, NULL);
+		sym_extra_set(n, called_syms, NULL);
+		sym_extra_set(n, call_replayed_gen, 0);
 		n->ctype.base_type = base;
-		n->decayed_array = da;
-		n->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
+		sym_extra_set(n, decayed_array, da);
+		sym_extra_set(n, type_accessed_syms, dup_symbol_list(sym_extra_get(type, type_accessed_syms)));
 		if (!copy_allow_unreplaced &&
 		    (clone_undef_enum || clone_td_wrap ||
 		     (base && (base->bit_size < 0 || !base->examined)))) {
@@ -1586,20 +1587,20 @@ static struct symbol *copy_type(struct symbol *type)
 					type_has_preamble_undef_enum(elem, 0);
 		copy_saw_reeval = saved_reeval;
 		if (elem == type->ctype.base_type && size == type->array_size &&
-		    !type->array_size && !type->vla_freezes &&
+		    !type->array_size && !sym_extra_get(type, vla_freezes) &&
 		    !clone_undef_enum)
 			return type;
 		arr = alloc_symbol(type->pos, SYM_ARRAY);
-		*arr = *type;
+		sym_copy(arr, type);
 		arr->aux = NULL;
-		arr->orig_array = type->orig_array ? type->orig_array : type;
-		arr->accessed_syms = NULL;
-		arr->called_syms = NULL;
-		arr->call_replayed_gen = 0;
+		sym_extra_set(arr, orig_array, sym_extra_get(type, orig_array) ? sym_extra_get(type, orig_array) : type);
+		sym_extra_set(arr, accessed_syms, NULL);
+		sym_extra_set(arr, called_syms, NULL);
+		sym_extra_set(arr, call_replayed_gen, 0);
 		arr->ctype.base_type = elem;
 		arr->array_size = size;
-		arr->vla_freezes = copy_vla_freezes(type->vla_freezes);
-		arr->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
+		sym_extra_set(arr, vla_freezes, copy_vla_freezes(sym_extra_get(type, vla_freezes)));
+		sym_extra_set(arr, type_accessed_syms, dup_symbol_list(sym_extra_get(type, type_accessed_syms)));
 		if (!copy_allow_unreplaced &&
 		    (type->array_size || elem != type->ctype.base_type ||
 		     clone_undef_enum)) {
@@ -1622,13 +1623,13 @@ static struct symbol *copy_type(struct symbol *type)
 		if (base == type->ctype.base_type)
 			return type;
 		ptr = alloc_symbol(type->pos, SYM_PTR);
-		*ptr = *type;
+		sym_copy(ptr, type);
 		ptr->aux = NULL;
-		ptr->accessed_syms = NULL;
-		ptr->called_syms = NULL;
-		ptr->call_replayed_gen = 0;
+		sym_extra_set(ptr, accessed_syms, NULL);
+		sym_extra_set(ptr, called_syms, NULL);
+		sym_extra_set(ptr, call_replayed_gen, 0);
 		ptr->ctype.base_type = base;
-		ptr->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
+		sym_extra_set(ptr, type_accessed_syms, dup_symbol_list(sym_extra_get(type, type_accessed_syms)));
 		if (!copy_allow_unreplaced && base && !base->examined) {
 			ptr->examined = 0;
 			clear_suppressed_type_warnings(ptr);
@@ -1644,12 +1645,12 @@ static struct symbol *copy_type(struct symbol *type)
 		if (base == type->ctype.base_type)
 			return type;
 		bf = alloc_symbol(type->pos, SYM_BITFIELD);
-		*bf = *type;
-		bf->accessed_syms = NULL;
-		bf->called_syms = NULL;
-		bf->call_replayed_gen = 0;
+		sym_copy(bf, type);
+		sym_extra_set(bf, accessed_syms, NULL);
+		sym_extra_set(bf, called_syms, NULL);
+		sym_extra_set(bf, call_replayed_gen, 0);
 		bf->ctype.base_type = base;
-		bf->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
+		sym_extra_set(bf, type_accessed_syms, dup_symbol_list(sym_extra_get(type, type_accessed_syms)));
 		if (!copy_allow_unreplaced) {
 			bf->examined = 0;
 			clear_suppressed_type_warnings(bf);
@@ -1716,7 +1717,7 @@ static struct symbol *copy_type(struct symbol *type)
 		ns = alloc_symbol(type->pos, type->type);
 		clone_symbol_fields(ns, type);
 		ns->symbol_list = NULL;
-		ns->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
+		sym_extra_set(ns, type_accessed_syms, dup_symbol_list(sym_extra_get(type, type_accessed_syms)));
 		ns->bit_size = 0;
 		ns->ctype.alignment = type->packed ?
 				      (type->explicit_alignment ? : 1) :
@@ -1735,7 +1736,7 @@ static struct symbol *copy_type(struct symbol *type)
 			struct symbol *nm = alloc_symbol(m->pos, m->type);
 			clone_symbol_fields(nm, m);
 			nm->ctype.base_type = copy_type(m->ctype.base_type);
-			nm->type_accessed_syms = dup_symbol_list(m->type_accessed_syms);
+			sym_extra_set(nm, type_accessed_syms, dup_symbol_list(sym_extra_get(m, type_accessed_syms)));
 			nm->bit_size = 0;
 			nm->ctype.alignment = node_init_alignment(m);
 			nm->examined = 0;
@@ -1770,15 +1771,15 @@ static struct symbol *copy_type(struct symbol *type)
 		FOR_EACH_PTR(type->arguments, arg) {
 			struct symbol *new_base = copy_type(arg->ctype.base_type);
 			struct symbol *new_decayed =
-				copy_decayed_array_type(arg->decayed_array);
+				copy_decayed_array_type(sym_extra_get(arg, decayed_array));
 			if (copy_allow_fn_sig ||
 			    new_base != arg->ctype.base_type ||
-			    new_decayed != arg->decayed_array) {
+			    new_decayed != sym_extra_get(arg, decayed_array)) {
 				struct symbol *na = alloc_symbol(arg->pos, arg->type);
 				clone_symbol_fields(na, arg);
 				na->ctype.base_type = new_base;
-				na->decayed_array = new_decayed;
-				na->type_accessed_syms = dup_symbol_list(arg->type_accessed_syms);
+				sym_extra_set(na, decayed_array, new_decayed);
+				sym_extra_set(na, type_accessed_syms, dup_symbol_list(sym_extra_get(arg, type_accessed_syms)));
 				if (!copy_allow_unreplaced) {
 					na->examined = 0;
 					clear_suppressed_type_warnings(na);
@@ -1815,13 +1816,13 @@ static struct symbol *copy_type(struct symbol *type)
 			clone_symbol_fields(nfn, type);
 			nfn->ctype.base_type = ret;
 			nfn->arguments = new_args;
-			nfn->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
+			sym_extra_set(nfn, type_accessed_syms, dup_symbol_list(sym_extra_get(type, type_accessed_syms)));
 			if (!copy_allow_unreplaced) {
 				nfn->examined = 0;
 				clear_suppressed_type_warnings(nfn);
 				nfn->evaluated = 0;
 				nfn->deferred_typeof_check = 0;
-				nfn->kr_proto = NULL;
+				sym_extra_set(nfn, kr_proto, NULL);
 				if (!unevaluated_expr_depth)
 					type->deferred_typeof_check = 0;
 				set_replace(type, nfn);
@@ -1845,13 +1846,13 @@ static struct symbol *copy_type(struct symbol *type)
 		    init == type->initializer && base == type->ctype.base_type)
 			return type;
 		t = alloc_symbol(type->pos, type->type);
-		*t = *type;
-		t->accessed_syms = NULL;
-		t->called_syms = NULL;
-		t->call_replayed_gen = 0;
+		sym_copy(t, type);
+		sym_extra_set(t, accessed_syms, NULL);
+		sym_extra_set(t, called_syms, NULL);
+		sym_extra_set(t, call_replayed_gen, 0);
 		t->initializer = init;
 		t->ctype.base_type = base;
-		t->type_accessed_syms = dup_symbol_list(type->type_accessed_syms);
+		sym_extra_set(t, type_accessed_syms, dup_symbol_list(sym_extra_get(type, type_accessed_syms)));
 		if (!copy_allow_unreplaced) {
 			t->preamble_tag_clone = 1;
 			t->examined = 0;
@@ -1935,20 +1936,20 @@ static struct symbol *tu_shared_static_obj(struct symbol *orig, bool is_cl)
 
 			clone = alloc_symbol(sym->pos, sym->type);
 			clone_symbol_fields(clone, sym);
-			clone->type_accessed_syms =
-				dup_symbol_list(sym->type_accessed_syms);
-			clone->vla_freezes = copy_vla_freezes(sym->vla_freezes);
+			sym_extra_set(clone, type_accessed_syms,
+				      dup_symbol_list(sym_extra_get(sym, type_accessed_syms)));
+			sym_extra_set(clone, vla_freezes, copy_vla_freezes(sym_extra_get(sym, vla_freezes)));
 		} else {
 			clone = alloc_symbol(orig->pos, orig->type);
 			clone_symbol_fields(clone, orig);
 			clone->ctype.base_type =
 				copy_type(orig->ctype.base_type);
-			clone->decayed_array =
-				copy_decayed_array_type(orig->decayed_array);
-			clone->type_accessed_syms =
-				dup_symbol_list(orig->type_accessed_syms);
-			clone->vla_freezes =
-				copy_vla_freezes(orig->vla_freezes);
+			sym_extra_set(clone, decayed_array,
+				      copy_decayed_array_type(sym_extra_get(orig, decayed_array)));
+			sym_extra_set(clone, type_accessed_syms,
+				      dup_symbol_list(sym_extra_get(orig, type_accessed_syms)));
+			sym_extra_set(clone, vla_freezes,
+				      copy_vla_freezes(sym_extra_get(orig, vla_freezes)));
 			clone->examined = 0;
 		}
 		reset_cl_eval_state(clone, orig);
@@ -2040,11 +2041,11 @@ copy_init_union_steps(const struct init_union_step *steps)
 static void copy_eval_cl_initializer(struct symbol *sym, struct symbol *orig,
 				     bool keep_raw)
 {
-	if (!copy_allow_unreplaced && orig->raw_initializer) {
+	if (!copy_allow_unreplaced && sym_extra_get(orig, raw_initializer)) {
 		reset_cl_eval_state(sym, orig);
-		sym->initializer = copy_expression(orig->raw_initializer);
+		sym->initializer = copy_expression(sym_extra_get(orig, raw_initializer));
 		if (keep_raw)
-			sym->raw_initializer = clone_probe_expr_replay(sym->initializer);
+			sym_extra_set(sym, raw_initializer, clone_probe_expr_replay(sym->initializer));
 		if (unevaluated_expr_depth)
 			sym->uneval_decl = 1;
 		copy_saw_reeval = true;
@@ -2213,10 +2214,10 @@ static struct expression * copy_expression(struct expression *expr)
 			expr->cast_expression = copy_expression(cast);
 			expr->cast_type = alloc_symbol(sym->pos, sym->type);
 			clone_symbol_fields(expr->cast_type, sym);
-			expr->cast_type->type_accessed_syms =
-				dup_symbol_list(sym->type_accessed_syms);
-			expr->cast_type->vla_freezes =
-				copy_vla_freezes(sym->vla_freezes);
+			sym_extra_set(expr->cast_type, type_accessed_syms,
+				      dup_symbol_list(sym_extra_get(sym, type_accessed_syms)));
+			sym_extra_set(expr->cast_type, vla_freezes,
+				      copy_vla_freezes(sym_extra_get(sym, vla_freezes)));
 			break;
 		}
 	case EXPR_FORCE_CAST:
@@ -2470,7 +2471,7 @@ static struct symbol *copy_local_decl_symbol(struct position pos,
 		    (new_base->bit_size < 0 || !new_base->examined))
 			newsym->examined = 0;
 		newsym->initializer = copy_expression(sym->initializer);
-		newsym->cleanup = copy_expression(sym->cleanup);
+		sym_extra_set(newsym, cleanup, copy_expression(sym_extra_get(sym, cleanup)));
 		remap_cloned_same_symbol(newsym);
 	}
 	return newsym;
@@ -2650,7 +2651,7 @@ static struct symbol *create_copy_symbol(struct symbol *orig)
 		if (!copy_allow_unreplaced &&
 		    !(orig->ctype.modifiers &
 		      (MOD_STATIC | MOD_EXTERN | MOD_TOPLEVEL | MOD_INLINE))) {
-			if (orig->raw_initializer ||
+			if (sym_extra_get(orig, raw_initializer) ||
 			    !(orig->evaluated && orig->initializer &&
 			      orig->initializer->type == EXPR_INITIALIZER))
 				sym->evaluated = 0;
@@ -2946,12 +2947,12 @@ static bool sym_or_visible_uses_tu_types(const struct symbol *sym,
 		    (preamble_type_has_typeof(raw_fn, 0) ||
 		     type_has_preamble_undef_enum_opt(raw_fn, true, 0)))
 		return true;
-	for (prev = sym->visible_same; prev; prev = prev->visible_same) {
+	for (prev = sym_extra_get(sym, visible_same); prev; prev = sym_extra_get(prev, visible_same)) {
 		struct symbol *pbase;
 
 		if (!in_preamble(prev))
 			continue;
-		if (prev->preamble_raw_fn)
+		if (sym_extra_get(prev, preamble_raw_fn))
 			return true;
 		pbase = prev->ctype.base_type;
 		if (!pbase)
@@ -3098,9 +3099,9 @@ static struct symbol *snapshot_raw_fn_sig(struct symbol *fn)
 	clone_symbol_fields(snap, fn);
 	snap->stmt = NULL;
 	snap->inline_stmt = NULL;
-	snap->kr_proto = NULL;
+	sym_extra_set(snap, kr_proto, NULL);
 	snap->arguments = NULL;
-	snap->type_accessed_syms = dup_symbol_list(fn->type_accessed_syms);
+	sym_extra_set(snap, type_accessed_syms, dup_symbol_list(sym_extra_get(fn, type_accessed_syms)));
 
 	current_copy_fn_scope = NULL;
 	current_copied_types = NULL;
@@ -3114,12 +3115,12 @@ static struct symbol *snapshot_raw_fn_sig(struct symbol *fn)
 		struct symbol *na = alloc_symbol(arg->pos, arg->type);
 
 		clone_symbol_fields(na, arg);
-		na->type_accessed_syms =
-			dup_symbol_list(arg->type_accessed_syms);
+		sym_extra_set(na, type_accessed_syms,
+			      dup_symbol_list(sym_extra_get(arg, type_accessed_syms)));
 		if (proto_replaced) {
 			na->ctype.base_type = copy_type(arg->ctype.base_type);
-			na->decayed_array =
-				copy_decayed_array_type(arg->decayed_array);
+			sym_extra_set(na, decayed_array,
+				      copy_decayed_array_type(sym_extra_get(arg, decayed_array)));
 		}
 		if (!arg->replace) {
 			set_replace(arg, na);
@@ -3148,12 +3149,12 @@ static struct symbol *snapshot_preamble_node(const struct symbol *sym)
 {
 	struct symbol *snap = alloc_symbol(sym->pos, sym->type);
 
-	*snap = *sym;
+	sym_copy(snap, sym);
 	snap->ctype.contexts = NULL;
 	concat_ptr_list((struct ptr_list *)sym->ctype.contexts,
 			(struct ptr_list **)&snap->ctype.contexts);
-	snap->vla_freezes = dup_symbol_list(sym->vla_freezes);
-	snap->type_accessed_syms = dup_symbol_list(sym->type_accessed_syms);
+	sym_extra_set(snap, vla_freezes, dup_symbol_list(sym_extra_get(sym, vla_freezes)));
+	sym_extra_set(snap, type_accessed_syms, dup_symbol_list(sym_extra_get(sym, type_accessed_syms)));
 	return snap;
 }
 
@@ -3165,8 +3166,8 @@ static void restore_preamble_node(struct symbol *sym, const struct symbol *snap,
 	concat_ptr_list((struct ptr_list *)snap->ctype.contexts,
 			(struct ptr_list **)&sym->ctype.contexts);
 	sym->ctype.base_type = base;
-	sym->deferred_f_modifiers = snap->deferred_f_modifiers;
-	sym->deferred_f_fallback_mods = snap->deferred_f_fallback_mods;
+	sym_extra_set(sym, deferred_f_modifiers, sym_extra_get(snap, deferred_f_modifiers));
+	sym_extra_set(sym, deferred_f_fallback_mods, sym_extra_get(snap, deferred_f_fallback_mods));
 	sym->had_deferred_f = snap->had_deferred_f;
 	sym->deferred_f_was_fn = snap->deferred_f_was_fn;
 	sym->typeof_resolved = snap->typeof_resolved;
@@ -3175,17 +3176,17 @@ static void restore_preamble_node(struct symbol *sym, const struct symbol *snap,
 	sym->bitint_width = snap->bitint_width;
 	sym->explicit_alignment = snap->explicit_alignment;
 	sym->typedef_alignment = snap->typedef_alignment;
-	sym->container_align = snap->container_align;
+	sym_extra_set(sym, container_align, sym_extra_get(snap, container_align));
 	sym->typedef_align_locked = snap->typedef_align_locked;
 	sym->has_aligned = snap->has_aligned;
 	sym->has_alignas = snap->has_alignas;
 	sym->packed = snap->packed;
 	sym->rank = snap->rank;
-	sym->decayed_array = copy_decayed_array_type(snap->decayed_array);
+	sym_extra_set(sym, decayed_array, copy_decayed_array_type(sym_extra_get(snap, decayed_array)));
 	sym->array_size = copy_expression(snap->array_size);
-	sym->vla_freezes = copy_vla_freezes(snap->vla_freezes);
-	sym->typeof_target = snap->typeof_target;
-	sym->type_accessed_syms = dup_symbol_list(snap->type_accessed_syms);
+	sym_extra_set(sym, vla_freezes, copy_vla_freezes(sym_extra_get(snap, vla_freezes)));
+	sym_extra_set(sym, typeof_target, sym_extra_get(snap, typeof_target));
+	sym_extra_set(sym, type_accessed_syms, dup_symbol_list(sym_extra_get(snap, type_accessed_syms)));
 	sym->needs_reexam = snap->needs_reexam;
 	sym->layout_frozen = snap->layout_frozen;
 	sym->examined_once = snap->examined_once;
@@ -3222,14 +3223,14 @@ static bool preamble_sig_deps_changed(const struct symbol *sym,
 		if (!res && sym) {
 			const struct symbol *prev;
 
-			for (prev = sym->visible_same; prev;
-			     prev = prev->visible_same) {
+			for (prev = sym_extra_get(sym, visible_same); prev;
+			     prev = sym_extra_get(prev, visible_same)) {
 				struct symbol *pfn;
 
 				if (!in_preamble(prev))
 					continue;
-				pfn = prev->preamble_raw_fn ?
-				      prev->preamble_raw_fn :
+				pfn = sym_extra_get(prev, preamble_raw_fn) ?
+				      sym_extra_get(prev, preamble_raw_fn) :
 				      prev->ctype.base_type;
 				if (pfn && pfn->type == SYM_FN &&
 				    sym_uses_typeof_rec(pfn, 0, &ctx)) {
@@ -3243,14 +3244,14 @@ static bool preamble_sig_deps_changed(const struct symbol *sym,
 		if (!res && sym) {
 			const struct symbol *prev;
 
-			for (prev = sym->visible_same; prev;
-			     prev = prev->visible_same) {
+			for (prev = sym_extra_get(sym, visible_same); prev;
+			     prev = sym_extra_get(prev, visible_same)) {
 				struct symbol *pbase;
 
 				if (!in_preamble(prev))
 					continue;
-				pbase = prev->preamble_raw_fn ?
-					prev->preamble_raw_fn :
+				pbase = sym_extra_get(prev, preamble_raw_fn) ?
+					sym_extra_get(prev, preamble_raw_fn) :
 					prev->ctype.base_type;
 				if (pbase && sym_uses_typeof_rec(pbase, 0, &ctx)) {
 					res = true;
@@ -3278,7 +3279,7 @@ static bool preamble_decl_is_fn(const struct symbol *s)
 
 	if (!s)
 		return false;
-	if (s->preamble_raw_fn && s->preamble_raw_fn->type == SYM_FN)
+	if (sym_extra_get(s, preamble_raw_fn) && sym_extra_get(s, preamble_raw_fn)->type == SYM_FN)
 		return true;
 	b = s->ctype.base_type;
 	while (b && depth++ < 64) {
@@ -3348,9 +3349,9 @@ static struct symbol *find_tu0_preamble_fn_def(const struct symbol *sym)
 
 		if (db && db->type == SYM_FN && db->stmt && !db->inline_stmt)
 			return sym->definition;
-		if (sym->definition->preamble_tu0_fn &&
-		    sym->definition->preamble_tu0_fn->stmt &&
-		    !sym->definition->preamble_tu0_fn->inline_stmt)
+		if (sym_extra_get(sym->definition, preamble_tu0_fn) &&
+		    sym_extra_get(sym->definition, preamble_tu0_fn)->stmt &&
+		    !sym_extra_get(sym->definition, preamble_tu0_fn)->inline_stmt)
 			return sym->definition;
 	}
 	if (!sym->ident)
@@ -3361,8 +3362,8 @@ static struct symbol *find_tu0_preamble_fn_def(const struct symbol *sym)
 		if (s->namespace != NS_SYMBOL || s->enum_member ||
 		    !in_preamble(s) || !toplevel(s->scope))
 			continue;
-		sb = s->preamble_tu0_fn ? s->preamble_tu0_fn :
-		     (s->preamble_raw_fn ? s->preamble_raw_fn :
+		sb = sym_extra_get(s, preamble_tu0_fn) ? sym_extra_get(s, preamble_tu0_fn) :
+		     (sym_extra_get(s, preamble_raw_fn) ? sym_extra_get(s, preamble_raw_fn) :
 					   s->ctype.base_type);
 		if (sb && sb->type == SYM_FN && sb->stmt && !sb->inline_stmt)
 			return s;
@@ -3384,8 +3385,8 @@ static bool is_tu0_preamble_def(const struct symbol *sym,
 		    sym->ctype.base_type->stmt &&
 		    !sym->ctype.base_type->inline_stmt)
 			return true;
-		if (sym->preamble_tu0_fn && sym->preamble_tu0_fn->stmt &&
-		    !sym->preamble_tu0_fn->inline_stmt)
+		if (sym_extra_get(sym, preamble_tu0_fn) && sym_extra_get(sym, preamble_tu0_fn)->stmt &&
+		    !sym_extra_get(sym, preamble_tu0_fn)->inline_stmt)
 			return true;
 		return find_tu0_preamble_fn_def(sym) != NULL;
 	}
@@ -3521,12 +3522,12 @@ void save_preamble_tu0_sig(struct symbol *sym)
 
 	if (!sym || sym->type != SYM_NODE || !in_preamble(sym) ||
 	    !(sym->ctype.modifiers & MOD_TOPLEVEL) ||
-	    !sym->preamble_raw_fn || sym->preamble_tu0_fn)
+	    !sym_extra_get(sym, preamble_raw_fn) || sym_extra_get(sym, preamble_tu0_fn))
 		return;
-	raw = sym->preamble_raw_fn;
+	raw = sym_extra_get(sym, preamble_raw_fn);
 	if (!is_tu0_preamble_def(sym, raw, raw->type == SYM_FN))
 		return;
-	if (sym->ctype.base_type == sym->preamble_raw_fn)
+	if (sym->ctype.base_type == sym_extra_get(sym, preamble_raw_fn))
 		sym->ctype.base_type =
 			clone_preamble_typeof_type(sym->ctype.base_type);
 	sym_visit_init(&vis);
@@ -3536,10 +3537,10 @@ void save_preamble_tu0_sig(struct symbol *sym)
 					   raw->type == SYM_FN);
 	if (!tu0_base)
 		tu0_base = sym->ctype.base_type;
-	sym->preamble_tu0_fn = tu0_base;
-	if (tu0_base && !sym->preamble_tu0_node) {
-		sym->preamble_tu0_node = snapshot_preamble_node(sym);
-		sym->preamble_tu0_node->ctype.base_type = tu0_base;
+	sym_extra_set(sym, preamble_tu0_fn, tu0_base);
+	if (tu0_base && !sym_extra_get(sym, preamble_tu0_node)) {
+		sym_extra_set(sym, preamble_tu0_node, snapshot_preamble_node(sym));
+		sym_extra_get(sym, preamble_tu0_node)->ctype.base_type = tu0_base;
 	}
 }
 
@@ -3554,7 +3555,7 @@ void refresh_preamble_fn_sig(struct symbol *sym)
 	    (!(sym->ctype.modifiers & (MOD_TOPLEVEL | MOD_EXTERN)) &&
 	     !(sym->namespace == NS_TYPEDEF && toplevel(sym->scope))))
 		return;
-	raw_fn = sym->preamble_raw_fn ? sym->preamble_raw_fn :
+	raw_fn = sym_extra_get(sym, preamble_raw_fn) ? sym_extra_get(sym, preamble_raw_fn) :
 		 sym->ctype.base_type;
 	if (!raw_fn)
 		return;
@@ -3562,27 +3563,27 @@ void refresh_preamble_fn_sig(struct symbol *sym)
 	tu0_def = is_tu0_preamble_def(sym, raw_fn, is_fn);
 	is_fn_def = is_fn &&
 		    ((raw_fn->stmt && !raw_fn->inline_stmt) ||
-		     (sym->preamble_tu0_fn && sym->preamble_tu0_fn->stmt &&
-		      !sym->preamble_tu0_fn->inline_stmt));
-	capture = !sym->preamble_raw_fn;
+		     (sym_extra_get(sym, preamble_tu0_fn) && sym_extra_get(sym, preamble_tu0_fn)->stmt &&
+		      !sym_extra_get(sym, preamble_tu0_fn)->inline_stmt));
+	capture = !sym_extra_get(sym, preamble_raw_fn);
 	if (capture && !sym_or_visible_uses_tu_types(sym, raw_fn, is_fn))
 		return;
 	if (capture) {
 		if (is_fn && (tu0_def ||
-			      (sym->visible_same && !raw_fn->inline_stmt &&
+			      (sym_extra_get(sym, visible_same) && !raw_fn->inline_stmt &&
 			       (raw_fn->no_proto || raw_fn->kr_args ||
 				has_unprototyped_fn(raw_fn, 0)))))
-			sym->preamble_raw_fn = snapshot_raw_fn_sig(raw_fn);
+			sym_extra_set(sym, preamble_raw_fn, snapshot_raw_fn_sig(raw_fn));
 		else
-			sym->preamble_raw_fn = raw_fn;
-		if (!sym->preamble_raw_node)
-			sym->preamble_raw_node = snapshot_preamble_node(sym);
+			sym_extra_set(sym, preamble_raw_fn, raw_fn);
+		if (!sym_extra_get(sym, preamble_raw_node))
+			sym_extra_set(sym, preamble_raw_node, snapshot_preamble_node(sym));
 	}
 	if (tu0_def && !input_stream_tu_gen)
 		return;
-	if (tu0_def && input_stream_tu_gen > 0 && !sym->preamble_tu0_fn &&
+	if (tu0_def && input_stream_tu_gen > 0 && !sym_extra_get(sym, preamble_tu0_fn) &&
 	    sym->examined &&
-	    !preamble_raw_deps_changed(sym->preamble_raw_fn, is_fn)) {
+	    !preamble_raw_deps_changed(sym_extra_get(sym, preamble_raw_fn), is_fn)) {
 		struct symbol *tu0_base;
 		struct sym_visit_set vis;
 
@@ -3592,21 +3593,21 @@ void refresh_preamble_fn_sig(struct symbol *sym)
 		tu0_base = clone_tu0_snapshot_type(sym->ctype.base_type, is_fn);
 		if (!tu0_base)
 			tu0_base = sym->ctype.base_type;
-		sym->preamble_tu0_fn = tu0_base;
-		if (!sym->preamble_tu0_node) {
-			sym->preamble_tu0_node = snapshot_preamble_node(sym);
-			sym->preamble_tu0_node->ctype.base_type = tu0_base;
+		sym_extra_set(sym, preamble_tu0_fn, tu0_base);
+		if (!sym_extra_get(sym, preamble_tu0_node)) {
+			sym_extra_set(sym, preamble_tu0_node, snapshot_preamble_node(sym));
+			sym_extra_get(sym, preamble_tu0_node)->ctype.base_type = tu0_base;
 		}
 	}
-	if (!capture && sym->fn_sig_tu_gen == input_stream_tu_gen &&
-	    sym->fn_sig_tag_gen == tag_def_gen)
+	if (!capture && sym_extra_get(sym, fn_sig_tu_gen) == input_stream_tu_gen &&
+	    sym_extra_get(sym, fn_sig_tag_gen) == tag_def_gen)
 		return;
 
-	if (tu0_def && preamble_sig_deps_changed(sym, sym->preamble_raw_fn, is_fn)) {
-		struct symbol *tu0_fn = sym->preamble_tu0_fn;
+	if (tu0_def && preamble_sig_deps_changed(sym, sym_extra_get(sym, preamble_raw_fn), is_fn)) {
+		struct symbol *tu0_fn = sym_extra_get(sym, preamble_tu0_fn);
 
 		if (!tu0_fn &&
-		    preamble_raw_deps_changed(sym->preamble_raw_fn, is_fn)) {
+		    preamble_raw_deps_changed(sym_extra_get(sym, preamble_raw_fn), is_fn)) {
 			bool decl_is_fn = is_fn || preamble_decl_is_fn(sym);
 			struct symbol *def = decl_is_fn ?
 				find_tu0_preamble_fn_def(sym) :
@@ -3638,12 +3639,12 @@ void refresh_preamble_fn_sig(struct symbol *sym)
 
 				enter_copy_ctx(&saved, is_fn, true, false);
 				begin_readonly_probe(&probe_state);
-				cloned_raw = copy_type(sym->preamble_raw_fn);
+				cloned_raw = copy_type(sym_extra_get(sym, preamble_raw_fn));
 				unset_replace_list(current_copied_types);
 				free_ptr_list(&current_copied_types);
 				probe = snapshot_preamble_node(
-						sym->preamble_raw_node ?
-						sym->preamble_raw_node : sym);
+						sym_extra_get(sym, preamble_raw_node) ?
+						sym_extra_get(sym, preamble_raw_node) : sym);
 				probe->ctype.base_type = cloned_raw;
 				probe->examined = 0;
 				probe->examined_once = 0;
@@ -3673,20 +3674,20 @@ void refresh_preamble_fn_sig(struct symbol *sym)
 				resume_tu_preamble_enums(enum_save);
 
 				tu0_fn = probe->ctype.base_type;
-				sym->preamble_tu0_fn = tu0_fn;
-				sym->preamble_tu0_node =
-					snapshot_preamble_node(probe);
+				sym_extra_set(sym, preamble_tu0_fn, tu0_fn);
+				sym_extra_set(sym, preamble_tu0_node,
+					      snapshot_preamble_node(probe));
 			}
 		}
 		if (!tu0_fn && !is_fn &&
-		    !preamble_raw_deps_changed(sym->preamble_raw_fn, false))
+		    !preamble_raw_deps_changed(sym_extra_get(sym, preamble_raw_fn), false))
 			goto refresh_raw;
 		if (tu0_fn) {
-			struct symbol *node_snap = sym->preamble_tu0_node ?
-						   sym->preamble_tu0_node :
-						   sym->preamble_raw_node;
-			struct symbol *target_base = (!is_fn && sym->preamble_tu0_node) ?
-				sym->preamble_tu0_node->ctype.base_type : tu0_fn;
+			struct symbol *node_snap = sym_extra_get(sym, preamble_tu0_node) ?
+						   sym_extra_get(sym, preamble_tu0_node) :
+						   sym_extra_get(sym, preamble_raw_node);
+			struct symbol *target_base = (!is_fn && sym_extra_get(sym, preamble_tu0_node)) ?
+				sym_extra_get(sym, preamble_tu0_node)->ctype.base_type : tu0_fn;
 
 			if (node_snap) {
 				if (sym->ctype.base_type != target_base ||
@@ -3706,27 +3707,27 @@ void refresh_preamble_fn_sig(struct symbol *sym)
 				clear_suppressed_type_warnings(sym);
 			}
 		}
-		sym->fn_sig_tu_gen = input_stream_tu_gen;
-		sym->fn_sig_tag_gen = tag_def_gen;
+		sym_extra_set(sym, fn_sig_tu_gen, input_stream_tu_gen);
+		sym_extra_set(sym, fn_sig_tag_gen, tag_def_gen);
 		return;
 	}
 
 refresh_raw:
 	enter_copy_ctx(&saved, is_fn, false, true);
-	nfn = copy_type(sym->preamble_raw_fn);
-	if (nfn && (nfn != sym->preamble_raw_fn || sym->ctype.base_type != nfn ||
-		    (is_fn && sym->preamble_raw_node && sym->examined))) {
+	nfn = copy_type(sym_extra_get(sym, preamble_raw_fn));
+	if (nfn && (nfn != sym_extra_get(sym, preamble_raw_fn) || sym->ctype.base_type != nfn ||
+		    (is_fn && sym_extra_get(sym, preamble_raw_node) && sym->examined))) {
 		if (is_fn) {
-			nfn->stmt = is_fn_def && sym->preamble_tu0_fn ?
-				    sym->preamble_tu0_fn->stmt : NULL;
-			if (sym->preamble_raw_node)
+			nfn->stmt = is_fn_def && sym_extra_get(sym, preamble_tu0_fn) ?
+				    sym_extra_get(sym, preamble_tu0_fn)->stmt : NULL;
+			if (sym_extra_get(sym, preamble_raw_node))
 				restore_preamble_node(sym,
-						      sym->preamble_raw_node,
+						      sym_extra_get(sym, preamble_raw_node),
 						      nfn);
 			else
 				sym->ctype.base_type = nfn;
-		} else if (sym->preamble_raw_node) {
-			restore_preamble_node(sym, sym->preamble_raw_node, nfn);
+		} else if (sym_extra_get(sym, preamble_raw_node)) {
+			restore_preamble_node(sym, sym_extra_get(sym, preamble_raw_node), nfn);
 		} else {
 			sym->ctype.base_type = nfn;
 		}
@@ -3735,8 +3736,8 @@ refresh_raw:
 		clear_suppressed_type_warnings(sym);
 	}
 	leave_copy_ctx(&saved);
-	sym->fn_sig_tu_gen = input_stream_tu_gen;
-	sym->fn_sig_tag_gen = tag_def_gen;
+	sym_extra_set(sym, fn_sig_tu_gen, input_stream_tu_gen);
+	sym_extra_set(sym, fn_sig_tag_gen, tag_def_gen);
 }
 
 struct symbol *clone_preamble_typeof_type(struct symbol *type)
@@ -3818,7 +3819,7 @@ int inline_function(struct expression *expr, struct symbol *sym)
 
 	arg_decl = NULL;
 	PREPARE_PTR_LIST(fn->arguments, name);
-	PREPARE_PTR_LIST(sym->preamble_raw_fn ? sym->preamble_raw_fn->arguments : NULL,
+	PREPARE_PTR_LIST(sym_extra_get(sym, preamble_raw_fn) ? sym_extra_get(sym, preamble_raw_fn)->arguments : NULL,
 			 raw_name);
 	FOR_EACH_PTR(expr->args, arg) {
 		struct symbol *a = alloc_symbol(arg->pos, SYM_NODE);
@@ -3838,8 +3839,8 @@ int inline_function(struct expression *expr, struct symbol *sym)
 		} else if (name) {
 			clone_symbol_fields(a, name);
 			a->inline_arg = 1;
-			a->type_accessed_syms =
-				dup_symbol_list(name->type_accessed_syms);
+			sym_extra_set(a, type_accessed_syms,
+				      dup_symbol_list(sym_extra_get(name, type_accessed_syms)));
 			a->evaluated = 0;
 			a->initializer = arg;
 			add_symbol(&arg_decl, a);
@@ -3871,8 +3872,8 @@ int inline_function(struct expression *expr, struct symbol *sym)
 			struct symbol *old_base = name->ctype.base_type;
 			struct symbol *new_base = copy_type(old_base);
 			name->ctype.base_type = new_base;
-			name->decayed_array =
-				copy_decayed_array_type(name->decayed_array);
+			sym_extra_set(name, decayed_array,
+				      copy_decayed_array_type(sym_extra_get(name, decayed_array)));
 			if (!copy_allow_unreplaced && new_base != old_base &&
 			    new_base && (new_base->bit_size < 0 || !new_base->examined))
 				name->examined = 0;
@@ -3915,7 +3916,7 @@ void uninline(struct symbol *sym)
 	struct symbol *fn = sym->ctype.base_type;
 	struct symbol_list *arg_list = fn->arguments;
 	struct symbol_list *raw_args =
-		sym->preamble_raw_fn ? sym->preamble_raw_fn->arguments : NULL;
+		sym_extra_get(sym, preamble_raw_fn) ? sym_extra_get(sym, preamble_raw_fn)->arguments : NULL;
 	struct scope *saved_fn_scope = current_copy_fn_scope;
 	struct symbol_list *saved_copied_types = current_copied_types;
 	bool saved_reeval = copy_saw_reeval;

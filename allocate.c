@@ -159,6 +159,7 @@ ALLOCATOR(ident, "identifiers");
 EXPORT_ALLOCATOR(token, "tokens");
 ALLOCATOR(context, "contexts");
 ALLOCATOR(symbol, "symbols");
+ALLOCATOR(symbol_extra, "symbol_extras");
 ALLOCATOR(asm_operand, "asmops");
 ALLOCATOR(expression, "expressions");
 ALLOCATOR(init_union_step, "init_union_steps");

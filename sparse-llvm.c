@@ -1295,7 +1295,7 @@ static unsigned int decl_effective_alignment(const struct symbol *p)
 	unsigned int align = p->ctype.alignment;
 
 	if (!decl_has_explicit_alignment(p))
-		align = min_nonzero_align(align, p->container_align);
+		align = min_nonzero_align(align, sym_extra_get(p, container_align));
 	return align;
 }
 
@@ -1533,7 +1533,7 @@ static void forget_earlier_tu_static_fn(struct symbol *sym)
 	old = find_prior_function(sym);
 	if (old && LLVMCountBasicBlocks(old) > 0 &&
 	    (input_stream_tu_gen > 1 ||
-	     (input_stream_tu_gen > 0 && !sym->ep &&
+	     (input_stream_tu_gen > 0 && !sym_extra_get(sym, ep) &&
 	      sym->reuninline_tag_changed))) {
 		delete_ptr_list_entry((struct ptr_list **)&tu_static_fn_vals,
 				      old, 0);
@@ -1589,7 +1589,7 @@ static LLVMValueRef get_fn_value(LLVMModuleRef module, struct symbol *sym,
 			}
 		}
 	}
-	if (is_static && input_stream_tu_gen > 0 && !sym->ep &&
+	if (is_static && input_stream_tu_gen > 0 && !sym_extra_get(sym, ep) &&
 	    sym->reuninline_tag_changed)
 		forget_earlier_tu_static_fn(sym);
 	fn = find_prior_function(sym);
@@ -5515,9 +5515,9 @@ static void reset_local_pseudos(struct symbol *sym)
 {
 	pseudo_t pseudo;
 
-	if (!sym->ep)
+	if (!sym_extra_get(sym, ep))
 		return;
-	FOR_EACH_PTR(sym->ep->accesses, pseudo) {
+	FOR_EACH_PTR(sym_extra_get(sym, ep)->accesses, pseudo) {
 		struct symbol *s = pseudo->sym;
 
 		if (!s)

@@ -173,6 +173,46 @@ struct symbol_op {
 #define SYM_ATTR_NORMAL		1
 #define SYM_ATTR_STRONG		2
 
+struct symbol_extra {
+	unsigned int container_align;
+	unsigned int enum_bitwise_tu_gen;
+	unsigned int attr_gen;
+	unsigned int fn_sig_tu_gen;
+	unsigned int fn_sig_tag_gen;
+	unsigned int frozen_tu_gen;
+	unsigned int replayed_gen;
+	unsigned int call_replayed_gen;
+	struct expression *array_bitwise_expr;
+	struct symbol *orig_array;
+	struct symbol_list *vla_freezes;
+	struct symbol *decayed_array;
+	struct symbol_list *proto_syms;
+	struct symbol_list *accessed_syms;
+	struct symbol_list *called_syms;
+	struct symbol_list *type_accessed_syms;
+	struct symbol_list *typedef_users;
+	struct symbol *typedef_source;
+	struct expression *raw_initializer;
+	struct expression *raw_type_expr;
+	struct expression *probe_initializer;
+	struct expression *folded_initializer;
+	struct symbol *typeof_target;
+	struct symbol *typeof_warn_src;
+	struct symbol_op *typeof_mode;
+	unsigned long deferred_f_modifiers;
+	unsigned long deferred_f_fallback_mods;
+	struct expression *cleanup;
+	struct range range;
+	struct entrypoint *ep;
+	struct symbol *visible_same;
+	struct symbol *kr_proto;
+	struct symbol *preamble_raw_fn;
+	struct symbol *preamble_raw_node;
+	struct symbol *preamble_tu0_fn;
+	struct symbol *preamble_tu0_node;
+	struct symbol *tag_origin;
+};
+
 struct symbol {
 	enum type type:8;
 	unsigned int namespace:10;
@@ -219,18 +259,11 @@ struct symbol {
 			int init_cost;
 			unsigned int explicit_alignment;
 			unsigned int typedef_alignment;
-			unsigned int container_align;
-			unsigned int enum_bitwise_tu_gen;
 			unsigned int examined_gen;
 			unsigned int evaluated_tag_gen;
 			unsigned int defined_gen;
-			unsigned int attr_gen;
-			unsigned int fn_sig_tu_gen;
-			unsigned int fn_sig_tag_gen;
 			unsigned int probe_clean_tag_gen;
-			unsigned int frozen_tu_gen;
-			unsigned int replayed_gen;
-			unsigned int call_replayed_gen;
+			struct symbol_extra *extra;
 			unsigned int bit_offset : 8;
 			unsigned int bogus_linear : 1;
 			unsigned int variadic : 1;
@@ -312,45 +345,16 @@ struct symbol {
 			unsigned int typedef_user_chain : 1;
 			int		rank:3;	// arithmetic's rank
 			struct expression *array_size;
-			struct expression *array_bitwise_expr;
-			struct symbol *orig_array;
-			struct symbol_list *vla_freezes;
-			struct symbol *decayed_array;
 			struct ctype ctype;
 			struct symbol_list *arguments;
-			struct symbol_list *proto_syms;
 			struct statement *stmt;
 			struct symbol_list *symbol_list;
 			struct statement *inline_stmt;
 			struct symbol_list *inline_symbol_list;
-			struct symbol_list *accessed_syms;
-			struct symbol_list *called_syms;
-			struct symbol_list *type_accessed_syms;
-			struct symbol_list *typedef_users;
-			struct symbol *typedef_source;
 			struct expression *initializer;
-			struct expression *raw_initializer;
-			struct expression *raw_type_expr;
 			unsigned int probe_init_gen;
 			unsigned int probe_unexam_gen;
-			struct expression *probe_initializer;
-			struct expression *folded_initializer;
-			struct symbol *typeof_target;
-			struct symbol *typeof_warn_src;
-			struct symbol_op *typeof_mode;
-			unsigned long deferred_f_modifiers;
-			unsigned long deferred_f_fallback_mods;
-			struct expression *cleanup;
-			struct range range;
-			struct entrypoint *ep;
 			struct symbol *definition;
-			struct symbol *visible_same;
-			struct symbol *kr_proto;
-			struct symbol *preamble_raw_fn;
-			struct symbol *preamble_raw_node;
-			struct symbol *preamble_tu0_fn;
-			struct symbol *preamble_tu0_node;
-			struct symbol *tag_origin;
 		};
 	};
 	union /* backend */ {
@@ -367,7 +371,46 @@ struct symbol {
 	struct cleanup_scope *cleanup_scope;
 };
 
+extern struct symbol_extra *sym_ensure_extra(struct symbol *sym);
+extern void sym_copy_extra(struct symbol *dst, const struct symbol *src);
 extern unsigned int sym_next_label_gen(void);
+
+static inline void sym_copy(struct symbol *dst, const struct symbol *src)
+{
+	*dst = *src;
+	sym_copy_extra(dst, src);
+}
+
+#define sym_extra_get(sym, field) ({					\
+	const struct symbol *__s_get = (sym);				\
+	__s_get->extra ? __s_get->extra->field :			\
+		(__typeof__(__s_get->extra->field))0;			\
+})
+
+#define sym_extra_set(sym, field, val) do {				\
+	struct symbol *__s_set = (sym);					\
+	__typeof__(__s_set->extra->field) __v_set = (val);		\
+	if (__v_set || __s_set->extra)					\
+		sym_ensure_extra(__s_set)->field = __v_set;		\
+} while (0)
+
+#define sym_extra_or(sym, field, val) do {				\
+	struct symbol *__s_or = (sym);					\
+	__typeof__(__s_or->extra->field) __v_or = (val);		\
+	if (__v_or)							\
+		sym_ensure_extra(__s_or)->field |= __v_or;		\
+} while (0)
+
+static inline struct range sym_get_range(const struct symbol *sym)
+{
+	return sym->extra ? sym->extra->range : (struct range){ 0 };
+}
+
+static inline void sym_set_range(struct symbol *sym, struct range r)
+{
+	if (r.neg || r.pos || sym->extra)
+		sym_ensure_extra(sym)->range = r;
+}
 
 /* Modifiers */
 #define MOD_AUTO		0x00000001
@@ -518,8 +561,8 @@ static inline void clear_suppressed_type_warnings(struct symbol *sym)
 	sym->bitfield_warn_pending = 0;
 	sym->typeof_bitfield_warn_pending = 0;
 	sym->raw_type_err_suppressed = 0;
-	sym->raw_type_expr = NULL;
-	sym->typeof_warn_src = NULL;
+	sym_extra_set(sym, raw_type_expr, NULL);
+	sym_extra_set(sym, typeof_warn_src, NULL);
 }
 
 /*
@@ -777,9 +820,9 @@ static inline unsigned int ptr_target_access_align(const struct symbol *ptr,
 	unsigned long align = sym_access_align(target);
 
 	if (target)
-		align = min_nonzero_align(align, target->container_align);
+		align = min_nonzero_align(align, sym_extra_get(target, container_align));
 	align = min_nonzero_align(align, ptr->typedef_alignment);
-	return min_nonzero_align(align, ptr->container_align);
+	return min_nonzero_align(align, sym_extra_get(ptr, container_align));
 }
 
 static inline bool decl_has_explicit_alignment(const struct symbol *p)
@@ -823,10 +866,10 @@ static inline void set_decayed_array_ptr_align(struct symbol *ptr,
 	unsigned long elem_align;
 
 	if (array)
-		arr_align = min_nonzero_align(arr_align, array->container_align);
+		arr_align = min_nonzero_align(arr_align, sym_extra_get(array, container_align));
 	if (node && node->type == SYM_NODE) {
 		unsigned long nalign = min_nonzero_align(sym_access_align(node),
-							 node->container_align);
+							 sym_extra_get(node, container_align));
 
 		arr_align = min_nonzero_align(arr_align, nalign);
 	}
@@ -834,7 +877,7 @@ static inline void set_decayed_array_ptr_align(struct symbol *ptr,
 		return;
 	elem_align = sym_access_align(array->ctype.base_type);
 	if (arr_align < elem_align)
-		ptr->container_align = (unsigned int)arr_align;
+		sym_extra_set(ptr, container_align, (unsigned int)arr_align);
 }
 
 static inline void apply_array_align_overrides(struct symbol *arr,
@@ -906,7 +949,7 @@ static inline bool has_deferred_typeof_param_vis(struct symbol *s,
 		return false;
 	while (s) {
 		if (s->type == SYM_TYPEOF || s->type == SYM_TYPEOF_UNQUAL ||
-		    s->typeof_resolved || s->typeof_warn_src)
+		    s->typeof_resolved || sym_extra_get(s, typeof_warn_src))
 			return true;
 		if (s->type == SYM_FN) {
 			if (!sym_visit_insert(vis, s))

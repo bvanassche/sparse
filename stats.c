@@ -35,6 +35,7 @@ void show_allocation_stats(void)
 	show_stats(get_token_stats, &tot);
 	show_stats(get_ident_stats, &tot);
 	show_stats(get_symbol_stats, &tot);
+	show_stats(get_symbol_extra_stats, &tot);
 	show_stats(get_expression_stats, &tot);
 	show_stats(get_statement_stats, &tot);
 	show_stats(get_scope_stats, &tot);

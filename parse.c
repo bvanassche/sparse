@@ -783,10 +783,10 @@ static void apply_modifiers(struct position pos, struct decl_state *ctx)
 	     ctx->type_accessed_syms)) {
 		struct symbol *wrap = alloc_symbol(pos, SYM_TYPEOF);
 		wrap->ctype.base_type = ctx->ctype.base_type;
-		wrap->typeof_mode = ctx->mode;
+		sym_extra_set(wrap, typeof_mode, ctx->mode);
 		if (ctx->type_accessed_syms)
 			concat_symbol_list(ctx->type_accessed_syms,
-					   &wrap->type_accessed_syms);
+					   &sym_ensure_extra(wrap)->type_accessed_syms);
 		ctx->ctype.base_type = wrap;
 		return;
 	}
@@ -851,7 +851,7 @@ static void apply_bitwise(struct position pos, struct decl_state *ctx)
 		return;
 	}
 	type = alloc_symbol(pos, SYM_BASETYPE);
-	*type = *ctx->ctype.base_type;
+	sym_copy(type, ctx->ctype.base_type);
 	type->aux = NULL;
 	type->ctype.base_type = ctx->ctype.base_type;
 	type->type = SYM_RESTRICT;
@@ -860,7 +860,7 @@ static void apply_bitwise(struct position pos, struct decl_state *ctx)
 	type->typeof_unqual_resolved = 0;
 	type->typeof_resolving = 0;
 	type->deferred_typeof_check = 0;
-	type->type_accessed_syms = NULL;
+	sym_extra_set(type, type_accessed_syms, NULL);
 	type->examined = 0;
 	ctx->ctype.base_type = type;
 	if (type->bit_size > 0 && type->bit_size < bits_in_int &&
@@ -1099,11 +1099,11 @@ static void add_unique_typedef_user(struct symbol *src, struct symbol *user)
 
 	if (!src || !user || src == user)
 		return;
-	FOR_EACH_PTR(src->typedef_users, u) {
+	FOR_EACH_PTR(sym_extra_get(src, typedef_users), u) {
 		if (u == user)
 			return;
 	} END_FOR_EACH_PTR(u);
-	add_symbol(&src->typedef_users, user);
+	add_symbol(&sym_ensure_extra(src)->typedef_users, user);
 }
 
 static void attach_fn_typedef_deps(struct symbol *decl);
@@ -1123,10 +1123,10 @@ static void attach_typedef_user(struct symbol *sym, struct symbol *td,
 	    td->deferred_dup_done)
 		return;
 	if (in_preamble(td) && in_preamble(owner)) {
-		if (td->visible_same &&
+		if (sym_extra_get(td, visible_same) &&
 		    has_unprototyped_fn(td->ctype.base_type, 0) &&
 		    owner->type == SYM_NODE)
-			owner->typedef_source = td;
+			sym_extra_set(owner, typedef_source, td);
 		return;
 	}
 	old_base = td->ctype.base_type;
@@ -1144,7 +1144,7 @@ static void attach_typedef_user(struct symbol *sym, struct symbol *td,
 			if (owner->type == SYM_NODE) {
 				if (owner->namespace == NS_TYPEDEF)
 					owner->typedef_user_chain = 1;
-				owner->typedef_source = td;
+				sym_extra_set(owner, typedef_source, td);
 			}
 			add_unique_typedef_user(td, sym);
 			if (sym != owner && owner->type == SYM_NODE)
@@ -1223,7 +1223,7 @@ static void snapshot_tu_preamble_enum(struct tu_bitwise_enum *dst,
 		.orig_endpos = esym->endpos,
 		.orig_base = esym->ctype.base_type,
 		.orig_symbol_list = esym->symbol_list,
-		.orig_range = esym->range,
+		.orig_range = sym_get_range(esym),
 		.orig_bit_size = esym->bit_size,
 		.orig_rank = esym->rank,
 		.orig_modifiers = esym->ctype.modifiers,
@@ -1241,9 +1241,9 @@ static void snapshot_tu_preamble_enum(struct tu_bitwise_enum *dst,
 		.orig_examined_once = esym->examined_once,
 		.orig_enum_mix_bitwise = esym->enum_mix_bitwise,
 		.orig_enum_bitwise = esym->enum_bitwise,
-		.orig_enum_bitwise_tu_gen = esym->enum_bitwise_tu_gen,
+		.orig_enum_bitwise_tu_gen = sym_extra_get(esym, enum_bitwise_tu_gen),
 		.orig_defined_gen = esym->defined_gen,
-		.orig_attr_gen = esym->attr_gen,
+		.orig_attr_gen = sym_extra_get(esym, attr_gen),
 	};
 }
 
@@ -1255,7 +1255,7 @@ static void restore_tu_preamble_enum_full(struct symbol *esym,
 	esym->endpos = e->orig_endpos;
 	esym->ctype.base_type = e->orig_base;
 	esym->symbol_list = e->orig_symbol_list;
-	esym->range = e->orig_range;
+	sym_set_range(esym, e->orig_range);
 	esym->bit_size = e->orig_bit_size;
 	esym->rank = e->orig_rank;
 	esym->ctype.modifiers = e->orig_modifiers;
@@ -1271,9 +1271,9 @@ static void restore_tu_preamble_enum_full(struct symbol *esym,
 	esym->defined = e->orig_defined;
 	esym->enum_mix_bitwise = e->orig_enum_mix_bitwise;
 	esym->enum_bitwise = e->orig_enum_bitwise;
-	esym->enum_bitwise_tu_gen = e->orig_enum_bitwise_tu_gen;
+	sym_extra_set(esym, enum_bitwise_tu_gen, e->orig_enum_bitwise_tu_gen);
 	esym->defined_gen = e->orig_defined_gen;
-	esym->attr_gen = e->orig_attr_gen;
+	sym_extra_set(esym, attr_gen, e->orig_attr_gen);
 	esym->examined = restore_examined ? e->orig_examined : 0;
 	esym->examined_once = restore_examined ? e->orig_examined_once : 0;
 }
@@ -1444,7 +1444,7 @@ void record_tu_collapsed_restrict(struct symbol *sym, struct symbol *f)
 			.orig_rank = sym->rank,
 			.orig_explicit_alignment = sym->explicit_alignment,
 			.orig_typedef_alignment = sym->typedef_alignment,
-			.orig_container_align = sym->container_align,
+			.orig_container_align = sym_extra_get(sym, container_align),
 			.orig_has_aligned = sym->has_aligned,
 			.orig_has_alignas = sym->has_alignas,
 			.orig_packed = sym->packed,
@@ -1465,7 +1465,7 @@ void record_tu_collapsed_restrict(struct symbol *sym, struct symbol *f)
 			rec.f_orig_rank = f->rank;
 			rec.f_orig_explicit_alignment = f->explicit_alignment;
 			rec.f_orig_typedef_alignment = f->typedef_alignment;
-			rec.f_orig_container_align = f->container_align;
+			rec.f_orig_container_align = sym_extra_get(f, container_align);
 			rec.f_orig_has_aligned = f->has_aligned;
 			rec.f_orig_has_alignas = f->has_alignas;
 			rec.f_orig_packed = f->packed;
@@ -1507,7 +1507,7 @@ void record_tu_preamble_node(struct symbol *sym, bool suspend_only)
 			.orig_offset = sym->offset,
 			.orig_explicit_alignment = sym->explicit_alignment,
 			.orig_typedef_alignment = sym->typedef_alignment,
-			.orig_container_align = sym->container_align,
+			.orig_container_align = sym_extra_get(sym, container_align),
 			.orig_has_aligned = sym->has_aligned,
 			.orig_has_alignas = sym->has_alignas,
 			.orig_packed = sym->packed,
@@ -1621,7 +1621,7 @@ struct tu_preamble_enum_save *suspend_tu_preamble_enums(void)
 				esym->designated_init = e->orig_designated_init;
 				esym->transparent_union = e->orig_transparent_union;
 				esym->defined_gen = e->orig_defined_gen;
-				esym->attr_gen = e->orig_attr_gen;
+				sym_extra_set(esym, attr_gen, e->orig_attr_gen);
 			}
 		}
 	}
@@ -1651,7 +1651,7 @@ struct tu_preamble_enum_save *suspend_tu_preamble_enums(void)
 				.aux = sym->aux,
 				.explicit_alignment = sym->explicit_alignment,
 				.typedef_alignment = sym->typedef_alignment,
-				.container_align = sym->container_align,
+				.container_align = sym_extra_get(sym, container_align),
 				.has_aligned = sym->has_aligned,
 				.has_alignas = sym->has_alignas,
 				.packed = sym->packed,
@@ -1673,7 +1673,7 @@ struct tu_preamble_enum_save *suspend_tu_preamble_enums(void)
 			sym->aux = NULL;
 			sym->explicit_alignment = r->orig_explicit_alignment;
 			sym->typedef_alignment = r->orig_typedef_alignment;
-			sym->container_align = r->orig_container_align;
+			sym_extra_set(sym, container_align, r->orig_container_align);
 			sym->has_aligned = r->orig_has_aligned;
 			sym->has_alignas = r->orig_has_alignas;
 			sym->packed = r->orig_packed;
@@ -1691,7 +1691,7 @@ struct tu_preamble_enum_save *suspend_tu_preamble_enums(void)
 				sc->f_aux = f->aux;
 				sc->f_explicit_alignment = f->explicit_alignment;
 				sc->f_typedef_alignment = f->typedef_alignment;
-				sc->f_container_align = f->container_align;
+				sc->f_container_align = sym_extra_get(f, container_align);
 				sc->f_has_aligned = f->has_aligned;
 				sc->f_has_alignas = f->has_alignas;
 				sc->f_packed = f->packed;
@@ -1712,7 +1712,7 @@ struct tu_preamble_enum_save *suspend_tu_preamble_enums(void)
 				f->aux = NULL;
 				f->explicit_alignment = r->f_orig_explicit_alignment;
 				f->typedef_alignment = r->f_orig_typedef_alignment;
-				f->container_align = r->f_orig_container_align;
+				sym_extra_set(f, container_align, r->f_orig_container_align);
 				f->has_aligned = r->f_orig_has_aligned;
 				f->has_alignas = r->f_orig_has_alignas;
 				f->packed = r->f_orig_packed;
@@ -1736,7 +1736,7 @@ struct tu_preamble_enum_save *suspend_tu_preamble_enums(void)
 			struct tu_preamble_node *n = &tu_preamble_nodes[i];
 			struct symbol *sym = n->sym;
 
-			if (sym->layout_frozen && sym->frozen_tu_gen == 0)
+			if (sym->layout_frozen && sym_extra_get(sym, frozen_tu_gen) == 0)
 				continue;
 			s->saved_nodes[i] = (struct tu_preamble_node_save){
 				.sym = sym,
@@ -1747,7 +1747,7 @@ struct tu_preamble_enum_save *suspend_tu_preamble_enums(void)
 				.aux = sym->aux,
 				.explicit_alignment = sym->explicit_alignment,
 				.typedef_alignment = sym->typedef_alignment,
-				.container_align = sym->container_align,
+				.container_align = sym_extra_get(sym, container_align),
 				.has_aligned = sym->has_aligned,
 				.has_alignas = sym->has_alignas,
 				.packed = sym->packed,
@@ -1756,7 +1756,7 @@ struct tu_preamble_enum_save *suspend_tu_preamble_enums(void)
 				.examined = sym->examined,
 				.examined_once = sym->examined_once,
 				.layout_frozen = sym->layout_frozen,
-				.frozen_tu_gen = sym->frozen_tu_gen,
+				.frozen_tu_gen = sym_extra_get(sym, frozen_tu_gen),
 			};
 			sym->ctype = n->orig_ctype;
 			sym->ctype.contexts = NULL;
@@ -1768,7 +1768,7 @@ struct tu_preamble_enum_save *suspend_tu_preamble_enums(void)
 			sym->aux = NULL;
 			sym->explicit_alignment = n->orig_explicit_alignment;
 			sym->typedef_alignment = n->orig_typedef_alignment;
-			sym->container_align = n->orig_container_align;
+			sym_extra_set(sym, container_align, n->orig_container_align);
 			sym->has_aligned = n->orig_has_aligned;
 			sym->has_alignas = n->orig_has_alignas;
 			sym->packed = n->orig_packed;
@@ -1777,7 +1777,7 @@ struct tu_preamble_enum_save *suspend_tu_preamble_enums(void)
 			sym->examined = 0;
 			sym->examined_once = 0;
 			sym->layout_frozen = 0;
-			sym->frozen_tu_gen = 0;
+			sym_extra_set(sym, frozen_tu_gen, 0);
 		}
 	}
 	return s;
@@ -1802,7 +1802,7 @@ void resume_tu_preamble_enums(struct tu_preamble_enum_save *s)
 		sym->aux = sn->aux;
 		sym->explicit_alignment = sn->explicit_alignment;
 		sym->typedef_alignment = sn->typedef_alignment;
-		sym->container_align = sn->container_align;
+		sym_extra_set(sym, container_align, sn->container_align);
 		sym->has_aligned = sn->has_aligned;
 		sym->has_alignas = sn->has_alignas;
 		sym->packed = sn->packed;
@@ -1811,7 +1811,7 @@ void resume_tu_preamble_enums(struct tu_preamble_enum_save *s)
 		sym->examined = sn->examined;
 		sym->examined_once = sn->examined_once;
 		sym->layout_frozen = sn->layout_frozen;
-		sym->frozen_tu_gen = sn->frozen_tu_gen;
+		sym_extra_set(sym, frozen_tu_gen, sn->frozen_tu_gen);
 	}
 	for (i = 0; i < s->nr_collapsed; i++) {
 		struct tu_collapsed_restrict_save *sc = &s->saved_collapsed[i];
@@ -1828,7 +1828,7 @@ void resume_tu_preamble_enums(struct tu_preamble_enum_save *s)
 		sym->aux = sc->aux;
 		sym->explicit_alignment = sc->explicit_alignment;
 		sym->typedef_alignment = sc->typedef_alignment;
-		sym->container_align = sc->container_align;
+		sym_extra_set(sym, container_align, sc->container_align);
 		sym->has_aligned = sc->has_aligned;
 		sym->has_alignas = sc->has_alignas;
 		sym->packed = sc->packed;
@@ -1846,7 +1846,7 @@ void resume_tu_preamble_enums(struct tu_preamble_enum_save *s)
 			f->aux = sc->f_aux;
 			f->explicit_alignment = sc->f_explicit_alignment;
 			f->typedef_alignment = sc->f_typedef_alignment;
-			f->container_align = sc->f_container_align;
+			sym_extra_set(f, container_align, sc->f_container_align);
 			f->has_aligned = sc->f_has_aligned;
 			f->has_alignas = sc->f_has_alignas;
 			f->packed = sc->f_packed;
@@ -1883,11 +1883,11 @@ void reset_tu_preamble_enums(void)
 				if (esym->designated_init != e->post_def_designated_init ||
 				    esym->transparent_union != e->post_def_transparent_union ||
 				    esym->defined_gen != e->post_def_defined_gen ||
-				    esym->attr_gen != e->post_def_attr_gen) {
+				    sym_extra_get(esym, attr_gen) != e->post_def_attr_gen) {
 					esym->designated_init = e->post_def_designated_init;
 					esym->transparent_union = e->post_def_transparent_union;
 					esym->defined_gen = e->post_def_defined_gen;
-					esym->attr_gen = e->post_def_attr_gen;
+					sym_extra_set(esym, attr_gen, e->post_def_attr_gen);
 					reverted = true;
 				}
 				e->post_def_attrs_saved = 0;
@@ -1904,11 +1904,11 @@ void reset_tu_preamble_enums(void)
 		} else if (esym->designated_init != e->orig_designated_init ||
 			   esym->transparent_union != e->orig_transparent_union ||
 			   esym->defined_gen != e->orig_defined_gen ||
-			   esym->attr_gen != e->orig_attr_gen) {
+			   sym_extra_get(esym, attr_gen) != e->orig_attr_gen) {
 			esym->designated_init = e->orig_designated_init;
 			esym->transparent_union = e->orig_transparent_union;
 			esym->defined_gen = e->orig_defined_gen;
-			esym->attr_gen = e->orig_attr_gen;
+			sym_extra_set(esym, attr_gen, e->orig_attr_gen);
 			reverted = true;
 		}
 	}
@@ -1930,7 +1930,7 @@ void reset_tu_preamble_enums(void)
 		sym->rank = r->orig_rank;
 		sym->explicit_alignment = r->orig_explicit_alignment;
 		sym->typedef_alignment = r->orig_typedef_alignment;
-		sym->container_align = r->orig_container_align;
+		sym_extra_set(sym, container_align, r->orig_container_align);
 		sym->has_aligned = r->orig_has_aligned;
 		sym->has_alignas = r->orig_has_alignas;
 		sym->packed = r->orig_packed;
@@ -1947,7 +1947,7 @@ void reset_tu_preamble_enums(void)
 			r->f->rank = r->f_orig_rank;
 			r->f->explicit_alignment = r->f_orig_explicit_alignment;
 			r->f->typedef_alignment = r->f_orig_typedef_alignment;
-			r->f->container_align = r->f_orig_container_align;
+			sym_extra_set(r->f, container_align, r->f_orig_container_align);
 			r->f->has_aligned = r->f_orig_has_aligned;
 			r->f->has_alignas = r->f_orig_has_alignas;
 			r->f->packed = r->f_orig_packed;
@@ -1975,7 +1975,7 @@ void reset_tu_preamble_enums(void)
 			keep++;
 			continue;
 		}
-		if (sym->layout_frozen && sym->frozen_tu_gen == 0)
+		if (sym->layout_frozen && sym_extra_get(sym, frozen_tu_gen) == 0)
 			continue;
 		sym->ctype = n->orig_ctype;
 		sym->bit_size = n->orig_bit_size;
@@ -1984,7 +1984,7 @@ void reset_tu_preamble_enums(void)
 		sym->aux = NULL;
 		sym->explicit_alignment = n->orig_explicit_alignment;
 		sym->typedef_alignment = n->orig_typedef_alignment;
-		sym->container_align = n->orig_container_align;
+		sym_extra_set(sym, container_align, n->orig_container_align);
 		sym->has_aligned = n->orig_has_aligned;
 		sym->has_alignas = n->orig_has_alignas;
 		sym->packed = n->orig_packed;
@@ -2019,7 +2019,7 @@ static bool apply_enum_tag_bitwise(struct symbol *esym, bool allow_wrap)
 	orig = esym->ctype.base_type;
 	save_tu_preamble_enum(esym);
 	r = alloc_symbol(esym->pos, SYM_BASETYPE);
-	*r = *orig;
+	sym_copy(r, orig);
 	r->aux = NULL;
 	r->ctype.base_type = orig;
 	r->type = SYM_RESTRICT;
@@ -2048,8 +2048,8 @@ static bool apply_enum_tag_bitwise(struct symbol *esym, bool allow_wrap)
 static bool enum_bitwise_active(const struct symbol *sym)
 {
 	return sym && sym->enum_bitwise &&
-	       (sym->enum_bitwise_tu_gen == 0 ||
-		sym->enum_bitwise_tu_gen == input_stream_tu_gen);
+	       (sym_extra_get(sym, enum_bitwise_tu_gen) == 0 ||
+		sym_extra_get(sym, enum_bitwise_tu_gen) == input_stream_tu_gen);
 }
 
 static struct token *struct_union_enum_specifier(enum type type,
@@ -2166,7 +2166,7 @@ static struct token *struct_union_enum_specifier(enum type type,
 						save_tu_preamble_enum(sym);
 						sym->designated_init = 1;
 						bump_tag_def_gen();
-						sym->attr_gen = tag_def_gen;
+						sym_extra_set(sym, attr_gen, tag_def_gen);
 						if (sync)
 							sync_preamble_tag_clone_attr(sym);
 					}
@@ -2182,7 +2182,7 @@ static struct token *struct_union_enum_specifier(enum type type,
 						save_tu_preamble_enum(sym);
 						sym->transparent_union = 1;
 						bump_tag_def_gen();
-						sym->attr_gen = tag_def_gen;
+						sym_extra_set(sym, attr_gen, tag_def_gen);
 						if (sync)
 							sync_preamble_tag_clone_attr(sym);
 					}
@@ -2202,8 +2202,8 @@ static struct token *struct_union_enum_specifier(enum type type,
 					if (!enum_bitwise_active(sym)) {
 						save_tu_preamble_enum(sym);
 						sym->enum_bitwise = 1;
-						sym->enum_bitwise_tu_gen =
-							input_stream_tu_gen;
+						sym_extra_set(sym, enum_bitwise_tu_gen,
+							      input_stream_tu_gen);
 					}
 				}
 			}
@@ -2327,7 +2327,7 @@ static struct token *struct_union_enum_specifier(enum type type,
 	if (sym->type == SYM_ENUM && sym->packed && !sym->fixed_type &&
 	    !sym->has_mode && sym->ctype.base_type &&
 	    is_int_type(sym->ctype.base_type)) {
-		struct symbol *base = get_enum_base_type(sym->range, 1);
+		struct symbol *base = get_enum_base_type(sym_get_range(sym), 1);
 		if (base && base != &bad_ctype) {
 			sym->ctype.base_type = base;
 			sym->ctype.modifiers &= ~MOD_SIGNEDNESS;
@@ -2341,7 +2341,7 @@ static struct token *struct_union_enum_specifier(enum type type,
 		if (has_pre_def_snap)
 			save_tu_preamble_enum_snap(&pre_def_snap);
 		sym->enum_bitwise = 0;
-		sym->enum_bitwise_tu_gen = 0;
+		sym_extra_set(sym, enum_bitwise_tu_gen, 0);
 		if (!apply_enum_tag_bitwise(sym, !sym->enum_mix_bitwise) &&
 		    had_deferred && !bitwise_mod && !sym->enum_mix_bitwise) {
 			if (!sym->ctype.base_type ||
@@ -2963,7 +2963,7 @@ static struct token *parse_enum_declaration(struct token *token, struct symbol *
 			;
 		else
 			base_type = get_enum_base_type(range, parent->packed);
-		parent->range = range;
+		sym_set_range(parent, range);
 		parent->ctype.base_type = base_type;
 		parent->ctype.modifiers |=
 			(base_type->ctype.modifiers & MOD_UNSIGNED);
@@ -3297,7 +3297,7 @@ static bool type_needs_typeof_defer_rec(struct symbol *sym, int ptr_budget,
 		return false;
 	if (depth > 256)
 		return true;
-	if (sym->type_accessed_syms && ptr_budget >= 0)
+	if (sym_extra_get(sym, type_accessed_syms) && ptr_budget >= 0)
 		return true;
 	switch (sym->type) {
 	case SYM_TYPEOF:
@@ -3316,7 +3316,7 @@ static bool type_needs_typeof_defer_rec(struct symbol *sym, int ptr_budget,
 		}
 		return true;
 	case SYM_PTR: {
-		int next_budget = sym->deferred_f_modifiers ?
+		int next_budget = sym_extra_get(sym, deferred_f_modifiers) ?
 				  ptr_budget :
 				  (ptr_budget > 0 ? ptr_budget - 1 : -1);
 
@@ -3344,14 +3344,14 @@ static bool type_needs_typeof_defer_rec(struct symbol *sym, int ptr_budget,
 		return res;
 	}
 	case SYM_NODE:
-		if (sym->typedef_source && in_preamble(sym->typedef_source)) {
+		if (sym_extra_get(sym, typedef_source) && in_preamble(sym_extra_get(sym, typedef_source))) {
 			struct symbol *prev;
 
-			for (prev = sym->typedef_source; prev;
-			     prev = prev->visible_same) {
+			for (prev = sym_extra_get(sym, typedef_source); prev;
+			     prev = sym_extra_get(prev, visible_same)) {
 				struct symbol *pbase =
-					prev->preamble_raw_fn ?
-					prev->preamble_raw_fn :
+					sym_extra_get(prev, preamble_raw_fn) ?
+					sym_extra_get(prev, preamble_raw_fn) :
 					prev->ctype.base_type;
 
 				if (type_needs_typeof_defer_rec(pbase,
@@ -3429,7 +3429,7 @@ static bool type_has_typeof(struct symbol *sym)
 static void apply_typeof_target(struct symbol *sym, struct decl_state *ctx)
 {
 	if (ctx->typeof_target && sym->ctype.base_type == ctx->typeof_base)
-		sym->typeof_target = ctx->typeof_target;
+		sym_extra_set(sym, typeof_target, ctx->typeof_target);
 }
 
 static inline void merge_ctx_typedef_alignment(struct decl_state *ctx,
@@ -3491,13 +3491,13 @@ static void inherit_array_typedef_alignment(struct position pos,
 	    sym->explicit_alignment || sym->typedef_alignment) {
 		struct symbol *arr = alloc_symbol(pos, SYM_ARRAY);
 
-		*arr = *base;
+		sym_copy(arr, base);
 		arr->aux = NULL;
-		arr->orig_array = base->orig_array ? base->orig_array : base;
+		sym_extra_set(arr, orig_array, sym_extra_get(base, orig_array) ? sym_extra_get(base, orig_array) : base);
 		arr->examined = 0;
 		arr->needs_reexam = 0;
 		arr->ctype.alignment = 0;
-		arr->vla_freezes = dup_symbol_list(base->vla_freezes);
+		sym_extra_set(arr, vla_freezes, dup_symbol_list(sym_extra_get(base, vla_freezes)));
 		apply_array_align_overrides(arr, sym);
 		ctx->ctype.base_type = arr;
 	}
@@ -3631,7 +3631,7 @@ static struct token *typeof_specifier_helper(struct token *token, struct symbol 
 		      has_unprototyped_fn(td_source->ctype.base_type, 0)) &&
 		     !td_source->deferred_dup_done &&
 		     (!in_preamble(td_source) || !in_preamble(sym) ||
-		      td_source->visible_same))) {
+		      sym_extra_get(td_source, visible_same)))) {
 			struct symbol *typeof_sym = alloc_symbol(token->pos, qual ? SYM_TYPEOF : SYM_TYPEOF_UNQUAL);
 			typeof_sym->ctype.base_type = sym;
 			ctx->ctype.base_type = typeof_sym;
@@ -3751,13 +3751,14 @@ static void apply_constexpr_const(struct symbol *sym)
 		if (base->type != SYM_NODE && base->type != SYM_ARRAY)
 			break;
 		struct symbol *copy = alloc_symbol(base->pos, base->type);
-		*copy = *base;
+		sym_copy(copy, base);
 		copy->aux = NULL;
 		copy->ctype.modifiers |= MOD_CONST;
 		if (copy->type == SYM_ARRAY) {
-			copy->vla_freezes = dup_symbol_list(base->vla_freezes);
-			copy->orig_array = base->orig_array ?
-					   base->orig_array : base;
+			sym_extra_set(copy, vla_freezes, dup_symbol_list(sym_extra_get(base, vla_freezes)));
+			sym_extra_set(copy, orig_array,
+				      sym_extra_get(base, orig_array) ?
+				      sym_extra_get(base, orig_array) : base);
 		}
 		ctype->base_type = copy;
 		ctype = &copy->ctype;
@@ -4089,7 +4090,7 @@ static struct token *attribute_designated_init(struct token *token, struct symbo
 			save_tu_preamble_enum(tag);
 			tag->designated_init = 1;
 			bump_tag_def_gen();
-			tag->attr_gen = tag_def_gen;
+			sym_extra_set(tag, attr_gen, tag_def_gen);
 			if (sync)
 				sync_preamble_tag_clone_attr(tag);
 		}
@@ -4099,7 +4100,7 @@ static struct token *attribute_designated_init(struct token *token, struct symbo
 			save_tu_preamble_enum(orig);
 			orig->designated_init = 1;
 			bump_tag_def_gen();
-			orig->attr_gen = tag_def_gen;
+			sym_extra_set(orig, attr_gen, tag_def_gen);
 			if (sync)
 				sync_preamble_tag_clone_attr(orig);
 		}
@@ -4125,7 +4126,7 @@ static struct token *attribute_transparent_union(struct token *token, struct sym
 			save_tu_preamble_enum(tag);
 			tag->transparent_union = 1;
 			bump_tag_def_gen();
-			tag->attr_gen = tag_def_gen;
+			sym_extra_set(tag, attr_gen, tag_def_gen);
 			if (sync)
 				sync_preamble_tag_clone_attr(tag);
 		}
@@ -4135,7 +4136,7 @@ static struct token *attribute_transparent_union(struct token *token, struct sym
 			save_tu_preamble_enum(orig);
 			orig->transparent_union = 1;
 			bump_tag_def_gen();
-			orig->attr_gen = tag_def_gen;
+			sym_extra_set(orig, attr_gen, tag_def_gen);
 			if (sync)
 				sync_preamble_tag_clone_attr(orig);
 		}
@@ -4441,23 +4442,23 @@ static struct token *declaration_specifiers(struct token *token, struct decl_sta
 			seen |= Set_S | Set_T;
 			if (in_preamble(s) && toplevel(s->scope)) {
 				struct symbol *raw_td_base =
-					s->preamble_raw_fn ?
-					s->preamble_raw_fn : s->ctype.base_type;
+					sym_extra_get(s, preamble_raw_fn) ?
+					sym_extra_get(s, preamble_raw_fn) : s->ctype.base_type;
 				struct symbol *td_base =
 					clone_preamble_typeof_type(raw_td_base);
 
-				if (s->visible_same && td_base &&
+				if (sym_extra_get(s, visible_same) && td_base &&
 				    has_unprototyped_fn(td_base, 0)) {
 					bool has_def_typeof =
 						sym_contains_deferred_typeof(td_base);
 					struct symbol *vp;
 
-					for (vp = s->visible_same;
+					for (vp = sym_extra_get(s, visible_same);
 					     !has_def_typeof && vp;
-					     vp = vp->visible_same) {
+					     vp = sym_extra_get(vp, visible_same)) {
 						struct symbol *vbase =
-							vp->preamble_raw_fn ?
-							vp->preamble_raw_fn :
+							sym_extra_get(vp, preamble_raw_fn) ?
+							sym_extra_get(vp, preamble_raw_fn) :
 							vp->ctype.base_type;
 
 						if (sym_contains_deferred_typeof(vbase))
@@ -4470,7 +4471,7 @@ static struct token *declaration_specifiers(struct token *token, struct decl_sta
 							alloc_symbol(token->pos,
 								     s->type);
 
-						*tmp = *s;
+						sym_copy(tmp, s);
 						tmp->pos = token->pos;
 						tmp->ctype.base_type = td_base;
 						tmp->examined = 0;
@@ -4492,7 +4493,7 @@ static struct token *declaration_specifiers(struct token *token, struct decl_sta
 							  MOD_ACCESS |
 							  MOD_USERTYPE);
 						wrap->ctype.base_type = td_base;
-						wrap->typedef_source = s;
+						sym_extra_set(wrap, typedef_source, s);
 						td_base = wrap;
 					}
 				}
@@ -4500,42 +4501,42 @@ static struct token *declaration_specifiers(struct token *token, struct decl_sta
 			} else {
 				ctx->ctype.base_type = s->ctype.base_type;
 			}
-			if (s->type_accessed_syms)
-				concat_symbol_list(s->type_accessed_syms,
+			if (sym_extra_get(s, type_accessed_syms))
+				concat_symbol_list(sym_extra_get(s, type_accessed_syms),
 						   &ctx->type_accessed_syms);
 			if (s->ctype.base_type &&
-			    s->ctype.base_type->type_accessed_syms)
+			    sym_extra_get(s->ctype.base_type, type_accessed_syms))
 				concat_symbol_list(
-					s->ctype.base_type->type_accessed_syms,
+					sym_extra_get(s->ctype.base_type, type_accessed_syms),
 					&ctx->type_accessed_syms);
 			apply_ctype(token->pos, &ctx->ctype, &s->ctype);
-			if (s->deferred_f_modifiers) {
+			if (sym_extra_get(s, deferred_f_modifiers)) {
 				struct symbol *wrap;
 
 				wrap = alloc_symbol(token->pos, SYM_NODE);
 				wrap->ctype.base_type = ctx->ctype.base_type;
-				wrap->deferred_f_modifiers =
-					s->deferred_f_modifiers;
+				sym_extra_set(wrap, deferred_f_modifiers,
+					      sym_extra_get(s, deferred_f_modifiers));
 				ctx->ctype.base_type = wrap;
 			}
-			if (s->deferred_f_fallback_mods) {
+			if (sym_extra_get(s, deferred_f_fallback_mods)) {
 				struct symbol *sb = s->ctype.base_type;
 
 				while (sb && sb->type == SYM_NODE)
 					sb = sb->ctype.base_type;
 				if (sb && sb->type == SYM_FN)
 					ctx->deferred_f_fallback_mods |=
-						s->deferred_f_fallback_mods;
+						sym_extra_get(s, deferred_f_fallback_mods);
 			}
 			ctx->typedef_mods |= (s->ctype.modifiers & ~prev_mods) &
 					     (MOD_ALIGNED | MOD_WEAK | MOD_NONSTRING);
 			inherit_array_typedef_alignment(token->pos, ctx, s);
-			if (s->suppressed_type_warn && s->typeof_warn_src) {
+			if (s->suppressed_type_warn && sym_extra_get(s, typeof_warn_src)) {
 				struct symbol *wrap;
 
 				wrap = alloc_symbol(token->pos, SYM_NODE);
 				wrap->ctype.base_type = ctx->ctype.base_type;
-				wrap->typeof_warn_src = s->typeof_warn_src;
+				sym_extra_set(wrap, typeof_warn_src, sym_extra_get(s, typeof_warn_src));
 				wrap->suppressed_type_warn = 1;
 				ctx->ctype.base_type = wrap;
 			}
@@ -4939,7 +4940,7 @@ static void apply_tail_ptr_f_mods(struct symbol *ptr, unsigned long f_mods)
 	if (!f_mods)
 		return;
 	if (is_deferred_typeof(ptr->ctype.base_type)) {
-		ptr->deferred_f_modifiers |= f_mods;
+		sym_extra_or(ptr, deferred_f_modifiers, f_mods);
 		ptr->had_deferred_f = 1;
 	} else {
 		ptr->ctype.modifiers |= f_mods;
@@ -5095,8 +5096,9 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 				if (is_deferred_typeof(base_type->ctype.base_type)) {
 					if (nested_fn && first_fn_parent) {
 						if (first_fn_parent_sym)
-							first_fn_parent_sym->deferred_f_fallback_mods |=
-								ptr_f_mods;
+							sym_extra_or(first_fn_parent_sym,
+								     deferred_f_fallback_mods,
+								     ptr_f_mods);
 						else
 							ctx->deferred_f_fallback_mods |=
 								ptr_f_mods;
@@ -5155,8 +5157,8 @@ static struct token *direct_declarator(struct token *token, struct decl_state *c
 		if (!nested_fn) {
 			ctype->modifiers |= ctx->f_modifiers;
 			if (ctx->deferred_f_fallback_mods && ctype_owner) {
-				ctype_owner->deferred_f_fallback_mods |=
-					ctx->deferred_f_fallback_mods;
+				sym_extra_or(ctype_owner, deferred_f_fallback_mods,
+					     ctx->deferred_f_fallback_mods);
 				ctx->deferred_f_fallback_mods = 0;
 			}
 		}
@@ -5426,13 +5428,13 @@ static struct symbol *clone_ptr_chain(struct symbol *decl, struct symbol *base)
 	struct symbol *cur = decl->ctype.base_type;
 	struct symbol **dst = &decl->ctype.base_type;
 
-	*ptr = *base;
+	sym_copy(ptr, base);
 	ptr->examined = 0;
 	ptr->examined_once = 0;
 	while (cur && cur != base && cur->type == SYM_NODE) {
 		struct symbol *n = alloc_symbol(decl->pos, SYM_NODE);
 
-		*n = *cur;
+		sym_copy(n, cur);
 		n->examined = 0;
 		n->examined_once = 0;
 		*dst = n;
@@ -5456,7 +5458,7 @@ static void apply_fn_ptr_modifiers(struct symbol *decl, unsigned long f_modifier
 	if (!base)
 		return;
 	if (is_deferred_typeof(base)) {
-		decl->deferred_f_modifiers |= f_modifiers;
+		sym_extra_or(decl, deferred_f_modifiers, f_modifiers);
 		return;
 	}
 	while (base && base->type == SYM_NODE)
@@ -5471,7 +5473,7 @@ static void apply_fn_ptr_modifiers(struct symbol *decl, unsigned long f_modifier
 	} else if (target && is_deferred_typeof(target)) {
 		struct symbol *ptr = clone_ptr_chain(decl, base);
 
-		ptr->deferred_f_modifiers |= f_modifiers;
+		sym_extra_or(ptr, deferred_f_modifiers, f_modifiers);
 	}
 }
 
@@ -5542,11 +5544,11 @@ static struct token *declaration_list(struct token *token, struct symbol_list **
 		attach_fn_typedef_deps(decl);
 		if (ctx.type_accessed_syms)
 			concat_symbol_list(ctx.type_accessed_syms,
-					   &decl->type_accessed_syms);
+					   &sym_ensure_extra(decl)->type_accessed_syms);
 		if (ctx.cleanup)
 			sparse_error(decl->pos, "cleanup attribute may only be applied to local variables");
 		apply_decl_alignment(decl, &ctx, true);
-		decl->deferred_f_fallback_mods |= ctx.deferred_f_fallback_mods;
+		sym_extra_or(decl, deferred_f_fallback_mods, ctx.deferred_f_fallback_mods);
 		apply_fn_ptr_modifiers(decl, ctx.f_modifiers);
 		decl->endpos = token->pos;
 		if (!decl->context_dependent && !in_preamble(decl))
@@ -5625,11 +5627,11 @@ static struct token *parameter_declaration(struct token *token, struct symbol *s
 	attach_fn_typedef_deps(sym);
 	if (ctx.type_accessed_syms) {
 		concat_symbol_list(ctx.type_accessed_syms,
-				   &sym->type_accessed_syms);
+				   &sym_ensure_extra(sym)->type_accessed_syms);
 		free_ptr_list(&ctx.type_accessed_syms);
 	}
 	apply_decl_alignment(sym, &ctx, false);
-	sym->deferred_f_fallback_mods |= ctx.deferred_f_fallback_mods;
+	sym_extra_or(sym, deferred_f_fallback_mods, ctx.deferred_f_fallback_mods);
 	apply_fn_ptr_modifiers(sym, ctx.f_modifiers);
 	sym->endpos = token->pos;
 	sym->forced_arg = ctx.forced;
@@ -5703,7 +5705,7 @@ static struct token *parse_typename_td(struct token *token, struct symbol **p,
 	apply_typeof_target(sym, &ctx);
 	if (ctx.type_accessed_syms) {
 		concat_symbol_list(ctx.type_accessed_syms,
-				   &sym->type_accessed_syms);
+				   &sym_ensure_extra(sym)->type_accessed_syms);
 		free_ptr_list(&ctx.type_accessed_syms);
 	}
 	apply_decl_alignment(sym, &ctx, false);
@@ -5728,7 +5730,7 @@ static struct token *parse_typename_td(struct token *token, struct symbol **p,
 			sym->ctype.modifiers |= ctx.f_modifiers;
 		else
 			apply_fn_ptr_modifiers(sym, ctx.f_modifiers);
-		sym->deferred_f_fallback_mods |= ctx.deferred_f_fallback_mods;
+		sym_extra_or(sym, deferred_f_fallback_mods, ctx.deferred_f_fallback_mods);
 	}
 	attach_typedef_user(sym, ctx.td_source, ctx.td_base);
 	attach_fn_typedef_deps(sym);
@@ -6575,7 +6577,7 @@ static struct token *parameter_type_list(struct token *token, struct symbol *fn)
 
 		FOR_EACH_PTR(prototype_scope->symbols, s) {
 			if (s->namespace == NS_STRUCT || s->enum_member)
-				add_symbol(&fn->proto_syms, s);
+				add_symbol(&sym_ensure_extra(fn)->proto_syms, s);
 		} END_FOR_EACH_PTR(s);
 	}
 	end_prototype_scope();
@@ -6583,7 +6585,7 @@ static struct token *parameter_type_list(struct token *token, struct symbol *fn)
 	FOR_EACH_PTR(*list, arg) {
 		arg->bound = 0;
 	} END_FOR_EACH_PTR(arg);
-	FOR_EACH_PTR(fn->proto_syms, arg) {
+	FOR_EACH_PTR(sym_extra_get(fn, proto_syms), arg) {
 		arg->bound = 0;
 	} END_FOR_EACH_PTR(arg);
 	return token;
@@ -6936,7 +6938,7 @@ static struct token *parse_function_body(struct token *token, struct symbol *dec
 	FOR_EACH_PTR (base_type->arguments, arg) {
 		declare_argument(arg, base_type);
 	} END_FOR_EACH_PTR(arg);
-	FOR_EACH_PTR (base_type->proto_syms, arg) {
+	FOR_EACH_PTR (sym_extra_get(base_type, proto_syms), arg) {
 		if (!arg->bound)
 			bind_symbol(arg, arg->ident, arg->namespace);
 	} END_FOR_EACH_PTR(arg);
@@ -7057,11 +7059,11 @@ match:
 		arg->explicit_alignment = type->explicit_alignment;
 		arg->typedef_alignment = type->typedef_alignment;
 		arg->typedef_align_locked = type->typedef_align_locked;
-		arg->deferred_f_modifiers |= type->deferred_f_modifiers;
-		arg->deferred_f_fallback_mods |= type->deferred_f_fallback_mods;
-		if (type->type_accessed_syms)
-			concat_symbol_list(type->type_accessed_syms,
-					   &arg->type_accessed_syms);
+		sym_extra_or(arg, deferred_f_modifiers, sym_extra_get(type, deferred_f_modifiers));
+		sym_extra_or(arg, deferred_f_fallback_mods, sym_extra_get(type, deferred_f_fallback_mods));
+		if (sym_extra_get(type, type_accessed_syms))
+			concat_symbol_list(sym_extra_get(type, type_accessed_syms),
+					   &sym_ensure_extra(arg)->type_accessed_syms);
 		arg->context_dependent |= type->context_dependent;
 		fn->context_dependent |= type->context_dependent;
 	} END_FOR_EACH_PTR(arg);
@@ -7295,7 +7297,7 @@ static void queue_deferred_typeof_checks(struct symbol *sym)
 			break;
 		case SYM_TYPEOF:
 		case SYM_TYPEOF_UNQUAL:
-			if (cur->typeof_mode) {
+			if (sym_extra_get(cur, typeof_mode)) {
 				if (live_file_decl)
 					cur->live_file_decl = 1;
 				defer_typeof_check_sym(cur);
@@ -7361,7 +7363,7 @@ static bool attach_fn_typedef_deps_rec(struct symbol *owner, struct symbol *sym,
 					       visited, depth + 1))
 			found = true;
 		FOR_EACH_PTR(sym->arguments, arg) {
-			if (arg && (arg->typedef_source ||
+			if (arg && (sym_extra_get(arg, typedef_source) ||
 				    arg->typedef_user_chain)) {
 				add_unique_typedef_user(arg, owner);
 				found = true;
@@ -7418,9 +7420,9 @@ static void check_declarator_type(struct symbol *decl, struct decl_state *ctx,
 	base_type = unwrap_anon_typedef_node(base_type);
 	if (!base_type || base_type->type != SYM_FN)
 		return;
-	if (decl->cleanup) {
+	if (sym_extra_get(decl, cleanup)) {
 		sparse_error(decl->pos, "cleanup attribute may only be applied to local variables");
-		decl->cleanup = NULL;
+		sym_extra_set(decl, cleanup, NULL);
 	}
 	if (ctx->is_constexpr)
 		sparse_error(decl->pos,
@@ -7498,10 +7500,10 @@ static struct token *finish_declarator(struct token *token, struct symbol *decl,
 	apply_typeof_target(decl, ctx);
 	if (ctx->type_accessed_syms)
 		concat_symbol_list(ctx->type_accessed_syms,
-				   &decl->type_accessed_syms);
+				   &sym_ensure_extra(decl)->type_accessed_syms);
 	if (ctx->storage_class & MOD_EXTERN)
 		decl->explicit_extern = 1;
-	decl->cleanup = ctx->cleanup;
+	sym_extra_set(decl, cleanup, ctx->cleanup);
 	apply_decl_alignment(decl, ctx, false);
 	decl->c23_auto = ctx->autotype && ctx->has_auto;
 	if (ctx->deferred_f_fallback_mods) {
@@ -7510,19 +7512,19 @@ static struct token *finish_declarator(struct token *token, struct symbol *decl,
 		while (base && base->type == SYM_NODE)
 			base = base->ctype.base_type;
 		if (base && base->type == SYM_FN) {
-			decl->deferred_f_fallback_mods |=
-				ctx->deferred_f_fallback_mods;
+			sym_extra_or(decl, deferred_f_fallback_mods,
+				     ctx->deferred_f_fallback_mods);
 		} else if (base && base->type == SYM_PTR) {
 			struct symbol *target = base->ctype.base_type;
 
 			while (target && target->type == SYM_NODE)
 				target = target->ctype.base_type;
 			if (target && target->type == SYM_FN) {
-				base->deferred_f_fallback_mods |=
-					ctx->deferred_f_fallback_mods;
+				sym_extra_or(base, deferred_f_fallback_mods,
+					     ctx->deferred_f_fallback_mods);
 				if (decl->namespace != NS_TYPEDEF)
-					decl->deferred_f_fallback_mods |=
-						ctx->deferred_f_fallback_mods;
+					sym_extra_or(decl, deferred_f_fallback_mods,
+						     ctx->deferred_f_fallback_mods);
 			}
 		}
 	}
@@ -7598,8 +7600,8 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 				     esym->ctype.base_type == &incomplete_ctype)) {
 					if (!enum_bitwise_active(esym)) {
 						esym->enum_bitwise = 1;
-						esym->enum_bitwise_tu_gen =
-							input_stream_tu_gen;
+						sym_extra_set(esym, enum_bitwise_tu_gen,
+							      input_stream_tu_gen);
 					}
 				}
 			}
@@ -7758,9 +7760,9 @@ struct token *external_declaration(struct token *token, struct symbol_list **lis
 				add_symbol(list, decl);
 				fn_local_symbol(decl);
 			}
-		} else if (decl->cleanup) {
+		} else if (sym_extra_get(decl, cleanup)) {
 			sparse_error(decl->pos, "cleanup attribute may only be applied to local variables");
-			decl->cleanup = NULL;
+			sym_extra_set(decl, cleanup, NULL);
 		}
 		if (!is_typedef && should_bind_in_file_scope(decl))
 			rebind_scope(decl, file_scope);

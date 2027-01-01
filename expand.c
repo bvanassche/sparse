@@ -2233,8 +2233,8 @@ static struct expression *constant_symbol_value(struct symbol *sym, int offset,
 		return NULL;
 	/* Tag definitions may change the value of cached initializers. */
 	if (sym->probe_init_gen != tag_def_gen) {
-		sym->probe_initializer = NULL;
-		sym->folded_initializer = NULL;
+		sym_extra_set(sym, probe_initializer, NULL);
+		sym_extra_set(sym, folded_initializer, NULL);
 		sym->probe_init_gen = tag_def_gen;
 	}
 	/*
@@ -2256,27 +2256,32 @@ static struct expression *constant_symbol_value(struct symbol *sym, int offset,
 				return NULL;
 		}
 	} else if (conservative && sym->init_expanded < 2) {
-		struct expression **cache = fold_wide_neg_cast ?
-			&sym->folded_initializer : &sym->probe_initializer;
+		struct expression *cached = fold_wide_neg_cast ?
+			sym_extra_get(sym, folded_initializer) :
+			sym_extra_get(sym, probe_initializer);
 
-		if (!*cache) {
-			*cache = probe_symbol_initializer(sym, value);
-			if (!*cache)
+		if (!cached) {
+			cached = probe_symbol_initializer(sym, value);
+			if (!cached)
 				return NULL;
+			if (fold_wide_neg_cast)
+				sym_extra_set(sym, folded_initializer, cached);
+			else
+				sym_extra_set(sym, probe_initializer, cached);
 		}
-		value = *cache;
+		value = cached;
 	} else {
 		expand_symbol_initializer(sym);
 		if (sym->init_has_wide_cast)
 			saw_wide_neg_cast = 1;
 		if (fold_wide_neg_cast && sym->init_has_wide_cast) {
-			if (!sym->folded_initializer) {
-				sym->folded_initializer =
-					probe_symbol_initializer(sym, value);
-				if (!sym->folded_initializer)
+			if (!sym_extra_get(sym, folded_initializer)) {
+				sym_extra_set(sym, folded_initializer,
+					      probe_symbol_initializer(sym, value));
+				if (!sym_extra_get(sym, folded_initializer))
 					return NULL;
 			}
-			value = sym->folded_initializer;
+			value = sym_extra_get(sym, folded_initializer);
 		}
 	}
 	{
@@ -4023,7 +4028,7 @@ int expand_symbol(struct symbol *sym)
 	expand_symbol_depth++;
 	if (sym->initializer && !sym->expanding)
 		retval = expand_symbol_initializer(sym);
-	expand_expression(sym->cleanup);
+	expand_expression(sym_extra_get(sym, cleanup));
 	/* expand the body of the symbol */
 	if (base_type->type == SYM_FN) {
 		if (sym->accessed && !base_type->stmt) {
