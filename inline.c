@@ -3450,42 +3450,66 @@ static void resolve_tu0_typeof_in_type(struct symbol *type, int depth,
 	ast_walk_type(&w, type, depth);
 }
 
-static struct symbol *clone_tu0_snapshot_type(struct symbol *type,
-					      bool allow_fn_sig)
-{
-	struct scope *saved_fn_scope;
-	struct symbol_list *saved_copied_types;
-	bool saved_unrep, saved_suppress, saved_sig, saved_reeval, saved_snap;
-	struct symbol *res;
+struct copy_ctx_state {
+	struct scope *fn_scope;
+	struct symbol_list *copied_types;
+	bool allow_unreplaced;
+	bool suppress_unreplaced_warn;
+	bool allow_fn_sig;
+	bool saw_reeval;
+	bool tu0_snapshot;
+	bool uneval;
+};
 
-	if (!type)
-		return NULL;
-	saved_fn_scope = current_copy_fn_scope;
-	saved_copied_types = current_copied_types;
-	saved_unrep = copy_allow_unreplaced;
-	saved_suppress = copy_suppress_unreplaced_warn;
-	saved_sig = copy_allow_fn_sig;
-	saved_reeval = copy_saw_reeval;
-	saved_snap = copy_tu0_snapshot;
+static void enter_copy_ctx(struct copy_ctx_state *saved,
+			   bool allow_fn_sig, bool tu0_snapshot, bool uneval)
+{
+	saved->fn_scope = current_copy_fn_scope;
+	saved->copied_types = current_copied_types;
+	saved->allow_unreplaced = copy_allow_unreplaced;
+	saved->suppress_unreplaced_warn = copy_suppress_unreplaced_warn;
+	saved->allow_fn_sig = copy_allow_fn_sig;
+	saved->saw_reeval = copy_saw_reeval;
+	saved->tu0_snapshot = copy_tu0_snapshot;
+	saved->uneval = uneval;
 	current_copy_fn_scope = NULL;
 	current_copied_types = NULL;
 	copy_allow_unreplaced = false;
 	copy_suppress_unreplaced_warn = true;
 	copy_allow_fn_sig = allow_fn_sig;
 	copy_saw_reeval = false;
-	copy_tu0_snapshot = true;
-	unevaluated_expr_depth++;
-	res = copy_type(type);
-	unevaluated_expr_depth--;
+	if (tu0_snapshot)
+		copy_tu0_snapshot = true;
+	if (uneval)
+		unevaluated_expr_depth++;
+}
+
+static void leave_copy_ctx(const struct copy_ctx_state *saved)
+{
+	if (saved->uneval)
+		unevaluated_expr_depth--;
 	unset_replace_list(current_copied_types);
 	free_ptr_list(&current_copied_types);
-	copy_tu0_snapshot = saved_snap;
-	copy_saw_reeval = saved_reeval;
-	copy_allow_fn_sig = saved_sig;
-	copy_suppress_unreplaced_warn = saved_suppress;
-	copy_allow_unreplaced = saved_unrep;
-	current_copied_types = saved_copied_types;
-	current_copy_fn_scope = saved_fn_scope;
+	copy_tu0_snapshot = saved->tu0_snapshot;
+	copy_saw_reeval = saved->saw_reeval;
+	copy_allow_fn_sig = saved->allow_fn_sig;
+	copy_suppress_unreplaced_warn = saved->suppress_unreplaced_warn;
+	copy_allow_unreplaced = saved->allow_unreplaced;
+	current_copied_types = saved->copied_types;
+	current_copy_fn_scope = saved->fn_scope;
+}
+
+static struct symbol *clone_tu0_snapshot_type(struct symbol *type,
+					      bool allow_fn_sig)
+{
+	struct copy_ctx_state saved;
+	struct symbol *res;
+
+	if (!type)
+		return NULL;
+	enter_copy_ctx(&saved, allow_fn_sig, true, true);
+	res = copy_type(type);
+	leave_copy_ctx(&saved);
 	return res;
 }
 
@@ -3522,9 +3546,7 @@ void save_preamble_tu0_sig(struct symbol *sym)
 void refresh_preamble_fn_sig(struct symbol *sym)
 {
 	struct symbol *raw_fn, *nfn;
-	struct scope *saved_fn_scope;
-	struct symbol_list *saved_copied_types;
-	bool saved_unrep, saved_suppress, saved_sig, saved_reeval;
+	struct copy_ctx_state saved;
 	bool capture, tu0_def;
 	bool is_fn, is_fn_def;
 
@@ -3614,22 +3636,7 @@ void refresh_preamble_fn_sig(struct symbol *sym)
 				input_stream_tu_gen = 0;
 				tag_def_gen = preamble_tag_def_gen;
 
-				bool saved_snap;
-
-				saved_fn_scope = current_copy_fn_scope;
-				saved_copied_types = current_copied_types;
-				saved_unrep = copy_allow_unreplaced;
-				saved_suppress = copy_suppress_unreplaced_warn;
-				saved_sig = copy_allow_fn_sig;
-				saved_reeval = copy_saw_reeval;
-				saved_snap = copy_tu0_snapshot;
-				current_copy_fn_scope = NULL;
-				current_copied_types = NULL;
-				copy_allow_unreplaced = false;
-				copy_suppress_unreplaced_warn = true;
-				copy_allow_fn_sig = is_fn;
-				copy_saw_reeval = false;
-				copy_tu0_snapshot = true;
+				enter_copy_ctx(&saved, is_fn, true, false);
 				begin_readonly_probe(&probe_state);
 				cloned_raw = copy_type(sym->preamble_raw_fn);
 				unset_replace_list(current_copied_types);
@@ -3654,15 +3661,7 @@ void refresh_preamble_fn_sig(struct symbol *sym)
 						copy_type(probe->ctype.base_type);
 				}
 				end_readonly_probe(&probe_state);
-				unset_replace_list(current_copied_types);
-				free_ptr_list(&current_copied_types);
-				copy_tu0_snapshot = saved_snap;
-				copy_saw_reeval = saved_reeval;
-				copy_allow_fn_sig = saved_sig;
-				copy_suppress_unreplaced_warn = saved_suppress;
-				copy_allow_unreplaced = saved_unrep;
-				current_copied_types = saved_copied_types;
-				current_copy_fn_scope = saved_fn_scope;
+				leave_copy_ctx(&saved);
 
 				free(preamble_tag_cache);
 				preamble_tag_cache = saved_cache;
@@ -3692,30 +3691,10 @@ void refresh_preamble_fn_sig(struct symbol *sym)
 			if (node_snap) {
 				if (sym->ctype.base_type != target_base ||
 				    (is_fn && sym->examined)) {
-					saved_fn_scope = current_copy_fn_scope;
-					saved_copied_types = current_copied_types;
-					saved_unrep = copy_allow_unreplaced;
-					saved_suppress = copy_suppress_unreplaced_warn;
-					saved_sig = copy_allow_fn_sig;
-					saved_reeval = copy_saw_reeval;
-					current_copy_fn_scope = NULL;
-					current_copied_types = NULL;
-					copy_allow_unreplaced = false;
-					copy_suppress_unreplaced_warn = true;
-					copy_allow_fn_sig = false;
-					copy_saw_reeval = false;
-					unevaluated_expr_depth++;
+					enter_copy_ctx(&saved, false, false, true);
 					restore_preamble_node(sym, node_snap,
 							      target_base);
-					unevaluated_expr_depth--;
-					unset_replace_list(current_copied_types);
-					free_ptr_list(&current_copied_types);
-					copy_saw_reeval = saved_reeval;
-					copy_allow_fn_sig = saved_sig;
-					copy_suppress_unreplaced_warn = saved_suppress;
-					copy_allow_unreplaced = saved_unrep;
-					current_copied_types = saved_copied_types;
-					current_copy_fn_scope = saved_fn_scope;
+					leave_copy_ctx(&saved);
 					sym->examined = 0;
 					sym->examined_once = 0;
 					clear_suppressed_type_warnings(sym);
@@ -3733,19 +3712,7 @@ void refresh_preamble_fn_sig(struct symbol *sym)
 	}
 
 refresh_raw:
-	saved_fn_scope = current_copy_fn_scope;
-	saved_copied_types = current_copied_types;
-	saved_unrep = copy_allow_unreplaced;
-	saved_suppress = copy_suppress_unreplaced_warn;
-	saved_sig = copy_allow_fn_sig;
-	saved_reeval = copy_saw_reeval;
-	current_copy_fn_scope = NULL;
-	current_copied_types = NULL;
-	copy_allow_unreplaced = false;
-	copy_suppress_unreplaced_warn = true;
-	copy_allow_fn_sig = is_fn;
-	copy_saw_reeval = false;
-	unevaluated_expr_depth++;
+	enter_copy_ctx(&saved, is_fn, false, true);
 	nfn = copy_type(sym->preamble_raw_fn);
 	if (nfn && (nfn != sym->preamble_raw_fn || sym->ctype.base_type != nfn ||
 		    (is_fn && sym->preamble_raw_node && sym->examined))) {
@@ -3767,51 +3734,21 @@ refresh_raw:
 		sym->examined_once = 0;
 		clear_suppressed_type_warnings(sym);
 	}
-	unevaluated_expr_depth--;
-	unset_replace_list(current_copied_types);
-	free_ptr_list(&current_copied_types);
-	copy_saw_reeval = saved_reeval;
-	copy_allow_fn_sig = saved_sig;
-	copy_suppress_unreplaced_warn = saved_suppress;
-	copy_allow_unreplaced = saved_unrep;
-	current_copied_types = saved_copied_types;
-	current_copy_fn_scope = saved_fn_scope;
+	leave_copy_ctx(&saved);
 	sym->fn_sig_tu_gen = input_stream_tu_gen;
 	sym->fn_sig_tag_gen = tag_def_gen;
 }
 
 struct symbol *clone_preamble_typeof_type(struct symbol *type)
 {
-	struct scope *saved_fn_scope;
-	struct symbol_list *saved_copied_types;
-	bool saved_unrep, saved_suppress, saved_sig, saved_reeval;
+	struct copy_ctx_state saved;
 	struct symbol *res;
 
 	if (!preamble_type_has_typeof(type, 0))
 		return type;
-	saved_fn_scope = current_copy_fn_scope;
-	saved_copied_types = current_copied_types;
-	saved_unrep = copy_allow_unreplaced;
-	saved_suppress = copy_suppress_unreplaced_warn;
-	saved_sig = copy_allow_fn_sig;
-	saved_reeval = copy_saw_reeval;
-	current_copy_fn_scope = NULL;
-	current_copied_types = NULL;
-	copy_allow_unreplaced = false;
-	copy_suppress_unreplaced_warn = true;
-	copy_allow_fn_sig = false;
-	copy_saw_reeval = false;
-	unevaluated_expr_depth++;
+	enter_copy_ctx(&saved, false, false, true);
 	res = copy_type(type);
-	unevaluated_expr_depth--;
-	unset_replace_list(current_copied_types);
-	free_ptr_list(&current_copied_types);
-	copy_saw_reeval = saved_reeval;
-	copy_allow_fn_sig = saved_sig;
-	copy_suppress_unreplaced_warn = saved_suppress;
-	copy_allow_unreplaced = saved_unrep;
-	current_copied_types = saved_copied_types;
-	current_copy_fn_scope = saved_fn_scope;
+	leave_copy_ctx(&saved);
 	return res;
 }
 
